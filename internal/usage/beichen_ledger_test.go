@@ -3,15 +3,16 @@ package usage
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/starprince1234/Nebula-api/internal/domain"
 	"github.com/starprince1234/Nebula-api/internal/testutil"
@@ -38,7 +39,7 @@ func newBeichenLedgerTestDB(t *testing.T) (context.Context, *sql.DB) {
 	config.RuntimeParams["search_path"] = schema + ",public"
 	isolated := stdlib.OpenDB(*config)
 	t.Cleanup(func() { _ = isolated.Close() })
-	paths, err := filepath.Glob("../infrastructure/db/migrations/*.sql")
+	paths, err := testutil.LegacySchemaMigrationPaths("../infrastructure/db/migrations/*.sql")
 	if err != nil || len(paths) == 0 {
 		t.Fatalf("locate migrations: %v", err)
 	}
@@ -54,13 +55,20 @@ func newBeichenLedgerTestDB(t *testing.T) (context.Context, *sql.DB) {
 
 func TestBeichenLedgerPostgres(t *testing.T) {
 	ctx, isolated := newBeichenLedgerTestDB(t)
-	student, org, project, key, model := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	student, mentor, org, project, key, model := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	ledgerTestExec(t, ctx, isolated, `INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at)
 		VALUES($1,'Student','student@example.test','fixture','student',now(),now())`, student)
+	ledgerTestExec(t, ctx, isolated, `INSERT INTO student_profiles(id,user_id,created_at,updated_at) VALUES(gen_random_uuid(),$1,now(),now())`, student)
+	ledgerTestExec(t, ctx, isolated, `INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at)
+		VALUES($1,'Mentor','ledger-mentor@example.test','fixture','student',now(),now())`, mentor)
+	ledgerTestExec(t, ctx, isolated, `INSERT INTO mentor_profiles(id,user_id,created_at,updated_at) VALUES(gen_random_uuid(),$1,now(),now())`, mentor)
 	ledgerTestExec(t, ctx, isolated, `INSERT INTO organizations(id,name,created_at,updated_at)
 		VALUES($1,'Org',now(),now())`, org)
 	ledgerTestExec(t, ctx, isolated, `INSERT INTO projects(id,organization_id,name,monthly_credit_quota_milli,created_at,updated_at)
 		VALUES($1,$2,'Project',10000,now(),now())`, project, org)
+	ledgerTestExec(t, ctx, isolated, `INSERT INTO organization_members(id,organization_id,user_id,created_at)
+		VALUES(gen_random_uuid(),$1,$2,now())`, org, mentor)
+	ledgerTestExec(t, ctx, isolated, `INSERT INTO project_mentor_assignments(project_id,user_id) VALUES($1,$2)`, project, mentor)
 	ledgerTestExec(t, ctx, isolated, `INSERT INTO project_members(id,project_id,user_id,monthly_credit_quota_milli,created_at)
 		VALUES(gen_random_uuid(),$1,$2,10000,now())`, project, student)
 	ledgerTestExec(t, ctx, isolated, `INSERT INTO api_keys(id,project_id,owner_user_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at)
@@ -156,7 +164,7 @@ func TestBeichenLedgerPostgres(t *testing.T) {
 	check(missing.CallID, "pending_review", "")
 	revokedBeforeSend, revokedAfterDispatch := reserve(), reserve()
 	prepare(revokedAfterDispatch, route)
-	if _, err := store.DeactivateKey(ctx, student, key, "fixture"); err != nil {
+	if _, err := store.DeactivateKey(ctx, mentor, key, "fixture"); err != nil {
 		t.Fatal(err)
 	}
 	check(revokedBeforeSend.CallID, "released", "")
@@ -205,7 +213,7 @@ func TestBeichenLedgerPostgres(t *testing.T) {
 		// The school pricing fixture keeps three calls in flight to verify
 		// dispatch-time ownership. Dispatch limits have their own tests.
 		t.Setenv("NEBULA_STUDENT_CONCURRENCY_LIMIT", "3")
-		if _, err := store.ActivateKey(ctx, student, key); err != nil {
+		if _, err := store.ActivateKey(ctx, mentor, key); err != nil {
 			t.Fatal(err)
 		}
 		provider := uuid.New()
@@ -407,6 +415,10 @@ func TestBeichenLedgerPostgres(t *testing.T) {
 func ledgerTestExec(t *testing.T, ctx context.Context, db *sql.DB, statement string, args ...any) {
 	t.Helper()
 	if _, err := db.ExecContext(ctx, statement, args...); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) {
+			t.Fatalf("statement failed: %s; table=%s constraint=%s detail=%s", err, pgErr.TableName, pgErr.ConstraintName, pgErr.Detail)
+		}
 		t.Fatal(err)
 	}
 }

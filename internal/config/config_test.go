@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadValidatesSecurityConfiguration(t *testing.T) {
@@ -20,11 +21,82 @@ func TestLoadValidatesSecurityConfiguration(t *testing.T) {
 	}
 }
 
-func TestLoadRejectsShortJWTKey(t *testing.T) {
+func TestLoadIsolatesShortJWTKey(t *testing.T) {
 	setValidEnvironment(t)
 	t.Setenv("JWT_SIGNING_KEY", "short")
-	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "JWT_SIGNING_KEY") {
-		t.Fatalf("expected JWT key validation error, got %v", err)
+	cfg, err := Load()
+	if err != nil || len(cfg.JWTSigningKey) != 0 || len(cfg.APIKeyPepper) == 0 || len(cfg.SecurityWarnings) != 1 ||
+		!strings.Contains(cfg.SecurityWarnings[0].Error(), "JWT_SIGNING_KEY") {
+		t.Fatalf("JWT configuration was not isolated: %v", err)
+	}
+}
+
+func TestAuthMailDebugConfiguration(t *testing.T) {
+	setValidEnvironment(t)
+	for _, tc := range []struct {
+		name, env, mode, echo, log string
+		wantEcho, wantLog          bool
+	}{
+		{"local echo only", "local", "log", "true", "", true, false},
+		{"test logging only", "test", "log", "", "true", false, true},
+		{"local sink", "local", "log", "", "", false, false},
+		{"real SMTP", "local", "smtp", "true", "true", false, false},
+		{"production switches ignored", "production", "log", "true", "true", false, false},
+		{"invalid production switches ignored", "prod", "smtp", "invalid", "invalid", false, false},
+		{"development is loopback only", "development", "log", "true", "true", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("APP_ENV", tc.env)
+			t.Setenv("SMTP_MODE", tc.mode)
+			t.Setenv("EXPOSE_VERIFICATION_CODE_IN_RESPONSE", tc.echo)
+			t.Setenv("LOG_AUTH_MAIL_SECRETS", tc.log)
+			cfg, err := Load()
+			if err != nil || cfg.ExposeVerificationCodeInResponse != tc.wantEcho || cfg.LogAuthMailSecrets != tc.wantLog {
+				t.Fatalf("unexpected auth mail settings: %v", err)
+			}
+			if tc.env != "local" && tc.env != "test" && cfg.SMTPMode != "smtp" {
+				t.Fatal("production or development selected the local mail sink")
+			}
+		})
+	}
+}
+
+func TestIngressAndRotationConfiguration(t *testing.T) {
+	setValidEnvironment(t)
+	t.Setenv("HTTP_TRUSTED_PROXY_CIDRS", "172.30.10.4/32,fd00::4/128")
+	t.Setenv("CONTROL_MAX_REQUEST_BYTES", "2048")
+	t.Setenv("GATEWAY_REQUEST_BODY_TIMEOUT_SECONDS", "75")
+	t.Setenv("CONTROL_REQUEST_BODY_TIMEOUT_SECONDS", "invalid")
+	t.Setenv("API_KEY_HASH_PEPPER_WRITE_NEXT", "true")
+	t.Setenv("PROVIDER_CREDENTIAL_ENCRYPTION_KEY_WRITE_NEXT", "true")
+	t.Setenv("PROVIDER_CREDENTIAL_ENCRYPTION_KEY_NEXT", "not-base64")
+	cfg, err := Load()
+	if err != nil || len(cfg.TrustedHTTPSProxies) != 2 || cfg.ControlMaxRequestBytes != 2048 ||
+		cfg.ControlBodyTimeout != 15*time.Second || cfg.GatewayBodyTimeout != 75*time.Second ||
+		cfg.WriteNextAPIKeyPepper || cfg.WriteNextProviderEncryptionKey ||
+		len(cfg.APIKeyPepper) == 0 || len(cfg.ProviderEncryptionKey) == 0 || len(cfg.SecurityWarnings) != 4 {
+		t.Fatalf("unexpected scoped security configuration: %v", err)
+	}
+
+	t.Setenv("HTTP_TRUSTED_PROXY_CIDRS", "172.30.10.4/32,0.0.0.0/0")
+	t.Setenv("PROVIDER_CREDENTIAL_ENCRYPTION_KEY", "broken")
+	t.Setenv("PROVIDER_CREDENTIAL_ENCRYPTION_KEY_NEXT", base64.StdEncoding.EncodeToString([]byte(strings.Repeat("n", 32))))
+	cfg, err = Load()
+	worker, workerErr := LoadProviderCatalogWorker()
+	if err != nil || workerErr != nil || len(cfg.TrustedHTTPSProxies) != 0 || len(cfg.ProviderEncryptionKey) != 0 ||
+		cfg.WriteNextProviderEncryptionKey || len(worker.NextProviderEncryptionKey) != 32 || len(cfg.JWTSigningKey) == 0 {
+		t.Fatalf("an invalid proxy or current encryption key disturbed another entry point: %v %v", err, workerErr)
+	}
+}
+
+func TestInvalidSMTPSettingsOnlyDisableMail(t *testing.T) {
+	setValidEnvironment(t)
+	t.Setenv("APP_ENV", "prod")
+	t.Setenv("SMTP_TLS_MODE", "bad")
+	t.Setenv("SMTP_PORT", "bad")
+	cfg, err := Load()
+	if err != nil || !cfg.SMTPUnavailable || len(cfg.SecurityWarnings) != 1 || len(cfg.JWTSigningKey) == 0 || len(cfg.APIKeyPepper) == 0 {
+		t.Fatalf("invalid SMTP configuration disturbed an unrelated feature: %v", err)
 	}
 }
 
@@ -118,6 +190,14 @@ func setValidEnvironment(t *testing.T) {
 	t.Setenv("AUTH_STATE_HASH_PEPPER", strings.Repeat("a", 32))
 	t.Setenv("API_KEY_HASH_PEPPER", strings.Repeat("k", 32))
 	t.Setenv("PROVIDER_CREDENTIAL_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString([]byte(strings.Repeat("e", 32))))
+	for _, name := range []string{
+		"API_KEY_HASH_PEPPER_NEXT", "API_KEY_HASH_PEPPER_WRITE_NEXT", "PROVIDER_CREDENTIAL_ENCRYPTION_KEY_NEXT",
+		"PROVIDER_CREDENTIAL_ENCRYPTION_KEY_WRITE_NEXT", "HTTP_TRUSTED_PROXY_CIDRS", "CONTROL_MAX_REQUEST_BYTES",
+		"CONTROL_REQUEST_BODY_TIMEOUT_SECONDS", "GATEWAY_MAX_REQUEST_BYTES", "GATEWAY_REQUEST_BODY_TIMEOUT_SECONDS",
+		"SMTP_MODE", "EXPOSE_VERIFICATION_CODE_IN_RESPONSE", "LOG_AUTH_MAIL_SECRETS",
+	} {
+		t.Setenv(name, "")
+	}
 	t.Setenv("BOOTSTRAP_TEACHER_NAME", "")
 	t.Setenv("BOOTSTRAP_TEACHER_EMAIL", "")
 	t.Setenv("BOOTSTRAP_TEACHER_PASSWORD", "")
@@ -131,4 +211,7 @@ func setValidEnvironment(t *testing.T) {
 	}
 	t.Setenv("SMTP_HOST", "smtp.example.com")
 	t.Setenv("SMTP_FROM", "noreply@example.com")
+	t.Setenv("SMTP_TLS_MODE", "")
+	t.Setenv("SMTP_PORT", "")
+	t.Setenv("SMTP_TIMEOUT_SECONDS", "")
 }

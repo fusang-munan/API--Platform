@@ -75,12 +75,22 @@ func init() {
 			return nil
 		}
 	}()
+	// apikeyDescKeyVersion is the schema descriptor for key_version field.
+	apikeyDescKeyVersion := apikeyFields[6].Descriptor()
+	// apikey.DefaultKeyVersion holds the default value on creation for the key_version field.
+	apikey.DefaultKeyVersion = apikeyDescKeyVersion.Default.(int64)
+	// apikey.KeyVersionValidator is a validator for the "key_version" field. It is called by the builders before save.
+	apikey.KeyVersionValidator = apikeyDescKeyVersion.Validators[0].(func(int64) error)
+	// apikeyDescLegacyNameDuplicate is the schema descriptor for legacy_name_duplicate field.
+	apikeyDescLegacyNameDuplicate := apikeyFields[7].Descriptor()
+	// apikey.DefaultLegacyNameDuplicate holds the default value on creation for the legacy_name_duplicate field.
+	apikey.DefaultLegacyNameDuplicate = apikeyDescLegacyNameDuplicate.Default.(bool)
 	// apikeyDescKeyPrefix is the schema descriptor for key_prefix field.
-	apikeyDescKeyPrefix := apikeyFields[5].Descriptor()
+	apikeyDescKeyPrefix := apikeyFields[8].Descriptor()
 	// apikey.KeyPrefixValidator is a validator for the "key_prefix" field. It is called by the builders before save.
 	apikey.KeyPrefixValidator = apikeyDescKeyPrefix.Validators[0].(func(string) error)
 	// apikeyDescRequestedMonthlyCreditQuotaMilli is the schema descriptor for requested_monthly_credit_quota_milli field.
-	apikeyDescRequestedMonthlyCreditQuotaMilli := apikeyFields[8].Descriptor()
+	apikeyDescRequestedMonthlyCreditQuotaMilli := apikeyFields[11].Descriptor()
 	// apikey.RequestedMonthlyCreditQuotaMilliValidator is a validator for the "requested_monthly_credit_quota_milli" field. It is called by the builders before save.
 	apikey.RequestedMonthlyCreditQuotaMilliValidator = func() func(int64) error {
 		validators := apikeyDescRequestedMonthlyCreditQuotaMilli.Validators
@@ -98,7 +108,7 @@ func init() {
 		}
 	}()
 	// apikeyDescMentorMonthlyCreditQuotaMilli is the schema descriptor for mentor_monthly_credit_quota_milli field.
-	apikeyDescMentorMonthlyCreditQuotaMilli := apikeyFields[9].Descriptor()
+	apikeyDescMentorMonthlyCreditQuotaMilli := apikeyFields[12].Descriptor()
 	// apikey.MentorMonthlyCreditQuotaMilliValidator is a validator for the "mentor_monthly_credit_quota_milli" field. It is called by the builders before save.
 	apikey.MentorMonthlyCreditQuotaMilliValidator = func() func(int64) error {
 		validators := apikeyDescMentorMonthlyCreditQuotaMilli.Validators
@@ -116,7 +126,7 @@ func init() {
 		}
 	}()
 	// apikeyDescMonthlyCreditQuotaMilli is the schema descriptor for monthly_credit_quota_milli field.
-	apikeyDescMonthlyCreditQuotaMilli := apikeyFields[10].Descriptor()
+	apikeyDescMonthlyCreditQuotaMilli := apikeyFields[13].Descriptor()
 	// apikey.MonthlyCreditQuotaMilliValidator is a validator for the "monthly_credit_quota_milli" field. It is called by the builders before save.
 	apikey.MonthlyCreditQuotaMilliValidator = func() func(int64) error {
 		validators := apikeyDescMonthlyCreditQuotaMilli.Validators
@@ -1207,6 +1217,12 @@ func init() {
 			return nil
 		}
 	}()
+	// userDescAuthVersion is the schema descriptor for auth_version field.
+	userDescAuthVersion := userFields[3].Descriptor()
+	// user.DefaultAuthVersion holds the default value on creation for the auth_version field.
+	user.DefaultAuthVersion = userDescAuthVersion.Default.(int64)
+	// user.AuthVersionValidator is a validator for the "auth_version" field. It is called by the builders before save.
+	user.AuthVersionValidator = userDescAuthVersion.Validators[0].(func(int64) error)
 	// userDescID is the schema descriptor for id field.
 	userDescID := userMixinFields0[0].Descriptor()
 	// user.DefaultID holds the default value on creation for the id field.

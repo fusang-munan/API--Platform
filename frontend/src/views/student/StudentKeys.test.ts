@@ -178,6 +178,72 @@ describe('学生 Key 申请与领取', () => {
     await wrapper.get('[data-testid="configure-api-key"]').trigger('click')
     expect(wrapper.find('[data-testid="harness-config"]').exists()).toBe(true)
   })
+
+  it('已生效 Key 可重置，只有前缀的列表刷新后仍保留本次返回的明文', async () => {
+    const key = makeKey({ api_key: 'fixture-old-plaintext' })
+    const next = { api_key: 'fixture-new-plaintext', key_prefix: 'fixture-new', claimed_at: timestamp }
+    const path = `${keysPath}/${key.id}`
+    const { responses } = mockStudentRequests({
+      [`GET ${keysPath}`]: [{ ...key, api_key: undefined }],
+      [`GET ${path}`]: key,
+      [`POST ${path}/regenerate`]: next,
+    })
+    vi.stubGlobal('confirm', vi.fn().mockReturnValue(true))
+    const { wrapper } = await mountPage()
+    await wrapper.findAll('button').find(button => button.text() === '查看密钥')!.trigger('click')
+    await flushPromises()
+    const dialog = wrapper.get('[data-title="申请详情"]')
+    expect(dialog.get('[data-testid="api-key-detail"]').text()).toBe(key.api_key)
+    responses.set(`GET ${keysPath}`, [{ ...key, key_prefix: next.key_prefix, api_key: undefined }])
+    await dialog.findAll('button').find(button => button.text() === '重新生成密钥')!.trigger('click')
+    await flushPromises()
+    expect(dialog.get('[data-testid="api-key-detail"]').text()).toBe(next.api_key)
+    expect(wrapper.get('[data-testid="api-key-mask"]').text()).toContain(next.key_prefix)
+  })
+
+  it('其他页面重置后，同状态事件也刷新正在查看的详情', async () => {
+    const key = makeKey({ api_key: 'fixture-old-detail' })
+    const path = `${keysPath}/${key.id}`
+    const { responses } = mockStudentRequests({
+      [`GET ${keysPath}`]: [{ ...key, api_key: undefined }],
+      [`GET ${path}`]: key,
+    })
+    const { wrapper } = await mountPage()
+    await wrapper.findAll('button').find(button => button.text() === '查看密钥')!.trigger('click')
+    await flushPromises()
+    const next = { ...key, api_key: 'fixture-rotated-detail', key_prefix: 'fixture-rotated' }
+    responses.set(`GET ${keysPath}`, [{ ...next, api_key: undefined }])
+    responses.set(`GET ${path}`, next)
+    window.dispatchEvent(new CustomEvent('nebula:refresh', {
+      detail: { event: 'api_key.status_changed', data: { api_key_id: key.id, status: 'active', action: 'student_regenerated' } },
+    }))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="api-key-detail"]').text()).toBe(next.api_key)
+  })
+
+  it('撤回必须填写原因，撤回记录仍可在详情查看', async () => {
+    const key = makeKey({ status: 'pending_mentor', progress: { current: 'mentor_review', completed_steps: ['submitted'] } })
+    const withdrawn = makeKey({
+      status: 'rejected', progress: { current: 'withdrawn', completed_steps: ['submitted'] },
+      audits: [{ action: 'student_withdrawn', actor_role: 'student', comment: '改选项目', created_at: timestamp }],
+    })
+    const path = `${keysPath}/${key.id}`
+    const { requests, responses } = mockStudentRequests({
+      [`GET ${keysPath}`]: [key], [`GET ${path}`]: withdrawn, [`POST ${path}/withdraw`]: { withdrawn: true },
+    })
+    const { wrapper } = await mountPage()
+    await wrapper.findAll('button').find(button => button.text() === '撤回申请')!.trigger('click')
+    const dialog = wrapper.get('[data-title="确认撤回申请"]')
+    expect(dialog.get('button').attributes()).toHaveProperty('disabled')
+    await dialog.get('textarea').setValue('  改选项目  ')
+    responses.set(`GET ${keysPath}`, [withdrawn])
+    await dialog.get('button').trigger('click')
+    await flushPromises()
+    expect(requests).toContainEqual({ method: 'POST', path: `${path}/withdraw`, body: { reason: '改选项目' } })
+    await wrapper.findAll('button').find(button => button.text() === '审核状态')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-title="申请详情"]').text()).toContain('撤回原因 改选项目')
+  })
 })
 
 describe('Key 白名单', () => {
@@ -212,6 +278,33 @@ describe('Key 白名单', () => {
     const detail = wrapper.get('[data-title="申请详情"]')
     expect(detail.text()).toContain('推荐 OpenAI Chat')
     expect(detail.text()).not.toContain('点/次')
+  })
+
+  it('用量查询失败时使用列表额度，保留真实的零余额', async () => {
+    const key = makeKey({
+      member_monthly_credits: '10.000', member_used_credits: '1.2345',
+      member_pending_credits: '0.000', available_effective: '0.000',
+    })
+    mockStudentRequests({
+      [`GET ${keysPath}`]: [key],
+      [`GET ${studentPath}/usage`]: Response.json({}, { status: 503 }),
+    })
+    const { wrapper } = await mountPage()
+    const summary = wrapper.get('[data-testid="key-credit-summary"]').text()
+    expect(summary).toContain('本月已用 1.2345 积分')
+    expect(summary).toContain('余额 0 积分')
+  })
+
+  it('项目访问失效只标记对应 Key，并保留已授权模型', async () => {
+    const blocked = makeKey({ access_active: false })
+    const normal = makeKey({ id: 'key-2', access_active: true })
+    mockStudentRequests({ [`GET ${keysPath}`]: [blocked, normal] })
+    const { wrapper } = await mountPage()
+    const [unavailable, enabled] = wrapper.findAll('.key-card')
+    expect(unavailable.text()).toContain('项目访问已失效')
+    expect(unavailable.get('[data-testid="key-whitelist-summary"]').text()).toContain('可调用 0')
+    expect(unavailable.find('[data-model="claude-sonnet-4-5"]').exists()).toBe(true)
+    expect(enabled.get('[data-testid="key-whitelist-summary"]').text()).toContain('可调用 1')
   })
 
   it('保留九条旧授权，显示两条可调用和七条需处理并说明每一行', async () => {

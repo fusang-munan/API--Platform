@@ -74,17 +74,25 @@ async function submit() {
       password: form.password,
       verification_code: form.verification_code,
     })
-    const challenge = await auth.login(form.email, form.password)
-    if (challenge) {
-      await auth.completeSession('student')
-    }
-    toast.success('注册成功')
-    await router.replace(String(route.query.redirect || '/'))
   } catch (e) {
     error.value = e instanceof APIError ? e.message : '注册失败'
-  } finally {
     submitting.value = false
+    return
   }
+  const redirect = String(route.query.redirect || '/')
+  let loggedIn = false
+  try {
+    const challenge = await auth.login(form.email, form.password)
+    if (challenge) await auth.completeSession('student')
+    loggedIn = true
+  } catch {
+    // The registration response has already confirmed the account exists.
+  }
+  form.password = ''
+  form.confirm = ''
+  toast.success(loggedIn ? '注册成功' : '注册成功，请登录')
+  await router.replace(loggedIn ? redirect : { path: '/login', query: { redirect } })
+  submitting.value = false
 }
 </script>
 

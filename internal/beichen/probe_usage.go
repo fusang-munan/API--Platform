@@ -3,10 +3,12 @@ package beichen
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/catalog"
 )
 
 // reserveProbeAttempts persists a slot before dispatch. A worker that dies between
@@ -44,8 +46,8 @@ func (s *Service) reserveProbeAttempts(ctx context.Context, job probeJob, target
 		}
 		ids[i] = id
 		if _, err := tx.ExecContext(ctx, `
-INSERT INTO beichen_probe_usage(id, provider_id, credential_id, model, protocol, job_id, checked_at, error_code)
-VALUES ($1,$2,$3,$4,$5,$6,$7,'outcome_unknown')`, id, job.provider, target.credential, target.model, target.protocol, job.id, now); err != nil {
+INSERT INTO beichen_probe_usage(id, provider_id, credential_id, model, protocol, job_id, checked_at, error_code, credential_revision)
+VALUES ($1,$2,$3,$4,$5,$6,$7,'outcome_unknown',$8)`, id, job.provider, target.credential, target.model, target.protocol, job.id, now, target.revision); err != nil {
 			return nil, err
 		}
 	}
@@ -67,25 +69,10 @@ func (s *Service) runProbeRound(ctx context.Context, job probeJob, targets []pro
 		go func() {
 			defer wg.Done()
 			result := observeTarget(ctx, targets[i])
-			results[i] = result
-			usageError := result.errorCode
-			input, output := result.usage.InputTokens, result.usage.OutputTokens
-			cacheRead, cacheWrite := result.usage.CacheReadTokens, result.usage.CacheWriteTokens
-			if result.usage.Reason != "" {
-				usageError = result.usage.AccountingErrorCode()
-				input, output, cacheRead, cacheWrite = nil, nil, nil, nil
-			}
-			var evidence any
-			if len(result.usage.Evidence) != 0 {
-				evidence = string(result.usage.Evidence)
-			}
 			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), probeDBTimeout)
 			defer cancel()
-			_, errs[i] = s.db.ExecContext(saveCtx, `
-UPDATE beichen_probe_usage SET status_code=NULLIF($2::integer,0), error_code=NULLIF($3,''),
-  input_tokens=$4, output_tokens=$5, cache_read_tokens=$6, cache_write_tokens=$7,
-  raw_usage=$8::jsonb WHERE id=$1`,
-				id, result.statusCode, usageError, input, output, cacheRead, cacheWrite, evidence)
+			errs[i] = s.saveProbeAttempt(saveCtx, job, id, &result)
+			results[i] = result
 		}()
 	}
 	wg.Wait()
@@ -95,6 +82,51 @@ UPDATE beichen_probe_usage SET status_code=NULLIF($2::integer,0), error_code=NUL
 		}
 	}
 	return results, nil
+}
+
+func (s *Service) saveProbeAttempt(ctx context.Context, job probeJob, id uuid.UUID, result *probeObservation) error {
+	usageError := result.errorCode
+	input, output := result.usage.InputTokens, result.usage.OutputTokens
+	cacheRead, cacheWrite := result.usage.CacheReadTokens, result.usage.CacheWriteTokens
+	if result.usage.Reason != "" {
+		usageError = result.usage.AccountingErrorCode()
+		input, output, cacheRead, cacheWrite = nil, nil, nil, nil
+	}
+	var evidence any
+	if len(result.usage.Evidence) != 0 {
+		evidence = string(result.usage.Evidence)
+	}
+	var retryAt *time.Time
+	if !result.retryAt.IsZero() {
+		retryAt = &result.retryAt
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := tx.QueryRowContext(ctx, `
+UPDATE beichen_probe_usage SET status_code=NULLIF($2::integer,0), error_code=NULLIF($3,''),
+  input_tokens=$4, output_tokens=$5, cache_read_tokens=$6, cache_write_tokens=$7,
+  raw_usage=$8::jsonb,retry_at=$9 WHERE id=$1 RETURNING checked_at`,
+		id, result.statusCode, usageError, input, output, cacheRead, cacheWrite, evidence, retryAt).Scan(&result.checkedAt); err != nil {
+		return err
+	}
+	if result.passed() {
+		if err := catalog.LockBeichenRouteEvidence(ctx, tx, job.provider); err != nil {
+			return err
+		}
+		err := renewProbeLease(ctx, tx, job)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil {
+			if err := saveProbeObservations(ctx, tx, job, []probeObservation{*result}); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
 }
 
 // ProbeTokenTotal sums reported counts only. Reported counts rows with an explicit

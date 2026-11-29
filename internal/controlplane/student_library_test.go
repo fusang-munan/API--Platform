@@ -2,8 +2,10 @@ package controlplane
 
 import (
 	"testing"
+	"time"
 
 	"github.com/starprince1234/Nebula-api/internal/catalog"
+	entmodel "github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/model"
 )
 
 func TestMergeStudentPlazaModelsDedupesCommonAndLibrary(t *testing.T) {
@@ -39,7 +41,17 @@ func TestStudentDirectorySharesAddEligibilityWithCatalogRows(t *testing.T) {
 	multiplier := "1.00"
 	item := func(id, state string, ready bool) ModelView {
 		view := ModelView{ModelID: id, Status: "active", RouteReady: ready, CreditMultiplier: &multiplier}
-		view.ModelAvailability = &catalog.ModelAvailability{Availability: state, AvailabilityState: state}
+		var capabilities []catalog.ProtocolCapability
+		if ready {
+			probeState := map[string]string{"available": "passed", "unverified": "unprobed", "probe_failed": "failed"}[state]
+			capabilities = append(capabilities, catalog.ProtocolCapability{
+				Protocol: "openai_responses", BindingReady: true, ProbeState: probeState,
+				Probe: &catalog.ProbeEvidence{CheckedAt: time.Now()},
+			})
+		}
+		availability := catalog.SummarizeModelAvailability(id, entmodel.StatusActive, capabilities)
+		availability.SetStudentState(id, entmodel.StatusActive, nil)
+		view.ModelAvailability = &availability
 		return view
 	}
 	cases := []struct {

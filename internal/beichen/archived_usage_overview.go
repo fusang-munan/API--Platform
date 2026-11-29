@@ -32,11 +32,30 @@ const archivedMatchesSQL = `
  FROM beichen_upstream_usage_rows u
  LEFT JOIN beichen_call_receipts r ON r.row_id=u.row_id AND r.credential_id=u.credential_id
    AND r.api_key_id=u.upstream_key_id AND u.request_id='client:'||r.response_id::text
-   AND r.model=u.model AND r.occurred_at=u.occurred_at
- LEFT JOIN beichen_receipt_response_claims claim ON claim.response_id=r.response_id
-   AND claim.first_call_id=r.call_id AND claim.conflicted_at IS NULL
- LEFT JOIN gateway_calls c ON c.id=claim.first_call_id AND c.beichen_receipt_response_id=claim.response_id
-   AND NOT c.beichen_receipt_conflict AND c.beichen_state='charged'`
+   AND lower(r.model)=lower(u.model) AND r.occurred_at=u.occurred_at
+ LEFT JOIN beichen_receipt_response_claims claim ON claim.conflicted_at IS NULL AND claim.response_id=CASE
+   WHEN u.request_id ~ '^client:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+   THEN substr(u.request_id,8)::uuid END
+ LEFT JOIN gateway_calls claimed_call ON claimed_call.id=claim.first_call_id
+   AND claimed_call.beichen_dispatch_kind='beichen'
+   AND claimed_call.beichen_dispatch_credential_id=u.credential_id
+   AND COALESCE(claimed_call.provider_id,(SELECT pc.provider_id FROM provider_credentials pc WHERE pc.id=u.credential_id))=u.provider_id
+   AND claimed_call.beichen_receipt_response_id=claim.response_id AND NOT claimed_call.beichen_receipt_conflict
+   AND claimed_call.beichen_receipt_api_key_id=u.upstream_key_id
+   AND lower(claimed_call.beichen_dispatch_model)=lower(u.model)
+   AND claimed_call.beichen_state IN ('pending_review','charged')
+   AND u.occurred_at BETWEEN claimed_call.sent_at-interval '2 seconds' AND claimed_call.finalized_at+interval '2 minutes'
+   AND NOT EXISTS (SELECT 1 FROM gateway_calls other_call
+     WHERE other_call.beichen_receipt_response_id=claim.response_id AND other_call.id<>claimed_call.id)
+   AND NOT EXISTS (SELECT 1 FROM beichen_upstream_usage_rows other
+     WHERE other.provider_id=u.provider_id AND other.upstream_key_id=u.upstream_key_id AND other.request_id=u.request_id
+       AND lower(other.model)=lower(u.model)
+       AND other.occurred_at BETWEEN claimed_call.sent_at-interval '2 seconds' AND claimed_call.finalized_at+interval '2 minutes'
+       AND (other.upstream_user_id,other.row_id)<>(u.upstream_user_id,u.row_id))
+   AND NOT EXISTS (SELECT 1 FROM beichen_call_receipts booked
+     WHERE (booked.response_id=claim.response_id OR booked.call_id=claimed_call.id)
+       AND (booked.call_id IS DISTINCT FROM claimed_call.id OR booked.row_id IS DISTINCT FROM r.row_id))
+ LEFT JOIN gateway_calls c ON c.id=claimed_call.id AND r.call_id=claimed_call.id AND claimed_call.beichen_state='charged'`
 
 const archivedDaySQL = ` WHERE u.provider_id=$1 AND u.occurred_at >= $2 AND u.occurred_at < $3`
 

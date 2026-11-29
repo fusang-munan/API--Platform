@@ -400,15 +400,11 @@ RETURNING platforms, (SELECT failures FROM beichen_crawl_runs WHERE provider_id=
 	}
 	fetch, cancel := context.WithTimeout(ctx, jobTimeout)
 	start := time.Now()
-	var tokenVersion, capturedVersion []byte
-	readCtx := context.WithValue(fetch, capturedWebVersionKey{}, &capturedVersion)
+	var sessionVersion websiteSessionVersion
+	readCtx := context.WithValue(fetch, websiteSessionVersionKey{}, &sessionVersion)
 	crawl, observedErr := readWithWebsiteKeySession(readCtx, s, provider, "", func(session panelAuthorization) (directoryCrawl, error) {
-		tokenVersion = session.tokenVersion
 		return s.fetchWebsiteCrawl(fetch, session.bearer)
 	})
-	if tokenVersion == nil {
-		tokenVersion = capturedVersion
-	}
 	if observedErr != nil && !errors.Is(observedErr, errWebsiteDirectoryPartial) && !errors.Is(observedErr, errWebsiteDirectoryEmpty) {
 		crawl, _ = failedDirectoryCrawl(observedErr)
 	}
@@ -424,7 +420,7 @@ RETURNING platforms, (SELECT failures FROM beichen_crawl_runs WHERE provider_id=
 		coverage = crawl.reviewCoverage(old, lastFailures, crawl.membershipComplete, true)
 		if len(coverage.retain) != 0 {
 			crawl.platforms = slices.DeleteFunc(crawl.platforms, func(section directoryPlatform) bool { return coverage.retain[section.Scope] })
-			observedErr = errWebsiteDirectoryPartial
+			observedErr = errors.Join(observedErr, errWebsiteDirectoryPartial)
 		}
 		for _, section := range crawl.platforms {
 			if section.Incomplete && slices.ContainsFunc(old, func(prior directoryPlatform) bool { return prior.Scope == section.Scope }) {
@@ -440,8 +436,12 @@ RETURNING platforms, (SELECT failures FROM beichen_crawl_runs WHERE provider_id=
 			crawl.Failures[i].Retained = true
 		}
 	}
+	var compareErr error
 	if crawl.membershipComplete && crawl.ModelCount != 0 {
-		crawl.KeyModelComparisons, crawl.KeyModelError = s.crawlKeyModels(fetch, provider, &crawl, "")
+		crawl.KeyModelComparisons, compareErr = s.crawlKeyModels(fetch, provider, &crawl, "")
+		if compareErr != nil {
+			crawl.KeyModelError = compareErr.Error()
+		}
 		crawl.DurationMS = time.Since(crawl.StartedAt).Milliseconds()
 	}
 	cancel()
@@ -450,8 +450,8 @@ RETURNING platforms, (SELECT failures FROM beichen_crawl_runs WHERE provider_id=
 		return PanelCrawlSummary{}, errPanelAccountDB
 	}
 	defer tx.Rollback()
-	if tokenVersion != nil && crawl.rawResponse != nil {
-		current, unlock, err := s.lockWebsiteSessionVersion(ctx, tx, provider, tokenVersion)
+	if sessionVersion.fenced || len(sessionVersion.token) != 0 {
+		current, unlock, err := s.lockWebsiteSessionVersion(ctx, tx, provider, sessionVersion)
 		if err != nil {
 			return PanelCrawlSummary{}, errPanelAccountDB
 		}
@@ -519,14 +519,19 @@ RETURNING platforms, (SELECT failures FROM beichen_crawl_runs WHERE provider_id=
 		}
 	}
 	var saved uuid.UUID
+	var retryAt *time.Time
+	if at := catalog.BeichenRetryAt(errors.Join(observedErr, compareErr)); !at.IsZero() {
+		retryAt = &at
+	}
 	err = tx.QueryRowContext(ctx, `
 WITH saved AS (
   UPDATE beichen_website_directories SET platforms=COALESCE($3::jsonb,platforms),
     last_success=CASE WHEN $4::text IS NULL THEN clock_timestamp() ELSE last_success END,
     last_error=$4,
     failure_count=CASE WHEN $4 IS NULL THEN 0 ELSE LEAST(failure_count+1,6) END,
-    next_attempt=clock_timestamp()+CASE WHEN $4 IS NULL THEN $5::int*interval '1 minute'
-      ELSE power(2,LEAST(failure_count,5))*interval '1 minute' END,
+    next_attempt=GREATEST($18::timestamptz, clock_timestamp()+CASE
+      WHEN $4 IS NULL THEN $5::int*interval '1 minute'
+      ELSE power(2,LEAST(failure_count,5))*interval '1 minute' END),
     lease_id=NULL,lease_until=NULL
   WHERE provider_id=$1 AND lease_id=$2 AND lease_until>clock_timestamp()
   RETURNING provider_id
@@ -557,7 +562,7 @@ ON CONFLICT (provider_id) DO UPDATE SET
   account_rate_error=EXCLUDED.account_rate_error
 RETURNING provider_id`, provider, lease, snapshot, message, int(websiteDirectoryInterval/time.Minute),
 		crawl.StartedAt, crawl.DurationMS, crawl.PlatformCount, crawl.GroupCount, crawl.ModelCount,
-		crawl.ExpectedModelCount, string(failures), crawl.rawResponse, string(prices), string(comparisons), crawl.KeyModelError, crawl.AccountRateError).Scan(&saved)
+		crawl.ExpectedModelCount, string(failures), crawl.rawResponse, string(prices), string(comparisons), crawl.KeyModelError, crawl.AccountRateError, retryAt).Scan(&saved)
 	if err != nil {
 		return PanelCrawlSummary{}, errPanelAccountDB
 	}

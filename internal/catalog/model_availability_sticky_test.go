@@ -120,3 +120,41 @@ func TestStudentAvailabilityRemovesConfirmedRestrictedRoute(t *testing.T) {
 		t.Fatalf("a confirmed restriction should keep other allowed protocols: %+v", view)
 	}
 }
+
+func TestRouteQualificationIsPerProtocolAndRecoversFromStoredEvidence(t *testing.T) {
+	now := time.Now()
+	passed := &ProbeEvidence{CheckedAt: now, StatusCode: 200}
+	failed := &ProbeEvidence{CheckedAt: now, StatusCode: 503, ErrorCode: "http_error"}
+	base := bindingRouteEvidence{Beichen: true, FixedPrice: true, UpstreamModel: "fixture"}
+	check := func(e bindingRouteEvidence, wantState string, wantAddable bool) {
+		t.Helper()
+		route := e.access(uuid.Nil, "openai_compatible", "fixture")
+		view := SummarizeModelAvailability("fixture", entmodel.StatusActive, []ProtocolCapability{route.option})
+		view.SetStudentState("fixture", entmodel.StatusActive, nil)
+		if view.AvailabilityState != wantState || view.Addable() != wantAddable || (route.DispatchCredential() != "") != wantAddable {
+			t.Fatalf("want %s add/dispatch=%t, got %+v", wantState, wantAddable, view)
+		}
+	}
+	stale := base
+	stale.Probe, stale.CatalogPending = failed, true
+	check(stale, AvailabilityUnverified, false)
+	denied := base
+	denied.Probe, denied.AuthFailed = passed, true
+	check(denied, "probe_failed", false)
+	denied.AuthFailed = false
+	denied.GroupBlocked = true
+	check(denied, "channel_unavailable", false)
+	unpriced := base
+	unpriced.Probe, unpriced.FixedPrice = passed, false
+	check(unpriced, "price_missing", false)
+	recovered := base
+	recovered.Probe = passed
+	check(recovered, AvailabilityAvailable, true)
+	view := SummarizeModelAvailability("fixture", entmodel.StatusActive, []ProtocolCapability{
+		unpriced.access(uuid.Nil, "openai_compatible", "fixture").option,
+		recovered.access(uuid.Nil, "openai_responses", "fixture").option,
+	})
+	if !view.Addable() || len(view.CallableProtocols) != 1 || view.CallableProtocols[0] != "openai_responses" {
+		t.Fatalf("unpriced protocol contaminated a priced one: %+v", view)
+	}
+}

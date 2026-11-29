@@ -47,7 +47,7 @@ export type ApplicationStatus = 'pending' | 'approved' | 'rejected' | 'cancelled
 export type ModelCategory = 'text' | 'image' | 'audio' | 'video' | 'multimodal' | 'embedding' | 'rerank'
 export type ModelCapability = 'reasoning'|'vision'|'tool_calling'|'structured_output'|'web_search'|'coding'|'embeddings'|'rerank'|'realtime'|'image_generation'|'video_generation'|'speech_to_text'|'text_to_speech'
 export type BindingAdapter = 'openai_compatible' | 'openai_responses' | 'openai_embeddings' | 'openai_images' | 'openai_audio' | 'openai_video' | 'openai_realtime' | 'openai_moderations' | 'anthropic' | 'cohere_rerank_v2' | 'google_gemini_v1beta'
-export type AuditAction = 'mentor_approved' | 'mentor_rejected' | 'teacher_approved' | 'teacher_rejected' | 'mentor_deactivated' | 'mentor_activated' | 'student_withdrawn' | 'student_model_added' | 'student_model_removed'
+export type AuditAction = 'mentor_approved' | 'mentor_rejected' | 'teacher_approved' | 'teacher_rejected' | 'mentor_revoked' | 'mentor_deactivated' | 'mentor_activated' | 'student_withdrawn' | 'student_model_added' | 'student_model_removed' | 'student_claimed' | 'student_regenerated'
 export type ProgressStep = 'submitted' | 'mentor_review' | 'teacher_review' | 'claimed'
 export type ProgressCurrent = 'mentor_review' | 'teacher_review' | 'claim' | 'active' | 'rejected' | 'rejected_teacher' | 'inactive' | 'withdrawn'
 
@@ -55,22 +55,23 @@ export type User = { id: string; name: string; email: string; role: Role; status
 export type LoginChallenge = { user: User; identities: Role[] }
 export type MeView = { user: User; identity: Role; identities: Role[] }
 export type StudentAccount = { id: string; name: string; email: string; status: UserStatus; has_mentor_profile: boolean; mentor_profile_status?: ResourceStatus | null; mentor_granted_at?: string | null; created_at: string }
-export type Organization = { id: string; name: string; description?: string | null; status: ResourceStatus }
+export type Organization = { id: string; name: string; description?: string | null; status: ResourceStatus; updated_at?: string }
 export type MentorSummary = { id: string; name: string; email: string }
 export type StudentProject = { id: string; organization_id: string; name: string; description?: string | null; status: ResourceStatus; has_mentor: boolean }
-export type Project = { id: string; organization_id: string; name: string; description?: string | null; status: ResourceStatus; has_mentor: boolean; mentors?: MentorSummary[]; is_responsible?: boolean; application_status?: ApplicationStatus; monthly_credit_quota: string }
+export type Project = { id: string; organization_id: string; name: string; description?: string | null; status: ResourceStatus; has_mentor: boolean; mentors?: MentorSummary[]; is_responsible?: boolean; application_status?: ApplicationStatus; monthly_credit_quota?: string; updated_at?: string }
 export type ModelProtocolInfo = {
   /** 网关实际发布的接入协议；与 /v1/models 的 protocols 一致。 */
   protocols?: string[]
   supported_protocols?: string[]
   available_protocols?: string[]
+  callable_protocols?: string[]
   recommended_protocol?: string | null
   probe_state?: 'passed' | 'unprobed' | 'failed' | 'not_applicable' | string
   last_probe_at?: string | null
   availability?: 'available' | 'degraded' | 'maintenance' | 'unverified' | 'unavailable' | 'not_published' | string
   availability_reason?: string
 }
-export type Model = { model_id: string; display_name: string; description?: string | null; category: ModelCategory; capabilities: ModelCapability[]; input_modalities: string[]; output_modalities: string[]; context_window?: number | null; max_input_tokens?: number | null; max_output_tokens?: number | null; is_common: boolean; status: ModelStatus; route_ready: boolean; credit_multiplier: string | null; upstream_metadata?: Record<string, unknown>; provider_id?: string; provider_name?: string; primary_adapter?: BindingAdapter | null; anthropic_ready?: boolean; responses_ready?: boolean; credential_id?: string; credential_label?: string } & ModelProtocolInfo
+export type Model = { model_id: string; display_name: string; description?: string | null; category: ModelCategory; capabilities: ModelCapability[]; input_modalities: string[]; output_modalities: string[]; context_window?: number | null; max_input_tokens?: number | null; max_output_tokens?: number | null; is_common: boolean; status: ModelStatus; route_ready: boolean; credit_multiplier: string | null; binding_revisions?: BindingRevisions; upstream_metadata?: Record<string, unknown>; provider_id?: string; provider_name?: string; primary_adapter?: BindingAdapter | null; anthropic_ready?: boolean; responses_ready?: boolean; credential_id?: string; credential_label?: string } & ModelProtocolInfo
 export type StudentModelPlaza = { common_models: Model[]; library_models: Model[] }
 export type BeichenReceiptSpend = {
   beichen_base_credits?: string | null
@@ -82,7 +83,19 @@ export type BeichenReceiptSpend = {
 }
 export type UsageSlice = BeichenReceiptSpend & { id: string; name: string; credits: string; calls?: number }
 export type KeyUsage = { id: string; name: string; status: ApiKeyStatus; used: string; available?: string; pending: string; pending_review?: boolean; models: UsageSlice[] }
-export type StudentProjectUsage = { project_id: string; project_name: string; quota: string; used: string; pending: string; available: string; pending_review?: boolean; keys: KeyUsage[] }
+export type StudentProjectUsage = {
+  project_id: string
+  project_name: string
+  quota: string
+  used: string
+  pending: string
+  available: string
+  /** 成员桶总额与可归属逐笔的差额；只读，历史迁移缺明细时为正。 */
+  legacy_aggregate_gap?: string
+  legacy_aggregate_gap_note?: string | null
+  pending_review?: boolean
+  keys: KeyUsage[]
+}
 export type StudentUsage = { month: string; projects: StudentProjectUsage[] }
 export type StudentUsageMetrics = {
   tokens: Record<'input' | 'output' | 'cache_read' | 'cache_write' | 'total', string | null>
@@ -117,20 +130,39 @@ export type StudentUsageReport = Omit<StudentUsage, 'projects'> & {
   models: StudentUsageModel[]
   totals: StudentUsageModelMetrics & { calls: number }
 }
-export type ProjectUsage = { month: string; project_id: string; project_name: string; quota: string; allocated: string; charged: string; pending: string; available: string; pending_review?: boolean; members: Array<BeichenReceiptSpend & { is_student?: boolean; user_id: string; user_name: string; quota: string; available: string; credits: string; pending?: string; pending_review?: boolean; keys: Array<{ id: string; name: string; status: ApiKeyStatus; used: string; pending_review?: boolean; models: UsageSlice[] }>; free_models: UsageSlice[] }>; models: UsageSlice[]; free_models: UsageSlice[] }
+export type ProjectPendingBreakdown = {
+  in_flight_credits: string
+  pending_review_credits: string
+  pending_review_calls: number
+  pending_review_tokens: string | null
+  pending_review?: boolean
+}
+export type ProjectMonthlyBalance = ProjectPendingBreakdown & {
+  month: string; quota: string; allocated: string; charged: string; pending: string; available: string; spendable: string
+}
+export type ProjectMemberUsage = BeichenReceiptSpend & ProjectPendingBreakdown & {
+  is_student: boolean; student_status: 'active' | 'disabled' | 'historical'
+  user_id: string; user_name: string; quota: string; available: string; credits: string; pending: string
+  keys: Array<{ id: string; name: string; status: ApiKeyStatus; used: string; pending_review?: boolean; models: UsageSlice[] }>
+  free_models: UsageSlice[]
+}
+export type ProjectUsage = ProjectMonthlyBalance & {
+  project_id: string; project_name: string; members: ProjectMemberUsage[]; models: UsageSlice[]; free_models: UsageSlice[]
+}
 export type CallLog = { id: string; request_id: string; turn_id?: string; call_index?: number; project_id: string; project_name: string; user_id: string; user_name: string; api_key_id: string; api_key_name: string; model_id: string; model_name: string; provider_name: string; protocol: string; path: string; multiplier: string; credits: string; prompt_tokens?: number; completion_tokens?: number; total_tokens?: number; billing_state: string; outcome: string; error_category: string; error_message: string; created_at: string; attempts?: Array<{ provider_name: string; status: string; error_category: string; error_message: string; http_status?: number; latency_ms: number }> }
-export type CallTurn = { id: string; project_id: string; project_name: string; user_id: string; user_name: string; api_key_id: string; api_key_name: string; model_id: string; model_name: string; task_key?: string; root_prompt: string; root_prompt_preview: string; root_prompt_bytes: number; call_count: number; credits: string; prompt_tokens: number; completion_tokens: number; total_tokens: number; outcome: string; started_at: string; finished_at?: string; calls?: CallLog[] }
+export type CallTurn = { id: string; project_id: string; project_name: string; user_id: string; user_name: string; api_key_id: string; api_key_name: string; model_id: string; model_name: string; task_key?: string; root_prompt: string; root_prompt_preview: string; root_prompt_bytes: number; call_count: number; linked_call_count: number; credits: string; prompt_tokens: number; completion_tokens: number; total_tokens: number; outcome: string; history_read_only?: boolean; history_scope_unknown?: boolean; started_at: string; finished_at?: string; calls?: CallLog[] }
 export type InputMonitorItem = { call_id: string; project_id: string; project_name: string; user_id: string; user_name: string; api_key_name: string; model_name: string; provider_name: string; credits: string; outcome: string; preview: string; content_bytes: number; truncated: boolean; created_at: string; content?: string }
 export type ProviderCredential = { id: string; provider_id: string; label: string; group_hint?: string | null; credential_configured: boolean; status: ResourceStatus; created_at: string; updated_at: string }
 export type Provider = { id: string; name: string; base_url: string; credential_configured: boolean; status: ResourceStatus; credentials?: ProviderCredential[]; created_at: string; updated_at: string; last_catalog_sync?: ProviderCatalogSyncView }
 export type Binding = { id: string; model_id: string; provider_id: string; credential_id?: string | null; credential_label?: string; upstream_model_name: string; adapter: BindingAdapter; priority: number; status: ResourceStatus; created_at: string; updated_at: string }
 export type Progress = { current: ProgressCurrent; completed_steps: ProgressStep[] }
 export type Audit = { action: AuditAction; actor_role: Role; comment?: string | null; created_at: string }
-export type ApiKey = { id: string; name: string; status: ApiKeyStatus; route_ready: boolean; progress: Progress; applicant?: User; organization: Organization; project: Project; models: Model[]; audits?: Audit[]; key_prefix?: string | null; api_key?: string | null; claimed_at?: string | null; requested_monthly_credits?: string; mentor_monthly_credits?: string | null; monthly_credits?: string | null; member_monthly_credits?: string | null; member_used_credits?: string | null; member_pending_credits?: string | null; created_at: string; updated_at: string }
+export type ApiKey = { id: string; name: string; status: ApiKeyStatus; route_ready: boolean; access_active?: boolean; progress: Progress; applicant?: User; organization: Organization; project: Project; models: Model[]; audits?: Audit[]; key_prefix?: string | null; api_key?: string | null; claimed_at?: string | null; requested_monthly_credits?: string; mentor_monthly_credits?: string | null; monthly_credits?: string | null; member_monthly_credits?: string | null; member_used_credits?: string | null; member_pending_credits?: string | null; available_effective?: string | null; created_at: string; updated_at: string }
 export type Application = { id: string; status: ApplicationStatus; mentor: User; project: Project; reviewer?: User; review_comment?: string | null; reviewed_at?: string | null; created_at: string }
 export type MentorCandidate = { id: string; name: string; email: string; is_member: boolean }
-export type Session = { access_token: string; token_type: string; expires_in: number; user: User; identity: Role }
-export type PageMeta = { next_cursor?: string | null }
+export type Session = { access_token: string; token_type: string; expires_in: number; user: User; identity: Role; identities?: Role[] }
+export type ProjectReadError = { project_id: string; project_name: string; code: string; message: string }
+export type PageMeta = { next_cursor?: string | null; partial?: boolean; errors?: ProjectReadError[] }
 export type Envelope<T> = { data: T; meta?: PageMeta; request_id?: string }
 export type ApiErrorDetails = ({
   code?: string
@@ -141,21 +173,24 @@ export type ApiErrorDetails = ({
 export type ApiError = { error?: { code?: string; message?: string; details?: ApiErrorDetails }; request_id?: string }
 
 export type OrganizationCreate = { name: string; description?: string; status?: ResourceStatus }
-export type OrganizationUpdate = { name?: string; description?: string; status?: ResourceStatus }
-export type ProjectBudget = { id: string; organization_id: string; name: string; status: ResourceStatus; month: string; quota: string; allocated: string; available: string; charged: string }
-export type ProjectBudgetUpdate = { monthly_credit_quota: string }
+export type OrganizationUpdate = { expected_updated_at: string; name?: string; description?: string; status?: ResourceStatus }
+export type ProjectBudget = ProjectMonthlyBalance & { id: string; organization_id: string; name: string; status: ResourceStatus; updated_at: string }
+export type ProjectBudgetUpdate = { monthly_credit_quota: string; expected_updated_at: string; month: string; quota_change_reason?: string }
+export type MemberQuotaUpdate = { monthly_credits: string; expected_monthly_credits: string; month: string; increase_only?: boolean; quota_change_reason?: string }
 export type ProjectCreate = { organization_id: string; name: string; description?: string; status?: ResourceStatus; monthly_credit_quota: string }
-export type ProjectUpdate = { name?: string; description?: string; status?: ResourceStatus }
-export type ProviderCreate = { name: string; base_url: string; credential: string; status?: ResourceStatus }
-export type ProviderUpdate = { name?: string; base_url?: string; status?: ResourceStatus }
+export type ProjectUpdate = { expected_updated_at: string; name?: string; description?: string; status?: ResourceStatus; monthly_credit_quota?: string; month?: string; quota_change_reason?: string }
+export type ProviderCredentialChange = { id?: string; remove?: true; label?: string; credential?: string; status?: ResourceStatus }
+export type ProviderCreate = { name: string; base_url: string; credential?: string; credentials?: ProviderCredentialChange[]; status?: ResourceStatus }
+export type ProviderUpdate = { name?: string; base_url?: string; credential?: string; credentials?: ProviderCredentialChange[]; status?: ResourceStatus }
 export type ProviderCredentialCreate = { label: string; group_hint?: string; credential: string; status?: ResourceStatus }
 export type ProviderCredentialUpdate = { label?: string; group_hint?: string; credential?: string; status?: ResourceStatus }
 export type ModelCreate = { model_id: string; display_name: string; description?: string; category: ModelCategory; capabilities: ModelCapability[]; input_modalities: string[]; output_modalities: string[]; context_window?: number; max_input_tokens?: number; max_output_tokens?: number; is_common?: boolean; status?: Exclude<ModelStatus, 'active'>; credit_multiplier?: string }
 export type ModelUpdate = { model_id: string; display_name?: string; description?: string; category?: ModelCategory; capabilities?: ModelCapability[]; input_modalities?: string[]; output_modalities?: string[]; context_window?: number | null; max_input_tokens?: number | null; max_output_tokens?: number | null; is_common?: boolean; status?: ModelStatus; credit_multiplier?: string }
 export type BindingRouteProbeEndpoint = 'chat_completions' | 'responses' | 'messages' | 'images_generations'
 export type BindingRouteProbeStep = { endpoint: BindingRouteProbeEndpoint; path: string; adapter: BindingAdapter; http_status: number; ok: boolean; duration_ms: number; error?: string }
-export type BindingCreate = { provider_id: string; upstream_model_name: string; adapter: BindingAdapter; priority: number; status: ResourceStatus; probed_adapters?: BindingAdapter[] }
-export type BindingUpdate = { upstream_model_name?: string; adapter?: BindingAdapter; priority?: number; status?: ResourceStatus }
+export type BindingRevisions = Partial<Record<BindingAdapter, string>>
+export type BindingCreate = { provider_id: string; upstream_model_name: string; adapter: BindingAdapter; priority: number; status: ResourceStatus; probed_adapters?: BindingAdapter[]; expected_binding_revisions?: BindingRevisions }
+export type BindingUpdate = { upstream_model_name?: string; adapter?: BindingAdapter; priority?: number; status?: ResourceStatus; expected_binding_revisions?: BindingRevisions }
 export type SubmitApiKey = { name: string; organization_id: string; project_id: string; requested_monthly_credits: string }
 export type ModelCatalogCandidate = { model_id:string;display_name?:string|null;description?:string|null;owned_by?:string|null;upstream_object?:string|null;upstream_created_at?:string|null;credential_id?:string;credential_label?:string;provider_name?:string;credit_multiplier?:string|null;raw_entry:Record<string, unknown> } & ModelProtocolInfo
 export type ModelCatalogPage = { items:ModelCatalogCandidate[];page:number;page_size:number;total:number }
@@ -239,6 +274,9 @@ export type BeichenComparison = {
   upstream_cache_write_tokens: number | null
   estimated_upstream_micros: number | null
   billed_upstream_micros: number | null
+  upstream_actual_cost?: string | null
+  upstream_currency?: string | null
+  website_key_ids?: number[] | null
   trial_credit_milli: number | null
   trial_credits?: string | null
   charged_credits?: string | null
@@ -274,6 +312,7 @@ export type BeichenOverview = {
     last_success: string | null
     last_error: string | null
     last_run?: BeichenCrawlRun | null
+    groups?: Array<{ group_id?: number; platform: string; retained?: boolean; incomplete?: boolean }>
   }
   maintenance_workspace?: { launch_url?: string | null } | null
   model_catalog?: BeichenCatalogModel[] | null
@@ -399,6 +438,7 @@ export type BeichenRebindRoute = {
 export type BeichenRebindPlan = {
   preview: boolean
   preview_token: string
+  skipped?: Array<{ school_model: string; adapter: string; code: string; message: string }>
   changes: Array<{
     model_id: string
     school_model: string
@@ -414,8 +454,9 @@ export type BeichenProbeRun = {
   started_at: string | null
   finished_at: string | null
   error_code: string | null
+  next_attempt?: string | null
 }
-export type BeichenAccountStatus = 'active' | 'expired' | 'error' | 'none'
+export type BeichenAccountStatus = 'active' | 'pending' | 'expired' | 'error' | 'none'
 export type BeichenWebsiteKey = {
   id: number
   name: string
@@ -434,6 +475,9 @@ export type BeichenWebsiteKeyInventory = {
   status: 'unsynced' | 'current' | 'stale' | 'session_expired' | 'unavailable'
   last_seen: string | null
   keys: BeichenWebsiteKey[]
+  last_error?: string
+  failed_page?: number
+  match_issues?: Record<string, number>
 }
 export type BeichenCrawlFailure = {
   channel_id?: number
@@ -571,6 +615,12 @@ export type BeichenReconcileSide = {
   unit?: string | null
   mixed_units?: boolean
   amounts_by_unit?: Array<{ unit: string | null; actual_cost: string | null }> | null
+  website_key_ids?: number[] | null
+  website_keys?: Array<{
+    website_key_id: number
+    requests: number
+    amounts: Array<{ unit: string | null; actual_cost: string | null }>
+  }> | null
   stale?: boolean
   sources?: string[]
 }
@@ -600,6 +650,8 @@ export type BeichenReconcileCoverage = {
   multiplier_mixed: boolean
   verified_matched_calls?: number | null
   coverage_kind?: 'full' | 'partial' | 'none' | null
+  rejected_rows?: number
+  rejection_reasons?: string[]
 }
 export type BeichenReconcileModel = {
   model: string
@@ -617,6 +669,8 @@ export type BeichenReconcileModel = {
   upstream_share: string
   school_absorbed_credits?: string | null
   completeness?: 'complete' | 'partial' | 'missing' | null
+  trial_credits?: string | null
+  trial_unpriced_calls?: number | null
 }
 export type BeichenReconcileKey = {
   credential_id: string
@@ -648,18 +702,26 @@ export type BeichenReconcile = BeichenReconcileView & {
   unmatched_scope: 'observed' | 'comparable'
   unmatched_upstream: Array<{
     occurred_at: string; row_id: string; upstream_user_id: string
-    credential_id: string; label: string; model: string
+    credential_id: string; label: string; model: string; website_key_id?: number
     input_tokens: number | null; output_tokens: number | null
     cache_read_tokens: number | null; cache_write_tokens: number | null
     request_id: string | null; receipt_id: string | null
     local_status: string | null; local_source: 'unique_claim' | 'receipt_without_unique_claim' | null
   }>
 }
-export type BeichenPriceScope = { scope?: 'all' | 'credentials'; credential_ids?: string[] }
+export type BeichenPriceScope = { scope?: 'all' | 'credentials'; credential_ids?: string[]; confirmed_credential_ids?: string[] }
 export type BeichenModelPriceUpdate = { model: string } & BeichenPriceScope & (
   { mode: 'follow' } | { mode: 'manual'; rates: { input: string; output: string; cache_read: string; cache_write: string } }
 )
-export type BeichenActivationBlockerCode = 'no_candidate' | 'multi_school' | 'multi_candidate' | 'auth_failed' | 'price_missing'
+export type BeichenActivationBlockerCode = 'no_candidate' | 'multi_school' | 'multi_candidate' | 'auth_failed' | 'price_missing' | 'probe_failed'
+export type BeichenActivationProbeFailure = {
+  protocol: string
+  probe_code: string
+  status_code: number
+  error_code?: string
+  failure_code?: string
+  checked_at: string
+}
 export type BeichenActivationDiagnostics = {
   rows: number
   available: number
@@ -679,6 +741,8 @@ export type BeichenActivationDiagnostics = {
   multiplier_set: boolean
   writes: number
   routes: number
+  probe_failures?: BeichenActivationProbeFailure[]
+  probe_codes?: string[]
 }
 export type BeichenBatchEnableResult = {
   enabled: Array<{ model: string; model_id: string }>
@@ -688,6 +752,8 @@ export type BeichenModelPriceResult = {
   saved: boolean
   credentials: Array<{ credential_id: string; label: string }>
   applied_credential_ids?: string[]
+  failures?: Array<{ credential_id: string; code: string; message: string }>
+  inheritance_error?: string
 }
 export type BeichenCatalogModel = {
   model: string

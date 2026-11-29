@@ -27,7 +27,7 @@ import { useLoadState } from '../../composables/useLoadState'
 import { useToast } from '../../composables/useToast'
 import { APIError, request } from '../../api/client'
 
-type PlazaKey = Pick<ApiKey, 'id' | 'status' | 'updated_at' | 'name' | 'project'> & { models: StudentModel[] }
+type PlazaKey = Pick<ApiKey, 'id' | 'status' | 'updated_at' | 'name' | 'project' | 'access_active'> & { models: StudentModel[] }
 type KeyModelMutation = {
   model_ids?: string[]
   added_model_ids?: string[]
@@ -129,13 +129,17 @@ const groupedModels = computed<Record<ModelGroup, StudentModel[]>>(() => {
     buckets[modelGroupFor(model)].push(model)
   }
   for (const model of key.models) {
-    if (!directoryIDs.has(modelKey(model.model_id))) buckets.historical.push(model)
+    if (!directoryIDs.has(modelKey(model.model_id))) buckets[modelGroupFor(model)].push(model)
   }
   return buckets
 })
 const filteredModels = computed(() => groupedModels.value[modelGroup.value])
 const hasAnyModels = computed(() => searchModels.value.length > 0 || currentKey.value != null)
-const maintenanceInKeyModels = computed(() => groupedModels.value.historical)
+const initialLoadFailed = computed(() => !keysLoaded.value && Boolean(error.value))
+const maintenanceInKeyModels = computed(() => groupedModels.value.historical.filter(model => {
+  const state = modelAvailability(model).state
+  return ['disabled', 'not_published', 'channel_unavailable', 'maintenance'].includes(state)
+}))
 const maintenanceInKeyModelIDs = computed(() => maintenanceInKeyModels.value.map(model => model.model_id))
 const currentGroupEmptyTitle = computed(() => {
   switch (modelGroup.value) {
@@ -159,6 +163,7 @@ const catalogRange = computed(() => {
 })
 const selectableKeys = computed(() => keys.value.filter(key => key.status === 'active'))
 const currentKey = computed(() => selectableKeys.value.find(key => key.id === currentKeyID.value) ?? null)
+const currentKeyUsable = computed(() => currentKey.value != null && currentKey.value.access_active !== false)
 const existingKey = computed(() => selectCurrentStudentKey(keys.value))
 // 有生效 Key 时默认看「可调用」；还没有 Key 时「可调用」必然为空，先展示可添加的目录模型。
 watch([currentKey, modelGroupChosen], () => {
@@ -192,8 +197,6 @@ const inFlightCredits = computed(() => {
   return total === null || total === '0.000' ? '' : formatUsageCredits(total)
 })
 const pendingReview = computed(() => formatUsagePendingReview(usage.value?.totals))
-const protocolOptions = BINDING_ADAPTER_OPTIONS.filter(item =>
-  ['openai_compatible', 'openai_responses', 'anthropic', 'google_gemini_v1beta'].includes(item.value))
 const selectedProtocolLabel = computed(() => protocol.value ? protocolMeta(protocol.value).label : '')
 const busy = computed(() => Boolean(syncingModelID.value || removingModelID.value || cleaningMaintenance.value))
 
@@ -270,7 +273,20 @@ function hasConfiguredPrice(model: { credit_multiplier?: string | null }) {
   return value !== '' && Number(value) > 0
 }
 
-function modelAvailability(model: StudentModel): ModelAvailability {
+function creditMultiplierLabel(model: StudentModel) {
+  return hasConfiguredPrice(model) ? `${model.credit_multiplier}×` : '未配置'
+}
+
+function dispatchableProtocols(model: StudentModel) {
+  return model.callable_protocols ?? model.available_protocols
+}
+
+function protocolUnavailable(model: StudentModel, value: string) {
+  const dispatchable = dispatchableProtocols(model)
+  return Array.isArray(dispatchable) && !dispatchable.includes(value)
+}
+
+function modelAvailability(model: StudentModel, considerProtocol = true): ModelAvailability {
   const inferredState = !model.route_ready ? 'maintenance'
     : hasProtocolInfo(model) && !protocolsFor(model).length ? 'unverified' : 'available'
   const state = model.availability_state ?? (
@@ -283,22 +299,40 @@ function modelAvailability(model: StudentModel): ModelAvailability {
   if (open && !hasConfiguredPrice(model)) {
     return { state: 'unavailable', label: '暂不可用', available: false, addable: false, reason: '该模型暂未开放，请等待老师开放。' }
   }
+  if (open && considerProtocol && selectedProtocolState(model) === 'blocked') {
+    const dispatchable = new Set(dispatchableProtocols(model) ?? [])
+    const alternatives = protocolsFor(model).filter(value => dispatchable.has(value)).map(value => protocolMeta(value).label)
+    const next = alternatives.length ? `可在客户端改用 ${alternatives.join('、')}。` : '请联系老师恢复该协议线路。'
+    return {
+      state: 'protocol_unavailable', label: '当前协议暂不可用', available: false, addable: false,
+      reason: `所选 ${selectedProtocolLabel.value} 当前不可派发。${next}`,
+    }
+  }
+  const canAddSelected = !considerProtocol || !protocol.value || !Array.isArray(model.addable_protocols) ||
+    model.addable_protocols.includes(protocol.value)
+  if (open && !canAddSelected && model.addable && !keyHasModel(model.model_id)) {
+    return {
+      state: 'unverified', label: '当前协议待核验', available: false, addable: false,
+      reason: `所选 ${selectedProtocolLabel.value} 的渠道目录仍在等待核验。`,
+    }
+  }
   const blocked = (label: string, fallback: string) => ({
     state, label, available: false, addable: false, reason: studentSafeReason(reason, fallback),
   })
   switch (state) {
-    case 'available': return { state, label: '可用', available: true, addable: model.addable ?? true, reason: '' }
+    case 'available': return { state, label: '可用', available: true, addable: canAddSelected && (model.addable ?? true), reason: '' }
     case 'degraded': return {
-      state, label: '可用 · 探活异常', available: true, addable: model.addable ?? true,
+      state, label: '可用 · 探活异常', available: true, addable: canAddSelected && (model.addable ?? true),
       reason: studentSafeReason(reason, '最近一次探活失败，仍可尝试调用。'),
     }
     case 'unverified': return {
       ...blocked('待核验', '线路尚未完成连通测试，调用可能失败。'),
-      addable: model.addable ?? (model.route_ready && model.availability !== 'maintenance'),
+      addable: canAddSelected && (model.addable ?? (model.route_ready && model.availability !== 'maintenance')),
     }
     case 'channel_unavailable':
       return blocked(keyHasModel(model.model_id) ? '当前渠道未开放 · 历史授权' : '当前渠道未开放', '当前渠道目录未列出该模型。')
     case 'probe_failed': return blocked('暂时维护 · 线路故障', '当前线路连通测试失败，请等待老师恢复。')
+    case 'price_missing': return blocked('暂不可用 · 缺少报价', '当前线路缺少可结算报价。')
     case 'maintenance': return blocked('暂时维护', '暂无可用线路，请等待老师恢复线路。')
     case 'disabled': return blocked('老师停用', '老师已停用该模型。')
     case 'not_published': return blocked('老师未开放', '老师尚未开放该模型。')
@@ -318,15 +352,16 @@ function keyHasModel(modelID: string) {
 }
 
 function modelGroupFor(model: StudentModel): ModelGroup {
-  const availability = modelAvailability(model)
+	 const inKey = keyHasModel(model.model_id)
+	 const availability = modelAvailability(model, !inKey)
   const state = availability.state
-  const inKey = keyHasModel(model.model_id)
   if (inKey) {
+    if (!currentKeyUsable.value) return 'maintenance'
     if (state === 'available' || state === 'degraded') return 'callable'
     if (state === 'unverified') return 'unverified'
     return 'historical'
   }
-  if (availability.addable) return 'addable'
+  if (availability.addable && (!currentKey.value || currentKeyUsable.value)) return 'addable'
   return state === 'unverified' ? 'unverified' : 'maintenance'
 }
 
@@ -334,11 +369,23 @@ function keyCoverage(model: StudentModel): KeyCoverage {
   if (!keysLoaded.value) return { inKey: false, label: '状态待加载', tone: 'muted' }
   if (!currentKey.value) return { inKey: false, label: '未加入', tone: 'muted' }
   if (!keyHasModel(model.model_id)) return { inKey: false, label: '未加入', tone: 'muted' }
+  if (!currentKeyUsable.value) return { inKey: true, label: '已加入 · 项目访问已失效', tone: 'unavailable' }
+  const selected = selectedProtocolState(model)
+  if (selected === 'blocked') return { inKey: true, label: '已加入 · 当前协议暂不可用', tone: 'unavailable' }
+  if (selected === 'unverified') return { inKey: true, label: '已加入 · 当前协议待核验', tone: 'warn' }
   const state = modelAvailability(model).state
   if (state === 'available') return { inKey: true, label: '可调用', tone: 'ok' }
   if (state === 'degraded') return { inKey: true, label: '已加入 · 探活异常', tone: 'warn' }
   if (state === 'unverified') return { inKey: true, label: '已加入 · 待核验', tone: 'warn' }
   return { inKey: true, label: '已加入', tone: 'muted' }
+}
+
+function selectedProtocolState(model: StudentModel) {
+  if (!protocol.value) return
+  const dispatchable = dispatchableProtocols(model)
+  if (Array.isArray(dispatchable) && !dispatchable.includes(protocol.value)) return 'blocked'
+  if (model.available_protocols?.includes(protocol.value)) return 'verified'
+  if (Array.isArray(dispatchable)) return 'unverified'
 }
 
 function modelFromCatalog(item: StudentModelCandidate): StudentModel {
@@ -352,6 +399,10 @@ function modelFromCatalog(item: StudentModelCandidate): StudentModel {
     return typeof value === 'string' ? value : undefined
   }
   const protocolLists = [field('protocols'), field('supported_protocols')].filter(Array.isArray)
+  const listField = (name: string) => {
+    const values = field(name)
+    return Array.isArray(values) ? values.filter((value): value is string => typeof value === 'string') : undefined
+  }
   const ready = field('route_ready')
   const recommended = field('recommended_protocol')
   const credit = field('credit_multiplier') ?? known?.credit_multiplier
@@ -373,6 +424,11 @@ function modelFromCatalog(item: StudentModelCandidate): StudentModel {
       ? protocolLists.flat().filter((value): value is string => typeof value === 'string')
       : known?.protocols,
     recommended_protocol: typeof recommended === 'string' || recommended === null ? recommended : known?.recommended_protocol,
+    available_protocols: listField('available_protocols') ?? known?.available_protocols,
+    callable_protocols: listField('callable_protocols') ?? known?.callable_protocols,
+    addable_protocols: listField('addable_protocols') ?? known?.addable_protocols,
+    probe_state: stringField('probe_state') ?? known?.probe_state,
+    last_probe_at: field('last_probe_at') === null ? null : stringField('last_probe_at') ?? known?.last_probe_at,
     availability: stringField('availability') ?? known?.availability,
     availability_state: (stringField('availability_state') as StudentAvailabilityState | undefined) ?? known?.availability_state,
     availability_reason: stringField('availability_reason') ?? known?.availability_reason,
@@ -384,28 +440,30 @@ const catalogRows = computed(() => (catalogResult.value?.items ?? []).map(item =
   const model = modelFromCatalog(item)
   const availability = modelAvailability(model)
   const joined = keyHasModel(model.model_id)
+  const selected = selectedProtocolState(model)
+  const coverage = keyCoverage(model)
   const placeholder = usagePlaceholder()
   const usage = placeholder ? { credits: placeholder, calls: '' }
     : formatStudentModelUsageParts(modelUsageByID.value?.get(modelKey(model.model_id)))
   return {
     item, model, availability, joined, usage,
     protocols: protocolsFor(model),
-    status: availability.state === 'available'
-      ? joined ? '可调用' : '未加入'
-      : joined && availability.state === 'degraded' ? '可调用 · 探活异常' : availability.label,
+    status: joined && (!currentKeyUsable.value || selected === 'blocked' || selected === 'unverified') ? coverage.label
+      : availability.state === 'available' ? joined ? '可调用' : '未加入'
+        : joined && availability.state === 'degraded' ? '可调用 · 探活异常' : availability.label,
     tone: availability.state === 'available' && !joined ? 'muted' : availabilityTone(availability.state),
-    addable: Boolean(keysLoaded.value && currentKey.value && !joined && availability.addable),
+    addable: Boolean(keysLoaded.value && currentKeyUsable.value && !joined && availability.addable),
   }
 }))
 
 function canAddModel(model: StudentModel) {
-  return Boolean(currentKey.value && !busy.value && !keyHasModel(model.model_id) && modelAvailability(model).addable)
+  return Boolean(currentKeyUsable.value && !busy.value && !keyHasModel(model.model_id) && modelAvailability(model).addable)
 }
 
 function addModelLabel(model: StudentModel) {
   if (syncingModelID.value === model.model_id) return '正在添加…'
   if (keyHasModel(model.model_id)) return keyCoverage(model).label
-  return modelAvailability(model).addable ? '添加到我的 Key' : '暂不可加入'
+  return currentKeyUsable.value && modelAvailability(model).addable ? '添加到我的 Key' : '暂不可加入'
 }
 
 function protocolMismatch(model: StudentModel) {
@@ -461,7 +519,6 @@ async function loadDirectory() {
     directory.value = result.directory.models
   } catch {
     if (!controller.signal.aborted) {
-      directory.value = null
       directoryError.value = true
     }
   } finally {
@@ -495,11 +552,13 @@ async function load() {
       libraryRows.value = plaza.library_models
       keys.value = keyList.map(key => ({
         id: key.id, status: key.status, name: key.name, project: key.project, updated_at: key.updated_at,
+        access_active: key.access_active,
         models: key.models ?? [],
       }))
       keysLoaded.value = true
       const requested = keyFromQuery()
-      const selected = selectableKeys.value.find(key => key.id === requested) ?? selectCurrentStudentKey(selectableKeys.value)
+      const selected = selectableKeys.value.find(key => key.id === requested) ??
+        selectCurrentStudentKey(selectableKeys.value.filter(key => key.access_active !== false)) ?? selectCurrentStudentKey(selectableKeys.value)
       currentKeyID.value = selected?.id ?? ''
       syncKeyQuery(currentKeyID.value)
       if (selected) void loadDirectory()
@@ -599,8 +658,32 @@ function keyModelFailureMessage(caught: unknown, modelID: string) {
   return studentSafeReason(caught.message, '加入当前 Key 失败，请稍后重试')
 }
 
+async function adoptKeyModels(key: PlazaKey, modelIDs: string[], current?: StudentModel) {
+  const known = new Map(uniqueModels([
+    ...(current ? [[current]] : []), key.models, allRows.value,
+    ...(directory.value ? [directory.value.map(modelFromCatalog)] : []),
+  ]).map(model => [modelKey(model.model_id), model]))
+  let missing = false
+  key.models = modelIDs.map(modelID => {
+    const model = known.get(modelKey(modelID))
+    if (model) return model
+    missing = true
+    return modelFromCatalog({ model_id: modelID, addable: false, raw_entry: {
+      route_ready: false, availability_state: 'unverified', availability_reason: '此授权的线路信息正在同步。',
+    } })
+  })
+  if (!missing) return
+  const revision = keyListRevision
+  try {
+    const latest = (await studentAPI.keys()).find(item => item.id === key.id)
+    if (latest && revision === keyListRevision) key.models = latest.models
+  } catch {
+    if (revision === keyListRevision) actionNotice.value = '已更新授权名单，个别型号的线路信息待同步。'
+  }
+}
+
 async function addModel(modelID: string, catalogModel?: StudentModel) {
-  if (busy.value || !keysLoaded.value || !currentKey.value) return
+  if (busy.value || !keysLoaded.value || !currentKey.value || !currentKeyUsable.value) return
   const key = currentKey.value
   if (keyHasModel(modelID)) return
   const model = catalogModel ?? allRows.value.find(item => modelKey(item.model_id) === modelKey(modelID))
@@ -612,9 +695,10 @@ async function addModel(modelID: string, catalogModel?: StudentModel) {
   actionError.value = ''
   actionNotice.value = ''
   try {
-    const result = await studentAPI.addKeyModels(key.id, [modelID]) as KeyModelMutation
+    const result = await studentAPI.addKeyModels(key.id, [modelID], protocol.value) as KeyModelMutation
     ++keyListRevision
-    if (model && !key.models.some(item => modelKey(item.model_id) === modelKey(model.model_id))) {
+    if (Array.isArray(result.model_ids)) await adoptKeyModels(key, result.model_ids, model)
+    else if (model && !key.models.some(item => modelKey(item.model_id) === modelKey(model.model_id))) {
       key.models = [...key.models, model]
     }
     const warning = warningsText(result)
@@ -643,7 +727,8 @@ async function removeModel(modelID: string) {
   try {
     const result = await studentAPI.removeKeyModels(key.id, [modelID]) as KeyModelMutation
     ++keyListRevision
-    key.models = key.models.filter(model => modelKey(model.model_id) !== modelKey(modelID))
+    if (Array.isArray(result.model_ids)) await adoptKeyModels(key, result.model_ids)
+    else key.models = key.models.filter(model => modelKey(model.model_id) !== modelKey(modelID))
     const warning = warningsText(result)
     if (warning) actionNotice.value = warning
     toast.success('已从当前 Key 移除')
@@ -664,17 +749,23 @@ async function cleanupUnavailable() {
   actionError.value = ''
   actionNotice.value = ''
   try {
-    const result = await studentAPI.removeKeyModels(key.id, modelIDs) as KeyModelMutation
-    const removed = new Set((result.removed_model_ids?.length ? result.removed_model_ids : modelIDs).map(modelKey))
-    key.models = key.models.filter(model => !removed.has(modelKey(model.model_id)))
-    ++keyListRevision
-    const warning = warningsText(result)
-    if (warning) actionNotice.value = warning
-    toast.success('已清理不可用授权')
-    // 以服务端返回的 Key 为准重新拉取，避免本地列表和后端白名单不一致。
-    await load()
-  } catch (caught) {
-    actionError.value = caught instanceof APIError ? caught.message : '清理不可用授权失败，请稍后重试'
+    const failures = []
+    let removed = 0
+    for (const modelID of modelIDs) {
+      try {
+        const result = await studentAPI.removeKeyModels(key.id, [modelID], true)
+        ++keyListRevision
+        await adoptKeyModels(key, result.model_ids)
+        removed += result.removed_model_ids.length
+      } catch (caught) {
+        failures.push(modelID + '：' + (caught instanceof APIError ? caught.message : '清理失败，请稍后重试'))
+      }
+    }
+    if (removed) {
+      toast.success(`已清理 ${removed} 条不可用授权`)
+      await load()
+    }
+    actionError.value = failures.join('；')
   } finally {
     cleaningMaintenance.value = false
   }
@@ -715,9 +806,12 @@ onBeforeUnmount(() => {
         <p class="muted" data-testid="credit-rate-note">100 积分 = 1 元；金额统一用积分显示。</p>
         <p class="muted" data-testid="usage-scope-note">本月模型用量按所选 Key 显示。积分为已结算金额。</p>
       </div>
-      <button class="button primary" :disabled="!currentKey" @click="openAdd">检索添加</button>
+      <button class="button primary" :disabled="!currentKeyUsable" @click="openAdd">检索添加</button>
     </div>
-    <p v-if="error" class="error banner">{{ error }}</p>
+    <div v-if="error" class="error banner" role="alert">
+      <span>{{ error }}</span>
+      <button class="button ghost" type="button" :disabled="loadState.initialLoading.value || loadState.refreshing.value" @click="load">重试加载</button>
+    </div>
     <p v-if="actionError && !addOpen" class="error banner" role="alert">{{ actionError }}</p>
     <p v-if="actionNotice && !addOpen" class="notice banner" role="status">{{ actionNotice }}</p>
     <p v-if="inFlightCredits || pendingReview" class="notice banner usage-pending-note" data-testid="usage-pending-note" role="status">
@@ -725,13 +819,13 @@ onBeforeUnmount(() => {
       <span v-if="pendingReview">全部项目{{ pendingReview }}。</span>
     </p>
 
-    <section class="panel key-context">
+    <section v-if="!initialLoadFailed" class="panel key-context">
       <template v-if="currentKey">
         <div class="key-context-head">
           <label>当前 Key
             <select v-model="currentKeyID" :disabled="busy" data-testid="current-key" @change="onKeyChange">
               <option v-for="key in selectableKeys" :key="key.id" :value="key.id">
-                {{ key.name }} · {{ keyStatusLabel(key.status) }} · {{ key.project.name }}
+                {{ key.name }} · {{ key.access_active === false ? '项目访问已失效' : keyStatusLabel(key.status) }} · {{ key.project.name }}
               </option>
             </select>
           </label>
@@ -748,6 +842,7 @@ onBeforeUnmount(() => {
             </p>
           </div>
         </div>
+        <p v-if="!currentKeyUsable" class="notice" role="status">该 Key 的项目访问已失效。已有授权仍可查看。</p>
         <p class="muted" data-testid="model-summary">当前 Key 已授权 {{ currentKey.models.length }} 个模型</p>
         <p class="muted key-note" data-testid="v1-models-note">
           DSH 或 Codex 的模型选择器通过 /v1/models 读取当前可调用的模型。
@@ -771,7 +866,8 @@ onBeforeUnmount(() => {
     <section v-if="currentKey" class="panel protocol-context">
       <label>准备使用的调用协议
         <select v-model="protocol" data-testid="protocol-select">
-          <option v-for="item in protocolOptions" :key="item.value" :value="item.value">
+          <option value="">不限定协议</option>
+          <option v-for="item in BINDING_ADAPTER_OPTIONS" :key="item.value" :value="item.value">
             {{ item.label }}（{{ item.gatewayPath }}）
           </option>
         </select>
@@ -779,7 +875,7 @@ onBeforeUnmount(() => {
       <p class="muted" data-testid="protocol-note">网关不做协议转换，请在客户端选择模型支持的协议。</p>
     </section>
 
-    <LoadingRegion :initial-loading="loadState.initialLoading.value" :refreshing="loadState.refreshing.value" variant="cards" label="正在加载模型" style="margin-top:20px">
+    <LoadingRegion v-if="!initialLoadFailed" :initial-loading="loadState.initialLoading.value" :refreshing="loadState.refreshing.value" variant="cards" label="正在加载模型" style="margin-top:20px">
       <div v-if="hasAnyModels" class="plaza-layout">
         <section class="plaza-column">
           <div class="plaza-heading">
@@ -814,8 +910,12 @@ onBeforeUnmount(() => {
                 <span class="chip" :class="availabilityTone(modelAvailability(model).state)" data-testid="model-availability">{{ modelAvailability(model).label }}</span>
                 <span v-if="keyCoverage(model).inKey" class="chip" :class="keyCoverage(model).tone" data-testid="model-key-status">{{ keyCoverage(model).label }}</span>
                 <span class="chip" data-testid="model-used">{{ modelUsageLabel(model.model_id) }}</span>
+                <span class="chip" data-testid="model-credit-multiplier">模型倍率 {{ creditMultiplierLabel(model) }}</span>
                 <span v-if="model.provider_name" class="chip">{{ model.provider_name }}</span>
-                <span v-for="value in protocolsFor(model)" :key="value" class="chip protocol-chip" data-testid="protocol-chip">{{ protocolShortLabel(value) }}</span>
+	                <span v-for="value in protocolsFor(model)" :key="value" class="chip protocol-chip"
+	                  :class="{ blocked: protocolUnavailable(model, value) }" data-testid="protocol-chip">
+	                  {{ protocolShortLabel(value) }}<template v-if="protocolUnavailable(model, value)"> · 不可用</template>
+	                </span>
                 <span v-if="recommendedProtocolLabel(model)" class="chip recommend" data-testid="recommended-protocol">推荐 {{ recommendedProtocolLabel(model) }}</span>
                 <span v-if="protocolMismatch(model)" class="chip warn" data-testid="protocol-mismatch">协议不匹配</span>
                 <span v-for="capability in model.capabilities" :key="capability" class="chip">{{ capabilityLabel(capability) }}</span>
@@ -842,8 +942,8 @@ onBeforeUnmount(() => {
                   <dt>中转厂商</dt><dd>{{ modelProviderLabel(model) }}</dd>
                   <dt>本月用量</dt><dd>{{ modelUsageLabel(model.model_id) }}</dd>
                   <dt>支持协议</dt><dd>
-                    <template v-if="protocolsFor(model).length">
-                      <span v-for="(value, index) in protocolsFor(model)" :key="value">{{ index ? '、' : '' }}{{ protocolMeta(value).label }}（{{ protocolMeta(value).gatewayPath }}）</span>
+	                    <template v-if="protocolsFor(model).length">
+	                      <span v-for="(value, index) in protocolsFor(model)" :key="value">{{ index ? '、' : '' }}{{ protocolMeta(value).label }}（{{ protocolMeta(value).gatewayPath }}）<template v-if="protocolUnavailable(model, value)">，当前不可派发</template></span>
                     </template>
                     <template v-else>协议信息待同步</template>
                   </dd>
@@ -882,6 +982,7 @@ onBeforeUnmount(() => {
                 <div class="catalog-model">
                   <strong>{{ row.model.display_name }}</strong>
                   <small v-if="row.model.display_name !== row.model.model_id" class="muted">{{ row.model.model_id }}</small>
+                  <small class="muted" data-testid="catalog-credit-multiplier">模型倍率 {{ creditMultiplierLabel(row.model) }}</small>
                 </div>
                 <button v-if="row.addable" type="button" class="button secondary catalog-action" :disabled="busy"
                   :aria-label="`加入 ${row.model.model_id} 到当前 Key`" data-testid="catalog-add"
@@ -904,10 +1005,10 @@ onBeforeUnmount(() => {
                 <div class="catalog-protocol">
                   <dt>协议</dt>
                   <dd v-if="row.protocols.length" class="catalog-chips">
-                    <span v-for="value in row.protocols" :key="value" class="chip protocol-chip"
-                      :class="{ recommend: value === row.model.recommended_protocol }"
+	                    <span v-for="value in row.protocols" :key="value" class="chip protocol-chip"
+	                      :class="{ recommend: value === row.model.recommended_protocol, blocked: protocolUnavailable(row.model, value) }"
                       :title="protocolMeta(value).label" data-testid="catalog-protocol-chip">
-                      {{ protocolShortLabel(value) }}<template v-if="value === row.model.recommended_protocol"> · 推荐</template>
+	                      {{ protocolShortLabel(value) }}<template v-if="protocolUnavailable(row.model, value)"> · 不可用</template><template v-else-if="value === row.model.recommended_protocol"> · 推荐</template>
                     </span>
                   </dd>
                   <dd v-else class="muted">协议待同步</dd>
@@ -964,6 +1065,7 @@ onBeforeUnmount(() => {
 .chip.ok { background: #e8f7ee; color: #1d6b3a; }
 .chip.muted { background: #f1f3f7; color: #5f6675; }
 .chip.protocol-chip:not(.recommend) { background: #eef7f2; color: #1d6b52; }
+.chip.protocol-chip.blocked { background: #fdeaea; color: #9b2c2c; }
 .danger-text { color: #a12828; }
 
 :global(.dialog-content:has(> .student-model-catalog)) {

@@ -92,6 +92,40 @@ func (_c *APIKeyCreate) SetKeyHash(v []byte) *APIKeyCreate {
 	return _c
 }
 
+// SetKeyCiphertext sets the "key_ciphertext" field.
+func (_c *APIKeyCreate) SetKeyCiphertext(v []byte) *APIKeyCreate {
+	_c.mutation.SetKeyCiphertext(v)
+	return _c
+}
+
+// SetKeyVersion sets the "key_version" field.
+func (_c *APIKeyCreate) SetKeyVersion(v int64) *APIKeyCreate {
+	_c.mutation.SetKeyVersion(v)
+	return _c
+}
+
+// SetNillableKeyVersion sets the "key_version" field if the given value is not nil.
+func (_c *APIKeyCreate) SetNillableKeyVersion(v *int64) *APIKeyCreate {
+	if v != nil {
+		_c.SetKeyVersion(*v)
+	}
+	return _c
+}
+
+// SetLegacyNameDuplicate sets the "legacy_name_duplicate" field.
+func (_c *APIKeyCreate) SetLegacyNameDuplicate(v bool) *APIKeyCreate {
+	_c.mutation.SetLegacyNameDuplicate(v)
+	return _c
+}
+
+// SetNillableLegacyNameDuplicate sets the "legacy_name_duplicate" field if the given value is not nil.
+func (_c *APIKeyCreate) SetNillableLegacyNameDuplicate(v *bool) *APIKeyCreate {
+	if v != nil {
+		_c.SetLegacyNameDuplicate(*v)
+	}
+	return _c
+}
+
 // SetKeyPrefix sets the "key_prefix" field.
 func (_c *APIKeyCreate) SetKeyPrefix(v string) *APIKeyCreate {
 	_c.mutation.SetKeyPrefix(v)
@@ -290,6 +324,14 @@ func (_c *APIKeyCreate) defaults() {
 		v := apikey.DefaultStatus
 		_c.mutation.SetStatus(v)
 	}
+	if _, ok := _c.mutation.KeyVersion(); !ok {
+		v := apikey.DefaultKeyVersion
+		_c.mutation.SetKeyVersion(v)
+	}
+	if _, ok := _c.mutation.LegacyNameDuplicate(); !ok {
+		v := apikey.DefaultLegacyNameDuplicate
+		_c.mutation.SetLegacyNameDuplicate(v)
+	}
 	if _, ok := _c.mutation.ID(); !ok {
 		v := apikey.DefaultID()
 		_c.mutation.SetID(v)
@@ -325,6 +367,17 @@ func (_c *APIKeyCreate) check() error {
 		if err := apikey.StatusValidator(v); err != nil {
 			return &ValidationError{Name: "status", err: fmt.Errorf(`ent: validator failed for field "APIKey.status": %w`, err)}
 		}
+	}
+	if _, ok := _c.mutation.KeyVersion(); !ok {
+		return &ValidationError{Name: "key_version", err: errors.New(`ent: missing required field "APIKey.key_version"`)}
+	}
+	if v, ok := _c.mutation.KeyVersion(); ok {
+		if err := apikey.KeyVersionValidator(v); err != nil {
+			return &ValidationError{Name: "key_version", err: fmt.Errorf(`ent: validator failed for field "APIKey.key_version": %w`, err)}
+		}
+	}
+	if _, ok := _c.mutation.LegacyNameDuplicate(); !ok {
+		return &ValidationError{Name: "legacy_name_duplicate", err: errors.New(`ent: missing required field "APIKey.legacy_name_duplicate"`)}
 	}
 	if v, ok := _c.mutation.KeyPrefix(); ok {
 		if err := apikey.KeyPrefixValidator(v); err != nil {
@@ -409,6 +462,18 @@ func (_c *APIKeyCreate) createSpec() (*APIKey, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.KeyHash(); ok {
 		_spec.SetField(apikey.FieldKeyHash, field.TypeBytes, value)
 		_node.KeyHash = &value
+	}
+	if value, ok := _c.mutation.KeyCiphertext(); ok {
+		_spec.SetField(apikey.FieldKeyCiphertext, field.TypeBytes, value)
+		_node.KeyCiphertext = &value
+	}
+	if value, ok := _c.mutation.KeyVersion(); ok {
+		_spec.SetField(apikey.FieldKeyVersion, field.TypeInt64, value)
+		_node.KeyVersion = value
+	}
+	if value, ok := _c.mutation.LegacyNameDuplicate(); ok {
+		_spec.SetField(apikey.FieldLegacyNameDuplicate, field.TypeBool, value)
+		_node.LegacyNameDuplicate = value
 	}
 	if value, ok := _c.mutation.KeyPrefix(); ok {
 		_spec.SetField(apikey.FieldKeyPrefix, field.TypeString, value)

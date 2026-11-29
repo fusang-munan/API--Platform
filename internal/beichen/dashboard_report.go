@@ -17,10 +17,13 @@ import (
 )
 
 const (
-	dashboardAPI   = "https://beichenapi.com/api/v1"
-	dashboardStats = "/usage/dashboard/stats"
-	dashboardUsage = "/usage"
-	dashboardUnit  = "CNY"
+	dashboardAPI              = "https://beichenapi.com/api/v1"
+	dashboardStats            = "/usage/dashboard/stats"
+	dashboardUsage            = "/usage"
+	dashboardUnit             = "CNY"
+	dashboardUSD              = "USD"
+	dashboardMixed            = "mixed"
+	dashboardCurrencyMismatch = "currency_mismatch"
 )
 
 var errDashboardFields = errors.New("北辰网页返回字段缺失或格式变化")
@@ -248,6 +251,9 @@ func (d dashboardSession) read(ctx context.Context, opt DashboardOptions, starte
 		if err != nil {
 			return DashboardReport{}, err
 		}
+		if len(ledger) > 0 {
+			out.Currency = dashboardLedgerCurrency(ledger)
+		}
 	}
 	if opt.Range == "7d" {
 		out.Platforms, err = dashboardLedgerPlatforms(out.Totals, ledger)
@@ -278,6 +284,28 @@ func (d dashboardSession) read(ctx context.Context, opt DashboardOptions, starte
 		}
 	}
 	return out, nil
+}
+
+// dashboardLedgerCurrency classifies the units reported for the website
+// ledger. An empty ledger keeps the historical CNY report unit.
+func dashboardLedgerCurrency(records []dashboardUsageRecord) string {
+	if len(records) == 0 {
+		return dashboardUnit
+	}
+	cny, usd := true, true
+	for _, record := range records {
+		unit := dashboardRecordCurrency(record)
+		cny = cny && unit == dashboardUnit
+		usd = usd && unit == dashboardUSD
+	}
+	switch {
+	case cny:
+		return dashboardUnit
+	case usd:
+		return dashboardUSD
+	default:
+		return dashboardMixed
+	}
 }
 
 func (w dashboardWindow) query(key int64) url.Values {

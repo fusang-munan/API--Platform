@@ -92,6 +92,8 @@ const (
 	ActionStudentWithdrawn    Action = "student_withdrawn"
 	ActionStudentModelAdded   Action = "student_model_added"
 	ActionStudentModelRemoved Action = "student_model_removed"
+	ActionStudentClaimed      Action = "student_claimed"
+	ActionStudentRegenerated  Action = "student_regenerated"
 )
 
 func (a Action) String() string {
@@ -101,7 +103,7 @@ func (a Action) String() string {
 // ActionValidator is a validator for the "action" field enum values. It is called by the builders before save.
 func ActionValidator(a Action) error {
 	switch a {
-	case ActionMentorApproved, ActionMentorRejected, ActionTeacherApproved, ActionTeacherRejected, ActionMentorRevoked, ActionMentorDeactivated, ActionMentorActivated, ActionStudentWithdrawn, ActionStudentModelAdded, ActionStudentModelRemoved:
+	case ActionMentorApproved, ActionMentorRejected, ActionTeacherApproved, ActionTeacherRejected, ActionMentorRevoked, ActionMentorDeactivated, ActionMentorActivated, ActionStudentWithdrawn, ActionStudentModelAdded, ActionStudentModelRemoved, ActionStudentClaimed, ActionStudentRegenerated:
 		return nil
 	default:
 		return fmt.Errorf("apikeyaudit: invalid enum value for action field: %q", a)

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/starprince1234/Nebula-api/internal/lifecycle"
 )
 
 const certificateNoticePath = "/.well-known/nebula-maintenance/certificate-notice"
@@ -24,13 +26,13 @@ type certificateNoticeRequest struct {
 
 func newCertificateNotice(parent context.Context, release, origin, grant, expiry string,
 	send func(context.Context, []byte) error,
-) (http.Handler, func()) {
+) (http.Handler, func(), <-chan struct{}) {
 	approved, err := hex.DecodeString(grant)
 	until, timeErr := time.Parse(time.RFC3339, expiry)
 	validFor := time.Until(until)
 	if err != nil || len(approved) != sha256.Size || timeErr != nil || release == "" ||
 		validFor <= 0 || validFor > 24*time.Hour {
-		return nil, func() {}
+		return nil, func() {}, nil
 	}
 
 	ctx, cancel := context.WithDeadline(parent, until)
@@ -40,6 +42,7 @@ func newCertificateNotice(parent context.Context, release, origin, grant, expiry
 		defer close(done)
 		select {
 		case <-ctx.Done():
+		case <-lifecycle.Draining(ctx).Done():
 		case digest := <-inbox:
 			if ctx.Err() != nil {
 				return
@@ -102,5 +105,5 @@ func newCertificateNotice(parent context.Context, release, origin, grant, expiry
 		}
 		w.WriteHeader(http.StatusAccepted)
 	})
-	return handler, func() { cancel(); <-done }
+	return handler, func() { cancel(); <-done }, done
 }

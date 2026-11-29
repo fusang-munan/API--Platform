@@ -14,20 +14,19 @@ import (
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/controlplane"
 	"github.com/starprince1234/Nebula-api/internal/domain"
+	security "github.com/starprince1234/Nebula-api/internal/infrastructure/crypto"
 	"github.com/starprince1234/Nebula-api/internal/usage"
 )
 
 const (
-	requestIDKey = "request_id"
-	identityKey  = "identity"
+	requestIDKey    = "request_id"
+	identityKey     = "identity"
+	accessClaimsKey = "access_claims"
 )
 
 func (s *Server) requestContext() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		requestID := strings.TrimSpace(c.GetHeader("X-Request-ID"))
-		if requestID == "" || len(requestID) > 128 {
-			requestID = uuid.Must(uuid.NewV7()).String()
-		}
+		requestID := ingressRequestID(c.Request)
 		c.Set(requestIDKey, requestID)
 		c.Request = c.Request.WithContext(usage.WithRequestID(c.Request.Context(), requestID))
 		c.Header("X-Request-ID", requestID)
@@ -35,13 +34,23 @@ func (s *Server) requestContext() gin.HandlerFunc {
 	}
 }
 
+func ingressRequestID(r *http.Request) string {
+	if id := usage.SingleSafeRequestID(r.Header.Values("X-Request-ID")); id != "" {
+		return id
+	}
+	return uuid.Must(uuid.NewV7()).String()
+}
+
 func (s *Server) recovery() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		defer func() {
 			if recovered := recover(); recovered != nil {
+				if recovered == http.ErrAbortHandler {
+					panic(recovered)
+				}
 				slog.Error("panic recovered",
 					"request_id", requestID(c),
-					"error", fmt.Sprint(recovered),
+					"panic_type", fmt.Sprintf("%T", recovered),
 					"stack", string(debug.Stack()),
 				)
 				writeError(c, domain.NewError("INTERNAL_ERROR", "internal server error"))
@@ -64,14 +73,7 @@ func securityHeaders() gin.HandlerFunc {
 func cors(allowedOrigin string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		origin := strings.TrimSpace(c.GetHeader("Origin"))
-		if origin != "" && origin == allowedOrigin {
-			c.Header("Access-Control-Allow-Origin", allowedOrigin)
-			c.Header("Access-Control-Allow-Credentials", "true")
-			c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID")
-			c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-			c.Header("Access-Control-Expose-Headers", "X-Request-ID")
-			c.Header("Vary", "Origin")
-		}
+		setCORSHeaders(c.Writer.Header(), origin, allowedOrigin)
 		if c.Request.Method == http.MethodOptions {
 			if origin == allowedOrigin && origin != "" {
 				c.Status(http.StatusNoContent)
@@ -85,8 +87,45 @@ func cors(allowedOrigin string) gin.HandlerFunc {
 	}
 }
 
+func setCORSHeaders(h http.Header, origin, allowedOrigin string) {
+	if origin == "" || origin != allowedOrigin {
+		return
+	}
+	h.Set("Access-Control-Allow-Origin", allowedOrigin)
+	h.Set("Access-Control-Allow-Credentials", "true")
+	h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID")
+	h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+	h.Set("Access-Control-Expose-Headers", "X-Request-ID")
+	h.Set("Vary", "Origin")
+}
+
+func (s *Server) checkAuthOrigin(c *gin.Context) {
+	r := c.Request
+	origins := r.Header.Values("Origin")
+	sites := r.Header.Values("Sec-Fetch-Site")
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	site := r.Header.Get("Sec-Fetch-Site")
+	scheme := "http"
+	if requestUsesHTTPS(r) {
+		scheme = "https"
+	}
+	sameOrigin := origin == scheme+"://"+r.Host
+	trustedOrigin := origin != "" && origin == strings.TrimRight(s.config.AllowedOrigin, "/")
+	if len(origins) > 1 || len(sites) > 1 ||
+		(len(origins) != 0 && !sameOrigin && !trustedOrigin) ||
+		(site != "" && site != "same-origin" && !(site == "same-site" && trustedOrigin)) {
+		writeError(c, domain.NewError(domain.CodeForbidden, "authentication request origin is not allowed"))
+		return
+	}
+	c.Next()
+}
+
 func (s *Server) authenticate() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if s.security != nil && !s.security.AccessTokensConfigured() {
+			writeError(c, domain.NewError(domain.CodeDependencyUnavailable, "access token verification is unavailable"))
+			return
+		}
 		authorization := strings.TrimSpace(c.GetHeader("Authorization"))
 		if len(authorization) <= 7 || !strings.EqualFold(authorization[:7], "Bearer ") {
 			writeError(c, domain.NewError(domain.CodeAuthenticationRequired, "access token is required"))
@@ -105,20 +144,29 @@ func (s *Server) authenticate() gin.HandlerFunc {
 			c.Abort()
 			return
 		}
-		current, err := s.service.CurrentUser(c.Request.Context(), controlplane.Identity{UserID: userID, Role: claims.Role})
-		if err != nil {
+		who := controlplane.Identity{UserID: userID, Role: claims.Role}
+		if err := s.service.ValidateAccess(c.Request.Context(), who, claims.AuthVersion, claims.FamilyID); err != nil {
 			writeError(c, err)
 			c.Abort()
 			return
 		}
-		if current.Role != claims.Role {
-			writeError(c, domain.NewError(domain.CodeAuthenticationRequired, "access token identity is stale"))
-			c.Abort()
-			return
-		}
-		c.Set(identityKey, controlplane.Identity{UserID: userID, Role: current.Role})
+		c.Set(identityKey, who)
+		c.Set(accessClaimsKey, claims)
 		c.Next()
 	}
+}
+
+func (s *Server) requireAuthSecurity(c *gin.Context) {
+	if s.security != nil && !s.security.AuthConfigured() {
+		writeError(c, domain.NewError(domain.CodeDependencyUnavailable, "authentication is unavailable"))
+		return
+	}
+	c.Next()
+}
+
+func accessClaims(c *gin.Context) security.AccessClaims {
+	value, _ := c.Get(accessClaimsKey)
+	return value.(security.AccessClaims)
 }
 
 func privateNoStore(c *gin.Context) {
@@ -160,7 +208,6 @@ func (s *Server) requireStudentProfile() gin.HandlerFunc {
 }
 
 func bindJSON(c *gin.Context, destination any) bool {
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
 	if err := c.ShouldBindJSON(destination); err != nil {
 		writeError(c, &domain.Error{
 			Code: domain.CodeValidation, Message: "request validation failed",
@@ -175,13 +222,9 @@ func bindOptionalComment(c *gin.Context) (string, bool) {
 	if c.Request.Body == nil {
 		return "", true
 	}
-	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, (1<<20)+1))
+	raw, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		writeError(c, &domain.Error{Code: domain.CodeValidation, Message: "request validation failed", Details: []map[string]string{{"field": "body", "reason": "unable to read request body"}}})
-		return "", false
-	}
-	if len(raw) > 1<<20 {
-		writeError(c, &domain.Error{Code: domain.CodeValidation, Message: "request validation failed", Details: []map[string]string{{"field": "body", "reason": "request body is too large"}}})
 		return "", false
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
@@ -213,15 +256,20 @@ func respondPage(c *gin.Context, data any, nextCursor *string) {
 
 func writeError(c *gin.Context, err error) {
 	var appErr *domain.Error
+	auth := isRoutePrefix(c.Request.URL.Path, "/api/v1/auth")
 	if !errors.As(err, &appErr) {
-		slog.Error("unhandled request error", "request_id", requestID(c), "error", err)
+		if auth {
+			slog.Error("unhandled authentication error", "request_id", requestID(c))
+		} else {
+			slog.Error("unhandled request error", "request_id", requestID(c), "error", err)
+		}
 		appErr = domain.NewError("INTERNAL_ERROR", "internal server error")
 	} else if appErr.Cause != nil {
-		slog.Error("request failed",
-			"request_id", requestID(c),
-			"code", appErr.Code,
-			"error", appErr.Cause,
-		)
+		if auth {
+			slog.Error("authentication request failed", "request_id", requestID(c), "code", appErr.Code)
+		} else {
+			slog.Error("request failed", "request_id", requestID(c), "code", appErr.Code, "error", appErr.Cause)
+		}
 	}
 	status := errorStatus(appErr.Code)
 	payload := gin.H{"code": appErr.Code, "message": appErr.Message}
@@ -241,10 +289,14 @@ func errorStatus(code string) int {
 		return http.StatusForbidden
 	case domain.CodeNotFound:
 		return http.StatusNotFound
-	case domain.CodePendingAuditChanged, domain.CodeEmailRegistered, domain.CodeNameConflict, domain.CodeInvalidTransition,
+	case domain.CodeRequestBodyTooLarge:
+		return http.StatusRequestEntityTooLarge
+	case domain.CodeRequestBodyTimeout:
+		return http.StatusRequestTimeout
+	case domain.CodePendingAuditChanged, domain.CodeEmailRegistered, domain.CodeNameConflict, domain.CodeInvalidTransition, domain.CodeRefreshInProgress,
 		domain.CodeProjectNoMentor, domain.CodeMentorNotInOrganization, domain.CodeMentorAlreadyProjectMember, domain.CodeMentorNotProjectMember,
 		domain.CodeModelNotReady, domain.CodeModelRoutingRequired,
-		domain.CodeKeyAlreadyClaimed, domain.CodeProjectQuotaAllocation:
+		domain.CodeKeyAlreadyClaimed, domain.CodeProjectKeyAlreadyExists, domain.CodeProjectQuotaAllocation:
 		return http.StatusConflict
 	case domain.CodeVerificationInvalid, domain.CodeVerificationExpired, domain.CodeInvitationInvalid:
 		return http.StatusUnprocessableEntity

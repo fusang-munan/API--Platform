@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/catalog"
 	"github.com/starprince1234/Nebula-api/internal/domain"
 )
 
@@ -65,7 +66,6 @@ SELECT k.upstream_key_id,k.name,k.key_prefix,k.group_id,k.group_name,trim_scale(
 FROM beichen_website_keys k
 LEFT JOIN provider_credentials c ON c.id=k.credential_id AND c.provider_id=k.provider_id
  AND c.status='active' AND k.ciphertext_digest=sha256(c.credential_ciphertext)
- AND k.status='active' AND k.group_id BETWEEN 1 AND 9007199254740991
 LEFT JOIN LATERAL (
   SELECT peak_enabled,peak_rate,peak_start,peak_end,observed_at,changed
   FROM beichen_website_key_rate_versions
@@ -165,15 +165,16 @@ RETURNING status`, provider, lease, leaseSeconds, manual).Scan(&oldStatus)
 	observedAt := s.now().UTC().Truncate(time.Microsecond)
 	readCtx, cancel := context.WithTimeout(ctx, jobTimeout)
 	var page *keyListPageError
-	var capturedVersion []byte
+	var sessionVersion websiteSessionVersion
 	readCtx = context.WithValue(readCtx, keyListReadTraceKey{}, &page)
-	readCtx = context.WithValue(readCtx, capturedWebVersionKey{}, &capturedVersion)
+	readCtx = context.WithValue(readCtx, websiteSessionVersionKey{}, &sessionVersion)
 	observation, readErr := read(readCtx)
 	cancel()
+	observation.session = sessionVersion
 	if readErr != nil {
 		status := "unavailable"
 		report := WebsiteKeyInventoryDiagnostics{LastError: "北辰官网 Key 清单读取未完成，沿用上次清单"}
-		if panelAuthFailed(readErr) || errors.Is(readErr, errEnvironmentPanelToken) ||
+		if panelSessionExpired(readErr) || errors.Is(readErr, errEnvironmentPanelToken) ||
 			errors.Is(readErr, errPanelTokenExpired) || errors.Is(readErr, errWebSignIn) {
 			status = "session_expired"
 			report.LastError = "北辰网页会话失效，沿用上次清单"
@@ -184,10 +185,27 @@ RETURNING status`, provider, lease, leaseSeconds, manual).Scan(&oldStatus)
 		}
 		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
-		return nil, finishWebsiteKeyInventory(saveCtx, s.db, provider, lease, status, nil, report)
-	}
-	if observation.tokenVersion == nil {
-		observation.tokenVersion = capturedVersion
+		tx, err := s.db.BeginTx(saveCtx, nil)
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		current, unlock, err := s.lockWebsiteSessionVersion(saveCtx, tx, provider, observation.session)
+		if err != nil {
+			return nil, err
+		}
+		if unlock != nil {
+			defer unlock()
+		}
+		if !current {
+			status = "unavailable"
+			report = WebsiteKeyInventoryDiagnostics{LastError: errWebsiteKeySessionChanged.Error()}
+			readErr = errWebsiteKeySessionChanged
+		}
+		if err := finishWebsiteKeyInventory(saveCtx, tx, provider, lease, status, nil, report, catalog.BeichenRetryAt(readErr)); err != nil {
+			return nil, err
+		}
+		return nil, tx.Commit()
 	}
 	keys, err := s.applyWebsiteKeys(ctx, provider, lease, observation, observedAt, oldStatus != "current")
 	if errors.Is(err, errWebsiteKeySessionChanged) {
@@ -201,7 +219,7 @@ type websiteKeyWriter interface {
 }
 
 func finishWebsiteKeyInventory(ctx context.Context, db websiteKeyWriter, provider, lease uuid.UUID, status string, observedAt *time.Time,
-	diagnostics WebsiteKeyInventoryDiagnostics) error {
+	diagnostics WebsiteKeyInventoryDiagnostics, retryAt time.Time) error {
 	var details *string
 	if diagnostics.LastError != "" || len(diagnostics.MatchIssues) != 0 {
 		raw, err := json.Marshal(diagnostics)
@@ -211,10 +229,17 @@ func finishWebsiteKeyInventory(ctx context.Context, db websiteKeyWriter, provide
 		value := string(raw)
 		details = &value
 	}
+	var retry *time.Time
+	if !retryAt.IsZero() {
+		retry = &retryAt
+	}
 	result, err := db.ExecContext(ctx, `
 WITH saved AS (
   UPDATE beichen_website_key_sync SET status=$3,last_seen=COALESCE($4,last_seen),
-    next_attempt=clock_timestamp()+$5::int*interval '1 minute',lease_id=NULL,lease_until=NULL
+    next_attempt=GREATEST($8::timestamptz,clock_timestamp()+CASE WHEN $4::timestamptz IS NOT NULL
+      THEN $5::int*interval '1 minute' ELSE power(2,LEAST(failure_count,5))*interval '1 minute' END),
+    failure_count=CASE WHEN $4::timestamptz IS NOT NULL THEN 0 ELSE LEAST(failure_count+1,6) END,
+    lease_id=NULL,lease_until=NULL
   WHERE provider_id=$1 AND lease_id=$2 AND lease_until>clock_timestamp()
   RETURNING provider_id
 )
@@ -222,7 +247,7 @@ INSERT INTO maintenance_state (id,name,last_error,last_success_at,created_at,upd
 SELECT $6,'beichen_key_inventory/'||provider_id::text,$7,$4,clock_timestamp(),clock_timestamp() FROM saved
 ON CONFLICT (name) DO UPDATE SET last_error=EXCLUDED.last_error,
   last_success_at=COALESCE(EXCLUDED.last_success_at,maintenance_state.last_success_at),updated_at=EXCLUDED.updated_at`,
-		provider, lease, status, observedAt, int(websiteDirectoryInterval/time.Minute), uuid.Must(uuid.NewV7()), details)
+		provider, lease, status, observedAt, int(websiteDirectoryInterval/time.Minute), uuid.Must(uuid.NewV7()), details, retry)
 	if err != nil {
 		return err
 	}
@@ -261,7 +286,12 @@ func (s *Service) applyWebsiteKeys(ctx context.Context, provider, lease uuid.UUI
 	if err != nil {
 		return nil, err
 	}
-	current, unlock, err := s.lockWebsiteSessionVersion(ctx, tx, provider, observation.tokenVersion)
+	listed := observation.keys
+	credentials, claims, err := s.findWebsiteCredentialMatches(ctx, tx, provider, listed)
+	if err != nil {
+		return nil, err
+	}
+	current, unlock, err := s.lockWebsiteSessionVersion(ctx, tx, provider, observation.session)
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +300,7 @@ func (s *Service) applyWebsiteKeys(ctx context.Context, provider, lease uuid.UUI
 	}
 	if !current {
 		if err := finishWebsiteKeyInventory(ctx, tx, provider, lease, "unavailable", nil,
-			WebsiteKeyInventoryDiagnostics{LastError: errWebsiteKeySessionChanged.Error()}); err != nil {
+			WebsiteKeyInventoryDiagnostics{LastError: errWebsiteKeySessionChanged.Error()}, time.Time{}); err != nil {
 			return nil, err
 		}
 		if err := tx.Commit(); err != nil {
@@ -278,12 +308,6 @@ func (s *Service) applyWebsiteKeys(ctx context.Context, provider, lease uuid.UUI
 		}
 		return nil, errWebsiteKeySessionChanged
 	}
-	listed := observation.keys
-	credentials, claims, err := s.findWebsiteCredentialMatches(ctx, tx, provider, listed)
-	if err != nil {
-		return nil, err
-	}
-
 	if _, err := tx.ExecContext(ctx, "DELETE FROM beichen_website_keys WHERE provider_id=$1", provider); err != nil {
 		return nil, err
 	}
@@ -299,21 +323,28 @@ func (s *Service) applyWebsiteKeys(ctx context.Context, provider, lease uuid.UUI
 			key := listed[i]
 			if claims[i].strength != credential.strength || claims[i].count != 1 {
 				issues["multiple_school_credentials"]++
-			} else if key.Status == "active" && (validWebsiteGroupID(key.GroupID) || key.groupIDKnown && key.GroupID == 0) {
-				// A confirmed missing group is evidence for retiring the old
-				// group, but the Key remains unmatched in the inventory.
-				accepted, err := saveConfirmedKeyBinding(ctx, tx, credential.id, websiteKeyBindingObservation{
-					KeyID: key.ID, GroupID: &key.GroupID, CheckedAt: observedAt, Revision: credential.revision,
-				}, true)
-				if err != nil {
-					return nil, err
-				}
-				if !accepted {
-					continue
-				}
-				if validWebsiteGroupID(key.GroupID) {
-					current = websiteKeyView(key)
+			} else {
+				view := websiteKeyView(key)
+				if view.Enabled != nil && !*view.Enabled {
+					// An unambiguous identity remains matched when the website disables it.
 					matched[i] = credential
+				}
+				if key.Status == "active" && (validWebsiteGroupID(key.GroupID) || key.groupIDKnown && key.GroupID == 0) {
+					// A confirmed missing group is evidence for retiring the old
+					// group, but the Key remains unmatched in the inventory.
+					accepted, err := saveConfirmedKeyBinding(ctx, tx, credential.id, websiteKeyBindingObservation{
+						KeyID: key.ID, GroupID: &key.GroupID, CheckedAt: observedAt, Revision: credential.revision,
+					}, true)
+					if err != nil {
+						return nil, err
+					}
+					if !accepted {
+						continue
+					}
+					if validWebsiteGroupID(key.GroupID) {
+						current = view
+						matched[i] = credential
+					}
 				}
 			}
 		default:
@@ -332,7 +363,7 @@ func (s *Service) applyWebsiteKeys(ctx context.Context, provider, lease uuid.UUI
 			digest := sha256.Sum256(credential.ciphertext)
 			ciphertextDigest = digest[:]
 		} else if claims[i].count > 1 ||
-			(claims[i].count != 0 && listedKey.Status == "active" && validWebsiteGroupID(listedKey.GroupID)) {
+			(claims[i].count != 0 && validWebsiteGroupID(listedKey.GroupID) && key.Enabled != nil) {
 			key.MatchStatus = "ambiguous"
 		}
 		_, err := tx.ExecContext(ctx, `
@@ -349,7 +380,7 @@ VALUES ($1,$2,$3,$4,$5,$6,$7::text::numeric,$8,$9,$10,$11,$12,$13)`, provider, k
 		keys = append(keys, key)
 	}
 	if err := finishWebsiteKeyInventory(ctx, tx, provider, lease, "current", &observedAt,
-		WebsiteKeyInventoryDiagnostics{MatchIssues: issues}); err != nil {
+		WebsiteKeyInventoryDiagnostics{MatchIssues: issues}, time.Time{}); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {

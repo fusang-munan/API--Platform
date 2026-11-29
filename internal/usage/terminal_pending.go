@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/lifecycle"
 )
 
 type TerminalPendingResult struct {
@@ -191,13 +192,13 @@ func resolveTerminalCall(ctx context.Context, db *sql.DB, provider *uuid.UUID, g
 	}
 	var protocol string
 	var m CallMetrics
-	err = tx.QueryRowContext(ctx, `SELECT protocol,prompt_tokens,completion_tokens,total_tokens,cache_hit_tokens,cache_miss_tokens,cache_write_tokens,COALESCE(usage_reason,''),
+	err = tx.QueryRowContext(ctx, `SELECT protocol,prompt_tokens,completion_tokens,total_tokens,cache_hit_tokens,cache_miss_tokens,cache_write_tokens,reasoning_tokens,tool_prompt_tokens,COALESCE(usage_reason,''),
 		CASE WHEN COALESCE(pricing_detail->>'cache_write_5m_tokens','') ~ '^[0-9]+$'
 			THEN (pricing_detail->>'cache_write_5m_tokens')::bigint END,
 		CASE WHEN COALESCE(pricing_detail->>'cache_write_1h_tokens','') ~ '^[0-9]+$'
 			THEN (pricing_detail->>'cache_write_1h_tokens')::bigint END
 		FROM gateway_calls WHERE `+staleTerminalFilter+` AND id=$4 FOR UPDATE`, grace, provider, retryBefore, id).
-		Scan(&protocol, &m.PromptTokens, &m.CompletionTokens, &m.TotalTokens, &m.CacheHitTokens, &m.CacheMissTokens, &m.CacheWriteTokens, &m.UsageReason,
+		Scan(&protocol, &m.PromptTokens, &m.CompletionTokens, &m.TotalTokens, &m.CacheHitTokens, &m.CacheMissTokens, &m.CacheWriteTokens, &m.ReasoningTokens, &m.ToolPromptTokens, &m.UsageReason,
 			&m.cacheWrite5m, &m.cacheWrite1h)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -210,15 +211,10 @@ func resolveTerminalCall(ctx context.Context, db *sql.DB, provider *uuid.UUID, g
 	}
 	// Prefer the cache duration the upstream actually reported. A request can
 	// ask for 1h while the response proves only 5m writes; pricing those writes
-	// at the 1h rate would overcharge. Mixed durations cannot be represented by
-	// one rate, so they are written off with an explicit reason instead.
-	mixedCacheTTL := false
+	// at the 1h rate would overcharge. Both durations with positive counts are
+	// priced from their own published rates by the quote evaluator.
 	if protocol == "anthropic" {
 		m.CacheTTL = observedCacheTTL(m)
-		if m.CacheTTL == "mixed" {
-			mixedCacheTTL = true
-			m.CacheTTL = ""
-		}
 	}
 	// Decide completeness from the stored evidence before knownTerminalMetrics
 	// fills protocol-required zero counters. A filled zero is not an observed
@@ -231,9 +227,6 @@ func resolveTerminalCall(ctx context.Context, db *sql.DB, provider *uuid.UUID, g
 			return false, err
 		}
 		return false, tx.Commit()
-	}
-	if mixedCacheTTL {
-		reason = "unknown_cache_ttl"
 	}
 	var charge beichenCharge
 	if reason == "" {
@@ -374,12 +367,27 @@ func knownTerminalMetrics(m *CallMetrics, protocol string) (input, output int64,
 	if input == 0 && output == 0 {
 		return input, output, "no_known_billable_tokens"
 	}
-	m.TotalTokens = nil
+	// Gemini's total includes thoughts and tool input. Keep it so the protocol
+	// normalizer can reconcile the whole observation instead of silently
+	// pricing only the visible candidate tokens.
+	if protocol != "google_gemini_v1beta" {
+		m.TotalTokens = nil
+	}
 	m.State, m.UsageReason = UsageReported, ""
 	// The SQL price path accepts explicit parts. Fill only those uniquely
 	// determined by the protocol; the quote rejects ambiguous unequal rates.
 	if split, blocker := normalizeBeichenConditionalTokens(*m, protocol); blocker == "" {
 		m.CacheMissTokens, m.CacheHitTokens, m.CacheWriteTokens = split.Input, split.Read, split.Write
+		if protocol == "google_gemini_v1beta" {
+			// Tool input is billed as extra input and thoughts as extra output.
+			// Record the complete observation, not the visible part alone.
+			uncached := *m.PromptTokens - *split.Read
+			m.CacheMissTokens = &uncached
+			if split.Input != nil {
+				input = *split.Input
+			}
+			output = split.Output
+		}
 	}
 	return input, output, ""
 }
@@ -390,13 +398,16 @@ func RunTerminalPending(ctx context.Context, db *sql.DB) {
 	}
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
-	for ctx.Err() == nil {
+	draining := lifecycle.Draining(ctx)
+	for ctx.Err() == nil && draining.Err() == nil {
 		_, err := ResolveStaleTerminalPending(ctx, db, 0)
 		if err != nil && ctx.Err() == nil {
 			slog.WarnContext(ctx, "缺终态待核扫描失败", "error", err)
 		}
 		select {
 		case <-ctx.Done():
+			return
+		case <-draining.Done():
 			return
 		case <-ticker.C:
 		}

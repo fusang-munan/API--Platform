@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/access"
 	"github.com/starprince1234/Nebula-api/internal/domain"
 )
 
@@ -54,68 +55,71 @@ SELECT gen_random_uuid(),k.id,k.project_id,$1,0,true,0,0,$2,$2 FROM api_keys k W
 	return tx.Commit()
 }
 
-func (s *Store) MemberMonthCredits(ctx context.Context, projectID, userID uuid.UUID, month time.Time) (quota, charged, pending int64, err error) {
-	month = Month(month)
-	err = s.db.QueryRowContext(ctx, `
-SELECT COALESCE(mb.quota_milli, pm.monthly_credit_quota_milli, 0),
-       COALESCE(mb.charged_milli, 0),
-       COALESCE(mb.pending_milli, 0)
-FROM project_members pm
-LEFT JOIN project_member_month_credit_buckets mb
-  ON mb.project_id=pm.project_id AND mb.user_id=pm.user_id AND mb.month=$3
-WHERE pm.project_id=$1 AND pm.user_id=$2`, projectID, userID, month).Scan(&quota, &charged, &pending)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, 0, 0, nil
-	}
-	return quota, charged, pending, err
+type MemberMonthBalance struct {
+	Quota, Charged, Pending, Available string
 }
 
-func (s *Store) RunMaintenance(ctx context.Context, clean bool) error {
-	const lockID int64 = 7_823_409_118
-	connection, err := s.db.Conn(ctx)
+// MemberMonthCredits reads the requested memberships and their counters without
+// inserting monthly buckets. A membership with a real zero quota is a result.
+func (s *Store) MemberMonthCredits(ctx context.Context, userID uuid.UUID, projectIDs []uuid.UUID, month time.Time) (map[uuid.UUID]MemberMonthBalance, error) {
+	balances := make(map[uuid.UUID]MemberMonthBalance, len(projectIDs))
+	if len(projectIDs) == 0 {
+		return balances, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT pm.project_id,pm.monthly_credit_quota_milli,
+       trim_scale((COALESCE(mb.charged_milli,0)+COALESCE(mb.charged_milli_remainder,0))*0.001)::text,
+       COALESCE(mb.pending_milli,0),
+       trim_scale(GREATEST(0,LEAST(
+           pm.monthly_credit_quota_milli::numeric-COALESCE(mb.charged_milli,0)-
+               COALESCE(mb.charged_milli_remainder,0)-COALESCE(mb.pending_milli,0),
+           COALESCE(pb.quota_milli,p.monthly_credit_quota_milli)::numeric-COALESCE(pb.charged_milli,0)-
+               COALESCE(pb.charged_milli_remainder,0)-COALESCE(pb.pending_milli,0)
+       ))*0.001)::text
+FROM project_members pm JOIN projects p ON p.id=pm.project_id
+LEFT JOIN project_member_month_credit_buckets mb
+  ON mb.project_id=pm.project_id AND mb.user_id=pm.user_id AND mb.month=$3
+LEFT JOIN project_month_credit_buckets pb ON pb.project_id=pm.project_id AND pb.month=$3
+WHERE pm.user_id=$1 AND pm.project_id=ANY($2::uuid[])`, userID, projectIDs, Month(month))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer connection.Close()
-	var locked bool
-	if err := connection.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, lockID).Scan(&locked); err != nil {
-		return err
-	}
-	if !locked {
-		return nil
-	}
-	defer func() { _, _ = connection.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, lockID) }()
-	if err := s.EnsureCurrentBuckets(ctx); err != nil {
-		return err
-	}
-	if clean {
-		err = s.RecoverAndClean(ctx)
-		if err == nil {
-			err = s.refreshBeichenBillingChecks(ctx, time.Now())
+	defer rows.Close()
+	for rows.Next() {
+		var projectID uuid.UUID
+		var quota, pending int64
+		var charged, available string
+		if err := rows.Scan(&projectID, &quota, &charged, &pending, &available); err != nil {
+			return nil, err
 		}
-	} else {
-		err = s.RecoverExpired(ctx)
+		balances[projectID] = MemberMonthBalance{
+			Quota: domain.FormatCredits(quota), Charged: displayCredits(charged),
+			Pending: domain.FormatCredits(pending), Available: displayCredits(available),
+		}
 	}
-	now, message := time.Now().UTC(), ""
-	if err != nil {
-		message = sanitize(err.Error())
-	}
-	_, heartbeatErr := connection.ExecContext(ctx, `INSERT INTO maintenance_state(id,name,last_success_at,last_error,created_at,updated_at) VALUES(gen_random_uuid(),'credit-maintenance',CASE WHEN $1::text='' THEN $2::timestamptz ELSE NULL END,NULLIF($1::text,''),$2::timestamptz,$2::timestamptz) ON CONFLICT(name) DO UPDATE SET last_success_at=CASE WHEN $1::text='' THEN $2::timestamptz ELSE maintenance_state.last_success_at END,last_error=NULLIF($1::text,''),updated_at=$2::timestamptz`, message, now)
-	if err != nil {
-		return err
-	}
-	return heartbeatErr
+	return balances, rows.Err()
 }
 
 func (s *Store) RecoverExpired(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,request_id,month,organization_id,project_id,user_id,api_key_id,model_id,organization_name,project_name,user_name,api_key_name,model_name,multiplier_milli FROM gateway_calls WHERE billing_state='pending' AND lease_expires_at<now()-interval '15 minutes' ORDER BY lease_expires_at LIMIT 100`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,request_id,month,organization_id,project_id,user_id,api_key_id,model_id,
+		organization_name,project_name,user_name,api_key_name,model_name,multiplier_milli,
+		COALESCE(turn_id,'00000000-0000-0000-0000-000000000000'::uuid),COALESCE(call_index,0),sent_at IS NOT NULL
+		FROM gateway_calls WHERE billing_state='pending' AND lease_expires_at<now()-interval '15 minutes'
+		AND NOT EXISTS (SELECT 1 FROM gateway_call_finalizations q WHERE q.call_id=gateway_calls.id)
+		ORDER BY lease_expires_at LIMIT 100`)
 	if err != nil {
 		return err
 	}
-	list := []Reservation{}
+	type expiredCall struct {
+		Reservation
+		sent bool
+	}
+	var list []expiredCall
 	for rows.Next() {
-		var r Reservation
-		if err := rows.Scan(&r.CallID, &r.RequestID, &r.Month, &r.OrganizationID, &r.ProjectID, &r.UserID, &r.APIKeyID, &r.ModelID, &r.OrganizationName, &r.ProjectName, &r.UserName, &r.APIKeyName, &r.ModelName, &r.MultiplierMilli); err != nil {
+		var r expiredCall
+		if err := rows.Scan(&r.CallID, &r.RequestID, &r.Month, &r.OrganizationID, &r.ProjectID, &r.UserID, &r.APIKeyID, &r.ModelID,
+			&r.OrganizationName, &r.ProjectName, &r.UserName, &r.APIKeyName, &r.ModelName, &r.MultiplierMilli,
+			&r.TurnID, &r.CallIndex, &r.sent); err != nil {
 			rows.Close()
 			return err
 		}
@@ -124,12 +128,45 @@ func (s *Store) RecoverExpired(ctx context.Context) error {
 	if err := rows.Close(); err != nil {
 		return err
 	}
+	// A single bad row must not stop the rest of the queue. Each call has its
+	// own transaction, so a rollback affects only that reservation.
+	var failed error
 	for _, r := range list {
-		if err := s.Finalize(ctx, r, true, "outcome_unknown", "recovered_after_crash", "request outcome is unknown after process recovery", CallRoute{}, CallMetrics{State: UsageInterrupted}); err != nil {
-			return err
+		if ctx.Err() != nil {
+			break
+		}
+		// A process that died during dispatch leaves its attempt in connecting.
+		// Close it so the recovered call no longer holds a concurrency slot.
+		if _, attemptErr := s.db.ExecContext(ctx, `UPDATE gateway_call_attempts SET status='failed',
+			error_category=COALESCE(error_category,'recovered_after_crash'),
+			error_message=COALESCE(error_message,'request outcome is unknown after process recovery'),
+			completed_at=now(),latency_ms=GREATEST(latency_ms,(EXTRACT(EPOCH FROM (now()-created_at))*1000)::bigint)
+			WHERE call_id=$1 AND status='connecting'`, r.CallID); attemptErr != nil {
+			failed = errors.Join(failed, fmt.Errorf("close connecting attempt for call %s: %w", r.CallID, attemptErr))
+		}
+		if err := s.Finalize(ctx, r.Reservation, r.sent, "outcome_unknown", "recovered_after_crash", "request outcome is unknown after process recovery", CallRoute{}, CallMetrics{State: UsageInterrupted}); err != nil {
+			if markErr := s.markLedgerRetry(ctx, r.CallID, err); markErr != nil {
+				failed = errors.Join(failed, fmt.Errorf("mark ledger retry for call %s: %w", r.CallID, markErr))
+			}
+			failed = errors.Join(failed, fmt.Errorf("recover call %s: %w", r.CallID, err))
 		}
 	}
-	return nil
+	return failed
+}
+
+// markLedgerRetry records why a pending call could not move its quota bucket.
+// The next automatic recovery pass retries it; no teacher action is implied.
+func (s *Store) markLedgerRetry(ctx context.Context, callID uuid.UUID, cause error) error {
+	reason := "ledger_unavailable"
+	var bucket *ledgerBucketError
+	if errors.As(cause, &bucket) {
+		reason = bucket.Code
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE gateway_calls SET
+		pricing_detail=COALESCE(pricing_detail,'{}'::jsonb) || jsonb_build_object(
+		  'ledger_retry_reason',$2::text,'ledger_retry_at',now())
+		WHERE id=$1 AND billing_state='pending'`, callID, reason)
+	return err
 }
 
 func Month(value time.Time) time.Time {
@@ -160,6 +197,8 @@ type Reservation struct {
 	Month                                                                     time.Time
 	// Balances include earlier holds and are rounded down before this call's hold.
 	MemberAvailableMilli, ProjectAvailableMilli int64
+	keyVersion                                  int64
+	modelGrantID                                uuid.UUID
 }
 
 type QuotaError struct {
@@ -170,6 +209,15 @@ type QuotaError struct {
 func (e *QuotaError) Error() string { return e.Code }
 
 func (s *Store) Reserve(ctx context.Context, keyID, modelID uuid.UUID, requestID, protocol, path, prompt, promptSource string, correlation CallCorrelation, routes ...CallRoute) (Reservation, error) {
+	return s.reserve(ctx, GatewayModelAccess{KeyID: keyID, ModelID: modelID}, nil,
+		requestID, protocol, path, prompt, promptSource, correlation, routes)
+}
+
+func (s *Store) ReserveAuthorized(ctx context.Context, scope GatewayModelAccess, requestID, protocol, path, prompt, promptSource string, correlation CallCorrelation, routes ...CallRoute) (Reservation, error) {
+	return s.reserve(ctx, scope, &scope.KeyVersion, requestID, protocol, path, prompt, promptSource, correlation, routes)
+}
+
+func (s *Store) reserve(ctx context.Context, scope GatewayModelAccess, expectedVersion *int64, requestID, protocol, path, prompt, promptSource string, correlation CallCorrelation, routes []CallRoute) (Reservation, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return Reservation{}, err
@@ -177,11 +225,14 @@ func (s *Store) Reserve(ctx context.Context, keyID, modelID uuid.UUID, requestID
 	defer func() { _ = tx.Rollback() }()
 	var r Reservation
 	r.CallID = uuid.Must(uuid.NewV7())
+	keyID, modelID := scope.KeyID, scope.ModelID
 	r.APIKeyID, r.ModelID, r.RequestID, r.Month = keyID, modelID, requestID, Month(time.Now())
-	var multiplier sql.NullInt64
 	err = tx.QueryRowContext(ctx, `
-SELECT k.project_id,p.organization_id,k.owner_user_id,k.name,p.name,o.name,u.name,m.display_name,m.credit_multiplier_milli
-`+activeCallAccessSQL, keyID, modelID).Scan(&r.ProjectID, &r.OrganizationID, &r.UserID, &r.APIKeyName, &r.ProjectName, &r.OrganizationName, &r.UserName, &r.ModelName, &multiplier)
+SELECT k.project_id,p.organization_id,k.owner_user_id,k.name,p.name,o.name,u.name,m.display_name,m.credit_multiplier_milli,
+       k.key_version,km.id
+`+activeCallAccessSQL, keyID, modelID, expectedVersion, nullableUUID(scope.GrantID)).
+		Scan(&r.ProjectID, &r.OrganizationID, &r.UserID, &r.APIKeyName, &r.ProjectName, &r.OrganizationName, &r.UserName,
+			&r.ModelName, &r.MultiplierMilli, &r.keyVersion, &r.modelGrantID)
 	if err != nil {
 		return Reservation{}, callAccessError(err)
 	}
@@ -193,14 +244,11 @@ SELECT k.project_id,p.organization_id,k.owner_user_id,k.name,p.name,o.name,u.nam
 		hasBeichen = hasBeichen || route.Beichen
 		hasLegacy = hasLegacy || !route.Beichen
 	}
-	if !multiplier.Valid && hasLegacy {
-		return Reservation{}, domain.NewError(domain.CodeModelNotReady, "model credit multiplier is not configured")
-	}
-	r.MultiplierMilli = multiplier.Int64
 	hold := r.MultiplierMilli
+	admissionOnly := hasBeichen && !hasLegacy
 	// The Beichen hold is for admission. The final debit uses upstream usage,
 	// even when that debit uses more than the currently available quota.
-	if hasBeichen && (!hasLegacy || hold == 0) {
+	if admissionOnly {
 		hold = 1
 	}
 	now := time.Now().UTC()
@@ -231,12 +279,27 @@ SELECT $1,k.id,k.project_id,$2,0,true,0,0,$3,$3 FROM api_keys k WHERE k.id=$4 ON
 	if hold > 0 && !projectHasBalance {
 		return Reservation{}, &QuotaError{Code: "project_quota_exceeded", Name: r.ProjectName, EndsAt: ends}
 	}
+	// A fixed per-call price must fit the remaining balance. The Beichen
+	// admission token (1 milli-credit) only proves a positive balance; its real
+	// debit is settled from upstream usage. Admitting a fixed price larger than
+	// the balance would let the call overdraw two quota layers on success.
+	if !admissionOnly && hold > 0 {
+		if r.MemberAvailableMilli < hold {
+			return Reservation{}, &QuotaError{Code: "member_quota_exceeded", Name: r.UserName, EndsAt: ends}
+		}
+		if r.ProjectAvailableMilli < hold {
+			return Reservation{}, &QuotaError{Code: "project_quota_exceeded", Name: r.ProjectName, EndsAt: ends}
+		}
+	}
 	correlation.ModelID = modelID
 	storedPrompt := prompt
 	if !DefinesUserTurn(prompt) {
 		storedPrompt = ""
 	}
-	turnID, callIndex, createTurn, err := resolveTurn(ctx, tx, keyID, correlation, storedPrompt)
+	// The student row locked by activeCallAccessSQL serializes this scope's
+	// correlation lookup, new binding, and call index assignment.
+	scopeForTurn := turnScope{keyID: r.APIKeyID, projectID: r.ProjectID, userID: r.UserID}
+	turnID, callIndex, createTurn, err := resolveTurn(ctx, tx, scopeForTurn, correlation, storedPrompt)
 	if err != nil {
 		return Reservation{}, err
 	}
@@ -249,8 +312,16 @@ SELECT $1,k.id,k.project_id,$2,0,true,0,0,$3,$3 FROM api_keys k WHERE k.id=$4 ON
 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,1,0,'pending',$13,$13,$13)`, turnID, r.ProjectID, r.UserID, r.APIKeyID, r.ModelID, taskKey, r.ProjectName, r.UserName, r.APIKeyName, r.ModelName, storedPrompt, len([]byte(storedPrompt)), now); err != nil {
 			return Reservation{}, err
 		}
+		if ref := clientTurnRefHash(correlation.ClientTurnRef); ref != nil {
+			if _, err = tx.ExecContext(ctx, `INSERT INTO gateway_call_turn_correlations(project_id,user_id,api_key_id,client_ref_sha256,turn_id)
+VALUES($1,$2,$3,$4,$5)`, r.ProjectID, r.UserID, r.APIKeyID, ref, turnID); err != nil {
+				return Reservation{}, err
+			}
+		}
 	} else if storedPrompt != "" {
-		if _, err = tx.ExecContext(ctx, `UPDATE gateway_call_turns SET root_prompt=$1,root_prompt_bytes=$2,updated_at=$3 WHERE id=$4 AND root_prompt=''`, storedPrompt, len([]byte(storedPrompt)), now, turnID); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE gateway_call_turns SET root_prompt=$1,root_prompt_bytes=$2,updated_at=$3
+WHERE id=$4 AND (project_id,user_id,api_key_id)=($5,$6,$7) AND root_prompt=''`,
+			storedPrompt, len([]byte(storedPrompt)), now, turnID, r.ProjectID, r.UserID, r.APIKeyID); err != nil {
 			return Reservation{}, err
 		}
 	}
@@ -317,6 +388,13 @@ func (s *Store) ApproveKey(ctx context.Context, actorID, keyID uuid.UUID, quota 
 	} else if err != nil {
 		return uuid.Nil, err
 	}
+	responsible, err := access.LockProjectMentor(ctx, tx, projectID, actorID)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	if !responsible {
+		return uuid.Nil, domain.NewError(domain.CodeNotFound, "API key application not found")
+	}
 	var ownerID uuid.UUID
 	if err = tx.QueryRowContext(ctx, `SELECT owner_user_id FROM api_keys WHERE id=$1 AND project_id=$2 AND status='pending_mentor' FOR UPDATE`, keyID, projectID).Scan(&ownerID); errors.Is(err, sql.ErrNoRows) {
 		return uuid.Nil, domain.NewError(domain.CodeInvalidTransition, "API key is no longer pending mentor review")
@@ -379,58 +457,14 @@ func (s *Store) ApproveKey(ctx context.Context, actorID, keyID uuid.UUID, quota 
 	return ownerID, nil
 }
 
-func (s *Store) UpdateKeyQuota(ctx context.Context, mentorID, keyID uuid.UUID, quota int64, reason string) error {
+func (s *Store) UpdateKeyQuota(ctx context.Context, mentorID, keyID uuid.UUID, change MemberQuotaChange) error {
 	var projectID, ownerID uuid.UUID
 	if err := s.db.QueryRowContext(ctx, `SELECT project_id,owner_user_id FROM api_keys WHERE id=$1 AND status IN ('approved','active','inactive')`, keyID).Scan(&projectID, &ownerID); errors.Is(err, sql.ErrNoRows) {
 		return domain.NewError(domain.CodeNotFound, "API key not found")
 	} else if err != nil {
 		return err
 	}
-	return s.UpdateMemberQuota(ctx, mentorID, projectID, ownerID, quota, reason)
-}
-
-func (s *Store) UpdateProjectQuota(ctx context.Context, actorID, projectID uuid.UUID, quota int64, reason string) error {
-	if quota < 0 || quota > domain.MaxCreditMilli {
-		return domain.NewError(domain.CodeValidation, "quota is required")
-	}
-	reason = strings.TrimSpace(reason)
-	if reason == "" {
-		reason = "update"
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	var oldQuota int64
-	if err = tx.QueryRowContext(ctx, `SELECT monthly_credit_quota_milli FROM projects WHERE id=$1 FOR UPDATE`, projectID).Scan(&oldQuota); errors.Is(err, sql.ErrNoRows) {
-		return domain.NewError(domain.CodeNotFound, "project not found")
-	} else if err != nil {
-		return err
-	}
-	month, now := Month(time.Now()), time.Now().UTC()
-	if _, err = tx.ExecContext(ctx, `INSERT INTO project_month_credit_buckets(id,project_id,month,quota_milli,allocated_milli,charged_milli,pending_milli,created_at,updated_at) SELECT gen_random_uuid(),p.id,$1,p.monthly_credit_quota_milli,COALESCE((SELECT sum(monthly_credit_quota_milli) FROM project_members WHERE project_id=p.id),0),0,0,$2,$2 FROM projects p WHERE p.id=$3 ON CONFLICT(project_id,month) DO NOTHING`, month, now, projectID); err != nil {
-		return err
-	}
-	var commitment int64
-	if err = tx.QueryRowContext(ctx, `SELECT COALESCE(sum(GREATEST(pm.monthly_credit_quota_milli,COALESCE(mb.charged_milli,0)+COALESCE(mb.pending_milli,0))),0) FROM project_members pm LEFT JOIN project_member_month_credit_buckets mb ON mb.project_id=pm.project_id AND mb.user_id=pm.user_id AND mb.month=$2 WHERE pm.project_id=$1 AND pm.monthly_credit_quota_milli>0`, projectID, month).Scan(&commitment); err != nil {
-		return err
-	}
-	if quota < commitment {
-		appErr := domain.NewError(domain.CodeProjectQuotaAllocation, "project quota cannot be lower than current commitments")
-		appErr.Details = map[string]any{"minimum": domain.FormatCredits(commitment)}
-		return appErr
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE projects SET monthly_credit_quota_milli=$1,updated_at=$2 WHERE id=$3`, quota, now, projectID); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE project_month_credit_buckets SET quota_milli=$1,updated_at=$2 WHERE project_id=$3 AND month=$4`, quota, now, projectID, month); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO quota_adjustment_audits(id,owner_type,owner_id,actor_user_id,old_quota_milli,new_quota_milli,reason,created_at) VALUES(gen_random_uuid(),'project',$1,$2,$3,$4,$5,$6)`, projectID, actorID, oldQuota, quota, reason, now); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.UpdateMemberQuota(ctx, mentorID, projectID, ownerID, change)
 }
 
 func (s *Store) DeactivateKey(ctx context.Context, mentorID, keyID uuid.UUID, comment string) (uuid.UUID, error) {
@@ -454,61 +488,16 @@ func (s *Store) DeactivateKey(ctx context.Context, mentorID, keyID uuid.UUID, co
 	} else if err != nil {
 		return uuid.Nil, err
 	}
-	var responsible bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_members WHERE project_id=$1 AND user_id=$2)`, projectID, mentorID).Scan(&responsible); err != nil {
+	responsible, err := access.LockProjectMentor(ctx, tx, projectID, mentorID)
+	if err != nil {
 		return uuid.Nil, err
 	}
 	if !responsible {
 		return uuid.Nil, domain.NewError(domain.CodeNotFound, "API key not found")
 	}
 	month, now := Month(time.Now()), time.Now().UTC()
-	rows, err := tx.QueryContext(ctx, `SELECT id,request_id,month,organization_id,project_id,user_id,api_key_id,model_id,organization_name,project_name,user_name,api_key_name,model_name,multiplier_milli
-		FROM gateway_calls c WHERE api_key_id=$1 AND billing_state='pending' AND NOT (`+callDispatchStartedSQL+`) FOR UPDATE`, keyID)
-	if err != nil {
+	if err := releaseUndispatchedKeyCalls(ctx, tx, keyID); err != nil {
 		return uuid.Nil, err
-	}
-	list := []Reservation{}
-	for rows.Next() {
-		var r Reservation
-		if err = rows.Scan(&r.CallID, &r.RequestID, &r.Month, &r.OrganizationID, &r.ProjectID, &r.UserID, &r.APIKeyID, &r.ModelID, &r.OrganizationName, &r.ProjectName, &r.UserName, &r.APIKeyName, &r.ModelName, &r.MultiplierMilli); err != nil {
-			rows.Close()
-			return uuid.Nil, err
-		}
-		list = append(list, r)
-	}
-	rows.Close()
-	for _, r := range list {
-		var routed bool
-		if err = tx.QueryRowContext(ctx, `SELECT beichen_state IS NOT NULL FROM gateway_calls WHERE id=$1`, r.CallID).Scan(&routed); err != nil {
-			return uuid.Nil, err
-		}
-		if routed {
-			if err = finishRoutedCall(ctx, tx, r.CallID, false, "outcome_unknown", "deactivated_with_request_in_flight",
-				"API key was deactivated while the request was in flight", CallRoute{}, CallMetrics{}); err != nil {
-				return uuid.Nil, err
-			}
-			continue
-		}
-		if _, err = tx.ExecContext(ctx, `UPDATE gateway_calls SET billing_state='charged',outcome='outcome_unknown',error_category='deactivated_with_request_in_flight',error_message='API key was deactivated while the request was in flight',finalized_at=$1,lease_expires_at=NULL WHERE id=$2 AND billing_state='pending'`, now, r.CallID); err != nil {
-			return uuid.Nil, err
-		}
-		if r.MultiplierMilli > 0 {
-			if _, err = tx.ExecContext(ctx, `UPDATE project_month_credit_buckets SET pending_milli=pending_milli-$1,charged_milli=charged_milli+$1,updated_at=$2 WHERE project_id=$3 AND month=$4`, r.MultiplierMilli, now, r.ProjectID, r.Month); err != nil {
-				return uuid.Nil, err
-			}
-			if _, err = tx.ExecContext(ctx, `UPDATE project_member_month_credit_buckets SET pending_milli=pending_milli-$1,charged_milli=charged_milli+$1,updated_at=$2 WHERE project_id=$3 AND user_id=$4 AND month=$5`, r.MultiplierMilli, now, r.ProjectID, r.UserID, r.Month); err != nil {
-				return uuid.Nil, err
-			}
-			if _, err = tx.ExecContext(ctx, `UPDATE api_key_month_credit_buckets SET pending_milli=pending_milli-$1,charged_milli=charged_milli+$1,updated_at=$2 WHERE api_key_id=$3 AND month=$4`, r.MultiplierMilli, now, r.APIKeyID, r.Month); err != nil {
-				return uuid.Nil, err
-			}
-		}
-		if _, err = tx.ExecContext(ctx, `UPDATE monitored_inputs SET visible=true WHERE call_id=$1`, r.CallID); err != nil {
-			return uuid.Nil, err
-		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO monthly_usage_cube(id,month,organization_id,project_id,user_id,api_key_id,model_id,organization_name,project_name,user_name,api_key_name,model_name,charged_milli,charged_count,zero_cost_count,created_at,updated_at) VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15) ON CONFLICT(month,project_id,user_id,api_key_id,model_id) DO UPDATE SET charged_milli=monthly_usage_cube.charged_milli+EXCLUDED.charged_milli,charged_count=monthly_usage_cube.charged_count+EXCLUDED.charged_count,zero_cost_count=monthly_usage_cube.zero_cost_count+EXCLUDED.zero_cost_count,updated_at=EXCLUDED.updated_at`, r.Month, r.OrganizationID, r.ProjectID, r.UserID, r.APIKeyID, r.ModelID, r.OrganizationName, r.ProjectName, r.UserName, r.APIKeyName, r.ModelName, r.MultiplierMilli, boolInt(r.MultiplierMilli > 0), boolInt(r.MultiplierMilli == 0), now); err != nil {
-			return uuid.Nil, err
-		}
 	}
 	var charged int64
 	if err = tx.QueryRowContext(ctx, `SELECT COALESCE(charged_milli,0) FROM api_key_month_credit_buckets WHERE api_key_id=$1 AND month=$2 FOR UPDATE`, keyID, month).Scan(&charged); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -519,7 +508,7 @@ func (s *Store) DeactivateKey(ctx context.Context, mentorID, keyID uuid.UUID, co
 			return uuid.Nil, err
 		}
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE api_keys SET status='inactive',revoked_at=$1,updated_at=$1 WHERE id=$2`, now, keyID); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE api_keys SET status='inactive',revoked_at=$1,updated_at=$1,key_version=key_version+1 WHERE id=$2 AND status='active'`, now, keyID); err != nil {
 		return uuid.Nil, err
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO api_key_audits(id,api_key_id,actor_user_id,action,comment,created_at) VALUES(gen_random_uuid(),$1,$2,'mentor_deactivated',$3,$4)`, keyID, mentorID, comment, now); err != nil {
@@ -552,15 +541,26 @@ func (s *Store) ActivateKey(ctx context.Context, mentorID, keyID uuid.UUID) (uui
 	} else if err != nil {
 		return uuid.Nil, err
 	}
-	var responsible bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_members WHERE project_id=$1 AND user_id=$2)`, projectID, mentorID).Scan(&responsible); err != nil {
+	responsible, err := access.LockProjectMentor(ctx, tx, projectID, mentorID)
+	if err != nil {
 		return uuid.Nil, err
 	}
 	if !responsible {
 		return uuid.Nil, domain.NewError(domain.CodeNotFound, "API key not found")
 	}
+	var eligible int
+	// The project and Key are already locked. Admission checks the current
+	// identity independently, so do not take a student lock after these.
+	err = tx.QueryRowContext(ctx, `SELECT 1 `+access.StudentProjectScope+
+		` WHERE p.id=$1 AND u.id=$2 AND `+access.ActiveStudentProject, projectID, ownerID).Scan(&eligible)
+	if errors.Is(err, sql.ErrNoRows) {
+		return uuid.Nil, domain.NewError(domain.CodeInvalidTransition, "API key project access is inactive")
+	}
+	if err != nil {
+		return uuid.Nil, err
+	}
 	month, now := Month(time.Now()), time.Now().UTC()
-	if _, err = tx.ExecContext(ctx, `UPDATE api_keys SET status='active',revoked_at=NULL,updated_at=$1 WHERE id=$2`, now, keyID); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE api_keys SET status='active',revoked_at=NULL,updated_at=$1 WHERE id=$2 AND status='inactive'`, now, keyID); err != nil {
 		return uuid.Nil, err
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO api_key_month_credit_buckets(id,api_key_id,project_id,month,quota_milli,allocation_active,charged_milli,pending_milli,created_at,updated_at)
@@ -594,6 +594,147 @@ func sanitize(value string) string {
 	return value
 }
 
+// postReservationBuckets moves the reservation hold exactly once. A missing
+// bucket or an insufficient hold must abort the call's transaction instead of
+// committing a charge that no quota layer recorded.
+func postReservationBuckets(ctx context.Context, tx *sql.Tx, r Reservation, charge bool) error {
+	post := func(name, query string, repair func() error, args ...any) error {
+		result, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 1 {
+			return nil
+		}
+		// Rebuild the missing month bucket from the same evidence that created
+		// it originally: the attributable monthly detail plus the still-pending
+		// holds. The retry runs in this transaction, before any debit commits.
+		if err := repair(); err != nil {
+			return err
+		}
+		result, err = tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		if affected, err = result.RowsAffected(); err != nil {
+			return err
+		}
+		if affected != 1 {
+			return &ledgerBucketError{Code: "credit_bucket_rebuild_failed",
+				Reason: name + " credit bucket could not be rebuilt for call " + r.CallID.String()}
+		}
+		return nil
+	}
+	if charge {
+		if err := post("project", `UPDATE project_month_credit_buckets SET pending_milli=pending_milli-$1,charged_milli=charged_milli+$1,updated_at=now() WHERE project_id=$2 AND month=$3 AND pending_milli>=$1`, func() error {
+			return rebuildProjectBucket(ctx, tx, r)
+		}, r.MultiplierMilli, r.ProjectID, r.Month); err != nil {
+			return err
+		}
+		if err := post("member", `UPDATE project_member_month_credit_buckets SET pending_milli=pending_milli-$1,charged_milli=charged_milli+$1,updated_at=now() WHERE project_id=$2 AND user_id=$3 AND month=$4 AND pending_milli>=$1`, func() error {
+			return rebuildMemberBucket(ctx, tx, r)
+		}, r.MultiplierMilli, r.ProjectID, r.UserID, r.Month); err != nil {
+			return err
+		}
+		return post("key", `UPDATE api_key_month_credit_buckets SET pending_milli=pending_milli-$1,charged_milli=charged_milli+$1,updated_at=now() WHERE api_key_id=$2 AND month=$3 AND pending_milli>=$1`, func() error {
+			return rebuildKeyBucket(ctx, tx, r)
+		}, r.MultiplierMilli, r.APIKeyID, r.Month)
+	}
+	if err := post("project", `UPDATE project_month_credit_buckets SET pending_milli=pending_milli-$1,updated_at=now() WHERE project_id=$2 AND month=$3 AND pending_milli>=$1`, func() error {
+		return rebuildProjectBucket(ctx, tx, r)
+	}, r.MultiplierMilli, r.ProjectID, r.Month); err != nil {
+		return err
+	}
+	if err := post("member", `UPDATE project_member_month_credit_buckets SET pending_milli=pending_milli-$1,updated_at=now() WHERE project_id=$2 AND user_id=$3 AND month=$4 AND pending_milli>=$1`, func() error {
+		return rebuildMemberBucket(ctx, tx, r)
+	}, r.MultiplierMilli, r.ProjectID, r.UserID, r.Month); err != nil {
+		return err
+	}
+	return post("key", `UPDATE api_key_month_credit_buckets SET pending_milli=pending_milli-$1,updated_at=now() WHERE api_key_id=$2 AND month=$3 AND pending_milli>=$1`, func() error {
+		return rebuildKeyBucket(ctx, tx, r)
+	}, r.MultiplierMilli, r.APIKeyID, r.Month)
+}
+
+// ledgerBucketError means the monthly evidence was not enough to rebuild the
+// bucket either. The caller keeps the call pending and records the reason for
+// the next automatic pass.
+type ledgerBucketError struct{ Code, Reason string }
+
+func (e *ledgerBucketError) Error() string { return e.Reason }
+
+// Sum the exact amount before splitting it back into the bucket's two columns.
+// Remainders from different model rows can add up to whole milli-credits.
+func rebuildProjectBucket(ctx context.Context, tx *sql.Tx, r Reservation) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO project_month_credit_buckets
+		(id,project_id,month,quota_milli,allocated_milli,charged_milli,charged_milli_remainder,pending_milli,created_at,updated_at)
+		SELECT gen_random_uuid(),p.id,$2,p.monthly_credit_quota_milli,
+		  COALESCE((SELECT sum(monthly_credit_quota_milli) FROM project_members WHERE project_id=p.id),0),
+		  trunc(usage.total)::bigint,mod(usage.total,1),
+		  COALESCE((SELECT sum(credit_milli) FROM gateway_calls c WHERE c.project_id=p.id AND c.month=$2
+		    AND (c.billing_state='pending' OR c.id=$3)),0),
+		  now(),now()
+		FROM projects p CROSS JOIN LATERAL (
+		  SELECT COALESCE(sum(u.charged_milli+u.charged_milli_remainder),0) AS total
+		  FROM monthly_usage_cube u WHERE u.project_id=p.id AND u.month=$2
+		) usage WHERE p.id=$1 ON CONFLICT(project_id,month) DO NOTHING`, r.ProjectID, r.Month, r.CallID)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE project_month_credit_buckets b SET pending_milli=GREATEST(b.pending_milli,e.total),updated_at=now()
+		FROM (SELECT COALESCE(sum(credit_milli),0) AS total FROM gateway_calls
+		  WHERE project_id=$1 AND month=$2 AND (billing_state='pending' OR id=$3)) e
+		WHERE b.project_id=$1 AND b.month=$2 AND b.pending_milli<e.total`, r.ProjectID, r.Month, r.CallID)
+	return err
+}
+
+func rebuildMemberBucket(ctx context.Context, tx *sql.Tx, r Reservation) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO project_member_month_credit_buckets
+		(id,project_id,user_id,month,quota_milli,charged_milli,charged_milli_remainder,pending_milli,created_at,updated_at)
+		SELECT gen_random_uuid(),pm.project_id,pm.user_id,$3,pm.monthly_credit_quota_milli,
+		  trunc(usage.total)::bigint,mod(usage.total,1),
+		  COALESCE((SELECT sum(credit_milli) FROM gateway_calls c WHERE c.project_id=pm.project_id AND c.user_id=pm.user_id AND c.month=$3
+		    AND (c.billing_state='pending' OR c.id=$4)),0),
+		  now(),now()
+		FROM project_members pm CROSS JOIN LATERAL (
+		  SELECT COALESCE(sum(u.charged_milli+u.charged_milli_remainder),0) AS total
+		  FROM monthly_usage_cube u WHERE u.project_id=pm.project_id AND u.user_id=pm.user_id AND u.month=$3
+		) usage WHERE pm.project_id=$1 AND pm.user_id=$2 ON CONFLICT(project_id,user_id,month) DO NOTHING`, r.ProjectID, r.UserID, r.Month, r.CallID)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE project_member_month_credit_buckets b SET pending_milli=GREATEST(b.pending_milli,e.total),updated_at=now()
+		FROM (SELECT COALESCE(sum(credit_milli),0) AS total FROM gateway_calls
+		  WHERE project_id=$1 AND user_id=$2 AND month=$3 AND (billing_state='pending' OR id=$4)) e
+		WHERE b.project_id=$1 AND b.user_id=$2 AND b.month=$3 AND b.pending_milli<e.total`, r.ProjectID, r.UserID, r.Month, r.CallID)
+	return err
+}
+
+func rebuildKeyBucket(ctx context.Context, tx *sql.Tx, r Reservation) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO api_key_month_credit_buckets
+		(id,api_key_id,project_id,month,quota_milli,allocation_active,charged_milli,charged_milli_remainder,pending_milli,created_at,updated_at)
+		SELECT gen_random_uuid(),k.id,k.project_id,$2,0,true,
+		  trunc(usage.total)::bigint,mod(usage.total,1),
+		  COALESCE((SELECT sum(credit_milli) FROM gateway_calls c WHERE c.api_key_id=k.id AND c.month=$2
+		    AND (c.billing_state='pending' OR c.id=$3)),0),
+		  now(),now()
+		FROM api_keys k CROSS JOIN LATERAL (
+		  SELECT COALESCE(sum(u.charged_milli+u.charged_milli_remainder),0) AS total
+		  FROM monthly_usage_cube u WHERE u.api_key_id=k.id AND u.month=$2
+		) usage WHERE k.id=$1 ON CONFLICT(api_key_id,month) DO NOTHING`, r.APIKeyID, r.Month, r.CallID)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE api_key_month_credit_buckets b SET pending_milli=GREATEST(b.pending_milli,e.total),updated_at=now()
+		FROM (SELECT COALESCE(sum(credit_milli),0) AS total FROM gateway_calls
+		  WHERE api_key_id=$1 AND month=$2 AND (billing_state='pending' OR id=$3)) e
+		WHERE b.api_key_id=$1 AND b.month=$2 AND b.pending_milli<e.total`, r.APIKeyID, r.Month, r.CallID)
+	return err
+}
+
 func (s *Store) Finalize(ctx context.Context, r Reservation, success bool, outcome, category, message string, route CallRoute, metrics CallMetrics) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -601,6 +742,8 @@ func (s *Store) Finalize(ctx context.Context, r Reservation, success bool, outco
 	}
 	defer func() { _ = tx.Rollback() }()
 	var routed, pending, expired bool
+	var turnID uuid.NullUUID
+	var callIndex int
 	// Match StartAttempt's student -> call lock order. Even crash recovery
 	// without a route can turn a dispatched reservation into a review.
 	if _, err = tx.ExecContext(ctx, `SELECT id FROM users WHERE id=(
@@ -609,8 +752,9 @@ func (s *Store) Finalize(ctx context.Context, r Reservation, success bool, outco
 		return err
 	}
 	err = tx.QueryRowContext(ctx, `SELECT beichen_state IS NOT NULL,billing_state='pending',
-		COALESCE(lease_expires_at<now()-interval '15 minutes',false) FROM gateway_calls WHERE id=$1 FOR UPDATE`, r.CallID).
-		Scan(&routed, &pending, &expired)
+		COALESCE(lease_expires_at<now()-interval '15 minutes',false),turn_id,call_index
+		FROM gateway_calls WHERE id=$1 FOR UPDATE`, r.CallID).
+		Scan(&routed, &pending, &expired, &turnID, &callIndex)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -619,6 +763,12 @@ func (s *Store) Finalize(ctx context.Context, r Reservation, success bool, outco
 	}
 	if category == "recovered_after_crash" && !expired {
 		return nil
+	}
+	if category == "recovered_after_crash" {
+		var hasTerminal bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM gateway_call_finalizations WHERE call_id=$1)`, r.CallID).Scan(&hasTerminal); err != nil || hasTerminal {
+			return err
+		}
 	}
 	if route.Beichen && pending && !routed {
 		if _, err = tx.ExecContext(ctx, `UPDATE gateway_calls SET beichen_state='reserved' WHERE id=$1`, r.CallID); err != nil {
@@ -661,32 +811,8 @@ func (s *Store) Finalize(ctx context.Context, r Reservation, success bool, outco
 		return tx.Commit()
 	}
 	if r.MultiplierMilli > 0 {
-		if success {
-			_, err = tx.ExecContext(ctx, `UPDATE project_month_credit_buckets SET pending_milli=pending_milli-$1,charged_milli=charged_milli+$1,updated_at=now() WHERE project_id=$2 AND month=$3 AND pending_milli>=$1`, r.MultiplierMilli, r.ProjectID, r.Month)
-			if err != nil {
-				return err
-			}
-			_, err = tx.ExecContext(ctx, `UPDATE project_member_month_credit_buckets SET pending_milli=pending_milli-$1,charged_milli=charged_milli+$1,updated_at=now() WHERE project_id=$2 AND user_id=$3 AND month=$4 AND pending_milli>=$1`, r.MultiplierMilli, r.ProjectID, r.UserID, r.Month)
-			if err != nil {
-				return err
-			}
-			_, err = tx.ExecContext(ctx, `UPDATE api_key_month_credit_buckets SET pending_milli=pending_milli-$1,charged_milli=charged_milli+$1,updated_at=now() WHERE api_key_id=$2 AND month=$3 AND pending_milli>=$1`, r.MultiplierMilli, r.APIKeyID, r.Month)
-			if err != nil {
-				return err
-			}
-		} else {
-			_, err = tx.ExecContext(ctx, `UPDATE project_month_credit_buckets SET pending_milli=pending_milli-$1,updated_at=now() WHERE project_id=$2 AND month=$3 AND pending_milli>=$1`, r.MultiplierMilli, r.ProjectID, r.Month)
-			if err != nil {
-				return err
-			}
-			_, err = tx.ExecContext(ctx, `UPDATE project_member_month_credit_buckets SET pending_milli=pending_milli-$1,updated_at=now() WHERE project_id=$2 AND user_id=$3 AND month=$4 AND pending_milli>=$1`, r.MultiplierMilli, r.ProjectID, r.UserID, r.Month)
-			if err != nil {
-				return err
-			}
-			_, err = tx.ExecContext(ctx, `UPDATE api_key_month_credit_buckets SET pending_milli=pending_milli-$1,updated_at=now() WHERE api_key_id=$2 AND month=$3 AND pending_milli>=$1`, r.MultiplierMilli, r.APIKeyID, r.Month)
-			if err != nil {
-				return err
-			}
+		if err = postReservationBuckets(ctx, tx, r, success); err != nil {
+			return err
 		}
 	}
 	if success {
@@ -702,7 +828,8 @@ func (s *Store) Finalize(ctx context.Context, r Reservation, success bool, outco
 	if err != nil {
 		return err
 	}
-	if err = applyTurnBilling(ctx, tx, r.TurnID, r.CallIndex, success, outcome, r.MultiplierMilli); err != nil {
+	// A history migration may have moved the call since it was reserved.
+	if err = applyTurnBilling(ctx, tx, turnID.UUID, callIndex, success, r.MultiplierMilli); err != nil {
 		return err
 	}
 	if err = writeCallMetrics(ctx, tx, r.CallID, metrics); err != nil {
@@ -772,7 +899,11 @@ func writeCallMetrics(ctx context.Context, tx *sql.Tx, callID uuid.UUID, metrics
 		return err
 	}
 	var evidence any
-	if payload := metrics.CacheWriteEvidence(); len(payload) > 0 {
+	payload := metrics.CacheWriteEvidence()
+	if metrics.BilledSearchUnits != nil {
+		payload["cohere_billed_search_units"] = *metrics.BilledSearchUnits
+	}
+	if len(payload) > 0 {
 		data, err := json.Marshal(payload)
 		if err != nil {
 			return err
@@ -861,22 +992,18 @@ type UsageSlice struct {
 	Calls   int64  `json:"calls,omitempty"`
 }
 type ProjectUsage struct {
-	PendingReview bool                `json:"pending_review,omitempty"`
-	Month         string              `json:"month"`
-	ProjectID     string              `json:"project_id"`
-	ProjectName   string              `json:"project_name"`
-	Quota         string              `json:"quota"`
-	Allocated     string              `json:"allocated"`
-	Charged       string              `json:"charged"`
-	Pending       string              `json:"pending"`
-	Available     string              `json:"available"`
-	Members       []MemberUsage       `json:"members"`
-	Models        []ProjectModelUsage `json:"models"`
-	FreeModels    []UsageSlice        `json:"free_models"`
+	ProjectBalance
+	ProjectID   string              `json:"project_id"`
+	ProjectName string              `json:"project_name"`
+	Members     []MemberUsage       `json:"members"`
+	Models      []ProjectModelUsage `json:"models"`
+	FreeModels  []UsageSlice        `json:"free_models"`
 }
 type MemberUsage struct {
 	BeichenSpend
+	ProjectPendingBreakdown
 	IsStudent     bool             `json:"is_student"`
+	StudentStatus string           `json:"student_status"`
 	PendingReview bool             `json:"pending_review,omitempty"`
 	UserID        string           `json:"user_id"`
 	UserName      string           `json:"user_name"`
@@ -898,11 +1025,7 @@ type KeyMemberUsage struct {
 
 func (s *Store) ProjectUsage(ctx context.Context, projectID uuid.UUID, month time.Time) (ProjectUsage, error) {
 	month = Month(month)
-	if month.Equal(Month(time.Now())) {
-		if err := s.EnsureCurrentBuckets(ctx); err != nil {
-			return ProjectUsage{}, err
-		}
-	}
+	current := month.Equal(Month(time.Now()))
 	var v ProjectUsage
 	v.Members, v.Models, v.FreeModels = []MemberUsage{}, []ProjectModelUsage{}, []UsageSlice{}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
@@ -910,38 +1033,25 @@ func (s *Store) ProjectUsage(ctx context.Context, projectID uuid.UUID, month tim
 		return v, err
 	}
 	defer tx.Rollback()
-	var q, a, p int64
-	err = tx.QueryRowContext(ctx, `SELECT p.name,b.quota_milli,b.allocated_milli,trim_scale((b.charged_milli+b.charged_milli_remainder)*0.001)::text,b.pending_milli,EXISTS(SELECT 1 FROM gateway_calls review WHERE review.beichen_state='pending_review' AND review.month=$2 AND review.project_id=p.id) FROM projects p JOIN project_month_credit_buckets b ON b.project_id=p.id AND b.month=$2 WHERE p.id=$1`, projectID, month).Scan(&v.ProjectName, &q, &a, &v.Charged, &p, &v.PendingReview)
+	v.ProjectBalance, _, err = readProjectBalance(ctx, tx, projectID, month, current)
 	if err != nil {
 		return v, err
 	}
-	v.Month = month.In(shanghai).Format("2006-01")
 	v.ProjectID = projectID.String()
-	v.Quota = domain.FormatCredits(q)
-	v.Allocated = domain.FormatCredits(a)
-	v.Charged = displayCredits(v.Charged)
-	v.Pending = domain.FormatCredits(p)
-	available := q - a
-	if available < 0 {
-		available = 0
+	if err := tx.QueryRowContext(ctx, `SELECT name FROM projects WHERE id=$1`, projectID).Scan(&v.ProjectName); err != nil {
+		return v, err
 	}
-	v.Available = domain.FormatCredits(available)
-	rows, err := tx.QueryContext(ctx, `SELECT u.id,u.name,COALESCE(mb.quota_milli,pm.monthly_credit_quota_milli,0),
-		trim_scale(GREATEST(0,COALESCE(mb.quota_milli,pm.monthly_credit_quota_milli,0)::numeric-
-			COALESCE(mb.charged_milli,0)-COALESCE(mb.pending_milli,0)-COALESCE(mb.charged_milli_remainder,0))*0.001)::text,
-		EXISTS(SELECT 1 FROM gateway_calls review WHERE review.beichen_state='pending_review' AND review.month=$2 AND review.project_id=$1 AND review.user_id=u.id),
-		(sp.id IS NOT NULL), trim_scale(COALESCE(mb.pending_milli,0)*0.001)::text
-		FROM project_members pm JOIN users u ON u.id=pm.user_id
-		LEFT JOIN student_profiles sp ON sp.user_id=u.id AND sp.status='active' AND u.status='active' AND u.role='student'
-		LEFT JOIN project_member_month_credit_buckets mb ON mb.project_id=pm.project_id AND mb.user_id=u.id AND mb.month=$2
-		WHERE pm.project_id=$1 AND (sp.id IS NOT NULL OR EXISTS (
-			SELECT 1 FROM api_keys k WHERE k.owner_user_id=u.id AND k.project_id=$1 AND (
-				k.status IN ('approved','active') OR EXISTS (
-					SELECT 1 FROM monthly_usage_cube c WHERE c.api_key_id=k.id AND c.month=$2
-				) OR EXISTS (
-					SELECT 1 FROM gateway_calls review WHERE review.beichen_state='pending_review' AND review.month=$2 AND review.api_key_id=k.id
-				))
-		)) ORDER BY u.name,u.id`, projectID, month)
+	rows, err := tx.QueryContext(ctx, projectMonthMembersSQL+`
+		SELECT u.id,u.name,m.quota,
+		       trim_scale(GREATEST(0,LEAST($5::numeric,(m.quota-m.charged-m.inflight-m.review)*0.001)))::text,
+		       trim_scale((m.charged*0.001))::text,trim_scale((m.inflight+m.review)*0.001)::text,
+		       trim_scale(m.inflight*0.001)::text,trim_scale(m.review*0.001)::text,m.review_calls,m.review_tokens::text,
+		       CASE WHEN m.is_member AND u.role='student' AND u.status='active' AND sp.status='active' THEN 'active'
+		            WHEN m.is_member AND u.role='student' THEN 'disabled' ELSE 'historical' END
+		FROM members m JOIN users u ON u.id=m.user_id LEFT JOIN student_profiles sp ON sp.user_id=u.id
+		WHERE u.role='student' OR m.quota>0 OR m.charged>0 OR m.inflight>0 OR m.review_calls>0
+		   OR EXISTS(SELECT 1 FROM monthly_usage_cube c WHERE c.project_id=$1 AND c.month=$2 AND c.user_id=u.id)
+		ORDER BY u.name,u.id`, projectID, month, current, MonthEnd(month), v.Spendable)
 	if err != nil {
 		return v, err
 	}
@@ -950,14 +1060,17 @@ func (s *Store) ProjectUsage(ctx context.Context, projectID uuid.UUID, month tim
 		var uid uuid.UUID
 		var m MemberUsage
 		var memberQuota int64
-		if err := rows.Scan(&uid, &m.UserName, &memberQuota, &m.Available, &m.PendingReview, &m.IsStudent, &m.Pending); err != nil {
+		if err := rows.Scan(&uid, &m.UserName, &memberQuota, &m.Available, &m.Credits, &m.Pending,
+			&m.InFlightCredits, &m.PendingReviewCredits, &m.PendingReviewCalls, &m.PendingReviewTokens, &m.StudentStatus); err != nil {
 			rows.Close()
 			return v, err
 		}
 		m.UserID = uid.String()
 		m.Quota = domain.FormatCredits(memberQuota)
-		m.Credits = "0.000"
-		m.Available = displayCredits(m.Available)
+		m.IsStudent = m.StudentStatus == "active"
+		m.PendingReview = m.PendingReviewCalls > 0
+		m.Credits, m.Pending, m.Available = displayCredits(m.Credits), displayCredits(m.Pending), displayCredits(m.Available)
+		m.InFlightCredits, m.PendingReviewCredits = displayCredits(m.InFlightCredits), displayCredits(m.PendingReviewCredits)
 		m.Keys = []KeyMemberUsage{}
 		m.FreeModels = []UsageSlice{}
 		memberIndexes[uid] = len(v.Members)
@@ -996,7 +1109,7 @@ func (s *Store) ProjectUsage(ctx context.Context, projectID uuid.UUID, month tim
 		return v, err
 	}
 	v.FreeModels = summarizeMemberFreeModels(v.Members)
-	keyIndexes, err := v.loadProjectKeys(ctx, tx, projectID, month, memberIndexes)
+	keyIndexes, err := v.loadProjectKeys(ctx, tx, projectID, month, current, memberIndexes)
 	if err != nil {
 		return v, err
 	}
@@ -1093,28 +1206,31 @@ type CallLog struct {
 	Attempts         []AttemptLog `json:"attempts,omitempty"`
 }
 type CallTurn struct {
-	ID                string     `json:"id"`
-	ProjectID         string     `json:"project_id"`
-	ProjectName       string     `json:"project_name"`
-	UserID            string     `json:"user_id"`
-	UserName          string     `json:"user_name"`
-	APIKeyID          string     `json:"api_key_id"`
-	APIKeyName        string     `json:"api_key_name"`
-	ModelID           string     `json:"model_id"`
-	ModelName         string     `json:"model_name"`
-	TaskKey           string     `json:"task_key,omitempty"`
-	RootPrompt        string     `json:"root_prompt"`
-	RootPromptPreview string     `json:"root_prompt_preview"`
-	RootPromptBytes   int64      `json:"root_prompt_bytes"`
-	CallCount         int        `json:"call_count"`
-	Credits           string     `json:"credits"`
-	PromptTokens      int64      `json:"prompt_tokens"`
-	CompletionTokens  int64      `json:"completion_tokens"`
-	TotalTokens       int64      `json:"total_tokens"`
-	Outcome           string     `json:"outcome"`
-	StartedAt         time.Time  `json:"started_at"`
-	FinishedAt        *time.Time `json:"finished_at,omitempty"`
-	Calls             []CallLog  `json:"calls,omitempty"`
+	ID                  string     `json:"id"`
+	ProjectID           string     `json:"project_id"`
+	ProjectName         string     `json:"project_name"`
+	UserID              string     `json:"user_id"`
+	UserName            string     `json:"user_name"`
+	APIKeyID            string     `json:"api_key_id"`
+	APIKeyName          string     `json:"api_key_name"`
+	ModelID             string     `json:"model_id"`
+	ModelName           string     `json:"model_name"`
+	TaskKey             string     `json:"task_key,omitempty"`
+	RootPrompt          string     `json:"root_prompt"`
+	RootPromptPreview   string     `json:"root_prompt_preview"`
+	RootPromptBytes     int64      `json:"root_prompt_bytes"`
+	CallCount           int        `json:"call_count"`
+	LinkedCallCount     int        `json:"linked_call_count"`
+	Credits             string     `json:"credits"`
+	PromptTokens        int64      `json:"prompt_tokens"`
+	CompletionTokens    int64      `json:"completion_tokens"`
+	TotalTokens         int64      `json:"total_tokens"`
+	Outcome             string     `json:"outcome"`
+	HistoryReadOnly     bool       `json:"history_read_only"`
+	HistoryScopeUnknown bool       `json:"history_scope_unknown"`
+	StartedAt           time.Time  `json:"started_at"`
+	FinishedAt          *time.Time `json:"finished_at,omitempty"`
+	Calls               []CallLog  `json:"calls,omitempty"`
 }
 type AttemptLog struct {
 	ProviderName  string `json:"provider_name"`
@@ -1133,8 +1249,11 @@ func (s *Store) MentorCallLogs(ctx context.Context, mentorID uuid.UUID, f LogFil
 	if f.Limit < 1 || f.Limit > 100 {
 		f.Limit = 50
 	}
+	if err := requireMentorProject(ctx, s.db, mentorID, f.ProjectID); err != nil {
+		return Page[CallLog]{}, err
+	}
 	args := []any{mentorID}
-	where := []string{`EXISTS(SELECT 1 FROM project_members pm WHERE pm.project_id=c.project_id AND pm.user_id=$1)`}
+	where := []string{`` + access.ProjectMentorScope("c.project_id", "$1") + ``}
 	add := func(condition string, value any) {
 		args = append(args, value)
 		where = append(where, fmt.Sprintf(condition, len(args)))
@@ -1203,7 +1322,7 @@ func (s *Store) MentorCallLog(ctx context.Context, mentorID, callID uuid.UUID) (
 	var multiplier int64
 	var credits string
 	var item CallLog
-	err := s.db.QueryRowContext(ctx, `SELECT c.id,c.request_id,c.project_id,c.project_name,c.user_id,c.user_name,c.api_key_id,c.api_key_name,m.model_id,c.model_name,COALESCE(c.provider_name,''),c.protocol,c.request_path,c.multiplier_milli,`+callDisplayCreditsSQL+`,`+callDisplayBillingSQL+`,`+callDisplayOutcomeSQL+`,COALESCE(c.error_category,''),COALESCE(c.error_message,''),c.created_at FROM gateway_calls c JOIN models m ON m.id=c.model_id WHERE c.id=$1 AND EXISTS(SELECT 1 FROM project_members pm WHERE pm.project_id=c.project_id AND pm.user_id=$2)`, callID, mentorID).Scan(&ids[0], &item.RequestID, &ids[1], &item.ProjectName, &ids[2], &item.UserName, &ids[3], &item.APIKeyName, &item.ModelID, &item.ModelName, &item.ProviderName, &item.Protocol, &item.Path, &multiplier, &credits, &item.BillingState, &item.Outcome, &item.ErrorCategory, &item.ErrorMessage, &item.CreatedAt)
+	err := s.db.QueryRowContext(ctx, `SELECT c.id,c.request_id,c.project_id,c.project_name,c.user_id,c.user_name,c.api_key_id,c.api_key_name,m.model_id,c.model_name,COALESCE(c.provider_name,''),c.protocol,c.request_path,c.multiplier_milli,`+callDisplayCreditsSQL+`,`+callDisplayBillingSQL+`,`+callDisplayOutcomeSQL+`,COALESCE(c.error_category,''),COALESCE(c.error_message,''),c.created_at FROM gateway_calls c JOIN models m ON m.id=c.model_id WHERE c.id=$1 AND `+access.ProjectMentorScope("c.project_id", "$2")+``, callID, mentorID).Scan(&ids[0], &item.RequestID, &ids[1], &item.ProjectName, &ids[2], &item.UserName, &ids[3], &item.APIKeyName, &item.ModelID, &item.ModelName, &item.ProviderName, &item.Protocol, &item.Path, &multiplier, &credits, &item.BillingState, &item.Outcome, &item.ErrorCategory, &item.ErrorMessage, &item.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CallLog{}, domain.NewError(domain.CodeNotFound, "call log not found")
 	}
@@ -1249,6 +1368,11 @@ type InputFilter struct {
 	Query string
 }
 
+// A monitored input inherits its API Key from the call, and its own stored
+// project and user must agree with that call.
+const monitoredInputCallJoin = `FROM monitored_inputs i JOIN gateway_calls c
+	ON (i.call_id,i.project_id,i.user_id)=(c.id,c.project_id,c.user_id)`
+
 func (s *Store) MentorInputs(ctx context.Context, mentorID uuid.UUID, f InputFilter) (Page[InputMonitorItem], error) {
 	if utf8.RuneCountInString(f.Query) > 0 && utf8.RuneCountInString(f.Query) < 3 {
 		return Page[InputMonitorItem]{}, domain.NewError(domain.CodeValidation, "query must contain at least three characters")
@@ -1257,7 +1381,7 @@ func (s *Store) MentorInputs(ctx context.Context, mentorID uuid.UUID, f InputFil
 		f.Limit = 50
 	}
 	args := []any{mentorID}
-	where := []string{`i.visible=true`, `i.created_at>=now()-interval '90 days'`, `EXISTS(SELECT 1 FROM project_members pm WHERE pm.project_id=i.project_id AND pm.user_id=$1)`}
+	where := []string{`i.visible=true`, `i.created_at>=now()-interval '90 days'`, access.ProjectMentorScope("c.project_id", "$1")}
 	add := func(condition string, value any) {
 		args = append(args, value)
 		where = append(where, fmt.Sprintf(condition, len(args)))
@@ -1299,7 +1423,10 @@ func (s *Store) MentorInputs(ctx context.Context, mentorID uuid.UUID, f InputFil
 	if _, err = tx.ExecContext(ctx, `SET LOCAL statement_timeout='3s'`); err != nil {
 		return Page[InputMonitorItem]{}, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT c.id,c.project_id,c.project_name,c.user_id,c.user_name,c.api_key_name,c.model_name,COALESCE(c.provider_name,''),`+callDisplayCreditsSQL+`,`+callDisplayOutcomeSQL+`,left(i.content,200),i.content_bytes,length(i.content)>200,c.created_at,i.id FROM monitored_inputs i JOIN gateway_calls c ON c.id=i.call_id WHERE `+strings.Join(where, " AND ")+fmt.Sprintf(" ORDER BY c.created_at DESC,c.id DESC LIMIT $%d", len(args)), args...)
+	if err := requireMentorProject(ctx, tx, mentorID, f.ProjectID); err != nil {
+		return Page[InputMonitorItem]{}, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT c.id,c.project_id,c.project_name,c.user_id,c.user_name,c.api_key_name,c.model_name,COALESCE(c.provider_name,''),`+callDisplayCreditsSQL+`,`+callDisplayOutcomeSQL+`,left(i.content,200),i.content_bytes,length(i.content)>200,c.created_at,i.id `+monitoredInputCallJoin+` WHERE `+strings.Join(where, " AND ")+fmt.Sprintf(" ORDER BY c.created_at DESC,c.id DESC LIMIT $%d", len(args)), args...)
 	if err != nil {
 		return Page[InputMonitorItem]{}, err
 	}
@@ -1311,7 +1438,7 @@ func (s *Store) MentorInputs(ctx context.Context, mentorID uuid.UUID, f InputFil
 		var item InputMonitorItem
 		if err := rows.Scan(&call, &project, &item.ProjectName, &user, &item.UserName, &item.APIKeyName, &item.ModelName, &item.ProviderName, &credit, &item.Outcome, &item.Preview, &item.ContentBytes, &item.Truncated, &item.CreatedAt, &input); err != nil {
 			rows.Close()
-			return page, err
+			return Page[InputMonitorItem]{}, err
 		}
 		item.CallID = call.String()
 		item.ProjectID = project.String()
@@ -1321,6 +1448,9 @@ func (s *Store) MentorInputs(ctx context.Context, mentorID uuid.UUID, f InputFil
 		ids = append(ids, input.String())
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return Page[InputMonitorItem]{}, err
+	}
 	if len(page.Items) > f.Limit {
 		last := page.Items[f.Limit-1]
 		id, _ := uuid.Parse(last.CallID)
@@ -1329,10 +1459,9 @@ func (s *Store) MentorInputs(ctx context.Context, mentorID uuid.UUID, f InputFil
 		page.Items = page.Items[:f.Limit]
 		ids = ids[:f.Limit]
 	}
-	scope, _ := json.Marshal(map[string]any{"q": f.Query})
-	resultIDs, _ := json.Marshal(ids)
-	_, err = tx.ExecContext(ctx, `INSERT INTO prompt_access_audits(id,actor_user_id,access_type,query_scope,result_ids,result_count,created_at) VALUES($1,$2,'list',$3,$4,$5,now())`, uuid.Must(uuid.NewV7()), mentorID, scope, resultIDs, len(ids))
-	if err != nil {
+	auditScope := promptListAuditScope(f.LogFilter)
+	auditScope["has_keyword"] = f.Query != ""
+	if err := writePromptAccessAudit(ctx, tx, mentorID, "list", f.ProjectID, nil, auditScope, ids); err != nil {
 		return Page[InputMonitorItem]{}, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -1347,18 +1476,18 @@ func (s *Store) MentorInput(ctx context.Context, mentorID, callID uuid.UUID) (In
 	}
 	defer func() { _ = tx.Rollback() }()
 	var item InputMonitorItem
-	var project, user, input uuid.UUID
+	var project, user, key, input uuid.UUID
 	var credit string
 	var content string
-	err = tx.QueryRowContext(ctx, `SELECT c.project_id,c.project_name,c.user_id,c.user_name,c.api_key_name,c.model_name,COALESCE(c.provider_name,''),`+callDisplayCreditsSQL+`,`+callDisplayOutcomeSQL+`,i.content,i.content_bytes,c.created_at,i.id FROM monitored_inputs i JOIN gateway_calls c ON c.id=i.call_id WHERE c.id=$1 AND i.visible=true AND i.created_at>=now()-interval '90 days' AND EXISTS(SELECT 1 FROM project_members pm WHERE pm.project_id=i.project_id AND pm.user_id=$2)`, callID, mentorID).Scan(&project, &item.ProjectName, &user, &item.UserName, &item.APIKeyName, &item.ModelName, &item.ProviderName, &credit, &item.Outcome, &content, &item.ContentBytes, &item.CreatedAt, &input)
+	err = tx.QueryRowContext(ctx, `SELECT c.project_id,c.project_name,c.user_id,c.user_name,c.api_key_id,c.api_key_name,c.model_name,COALESCE(c.provider_name,''),`+callDisplayCreditsSQL+`,`+callDisplayOutcomeSQL+`,i.content,i.content_bytes,c.created_at,i.id `+monitoredInputCallJoin+` WHERE c.id=$1 AND i.visible=true AND i.created_at>=now()-interval '90 days' AND `+access.ProjectMentorScope("c.project_id", "$2"), callID, mentorID).Scan(&project, &item.ProjectName, &user, &item.UserName, &key, &item.APIKeyName, &item.ModelName, &item.ProviderName, &credit, &item.Outcome, &content, &item.ContentBytes, &item.CreatedAt, &input)
 	if errors.Is(err, sql.ErrNoRows) {
 		return InputMonitorItem{}, domain.NewError(domain.CodeNotFound, "monitored input not found")
 	}
 	if err != nil {
 		return InputMonitorItem{}, err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO prompt_access_audits(id,actor_user_id,project_id,monitored_input_id,access_type,result_count,created_at) VALUES($1,$2,$3,$4,'detail',1,now())`, uuid.Must(uuid.NewV7()), mentorID, project, input)
-	if err != nil {
+	auditScope := map[string]any{"call_id": callID, "project_id": project, "user_id": user, "api_key_id": key}
+	if err := writePromptAccessAudit(ctx, tx, mentorID, "detail", &project, &input, auditScope, []string{input.String()}); err != nil {
 		return InputMonitorItem{}, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -1370,20 +1499,4 @@ func (s *Store) MentorInput(ctx context.Context, mentorID, callID uuid.UUID) (In
 	item.Credits = displayCredits(credit)
 	item.Content = &content
 	return item, nil
-}
-
-func (s *Store) RecoverAndClean(ctx context.Context) error {
-	if err := s.RecoverExpired(ctx); err != nil {
-		return err
-	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM monitored_inputs WHERE id IN(SELECT id FROM monitored_inputs WHERE created_at<now()-interval '90 days' LIMIT 1000)`)
-	if err != nil {
-		return err
-	}
-	_, err = s.db.ExecContext(ctx, `DELETE FROM gateway_call_attempts WHERE call_id IN(SELECT c.id FROM gateway_calls c WHERE c.created_at<now()-interval '365 days' AND EXISTS(SELECT 1 FROM gateway_call_attempts a WHERE a.call_id=c.id) LIMIT 1000)`)
-	if err != nil {
-		return err
-	}
-	_, err = s.db.ExecContext(ctx, `DELETE FROM gateway_calls WHERE id IN(SELECT id FROM gateway_calls WHERE created_at<now()-interval '365 days' AND (beichen_state IS NULL OR beichen_state='released') AND NOT EXISTS(SELECT 1 FROM monitored_inputs i WHERE i.call_id=gateway_calls.id) LIMIT 1000)`)
-	return err
 }

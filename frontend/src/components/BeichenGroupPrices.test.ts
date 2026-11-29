@@ -22,7 +22,7 @@ function location(id: number, name: string, price: BeichenPriceConditions | null
 function currentRow() {
   return buildCurrentGroupPriceRow([
     location(2, '[CC1]Claudecode-kiro-015', claudePrice, { channel: 'Claude 渠道', price_scope: 'platform' }),
-  ], 16, { schoolMultiplier: '1.10', keyGroup: { id: 16, name: '[CC2]ClaudeCode高智', rate: '0.6' } })
+  ], 16, { schoolMultiplier: '1.10', keyGroup: { id: 16, name: '[CC2]ClaudeCode高智', platform: 'anthropic', rate: '0.6' } })
 }
 
 describe('北辰模型价格表', () => {

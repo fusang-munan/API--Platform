@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -33,7 +35,11 @@ func TestSchoolFrontend(t *testing.T) {
 	}{
 		{"GET", "/", "/index.html", "text/html", 200},
 		{"GET", "/login?redirect=/teacher/projects", "/index.html", "text/html", 200},
+		{"GET", "/activate-teacher", "/index.html", "text/html", 200},
+		{"HEAD", "/activate-teacher", "/index.html", "text/html", 200},
 		{"GET", "/teacher/providers/", "/index.html", "text/html", 200},
+		{"GET", "/teacher/student-usage", "/index.html", "text/html", 200},
+		{"GET", "/teacher/student-usage/", "/index.html", "text/html", 200},
 		{"GET", "/student/api-keys/", "/index.html", "text/html", 200},
 		{"HEAD", "/student/usage", "/index.html", "text/html", 200},
 		{"GET", "/assets/index-WQ25v4A2.js", "/assets/index-WQ25v4A2.js", "text/javascript", 200},
@@ -132,6 +138,129 @@ func TestSchoolFrontend(t *testing.T) {
 			}
 		})
 	}
+}
+
+var schoolFrontendSPARoutes = []string{
+	"/",
+	"/login",
+	"/register",
+	"/recovery",
+	"/activate-teacher",
+	"/student/api-keys",
+	"/student/models",
+	"/student/usage",
+	"/mentor/projects",
+	"/mentor/reviews",
+	"/mentor/call-review",
+	"/mentor/call-logs",
+	"/mentor/input-monitor",
+	"/teacher/students",
+	"/teacher/organizations",
+	"/teacher/project-budgets",
+	"/teacher/projects",
+	"/teacher/project-spend",
+	"/teacher/student-usage",
+	"/teacher/providers",
+	"/teacher/models",
+}
+
+func schoolFrontendRoutePaths(route string) []string {
+	if route == "/" {
+		return []string{route}
+	}
+	return []string{route, route + "/"}
+}
+
+func TestSchoolFrontendSPARouteFallback(t *testing.T) {
+	var mu sync.Mutex
+	var originRequests []string
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		originRequests = append(originRequests, r.URL.Path)
+		mu.Unlock()
+		if r.URL.Path != "/index.html" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, "<!doctype html><html><body>index fixture</body></html>")
+	}))
+	defer origin.Close()
+	frontend := newSchoolFrontend(origin.URL)
+	defer frontend.client.CloseIdleConnections()
+	handler := maintenanceHandler(http.NotFoundHandler(), false, nil, frontend)
+	takeOriginRequests := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		requests := append([]string(nil), originRequests...)
+		originRequests = nil
+		return requests
+	}
+
+	for _, route := range schoolFrontendSPARoutes {
+		for _, path := range schoolFrontendRoutePaths(route) {
+			t.Run("index "+path, func(t *testing.T) {
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+				if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/html" ||
+					!strings.Contains(w.Body.String(), "index fixture") {
+					t.Fatalf("%s response: %d %q %q", path, w.Code, w.Header().Get("Content-Type"), w.Body.String())
+				}
+				if requests := takeOriginRequests(); len(requests) != 1 || requests[0] != "/index.html" {
+					t.Fatalf("%s origin requests = %v, want [/index.html]", path, requests)
+				}
+			})
+		}
+	}
+
+	for _, path := range []string{
+		"/teacher/unknown",
+		"/teacher/student-usage/extra",
+		"/student/unknown",
+	} {
+		t.Run("not found "+path, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+			if w.Code != http.StatusNotFound {
+				t.Fatalf("%s status = %d, want %d", path, w.Code, http.StatusNotFound)
+			}
+			if requests := takeOriginRequests(); len(requests) != 0 {
+				t.Fatalf("%s reached the origin: %v", path, requests)
+			}
+		})
+	}
+
+	t.Run("missing asset is not index", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/assets/x.js", nil))
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("/assets/x.js status = %d, want %d", w.Code, http.StatusNotFound)
+		}
+		if requests := takeOriginRequests(); len(requests) != 1 || requests[0] != "/assets/x.js" {
+			t.Fatalf("/assets/x.js origin requests = %v, want [/assets/x.js]", requests)
+		}
+	})
+
+	apiCalls := 0
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls++
+		w.Header().Set("X-Test-API", "true")
+		http.NotFound(w, r)
+	})
+	apiHandler := maintenanceHandler(api, false, nil, frontend)
+	t.Run("api bypasses SPA", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		apiHandler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/teacher/student-usage?page=1", nil))
+		if w.Code != http.StatusNotFound || w.Header().Get("X-Test-API") != "true" {
+			t.Fatalf("API response: %d %v", w.Code, w.Header())
+		}
+		if apiCalls != 1 {
+			t.Fatalf("API handler calls = %d, want 1", apiCalls)
+		}
+		if requests := takeOriginRequests(); len(requests) != 0 {
+			t.Fatalf("/api/v1 request reached the SPA origin: %v", requests)
+		}
+	})
 }
 
 func TestSchoolFrontendAssetRevalidation(t *testing.T) {

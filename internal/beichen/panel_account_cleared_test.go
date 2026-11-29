@@ -14,9 +14,9 @@ func clearedPanelAccountRows() *sqlmock.Rows {
 	return sqlmock.NewRows([]string{
 		"mode", "status", "email_ciphertext", "password_ciphertext", "token_ciphertext",
 		"refresh_token_ciphertext", "expires_at", "last_verified_at", "last_error",
-		"failure_count", "updated_at",
+		"failure_count", "updated_at", "session_generation", "next_attempt",
 	}).AddRow(panelModePassword, panelStateNone, nil, nil, nil, nil, nil, nil, "", 0,
-		time.Date(2026, 11, 26, 11, 20, 0, 0, time.UTC))
+		time.Date(2026, 11, 26, 11, 20, 0, 0, time.UTC), uuid.MustParse("019b0000-0000-7000-8000-000000000001"), nil)
 }
 
 // 教师清除登录后保留的空行只应阻止旧的环境令牌；随版本交付的学校网页

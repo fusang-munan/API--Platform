@@ -148,7 +148,7 @@ const reportCallsFromSQL = attributedFromSQL + `
 )`
 
 const reportCallsSQL = reportAttributionSQL + `,
-   c.billing_state, c.credit_milli, c.unresolved_credit_milli,
+   c.billing_state, c.credit_milli, c.unresolved_credit_milli, c.student_credits,
    NULLIF(c.model_id, '00000000-0000-0000-0000-000000000000'::uuid) AS call_model_id,
    ` + reportProviderIDSQL + ` AS provider_id
 ` + reportCallsFromSQL
@@ -178,11 +178,11 @@ const tokenCompletenessSQL = `CASE WHEN bool_and(tokens_complete) THEN 'complete
 const chargedTokensMissingCallsSQL = `count(*) FILTER (WHERE beichen_state = 'charged' AND NOT tokens_complete)`
 const pendingReviewCallsSQL = `count(*) FILTER (WHERE beichen_state = 'pending_review')`
 const settledCallSQL = `COALESCE(beichen_state, billing_state) = 'charged'`
-const zeroCostSQL = `CASE WHEN beichen_state IS NULL THEN credit_milli = 0 ELSE beichen_credit_exact = 0 END`
+const zeroCostSQL = `(` + settledCreditSQL + `)=0`
 
 // 北辰结算金额优先。迁移 0032 之前的旧调用没有 beichen_credit_exact，
 // 只能从已结算的千分积分还原；两种来源互斥，避免同一行重复累计。
-const settledCreditSQL = `CASE WHEN beichen_state = 'charged' THEN beichen_credit_exact
+const settledCreditSQL = `CASE WHEN beichen_state = 'charged' THEN COALESCE(student_credits,beichen_credit_exact)
   WHEN beichen_state IS NULL AND billing_state = 'charged' THEN credit_milli * 0.001::numeric END`
 
 const usageTotalsJSONSQL = `jsonb_build_object(

@@ -19,21 +19,23 @@ func testSchoolBilling(t *testing.T, ctx context.Context, db *sql.DB, org, stude
 		VALUES($1,'GM1',decode(repeat('12',32),'hex'),false)`, credential)
 	exec(`INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at)
 		VALUES($1,'Teacher','school-teacher@example.test','fixture','teacher',now(),now())`, teacher)
-	exec(`INSERT INTO student_profiles(id,user_id,created_at,updated_at) VALUES(gen_random_uuid(),$1,now(),now())`, student)
+	exec(`INSERT INTO student_profiles(id,user_id,created_at,updated_at) VALUES(gen_random_uuid(),$1,now(),now())
+		ON CONFLICT (user_id) DO NOTHING`, student)
 	exec(`INSERT INTO projects(id,organization_id,name,monthly_credit_quota_milli,created_at,updated_at)
 		VALUES($1,$2,'Billing lab',200000,now(),now())`, project, org)
 	exec(`INSERT INTO project_members(id,project_id,user_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, project, student)
-	if err := store.UpdateStudentQuotaAsTeacher(ctx, student, project, student, 100000, "fixture"); domain.ErrorCode(err) != domain.CodeNotFound {
+	month := Month(time.Now())
+	if err := store.UpdateStudentQuotaAsTeacher(ctx, student, project, student, MemberQuotaChange{Month: month, Quota: 100000, Reason: "fixture"}); domain.ErrorCode(err) != domain.CodeNotFound {
 		t.Fatalf("student set quota: %v", err)
 	}
-	if err := store.UpdateStudentQuotaAsTeacher(ctx, teacher, project, teacher, 100000, "fixture"); domain.ErrorCode(err) != domain.CodeNotFound {
+	if err := store.UpdateStudentQuotaAsTeacher(ctx, teacher, project, teacher, MemberQuotaChange{Month: month, Quota: 100000, Reason: "fixture"}); domain.ErrorCode(err) != domain.CodeNotFound {
 		t.Fatalf("changed a non-student quota: %v", err)
 	}
-	if err := store.UpdateStudentQuotaAsTeacher(ctx, teacher, project, student, 201000, "fixture"); domain.ErrorCode(err) != domain.CodeProjectQuotaAllocation {
+	if err := store.UpdateStudentQuotaAsTeacher(ctx, teacher, project, student, MemberQuotaChange{Month: month, Quota: 201000, Reason: "fixture"}); domain.ErrorCode(err) != domain.CodeProjectQuotaAllocation {
 		t.Fatalf("exceeded project allocation: %v", err)
 	}
-	for range 2 {
-		if err := store.UpdateStudentQuotaAsTeacher(ctx, teacher, project, student, 100000, "course"); err != nil {
+	for _, old := range []int64{0, 100000} {
+		if err := store.UpdateStudentQuotaAsTeacher(ctx, teacher, project, student, MemberQuotaChange{Month: month, Expected: old, Quota: 100000, Reason: "course"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -138,7 +140,7 @@ func testSchoolBilling(t *testing.T, ctx context.Context, db *sql.DB, org, stude
 	bill.ActualCost = "0.000000000000001"
 	apply(bill, true)
 	check(r, "0.0000000000001", "receipt_actual_cost", "0.00000000000011", "0.000000000000001")
-	if err := store.UpdateStudentQuotaAsTeacher(ctx, teacher, project, student, 33000, "too low"); domain.ErrorCode(err) != domain.CodeValidation {
+	if err := store.UpdateStudentQuotaAsTeacher(ctx, teacher, project, student, MemberQuotaChange{Month: month, Expected: 100000, Quota: 33000, Reason: "too low"}); domain.ErrorCode(err) != domain.CodeValidation {
 		t.Fatalf("discarded fractional charge: %v", err)
 	}
 	view, err = store.ProjectUsage(ctx, project, time.Now())
@@ -178,7 +180,7 @@ func testSchoolBilling(t *testing.T, ctx context.Context, db *sql.DB, org, stude
 	}
 
 	t.Run("same label on another account and dispatch before adoption", func(t *testing.T) {
-		if err := store.UpdateStudentQuotaAsTeacher(ctx, teacher, project, student, 199000, "ownership fixture"); err != nil {
+		if err := store.UpdateStudentQuotaAsTeacher(ctx, teacher, project, student, MemberQuotaChange{Month: month, Expected: 100000, Quota: 199000, Reason: "ownership fixture"}); err != nil {
 			t.Fatal(err)
 		}
 		otherProvider, schoolKey, otherKey := uuid.New(), uuid.New(), uuid.New()

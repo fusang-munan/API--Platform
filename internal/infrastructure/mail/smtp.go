@@ -88,14 +88,14 @@ func (s *SMTP) Send(ctx context.Context, to, subject, text string) error {
 	}
 	if s.user != "" {
 		if err := client.Auth(smtp.PlainAuth("", s.user, s.password, s.host)); err != nil {
-			return fmt.Errorf("authenticate SMTP: %w", err)
+			return fmt.Errorf("SMTP authentication failed")
 		}
 	}
 	if err := client.Mail(s.from); err != nil {
 		return fmt.Errorf("set SMTP sender: %w", err)
 	}
 	if err := client.Rcpt(to); err != nil {
-		return fmt.Errorf("set SMTP recipient: %w", err)
+		return fmt.Errorf("SMTP rejected the recipient")
 	}
 	writer, err := client.Data()
 	if err != nil {
@@ -110,13 +110,13 @@ func (s *SMTP) Send(ctx context.Context, to, subject, text string) error {
 		"Content-Transfer-Encoding: 8bit\r\n\r\n" + text
 	if _, err := io.WriteString(writer, message); err != nil {
 		_ = writer.Close()
-		return fmt.Errorf("write SMTP body: %w", err)
+		return fmt.Errorf("SMTP message write failed")
 	}
 	if err := writer.Close(); err != nil {
-		return fmt.Errorf("close SMTP body: %w", err)
+		return fmt.Errorf("SMTP did not confirm message delivery")
 	}
 	if err := client.Quit(); err != nil {
-		return fmt.Errorf("quit SMTP: %w", err)
+		return fmt.Errorf("SMTP did not confirm session closure")
 	}
 	return nil
 }

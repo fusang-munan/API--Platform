@@ -42,6 +42,8 @@ type TeacherStudentUsageRow struct {
 	ProjectCount         int64      `json:"project_count"`
 	KeyCount             int64      `json:"key_count"`
 	Credits              string     `json:"credits"`
+	LegacyAggregateGap     string  `json:"legacy_aggregate_gap"`
+	LegacyAggregateGapNote *string `json:"legacy_aggregate_gap_note,omitempty"`
 	Calls                int64      `json:"calls"`
 	ZeroCostCalls        int64      `json:"zero_cost_calls"`
 	TotalTokens          *string    `json:"total_tokens"`
@@ -86,6 +88,11 @@ WITH ledger AS (
  FROM gateway_calls c` + studentTokenEvidenceSQL + `
  WHERE` + scope + ` AND ` + studentUsageObservationFilterSQL + `
  GROUP BY c.user_id,c.project_id,c.api_key_id,c.model_id
+), member_ledger AS (
+ SELECT m.user_id,sum(m.charged_milli+m.charged_milli_remainder) AS milli
+ FROM project_member_month_credit_buckets m
+ WHERE m.month=$1 AND ($2::uuid IS NULL OR m.project_id=$2) AND m.user_id<>'00000000-0000-0000-0000-000000000000'::uuid
+ GROUP BY m.user_id
 ), leaves AS (
  SELECT user_id,project_id,api_key_id,model_id,
    COALESCE(l.user_name,o.user_name) AS user_name,COALESCE(l.project_name,o.project_name) AS project_name,
@@ -97,14 +104,15 @@ WITH ledger AS (
 
 var teacherStudentUsageSummariesSQL = teacherStudentUsageFactsSQL("") + `,
 summaries AS (
- SELECT user_id,max(user_name) AS recorded_name,count(DISTINCT project_id) AS project_count,
-   count(DISTINCT api_key_id) AS key_count,COALESCE(sum(milli),0) AS milli,COALESCE(sum(calls),0)::bigint AS calls,
-   COALESCE(sum(zero_cost_count),0)::bigint AS zero_cost_calls,sum(tokens) AS tokens,
-   sum(coverage_calls)::bigint AS coverage_calls,COALESCE(sum(known_calls),0)::bigint AS known_calls,
-   COALESCE(sum(complete_calls),0)::bigint AS complete_calls,
-   COALESCE(sum(review_calls),0)::bigint AS review_calls,COALESCE(sum(review_credits),0) AS review_credits,
-   max(last_call_at) AS last_call_at
- FROM leaves GROUP BY user_id
+ SELECT l.user_id,max(l.user_name) AS recorded_name,count(DISTINCT l.project_id) AS project_count,
+   count(DISTINCT l.api_key_id) AS key_count,COALESCE(sum(l.milli),0) AS milli,COALESCE(sum(l.calls),0)::bigint AS calls,
+   COALESCE(sum(l.zero_cost_count),0)::bigint AS zero_cost_calls,sum(l.tokens) AS tokens,
+   sum(l.coverage_calls)::bigint AS coverage_calls,COALESCE(sum(l.known_calls),0)::bigint AS known_calls,
+   COALESCE(sum(l.complete_calls),0)::bigint AS complete_calls,
+   COALESCE(sum(l.review_calls),0)::bigint AS review_calls,COALESCE(sum(l.review_credits),0) AS review_credits,
+   COALESCE(max(member.milli),0) AS member_milli,
+   max(l.last_call_at) AS last_call_at
+ FROM leaves l LEFT JOIN member_ledger member ON member.user_id=l.user_id GROUP BY l.user_id
 ), matches AS (
  SELECT s.*,COALESCE(u.name,s.recorded_name) AS user_name,u.email::text AS user_email
  FROM summaries s LEFT JOIN users u ON u.id=s.user_id
@@ -114,7 +122,8 @@ summaries AS (
 
 const teacherStudentUsageColumnsSQL = `
    r.user_id,COALESCE(r.user_name,''),r.user_email,COALESCE(r.project_count,0),COALESCE(r.key_count,0),
-   trim_scale(COALESCE(r.milli,0)*0.001)::text,COALESCE(r.calls,0),COALESCE(r.zero_cost_calls,0),
+   trim_scale(COALESCE(r.milli,0)*0.001)::text,trim_scale((COALESCE(r.member_milli,0)-COALESCE(r.milli,0))*0.001)::text,
+   COALESCE(r.calls,0),COALESCE(r.zero_cost_calls,0),
    r.tokens::text,COALESCE(r.coverage_calls,0),COALESCE(r.known_calls,0),COALESCE(r.complete_calls,0),
    COALESCE(r.review_calls,0),trim_scale(COALESCE(r.review_credits,0))::text,r.last_call_at`
 
@@ -355,7 +364,7 @@ type teacherUsageSummary struct {
 func (s *teacherUsageSummary) scanFields() []any {
 	r, m := &s.row, &s.metrics
 	return []any{&s.userID, &r.UserName, &s.email, &r.ProjectCount, &r.KeyCount,
-		&r.Credits, &r.Calls, &r.ZeroCostCalls, &s.tokens,
+		&r.Credits, &r.LegacyAggregateGap, &r.Calls, &r.ZeroCostCalls, &s.tokens,
 		&m.TokenCoverage.Calls, &m.TokenCoverage.KnownCalls, &m.TokenCoverage.CompleteCalls,
 		&m.PendingReviewCalls, &m.PendingReviewCredits, &s.lastCallAt}
 }
@@ -363,6 +372,10 @@ func (s *teacherUsageSummary) scanFields() []any {
 func (s *teacherUsageSummary) result() TeacherStudentUsageRow {
 	row, metrics := s.row, s.metrics.forDisplay()
 	row.UserID, row.Credits = s.userID.UUID, displayCredits(row.Credits)
+	row.LegacyAggregateGap = displayCredits(row.LegacyAggregateGap)
+	if gap, ok := new(big.Rat).SetString(row.LegacyAggregateGap); ok {
+		row.LegacyAggregateGapNote = legacyGapNote(gap)
+	}
 	row.Completeness = metrics.Completeness
 	row.PendingReviewCalls, row.PendingReviewCredits = metrics.PendingReviewCalls, metrics.PendingReviewCredits
 	if s.email.Valid {

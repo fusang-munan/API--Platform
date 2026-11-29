@@ -34,7 +34,7 @@ type BatchOutcome = { selector: string; model: string; status: 'enabled' | 'prev
 type ProbeBudget = { date: string; used: number; limit: number; remaining: number; exhausted: boolean }
 type ProbeRunWithBudget = BeichenProbeRun & { budget?: ProbeBudget }
 
-const routeBlockerCodes = new Set(['no_ready_route', 'no_candidate', 'multi_school', 'multi_candidate', 'auth_failed'])
+const routeBlockerCodes = new Set(['no_ready_route', 'no_candidate', 'multi_school', 'multi_candidate', 'auth_failed', 'probe_failed'])
 const priceBlockerCodes = new Set(['missing_price', 'price_missing', 'conditional_price'])
 const activationBlockerLabels: Record<BeichenActivationBlockerCode, string> = {
   no_candidate: '没有可用的北辰候选线路，请检查渠道目录',
@@ -42,6 +42,7 @@ const activationBlockerLabels: Record<BeichenActivationBlockerCode, string> = {
   multi_candidate: '候选线路不唯一，请确认并绑定线路',
   auth_failed: '原线路 Key 未通过认证，请显式重绑',
   price_missing: '缺少可用报价，请同步官网价或设置手动价',
+  probe_failed: '协议探活失败，请检查 Key 和线路后重新探活',
 }
 const activationDiagnosticCounts = {
   rows: '目录行',
@@ -62,6 +63,14 @@ const activationDiagnosticCounts = {
 function activationMessage(code?: string, message?: string, details?: Partial<BeichenActivationDiagnostics>) {
   const reason = message?.trim() || (code && Object.hasOwn(activationBlockerLabels, code)
     ? activationBlockerLabels[code as BeichenActivationBlockerCode] : '')
+  if (code === 'probe_failed') {
+    const evidence = (details?.probe_failures ?? []).map(item => {
+      const status = item.status_code ? 'HTTP ' + item.status_code : ''
+      const upstream = item.failure_code || item.error_code || ''
+      return [protocolLabel(item.protocol), status, upstream].filter(Boolean).join(' ')
+    }).filter(Boolean)
+    return [reason, code, ...(details?.probe_codes ?? []), ...evidence].filter(Boolean).join(' · ')
+  }
   if (code !== 'no_candidate') return reason
   const counts = Object.entries(activationDiagnosticCounts).flatMap(([key, label]) => {
     const value = details?.[key as keyof typeof activationDiagnosticCounts]
@@ -268,8 +277,12 @@ function currentGroupPrices(locations: BeichenWebsiteLocation[], credentialId: s
     ? groupMultiplier : null
   const effectiveRateText = groupMultiplier == null ? '' : keyGroupRate(String(groupMultiplier))
 
+  const groupPlatforms = new Set((websiteDirectory.value?.groups ?? [])
+    .filter(item => item.group_id === groupId && !item.retained && !item.incomplete)
+    .map(item => item.platform.trim().toLowerCase()).filter(Boolean))
+  const platform = groupPlatforms.size === 1 ? [...groupPlatforms][0] : undefined
   const current = groupId == null ? null : buildCurrentGroupPriceRow(locations, groupId, {
-    keyGroup: { id: groupId, name: groupName, rate: rateForPrices, account_rate: accountRate },
+    keyGroup: { id: groupId, name: groupName, platform, rate: rateForPrices, account_rate: accountRate },
     schoolMultiplier,
   })
   const knownPrice = evidence?.student_price
@@ -555,7 +568,9 @@ const catalog = computed(() => {
     const routeBlocked = routeCount === 0 || entry.blockers?.some(blocker => routeBlockerCodes.has(blocker.code)) === true
     const blockerMessages = (entry.blockers ?? [])
       .filter(blocker => !routeBlocked || !priceBlockerCodes.has(blocker.code))
-      .map(blocker => blocker.message?.trim()).filter(Boolean)
+      .map(blocker => blocker.code === 'probe_failed'
+        ? activationMessage(blocker.code, blocker.message)
+        : blocker.message?.trim()).filter(Boolean)
     const authBlockerMessage = entry.blockers?.find(blocker => blocker.code === 'auth_failed')?.message
     const hasKnownGroup = (id?: string | null) => confirmedWebsiteKey(id)?.group_id != null
     const priceOptions = schoolPriceRoutes(entry, props.providerId, row.school)
@@ -564,11 +579,16 @@ const catalog = computed(() => {
         (!entry.bound_routes ? Number(hasKnownGroup(right.credential_id)) - Number(hasKnownGroup(left.credential_id)) : 0) ||
         left.priority - right.priority)
       .map(route => ({ route, binding: matchingSchoolBinding(boundRoutes, route) }))
-    const primaryEvidence = priceOptions[0]?.binding
-    const boundPriceOptions = priceOptions.filter(option => option.binding?.binding_ready)
+    const primaryOption = priceOptions[0]
+    const primaryEvidence = primaryOption?.binding
+    const boundPriceOptions = priceOptions.filter(option =>
+      option.binding?.binding_ready && option.route.adapter === primaryOption?.route.adapter)
+    const selectedPriceCovered = primaryEvidence
+      ? boundPriceOptions.some(({ binding }) => binding && routeHasSettlementPrice(binding))
+      : priceCovered
     const priceOption = boundPriceOptions.find(({ binding }) => binding?.student_price
       ? ['normal', 'manual'].includes(binding.student_price.status) : binding?.price_covered)
-      ?? boundPriceOptions.find(({ binding }) => binding?.student_price?.status === 'only_higher') ?? priceOptions[0]
+      ?? boundPriceOptions.find(({ binding }) => binding?.student_price?.status === 'only_higher') ?? primaryOption
     const priceRoute = priceOption?.route
     const priceEvidence = priceOption?.binding
     const listedKeys = catalogKeys.filter(key => key.state === 'listed' && !key.stale)
@@ -642,10 +662,13 @@ const catalog = computed(() => {
       (routeState !== 'maintenance' || !primaryGroupDenial))
     return {
       ...row, retired, active, anomaly, published, activation, canDisable: row.canDisable,
+      usable: !retired && published && (hasBindingSnapshot
+        ? pricedRoutes.some(route => route.dispatch_ready ?? route.probe_state !== 'failed')
+        : active && priceCovered && availability !== 'maintenance' && availability !== 'unavailable'),
       enableSelector: entry.school_model_id?.trim() || row.model,
       boundRoutes, boundKeyCount: entry.bound_key_count ?? boundIds.size, keyCoverage, catalogPending,
       historicalChannels: entry.historical_channels ?? [],
-      routeCount, readyCount, priceState, priceCovered, priceMissing, routeBlocked,
+      routeCount, readyCount, priceState, priceCovered, selectedPriceCovered, priceMissing, routeBlocked,
       blockers: [...new Set(blockerMessages)], priceBlocker, authBlockerMessage,
       listed, websiteOnly, source, locations, groupPrices, detailQuotes, detailWebsite, usageSharedUpstream,
       currentPriceRoute: primaryEvidence?.binding_ready ? primaryEvidence : undefined,
@@ -674,6 +697,10 @@ const conditionsRow = computed(() => {
 const currentModels = computed(() => catalog.value.filter(row => !row.retired && !row.websiteOnly &&
   (row.listed || row.anomaly || row.boundKeyCount > 0)))
 const listedModels = computed(() => currentModels.value.filter(row => row.listed))
+const keyDiscoveredCount = computed(() => new Set(listedModels.value.flatMap(row => {
+  const current = row.catalogKeys.filter(key => key.state === 'listed' && !key.stale)
+  return current.length ? current.map(key => (key.upstream_model ?? row.model).toLowerCase()) : [row.model.toLowerCase()]
+})).size)
 const websiteOnlyModels = computed(() => catalog.value.filter(row => row.websiteOnly && !row.retired))
 const probeRun = computed<ProbeRunWithBudget | undefined>(() => probeOverride.value ?? overview.value?.probe_run as ProbeRunWithBudget | undefined)
 const probeBudget = computed(() => probeRun.value?.budget)
@@ -684,9 +711,16 @@ const probeRunLabel = computed(() => {
     case 'queued': return '探活已排队'
     case 'running': return '探活进行中'
     case 'completed': return '最近一轮探活已完成'
-    case 'failed': return probeRun.value.error_code === 'no_token_protocols'
-      ? '当前目录没有可进行 1 Token 探活的模型协议'
-      : '探活未完成，可重新提交'
+    case 'failed':
+      switch (probeRun.value.error_code) {
+        case 'no_token_protocols': return '当前目录没有可进行 1 Token 探活的模型协议'
+        case 'budget_exhausted': return '本轮探活未完成，今日额度已用尽'
+        case 'sweep_limit_reached': return '本轮达到探活次数上限，剩余线路等待下一轮'
+        case 'retry_after': return probeRun.value.next_attempt
+          ? `部分渠道探活需等待，将在 ${syncTime(probeRun.value.next_attempt)} 后重试`
+          : '部分渠道探活需等待，后台将重试'
+        default: return '探活未完成，可重新提交'
+      }
     default: return ''
   }
 })
@@ -938,7 +972,9 @@ function websiteLocationLabel(location: BeichenWebsiteLocation) {
 function canEnableReason(row: CatalogRow) {
   if (row.retired) return '型号已作废'
   if (row.activation === 'blocked' && row.routeBlocked && row.blockers.length) return row.blockers.join('；')
-  if (row.published && row.activation !== 'ready') return row.bindingIssue?.message || '已启用'
+  if (row.published && row.activation !== 'ready') {
+    return row.priceMissing ? row.priceBlocker || '当前线路缺少可结算报价' : row.bindingIssue?.message || '已启用'
+  }
   if (!row.listed) return '当前没有渠道 Key 列出此模型'
   if (row.catalogPending) return '绑定 Key 的目录待复核'
   if (row.activation === 'ready') return ''
@@ -965,11 +1001,11 @@ function planBatch(selectors: string[]) {
     const ambiguous = row.model.toLowerCase() === key && catalog.value.some(other =>
       other !== row && !other.retired && other.model.toLowerCase() === key)
     if (ambiguous) {
-      return visible.has(key) ? [{ selector, model: row.model, reason: '有多个同名校内型号，请逐行启用' }] : []
+      return visible.has(key) ? [{ selector, model: row.model, upstream: row.model, reason: '有多个同名校内型号，请逐行启用' }] : []
     }
     const model = row.school === row.model ? row.model : row.school + '（' + row.model + '）'
-    const reason = row.active ? '已启用' : canEnableReason(row)
-    return [{ selector, model, reason }]
+    const reason = row.active && !row.priceMissing ? '已启用' : canEnableReason(row)
+    return [{ selector, model, reason, upstream: row.model }]
   })
 }
 
@@ -1176,7 +1212,12 @@ async function enableBatch(retry = false) {
       const chunk = models.slice(offset, offset + 200)
       let outcomes: BatchOutcome[]
       try {
-        const result = await teacherAPI.enableBeichenModelsBatch(providerId, chunk.map(item => item.selector))
+        const upstreams: Record<string, string> = Object.fromEntries(chunk.filter(item => item.selector !== item.upstream)
+          .map(item => [item.selector, item.upstream]))
+        const selectors = chunk.map(item => item.selector)
+        const result = Object.keys(upstreams).length
+          ? await teacherAPI.enableBeichenModelsBatch(providerId, selectors, upstreams)
+          : await teacherAPI.enableBeichenModelsBatch(providerId, selectors)
         const enabled = new Set((result.enabled ?? []).map(item => item.model.toLowerCase()))
         const skipped = new Map((result.skipped ?? []).map(item => [item.model.toLowerCase(), item]))
         outcomes = chunk.map(({ selector, model }) => {
@@ -1385,12 +1426,14 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
       </div>
     </section>
     <div class="beichen-summary model-summary" aria-label="模型概况">
-      <div class="beichen-stat"><span>可探测模型</span><strong>{{ overview ? formatTokens(listedModels.length) : '—' }}</strong><small>{{ overview ? formatTokens(rescanKeys.length) : '—' }} 把已启用 Key 的当前目录</small></div>
+      <div class="beichen-stat"><span>Key 实际发现</span><strong>{{ overview ? formatTokens(keyDiscoveredCount) : '—' }}</strong><small>{{ overview ? formatTokens(rescanKeys.length) : '—' }} 把启用 Key 的当前目录，按上游型号去重</small></div>
+      <div class="beichen-stat"><span>当前可用</span><strong>{{ overview ? formatTokens(currentModels.filter(row => row.usable).length) : '—' }}</strong><small>已发布且至少一个协议具有可结算线路</small></div>
+      <div class="beichen-stat"><span>缺少报价</span><strong>{{ overview ? formatTokens(listedModels.filter(row => row.priceMissing).length) : '—' }}</strong><small>Key 已发现的校内型号</small></div>
       <div class="beichen-stat"><span>已启用</span><strong>{{ overview ? formatTokens(currentModels.filter(row => row.active).length) : '—' }}</strong></div>
       <div class="beichen-stat"><span>待配置</span><strong>{{ overview ? formatTokens(currentModels.filter(row => !row.active && !row.anomaly).length) : '—' }}</strong></div>
       <div class="beichen-stat"><span>异常</span><strong>{{ overview ? formatTokens(currentModels.filter(row => row.anomaly).length) : '—' }}</strong></div>
       <div class="beichen-stat"><span>官网目录</span><strong>{{ overview ? formatTokens(websiteOnlyModels.length) : '—' }}</strong><small>仅官网可见，不进主表</small></div>
-      <div class="beichen-stat"><span>报价覆盖</span><strong>{{ overview ? listedModels.filter(row => row.priceCovered).length + ' / ' + listedModels.length : '—' }}</strong><small>含可计算的 Token 条件价与手动价</small></div>
+      <div class="beichen-stat"><span>报价覆盖</span><strong>{{ overview ? listedModels.filter(row => row.selectedPriceCovered).length + ' / ' + listedModels.length : '—' }}</strong><small>主表协议有可计算的 Token 条件价、固定价或手动价</small></div>
       <div class="beichen-stat sync-stat"><span>价格最后同步</span><strong>{{ syncTime(lastSync) }}</strong><small>北京时间</small></div>
     </div>
     <details v-if="overview" class="beichen-card model-diagnostics">
@@ -1633,10 +1676,10 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
                   {{ row.mode === 'manual' ? '手动价生效' : '部分 Key 使用手动价' }} · 官网报价供参考
                 </span>
                 <small v-if="row.currentPriceRoute" class="row-note" data-testid="selected-route-price">
-                  首选线路 {{ row.currentPriceRoute.credential_label }} · {{ boundPriceLabel(row.currentPriceRoute) }}
+                  首选线路 {{ row.currentPriceRoute.credential_label }} · {{ protocolLabel(row.currentPriceRoute.protocol) }} · {{ boundPriceLabel(row.currentPriceRoute) }}
                 </small>
                 <small v-if="row.backupPriceRoute" class="row-note" data-testid="backup-route-price">
-                  备用报价 {{ row.backupPriceRoute.credential_label }} · {{ boundPriceLabel(row.backupPriceRoute) }}
+                  备用报价 {{ row.backupPriceRoute.credential_label }} · {{ protocolLabel(row.backupPriceRoute.protocol) }} · {{ boundPriceLabel(row.backupPriceRoute) }}
                 </small>
                 <BeichenGroupPrices v-if="row.groupPrices.current" class="current-group-prices"
                   :row="row.groupPrices.current" :title="row.groupPrices.currentTitle"
@@ -1695,7 +1738,12 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
       <p v-if="rebinding && !rebindPlan" role="status">正在读取绑定预览…</p>
       <p v-if="rebindError" class="error" role="alert">{{ rebindError }}</p>
       <template v-if="rebindPlan">
-        <p v-if="!rebindPlan.changes.length" role="status">当前绑定与目录一致。</p>
+        <ul v-if="rebindPlan.skipped?.length" aria-label="跳过的线路">
+          <li v-for="row in rebindPlan.skipped" :key="row.school_model + '/' + row.adapter + '/' + row.code">
+            {{ row.school_model }} · {{ protocolLabel(row.adapter) }} · {{ row.message }}
+          </li>
+        </ul>
+        <p v-if="!rebindPlan.changes.length && !rebindPlan.skipped?.length" role="status">当前绑定与目录一致。</p>
         <template v-else>
           <p role="status">将影响 {{ rebindModelCount }} 个校内模型、{{ rebindPlan.changes.length }} 条北辰线路。</p>
           <ul class="rebind-changes">

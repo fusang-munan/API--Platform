@@ -1,13 +1,25 @@
-import type { ApiError, ApiErrorDetails, Envelope, PageMeta } from './types'
-import { reactive } from 'vue'
+import type { ApiError, ApiErrorDetails, Envelope, PageMeta, Session } from './types'
+import { reactive, shallowRef } from 'vue'
 
 const base = import.meta.env.VITE_API_BASE_URL ?? ''
-let accessToken: string | null = null
-let refreshFlight: Promise<boolean> | null = null
+const accessToken = shallowRef<string | null>(null)
+let sessionGeneration = 0
+let refreshFlight: Promise<Session> | null = null
+let refreshHandlers: { update(session: Session): boolean; expired(): void } | undefined
 
 export const networkActivity = reactive({ reads: 0, writes: 0 })
 
-export const token = { get: () => accessToken, set: (value: string | null) => { accessToken = value } }
+export const token = {
+  get: () => accessToken.value,
+  set(value: string | null) {
+    sessionGeneration++
+    accessToken.value = value
+  },
+}
+
+export function bindSessionRefresh(handlers: typeof refreshHandlers) {
+  refreshHandlers = handlers
+}
 
 export class APIError extends Error {
   code: string
@@ -28,6 +40,8 @@ const errorMessages: Record<string, string> = {
   AUTHENTICATION_REQUIRED: '登录状态已失效，请重新登录',
   INVALID_CREDENTIALS: '邮箱或密码不正确',
   TOKEN_EXPIRED: '登录状态已过期，请重新登录',
+  REFRESH_IN_PROGRESS: '此会话刚在另一个页面刷新，请稍后重试',
+  SESSION_CHANGED: '当前登录身份已变化，请在刷新后的页面重新操作',
   FORBIDDEN: '当前账号没有执行此操作的权限',
   ACCOUNT_DISABLED: '账号已被停用，请联系老师',
   RESOURCE_NOT_FOUND: '请求的资源不存在，可能已被停用或删除',
@@ -62,6 +76,9 @@ function actionableErrorMessage(code: string, message: string, details?: ApiErro
     }
     if (message.trim().toLowerCase() === 'send verification email') {
       return `验证码邮件未能发出：平台尚未配置可用的 SMTP 发信服务。请联系管理员配置 SMTP，或在开发环境将 SMTP_MODE 设为 log 后从服务器日志查看验证码${requestReference(requestId)}`
+    }
+    if (/^(read login challenge|store login challenge|store refresh session|refresh session temporarily unavailable|logout temporarily unavailable|session verification temporarily unavailable|teacher invitation temporarily unavailable)$/.test(message)) {
+      return `登录服务暂时不可用，请稍后重试${requestReference(requestId)}`
     }
     const upstream = message.trim() && message !== 'fetch upstream models' ? message : undefined
     if (upstream) return `${upstream}${requestReference(requestId)}`
@@ -171,13 +188,52 @@ async function parseEnvelope<T>(response: Response): Promise<Envelope<T>> {
   return body && typeof body === 'object' && 'data' in body ? body : { data: body as T }
 }
 
-async function refresh(): Promise<boolean> {
-  if (!refreshFlight) {
-    refreshFlight = fetch(`${base}/api/v1/auth/refresh`, { method: 'POST', credentials: 'include' })
-      .then(async response => { if (!response.ok) return false; const envelope = await parseEnvelope<{ access_token: string }>(response); token.set(envelope.data.access_token); return true })
-      .catch(() => false).finally(() => { refreshFlight = null })
-  }
+export async function withSessionCookieLock<T>(action: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const locks = typeof navigator === 'undefined' ? undefined : navigator.locks
+  return locks ? await locks.request('nebula-session-cookie', signal ? { signal } : {}, action) : action()
+}
+
+export function refreshSession(): Promise<Session> {
+  if (refreshFlight) return refreshFlight
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 5000)
+  const refresh = () => request<Session>('/api/v1/auth/refresh', { method: 'POST', signal: controller.signal })
+  refreshFlight = withSessionCookieLock(refresh, controller.signal).finally(() => {
+    clearTimeout(timer)
+    refreshFlight = null
+  })
   return refreshFlight
+}
+
+export function sessionExpired(error: unknown): boolean {
+  return error instanceof APIError && (
+    error.status === 401 || error.code === 'ACCOUNT_DISABLED' ||
+    (error.code === 'FORBIDDEN' && error.serverMessage === 'identity is not available')
+  )
+}
+
+function sessionChanged(): APIError {
+  return new APIError('', 409, 'SESSION_CHANGED')
+}
+
+async function recoverAccess(previousToken: string, generation: number): Promise<boolean> {
+  if (generation !== sessionGeneration) throw sessionChanged()
+  if (accessToken.value !== previousToken) return Boolean(accessToken.value)
+  let session: Session
+  try {
+    session = await refreshSession()
+  } catch (error) {
+    if (generation !== sessionGeneration) throw sessionChanged()
+    if (!sessionExpired(error)) throw error
+    if (refreshHandlers) refreshHandlers.expired()
+    else token.set(null)
+    return false
+  }
+  if (generation !== sessionGeneration) throw sessionChanged()
+  if (accessToken.value !== previousToken) return Boolean(accessToken.value)
+  if (refreshHandlers && !refreshHandlers.update(session)) throw sessionChanged()
+  accessToken.value = session.access_token
+  return true
 }
 
 async function rawRequest<T>(path: string, init: RequestInit = {}, retry = true,
@@ -185,12 +241,20 @@ async function rawRequest<T>(path: string, init: RequestInit = {}, retry = true,
   const bucket = (init.method ?? 'GET').toUpperCase() === 'GET' ? 'reads' : 'writes'
   networkActivity[bucket] += 1
   try {
+    const authRequest = path.startsWith('/api/v1/auth/')
+    const generation = sessionGeneration
+    const sentToken = accessToken.value
     const headers = new Headers(init.headers)
     if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
-    if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`)
+    if ((!authRequest || path === '/api/v1/auth/logout') && sentToken) headers.set('Authorization', `Bearer ${sentToken}`)
     const response = await fetch(`${base}${path}`, { ...init, headers, credentials: 'include' })
-    if (response.status === 401 && retry && !path.includes('/auth/refresh') && await refresh()) return rawRequest(path, init, false, decode)
-    return decode(response)
+    if (!authRequest && generation !== sessionGeneration) throw sessionChanged()
+    if (response.status === 401 && retry && !authRequest && sentToken && await recoverAccess(sentToken, generation)) {
+      return rawRequest(path, init, false, decode)
+    }
+    const result = await decode(response)
+    if (!authRequest && generation !== sessionGeneration) throw sessionChanged()
+    return result
   } finally {
     networkActivity[bucket] -= 1
   }
@@ -222,18 +286,33 @@ export function openEvents(
   let lastEventId = ''
   const run = async () => {
     let failures = 0
+    let refreshed = false
     while (!signal.aborted) {
       onState('connecting', failures)
       try {
+        const sentToken = accessToken.value
+        const generation = sessionGeneration
+        if (!sentToken) return
         const headers: Record<string, string> = {}
-        if (accessToken) headers.Authorization = `Bearer ${accessToken}`
+        headers.Authorization = `Bearer ${sentToken}`
         if (lastEventId) headers['Last-Event-ID'] = lastEventId
         const response = await fetch(`${base}/api/v1/events`, { headers, credentials: 'include', signal })
+        if (response.status === 401 && !refreshed) {
+          await response.body?.cancel()
+          if (await recoverAccess(sentToken, generation)) {
+            refreshed = true
+            continue
+          }
+        }
         if (!response.ok || !response.body) throw new Error('event stream unavailable')
         failures = 0; onState('connected', failures)
         const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = ''
         while (!signal.aborted) {
           const part = await reader.read(); if (part.done) break
+          if (generation !== sessionGeneration) {
+            await reader.cancel()
+            return
+          }
           buffer += decoder.decode(part.value, { stream: true })
           const chunks = buffer.split('\n\n'); buffer = chunks.pop() ?? ''
           for (const chunk of chunks) {
@@ -245,6 +324,7 @@ export function openEvents(
         if (!signal.aborted) throw new Error('event stream ended')
       } catch {
         if (signal.aborted) break
+        refreshed = false
         failures += 1; onState('disconnected', failures)
         await delay(EVENT_RETRY_DELAYS[Math.min(failures - 1, EVENT_RETRY_DELAYS.length - 1)], signal)
       }

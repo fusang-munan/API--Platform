@@ -154,8 +154,15 @@ func beichenModelReported(payload map[string]json.RawMessage, model string) bool
 	if rawString(payload["type"]) == "message_start" {
 		envelope = "message"
 	}
-	return model != "" && (rawString(payload["model"]) == model ||
-		rawString(jsonObject(payload[envelope])["model"]) == model)
+	return model != "" && (beichenSameModel(payload["model"], model) ||
+		beichenSameModel(jsonObject(payload[envelope])["model"], model))
+}
+
+// The gateway sends the binding spelling verbatim. The catalog and the upstream
+// may spell the same model with different letter case.
+func beichenSameModel(raw json.RawMessage, expected string) bool {
+	actual := strings.TrimSpace(rawString(raw))
+	return actual != "" && strings.EqualFold(actual, strings.TrimSpace(expected))
 }
 
 // An upstream output limit ends generation with final usage. Other
@@ -177,8 +184,11 @@ func beichenPayloadReview(data []byte, model string, request bool) string {
 		}
 		nested := objectField(payload, envelope)
 		for _, object := range []map[string]any{payload, nested} {
-			if actual, ok := object["model"]; ok && actual != model {
-				return beichenModelMismatch
+			if actual, ok := object["model"]; ok {
+				name, text := actual.(string)
+				if !text || !strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(model)) {
+					return beichenModelMismatch
+				}
 			}
 			if object["service_tier"] == "auto" {
 				return beichenUnsupportedPrice

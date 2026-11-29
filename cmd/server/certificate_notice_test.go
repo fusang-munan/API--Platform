@@ -22,7 +22,7 @@ func TestCertificateNoticeOnlyDeliversApprovedPublicNotice(t *testing.T) {
 	nonce := strings.Repeat("ab", 32)
 	grant := sha256.Sum256([]byte("nebula-notice-request-v1:" + release + ":" + selector + ":" + nonce))
 	delivered := make(chan []byte, 2)
-	h, stop := newCertificateNotice(context.Background(), release, origin, hex.EncodeToString(grant[:]),
+	h, stop, _ := newCertificateNotice(context.Background(), release, origin, hex.EncodeToString(grant[:]),
 		time.Now().Add(time.Hour).UTC().Format(time.RFC3339), func(_ context.Context, value []byte) error {
 			delivered <- value
 			return nil
@@ -70,7 +70,7 @@ func TestCertificateNoticeOnlyDeliversApprovedPublicNotice(t *testing.T) {
 
 func TestCertificateNoticeRequiresShortLivedReleaseGrant(t *testing.T) {
 	for _, expiry := range []time.Time{time.Now().Add(-time.Minute), time.Now().Add(48 * time.Hour)} {
-		h, stop := newCertificateNotice(context.Background(), "0.11.0", "https://school.example", strings.Repeat("bb", 32), expiry.Format(time.RFC3339), nil)
+		h, stop, _ := newCertificateNotice(context.Background(), "0.11.0", "https://school.example", strings.Repeat("bb", 32), expiry.Format(time.RFC3339), nil)
 		stop()
 		if h != nil {
 			t.Fatal("invalid expiry enabled certificate mail")

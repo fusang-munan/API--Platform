@@ -175,7 +175,7 @@ describe('StudentModels single model list', () => {
     await card.get('[data-testid="sync-key-model"]').trigger('click')
     await flushPromises()
 
-    expect(studentAPI.addKeyModels).toHaveBeenLastCalledWith('key-1', ['claude-sonnet-4-5'])
+    expect(studentAPI.addKeyModels).toHaveBeenLastCalledWith('key-1', ['claude-sonnet-4-5'], 'openai_compatible')
     expect(studentAPI.addModel).not.toHaveBeenCalled()
     expect(studentAPI.withdraw).not.toHaveBeenCalled()
     expect(studentAPI.submit).not.toHaveBeenCalled()
@@ -251,7 +251,7 @@ describe('StudentModels key model states', () => {
     await card.get('[data-testid="sync-key-model"]').trigger('click')
     await flushPromises()
 
-    expect(studentAPI.addKeyModels).toHaveBeenLastCalledWith('key-1', ['claude-sonnet-4-5'])
+    expect(studentAPI.addKeyModels).toHaveBeenLastCalledWith('key-1', ['claude-sonnet-4-5'], 'openai_compatible')
     expect(wrapper.get('[role="status"]').text()).toContain('还未完成探活')
     await showGroup(wrapper, 'unverified')
     const joined = wrapper.get('[data-model="claude-sonnet-4-5"]')
@@ -307,7 +307,7 @@ describe('StudentModels key model states', () => {
     await add.trigger('click')
     await flushPromises()
 
-    expect(studentAPI.addKeyModels).toHaveBeenLastCalledWith('key-1', ['gpt-6.2-astra'])
+    expect(studentAPI.addKeyModels).toHaveBeenLastCalledWith('key-1', ['gpt-6.2-astra'], 'openai_compatible')
     expect(wrapper.get('[role="status"]').text()).toContain('探活异常')
     await showGroup(wrapper, 'callable')
     const joined = wrapper.get('[data-model="gpt-6.2-astra"]')
@@ -452,7 +452,7 @@ describe('StudentModels availability groups', () => {
     expect(unverifiedAddable.get('[data-testid="sync-key-model"]').attributes('disabled')).toBeUndefined()
     await wrapper.get('[data-model="unseen-model"] [data-testid="sync-key-model"]').trigger('click')
     await flushPromises()
-    expect(studentAPI.addKeyModels).toHaveBeenCalledWith('key-1', ['unseen-model'])
+    expect(studentAPI.addKeyModels).toHaveBeenCalledWith('key-1', ['unseen-model'], 'openai_compatible')
     expect([group('callable'), group('addable')]).toEqual(['可调用2', '可添加1'])
     await wrapper.get('[data-testid="current-key"]').setValue('key-2')
     expect([group('callable'), group('addable'), group('historical')]).toEqual(['可调用0', '可添加3', '历史授权0'])
@@ -467,8 +467,10 @@ describe('StudentModels availability groups', () => {
     vi.mocked(studentAPI.keys)
       .mockResolvedValueOnce([activeKey([...callableModels(), ...maintainedModels()])] as never)
       .mockResolvedValueOnce([activeKey(callableModels())] as never)
-    vi.mocked(studentAPI.removeKeyModels).mockResolvedValueOnce({
-      model_ids: callableIDs, removed_model_ids: maintainedIDs,
+    const remaining = new Set([...callableIDs, ...maintainedIDs])
+    vi.mocked(studentAPI.removeKeyModels).mockImplementation(async (_, [id]) => {
+      remaining.delete(id)
+      return { model_ids: [...remaining], removed_model_ids: [id] }
     })
     const wrapper = mountPage()
     await flushPromises()
@@ -478,10 +480,8 @@ describe('StudentModels availability groups', () => {
     await flushPromises()
 
     expect(window.confirm).toHaveBeenCalledWith('从当前 Key「我的 Key」清理 5 个不可用授权？')
-    expect(studentAPI.removeKeyModels).toHaveBeenCalledTimes(1)
-    const [keyID, modelIDs] = vi.mocked(studentAPI.removeKeyModels).mock.calls[0]
-    expect(keyID).toBe('key-1')
-    expect([...modelIDs].sort()).toEqual([...maintainedIDs].sort())
+    expect(studentAPI.removeKeyModels).toHaveBeenCalledTimes(5)
+    for (const id of maintainedIDs) expect(studentAPI.removeKeyModels).toHaveBeenCalledWith('key-1', [id], true)
     expect(studentAPI.keys).toHaveBeenCalledTimes(2)
     expect(wrapper.get('[data-testid="model-summary"]').text())
       .toBe('当前 Key 已授权 4 个模型')
@@ -495,7 +495,7 @@ describe('StudentModels availability groups', () => {
       library_models: [],
     } as never)
     vi.mocked(studentAPI.keys).mockResolvedValueOnce([activeKey([...callableModels(), ...maintainedModels()])] as never)
-    vi.mocked(studentAPI.removeKeyModels).mockRejectedValueOnce(new APIError('服务暂不可用', 503, 'DEPENDENCY_UNAVAILABLE'))
+    vi.mocked(studentAPI.removeKeyModels).mockRejectedValue(new APIError('服务暂不可用', 503, 'DEPENDENCY_UNAVAILABLE'))
     const wrapper = mountPage()
     await flushPromises()
     await showGroup(wrapper, 'historical')
@@ -504,6 +504,7 @@ describe('StudentModels availability groups', () => {
     await flushPromises()
 
     expect(wrapper.get('[role="alert"]').text()).toContain('服务暂不可用')
+    expect(studentAPI.removeKeyModels).toHaveBeenCalledTimes(5)
     expect(studentAPI.keys).toHaveBeenCalledTimes(1)
     expect(wrapper.findAll('[data-model]')).toHaveLength(5)
     wrapper.unmount()
@@ -532,6 +533,112 @@ describe('StudentModels availability groups', () => {
     expect(wrapper.get('[data-model="teacher-disabled"] [data-testid="model-availability"]').text()).toBe('老师停用')
     await showGroup(wrapper, 'unverified')
     expect(wrapper.get('[data-model="directory-failed"] [data-testid="model-availability"]').text()).toBe('待核验')
+    wrapper.unmount()
+  })
+
+  it('uses per-protocol evidence from the complete directory and retains temporarily unverified grants', async () => {
+    const recovering = maintainedModel('catalog-recovering', { availability_state: 'unverified', addable: false })
+    vi.mocked(studentAPI.keys).mockResolvedValueOnce([activeKey([fixture.model('partial'), recovering])] as never)
+    vi.mocked(request).mockResolvedValueOnce({ directory: { models: [{
+      model_id: 'partial', credit_multiplier: '1.00', raw_entry: {
+        availability: 'available', protocols: ['openai_compatible', 'openai_responses'],
+        available_protocols: ['openai_responses'], callable_protocols: ['openai_responses'], probe_state: 'passed',
+        last_probe_at: '2026-11-29T00:00:00Z',
+      },
+    }] } })
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="model-key-status"]').text()).toContain('当前协议暂不可用')
+    await wrapper.get('[data-testid="protocol-select"]').setValue('openai_responses')
+    expect(wrapper.get('[data-testid="model-key-status"]').text()).toBe('可调用')
+    await showGroup(wrapper, 'historical')
+    expect(wrapper.find('[data-testid="cleanup-maintenance"]').exists()).toBe(false)
+    await showGroup(wrapper, 'unverified')
+    expect(wrapper.get('[data-model="catalog-recovering"]').text()).toContain('待核验')
+    wrapper.unmount()
+  })
+
+  it('blocks adding from the selected failed protocol and keeps that protocol diagnostic only', async () => {
+    const partial = fixture.model('gemini-browser-partial-protocol', true, {
+      availability: 'available', availability_state: 'available', route_ready: true, addable: true,
+      protocols: ['openai_compatible', 'google_gemini_v1beta'],
+      available_protocols: ['openai_compatible'], callable_protocols: ['openai_compatible'],
+      addable_protocols: ['openai_compatible'],
+    })
+    vi.mocked(studentAPI.keys).mockResolvedValueOnce([activeKey([])] as never)
+    vi.mocked(studentAPI.models).mockResolvedValueOnce({ common_models: [partial], library_models: [] } as never)
+    const wrapper = mountPage()
+    await flushPromises()
+
+    await wrapper.get('[data-testid="protocol-select"]').setValue('google_gemini_v1beta')
+    await showGroup(wrapper, 'maintenance')
+    const card = wrapper.get('[data-model="gemini-browser-partial-protocol"]')
+    expect(card.get('[data-testid="model-availability"]').text()).toBe('当前协议暂不可用')
+    expect(card.get('[data-testid="model-unavailable-reason"]').text())
+      .toContain('所选 Google Gemini v1beta 当前不可派发')
+    const gemini = card.findAll('[data-testid="protocol-chip"]')
+      .find(chip => chip.text().includes('Gemini'))!
+    expect(gemini.text()).toContain('不可用')
+    expect(card.get('[data-testid="sync-key-model"]').attributes('disabled')).toBeDefined()
+    expect(card.get('[data-testid="sync-key-model"]').text()).toBe('暂不可加入')
+    expect(studentAPI.addKeyModels).not.toHaveBeenCalled()
+
+    await wrapper.get('[data-testid="protocol-select"]').setValue('openai_compatible')
+    await showGroup(wrapper, 'addable')
+    const recovered = wrapper.get('[data-model="gemini-browser-partial-protocol"]')
+    expect(recovered.get('[data-testid="sync-key-model"]').text()).toBe('添加到我的 Key')
+    expect(recovered.get('[data-testid="sync-key-model"]').attributes('disabled')).toBeUndefined()
+    vi.mocked(studentAPI.addKeyModels).mockResolvedValueOnce({
+      model_ids: [partial.model_id], added_model_ids: [partial.model_id],
+    })
+    await recovered.get('[data-testid="sync-key-model"]').trigger('click')
+    await flushPromises()
+    expect(studentAPI.addKeyModels).toHaveBeenCalledExactlyOnceWith('key-1', [partial.model_id], 'openai_compatible')
+    wrapper.unmount()
+  })
+
+  it('uses the full model IDs after add and remove, including parallel tab changes', async () => {
+    const [first, stale, added, other, newer] = ['first', 'stale', 'added', 'other-tab', 'newer-tab']
+      .map(id => fixture.model(id))
+    vi.mocked(studentAPI.models).mockResolvedValueOnce({
+      common_models: [first, stale, added, other, newer], library_models: [],
+    } as never)
+    vi.mocked(studentAPI.keys).mockResolvedValueOnce([activeKey([first, stale])] as never)
+    vi.mocked(studentAPI.addKeyModels).mockResolvedValueOnce({
+      model_ids: ['first', 'added', 'other-tab'], added_model_ids: ['added'],
+    })
+    vi.mocked(studentAPI.removeKeyModels).mockResolvedValueOnce({
+      model_ids: ['first', 'newer-tab'], removed_model_ids: ['added'],
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    await showGroup(wrapper, 'addable')
+    const card = wrapper.get('[data-model="added"]')
+    expect(card.get('[data-testid="model-credit-multiplier"]').text()).toBe('模型倍率 1.00×')
+    await card.get('[data-testid="sync-key-model"]').trigger('click')
+    await flushPromises()
+    await showGroup(wrapper, 'callable')
+    const visible = () => wrapper.findAll('[data-model]').map(row => row.attributes('data-model')).sort()
+    expect(visible()).toEqual(['added', 'first', 'other-tab'])
+    await wrapper.get('[data-model="added"] [data-testid="remove-key-model"]').trigger('click')
+    await flushPromises()
+    expect(visible()).toEqual(['first', 'newer-tab'])
+    wrapper.unmount()
+  })
+
+  it('shows one page-level error with retry and suppresses initial empty and loading messages', async () => {
+    vi.mocked(studentAPI.models).mockRejectedValueOnce(new APIError('目录暂不可用', 503, 'DEPENDENCY_UNAVAILABLE'))
+      .mockResolvedValueOnce({ common_models: [], library_models: [] })
+    vi.mocked(studentAPI.keys).mockResolvedValue([activeKey([])] as never)
+    const wrapper = mountPage()
+    await flushPromises()
+    const alert = wrapper.get('[role="alert"]')
+    expect(alert.text()).toContain('目录暂不可用')
+    expect(wrapper.text()).not.toMatch(/正在加载 Key|正在加载模型|还没有模型/)
+    await alert.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="model-summary"]').text()).toContain('已授权 0 个模型')
     wrapper.unmount()
   })
 })
@@ -965,7 +1072,7 @@ describe('StudentModels catalog dialog', () => {
 
     await wrapper.get('[data-testid="catalog-add"]').trigger('click')
     await flushPromises()
-    expect(studentAPI.addKeyModels).toHaveBeenLastCalledWith('key-1', ['deepseek-chat'])
+    expect(studentAPI.addKeyModels).toHaveBeenLastCalledWith('key-1', ['deepseek-chat'], 'openai_compatible')
     expect(studentAPI.addModel).not.toHaveBeenCalled()
     expect(wrapper.get('[role="alert"]').text()).toContain('没有可用线路')
     expect(wrapper.get('[data-testid="catalog-key-coverage"]').text()).toBe('未加入')

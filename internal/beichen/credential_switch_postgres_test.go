@@ -307,11 +307,7 @@ WHERE credential_id=$1 AND model_id='replacement'`, to, source, rowMinutesAgo)
 				t.Fatalf("channel switch accepted an invalidated preview: %v", err)
 			}
 			plan, err := service.Rebind(ctx, provider, actor, true, "")
-			if tc.minutesAgo > 0 || tc.scanError != "" {
-				if domain.ErrorCode(err) != domain.CodeInvalidTransition {
-					t.Fatalf("rebuild should require a successful recent scan: %v", err)
-				}
-			} else if err != nil || len(plan.Changes) != 0 {
+			if err != nil || len(plan.Changes) != 0 {
 				t.Fatalf("rebuild should keep old routes without publishing unverified routes: %+v (%v)", plan, err)
 			}
 			if _, err := service.Rebind(ctx, provider, actor, false, currentRebind.PreviewToken); domain.ErrorCode(err) != domain.CodeInvalidTransition {
@@ -349,6 +345,8 @@ func TestRebindRejectsGroupVersionChangePostgres(t *testing.T) {
 VALUES(gen_random_uuid(),$1::text,$1::text,'active',1000,now(),now())`, model)
 	exec(`INSERT INTO model_bindings(id,model_id,provider_id,credential_id,upstream_model_name,adapter,priority,created_at,updated_at)
 SELECT gen_random_uuid(),id,$1,$2,model_id::text,'openai_compatible',10,now(),now() FROM models WHERE model_id=$3`, provider, g3, model)
+	exec(`INSERT INTO beichen_price_versions(credential_id,model,track,basis,source,actor_id,input_rate,output_rate)
+VALUES($1,$2,'school','manual','teacher',$3,1000000,2000000)`, g3, model, actor)
 	setGroup := func(id int) {
 		t.Helper()
 		exec(`INSERT INTO beichen_multiplier_versions(credential_id,multiplier,group_id,effective_at)

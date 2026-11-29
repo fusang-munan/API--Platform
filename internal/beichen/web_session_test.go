@@ -185,11 +185,12 @@ func TestCapturedWebSessionConcurrentKeyUnauthorized(t *testing.T) {
 	read := func() <-chan error {
 		done := make(chan error, 1)
 		go func() {
-			var version []byte
-			readCtx := context.WithValue(ctx, capturedWebVersionKey{}, &version)
+			var version websiteSessionVersion
+			readCtx := context.WithValue(ctx, websiteSessionVersionKey{}, &version)
 			observation, err := s.readWebsiteKeys(readCtx, uuid.Nil)
 			if err == nil && (len(observation.keys) != 1 || observation.keys[0].ID != 51 ||
-				len(version) != capturedWebVersionSize || binary.BigEndian.Uint64(version) != 2) {
+				len(version.token) != capturedWebVersionSize || binary.BigEndian.Uint64(version.token) != 2 ||
+				version.fenced || version.account != uuid.Nil) {
 				err = errors.New("successful Key retry did not capture the shared renewed version")
 			}
 			done <- err

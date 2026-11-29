@@ -30,7 +30,12 @@ func saveKeyCatalogFixture(ctx context.Context, tx *sql.Tx, job syncJob, entries
 	if _, err := catalog.ReplaceCredentialEntries(ctx, tx, job.provider, job.credential, entries, at); err != nil {
 		return err
 	}
-	return recordSuccess(ctx, tx, job.credential, "catalog")
+	if err := recordSuccess(ctx, tx, job.credential, "catalog"); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE beichen_datasets SET catalog_complete_at=last_success
+WHERE credential_id=$1 AND kind='catalog'`, job.credential)
+	return err
 }
 
 func saveCatalogFixture(t *testing.T, ctx context.Context, db *sql.DB, provider, credential uuid.UUID, entries []catalog.ProviderEntry, website []string) {
@@ -137,7 +142,7 @@ WHERE kind='billing' AND credential_id=$1`, first)
 		t.Fatalf("指定渠道重扫失败: %v", err)
 	}
 	after := overview()
-	if after.WebsiteOnlyStatus != "compared" || len(after.WebsiteOnlyModels) != 1 || !strings.EqualFold(after.WebsiteOnlyModels[0].Model, "web-only") {
+	if after.WebsiteOnlyStatus != "unverified" || len(after.WebsiteOnlyModels) != 1 || !strings.EqualFold(after.WebsiteOnlyModels[0].Model, "web-only") {
 		t.Fatal("重扫后新增模型应退出仅网页清单")
 	}
 	if len(after.Models) != 3 || !reflect.DeepEqual(after.CatalogDifferences[0].CheckedAt, before.CatalogDifferences[0].CheckedAt) ||
@@ -194,6 +199,8 @@ VALUES ($1,$5,$8,$9,'old-name','openai_responses','active',9,now(),now()),
 		{ID: "unconfigured", SupportedProtocols: []string{"openai_responses"}},
 	}, nil)
 	saveCatalogFixture(t, ctx, db, provider, second, []catalog.ProviderEntry{{ID: "classics", SupportedProtocols: []string{"openai_compatible"}}}, nil)
+	exec(`INSERT INTO beichen_price_versions(credential_id,model,track,basis,source,actor_id,input_rate,output_rate)
+VALUES($1,'New-Name','school','manual','teacher',$2,1000000,2000000)`, first, actor)
 	service := New(db, nil)
 	var audit bytes.Buffer
 	originalLogger := slog.Default()
@@ -279,8 +286,9 @@ VALUES ($1,$5,$8,$9,'old-name','openai_responses','active',9,now(),now()),
 		t.Fatalf("目录未变化时，重建应幂等: %+v (%v)", secondPreview, err)
 	}
 	exec("UPDATE beichen_datasets SET last_error='fixture' WHERE credential_id=$1 AND kind='catalog'", second)
-	if _, err := service.Rebind(ctx, provider, actor, true, ""); domain.ErrorCode(err) != domain.CodeInvalidTransition {
-		t.Fatal("目录扫描失败时不应重建绑定")
+	if plan, err := service.Rebind(ctx, provider, actor, true, ""); err != nil || len(plan.Changes) != 0 ||
+		len(plan.EvidenceVersions) != 1 || plan.EvidenceVersions[0].CredentialID != first {
+		t.Fatalf("失败的 Key 应单独退出预览，仍核对正常 Key：%+v (%v)", plan, err)
 	}
 }
 
@@ -315,6 +323,12 @@ VALUES ($1,$4,$6,$7,'same-upstream','openai_responses','inactive',17,now(),now()
 		return intact
 	}
 	selector := (bindingRestore{schoolModelID: school, credentialID: keys[1]}).tokenPrefix()
+	if _, err := s.Rebind(ctx, provider, actor, true, selector); domain.ErrorCode(err) != domain.CodeInvalidTransition ||
+		!strings.Contains(err.Error(), "缺少可计算报价") || !before() {
+		t.Fatalf("targeted preview must keep the old binding when its replacement lacks a price: %v", err)
+	}
+	exec(`INSERT INTO beichen_price_versions(credential_id,model,track,basis,source,actor_id,input_rate,output_rate)
+VALUES($1,'same-upstream','school','manual','teacher',$2,1000000,2000000)`, keys[1], actor)
 	preview, err := s.Rebind(ctx, provider, actor, true, selector)
 	if err != nil || len(preview.Changes) != 1 || !before() {
 		t.Fatalf("targeted preview must be read-only and independent of other Key scans: %+v %v", preview, err)

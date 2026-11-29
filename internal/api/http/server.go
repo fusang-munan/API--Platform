@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"net/http"
+	"net/netip"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -9,14 +10,19 @@ import (
 	"github.com/starprince1234/Nebula-api/internal/dataplane"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/cache"
 	security "github.com/starprince1234/Nebula-api/internal/infrastructure/crypto"
+	"github.com/starprince1234/Nebula-api/internal/requestbody"
 )
 
 type Config struct {
-	CookieSecure    bool
-	RefreshTTL      time.Duration
-	SSEHeartbeat    time.Duration
-	AllowedOrigin   string
-	SchoolWorkspace SchoolWorkspace
+	CookieSecure           bool
+	RefreshTTL             time.Duration
+	SSEHeartbeat           time.Duration
+	AllowedOrigin          string
+	SchoolWorkspace        SchoolWorkspace
+	AllowLoopbackHTTP      bool
+	TrustedHTTPSProxies    []netip.Prefix
+	ControlMaxRequestBytes int64
+	ControlBodyTimeout     time.Duration
 }
 
 type Server struct {
@@ -39,6 +45,13 @@ func NewServer(
 	gin.SetMode(gin.ReleaseMode)
 	gin.EnableJsonDecoderDisallowUnknownFields()
 	engine := gin.New()
+	_ = engine.SetTrustedProxies(nil)
+	if cfg.ControlMaxRequestBytes <= 0 {
+		cfg.ControlMaxRequestBytes = requestbody.ControlBytes
+	}
+	if cfg.ControlBodyTimeout <= 0 {
+		cfg.ControlBodyTimeout = requestbody.ControlTimeout
+	}
 	server := &Server{
 		engine: engine, service: service, security: securityManager,
 		cache: cacheStore, health: health, config: cfg,
@@ -55,13 +68,13 @@ func NewServer(
 }
 
 func (s *Server) Handler() http.Handler {
-	return s.engine
+	return http.HandlerFunc(s.secureIngress)
 }
 
 func (s *Server) registerControlPlane() {
 	api := s.engine.Group("/api/v1")
 	api.POST("/beichen/local-session/:provider_id", s.beichenLocalSession)
-	auth := api.Group("/auth")
+	auth := api.Group("/auth", s.checkAuthOrigin, s.requireAuthSecurity)
 	auth.POST("/verification-codes", s.sendVerificationCode)
 	auth.POST("/register/student", s.register("student"))
 	auth.POST("/login", s.login)
@@ -87,9 +100,7 @@ func (s *Server) registerControlPlane() {
 	student.GET("/model-catalog", s.studentModelCatalog)
 	student.POST("/models", s.addStudentModel)
 	student.POST("/models/remove", s.removeStudentModel)
-	student.GET("/usage", s.studentUsage)
 	student.GET("/usage/recent", s.studentRecentCalls)
-	student.GET("/usage/calls/:request_id", s.studentCallReceipt)
 	student.POST("/api-keys", s.submitAPIKey)
 	student.GET("/api-keys", s.studentAPIKeys)
 	student.GET("/api-keys/:api_key_id", s.studentAPIKey)
@@ -98,6 +109,12 @@ func (s *Server) registerControlPlane() {
 	student.POST("/api-keys/:api_key_id/claim", s.claimAPIKey)
 	student.POST("/api-keys/:api_key_id/withdraw", s.withdrawAPIKey)
 	student.POST("/api-keys/:api_key_id/regenerate", s.regenerateAPIKey)
+
+	// These two reads return a student's private ledger. Put no-store before
+	// authentication and role checks so 401/403 responses cannot be cached.
+	studentUsageReads := api.Group("/student/usage", privateNoStore, s.authenticate(), requireRole("student"), s.requireStudentProfile())
+	studentUsageReads.GET("", s.studentUsage)
+	studentUsageReads.GET("/calls/:request_id", s.studentCallReceipt)
 
 	mentor := protected.Group("/mentor")
 	mentor.Use(requireRole("mentor"))
@@ -125,7 +142,7 @@ func (s *Server) registerControlPlane() {
 	mentor.GET("/input-monitor/:call_id", s.mentorInput)
 
 	teacher := api.Group("/teacher", privateNoStore, s.authenticate(), requireRole("teacher"))
-	teacher.POST("/invitations", s.inviteTeacher)
+	teacher.POST("/invitations", s.requireAuthSecurity, s.inviteTeacher)
 	teacher.GET("/students", s.teacherStudents)
 	teacher.POST("/students/:student_id/mentor-profile", s.grantMentorProfile)
 	teacher.POST("/students/:student_id/mentor-profile/revoke", s.revokeMentorProfile)
@@ -145,6 +162,7 @@ func (s *Server) registerControlPlane() {
 	teacher.GET("/project-spend", s.teacherProjectSpend)
 	teacher.GET("/usage/students", s.listTeacherStudentUsage)
 	teacher.GET("/usage/students/:user_id", s.teacherStudentUsageDetail)
+	teacher.GET("/usage/students/:user_id/calls", s.teacherStudentUsageCalls)
 	teacher.GET("/model-usage", s.teacherModelUsage)
 	teacher.GET("/mentor-project-applications", s.teacherMentorApplications)
 	teacher.POST("/mentor-project-applications/:application_id/approve", s.reviewMentorApplication(true))

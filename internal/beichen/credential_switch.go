@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/catalog"
 	"github.com/starprince1234/Nebula-api/internal/domain"
 )
 
@@ -194,9 +195,21 @@ JOIN model_bindings b ON b.model_id=school.id
 JOIN providers p ON p.id=b.provider_id
 LEFT JOIN provider_credentials c ON c.id=b.credential_id AND c.provider_id=b.provider_id
 JOIN LATERAL (
-  SELECT count(*)>0 AS ready,count(*) FILTER (WHERE k.credential_id<>$2)>0 AS other_key
+  SELECT COALESCE((array_agg(allowed.ready ORDER BY k.credential_id))[1],false) AS ready,
+    COALESCE((array_agg(allowed.ready ORDER BY k.credential_id) FILTER (WHERE k.credential_id<>$2))[1],false) AS other_key
   FROM provider_model_catalog k
   JOIN provider_credentials owner ON owner.id=k.credential_id AND owner.provider_id=k.provider_id AND owner.status='active'
+  CROSS JOIN LATERAL (
+    SELECT NOT (`+beichenProvider+`) OR EXISTS (
+      SELECT 1 FROM (`+catalog.BeichenKeyEvidenceSQL+` WHERE c.id=k.credential_id) e
+      WHERE NOT (`+catalog.BeichenGroupUnavailableSQL+`)
+        AND `+catalog.BeichenCatalogAuthReadySQL+`
+        AND NOT EXISTS (
+          SELECT 1 FROM upstream_probes r WHERE `+catalog.BeichenCurrentCatalogProbeSQL+`
+            AND r.protocol=b.adapter AND `+catalog.BeichenProbeBlocksRouteSQL+`
+        )
+    ) AS ready
+  ) allowed
   WHERE k.provider_id=b.provider_id AND k.model_id=btrim(b.upstream_model_name)::citext
     AND k.status='active' AND (b.credential_id IS NULL OR k.credential_id=b.credential_id)
 ) picked ON true

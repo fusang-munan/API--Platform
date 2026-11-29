@@ -18,7 +18,7 @@ func (Model) Annotations() []entschema.Annotation {
 	return []entschema.Annotation{entsql.Annotation{
 		Table: "models",
 		Checks: map[string]string{
-			"active_model_requires_credit_multiplier": "status <> 'active' OR credit_multiplier_milli IS NOT NULL",
+			"active_model_requires_credit_multiplier": "status <> 'active' OR (credit_multiplier_milli IS NOT NULL AND credit_multiplier_milli >= 10 AND credit_multiplier_milli % 10 = 0)",
 		},
 	}}
 }

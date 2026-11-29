@@ -29,8 +29,8 @@ func TestRequestProbesQueuesRefreshWhenDailyBudgetIsExhausted(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(provider))
 	mock.ExpectExec("INSERT INTO beichen_probe_jobs").WithArgs(provider).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(`FROM beichen_probe_jobs WHERE provider_id = \$1`).WithArgs(provider).
-		WillReturnRows(sqlmock.NewRows([]string{"state", "started_at", "finished_at", "last_error"}).
-			AddRow("queued", nil, nil, nil))
+		WillReturnRows(sqlmock.NewRows([]string{"state", "started_at", "finished_at", "last_error", "next_attempt"}).
+			AddRow("queued", nil, nil, nil, nil))
 	mock.ExpectQuery(regexp.QuoteMeta(probeBudgetUsedSQL)).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(500))
 
 	run, err := New(db, manager).RequestProbes(context.Background(), provider)

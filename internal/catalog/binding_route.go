@@ -13,13 +13,83 @@ import (
 
 	entsql "entgo.io/ent/dialect/sql"
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/domain"
 	security "github.com/starprince1234/Nebula-api/internal/infrastructure/crypto"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
+	entmodel "github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/model"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/provider"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/providercredential"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/providermodelcatalog"
 )
+
+// LockProviderDispatchableModels locks bound models in a stable order, then
+// takes a snapshot of published models with a route. Locking pending models
+// and inactive bindings' models also coordinates with concurrent publication.
+func LockProviderDispatchableModels(ctx context.Context, client *ent.Client, providerID uuid.UUID, manager *security.Manager) ([]*ent.Model, error) {
+	models, err := client.Model.Query().
+		Where(entmodel.HasBindingsWith(modelbinding.ProviderIDEQ(providerID))).
+		Order(ent.Asc(entmodel.FieldID)).ForUpdate().All(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return DispatchableModels(ctx, client, models, manager)
+}
+
+// DispatchableModels filters models through the same route evidence used by
+// the student catalog and gateway. Preserve the caller's order and identity.
+func DispatchableModels(
+	ctx context.Context,
+	client *ent.Client,
+	models []*ent.Model,
+	manager *security.Manager,
+) ([]*ent.Model, error) {
+	ids := make([]uuid.UUID, 0, len(models))
+	for _, model := range models {
+		if model.Status == entmodel.StatusActive {
+			ids = append(ids, model.ID)
+		}
+	}
+	routes, err := LoadModelRoutes(ctx, client, ids, manager)
+	if err != nil {
+		return nil, err
+	}
+	ready := make(map[uuid.UUID]bool, len(models))
+	for _, route := range routes {
+		if route.DispatchCredential() != "" {
+			ready[route.ModelID] = true
+		}
+	}
+	result := make([]*ent.Model, 0, len(models))
+	for _, model := range models {
+		if ready[model.ID] {
+			result = append(result, model)
+		}
+	}
+	return result, nil
+}
+
+// RequireRemainingModelRoutes rechecks the same locked models after mutation.
+// A model that already had no route cannot veto a change to healthy models.
+func RequireRemainingModelRoutes(ctx context.Context, client *ent.Client, before []*ent.Model, manager *security.Manager) error {
+	after, err := DispatchableModels(ctx, client, before, manager)
+	if err != nil || len(before) == len(after) {
+		return err
+	}
+	ready := make(map[uuid.UUID]bool, len(after))
+	for _, model := range after {
+		ready[model.ID] = true
+	}
+	affected := make([]string, 0, len(before)-len(after))
+	for _, model := range before {
+		if !ready[model.ID] {
+			affected = append(affected, model.ModelID)
+		}
+	}
+	appErr := domain.NewError(domain.CodeModelRoutingRequired, "操作会移除已发布模型最后一条可用线路")
+	appErr.Details = map[string]any{"model_ids": affected}
+	return appErr
+}
 
 func normalizeUpstreamModelID(value string) string {
 	return strings.ToLower(strings.TrimSpace(value))
@@ -35,6 +105,16 @@ const BeichenProbeAuthFailureSQL = `(r.status_code IN (401,403) OR r.error_code=
 const BeichenProbeBlocksRouteSQL = `(` + BeichenProbeAuthFailureSQL + `
  OR r.detail->>'failure_code'='GROUP_NOT_ALLOWED')`
 
+// A failed probe can remain dispatchable after a recent verified pass and a
+// temporary failure. The published protocol summary uses the same window.
+const BeichenProbeDisallowsDispatchSQL = `(
+ COALESCE(` + BeichenProbeBlocksRouteSQL + `,false) OR
+ ((r.status_code NOT BETWEEN 200 AND 299 OR r.error_code IS NOT NULL) AND NOT (
+   (r.status_code IN (408,429) OR r.status_code BETWEEN 500 AND 599 OR
+     (r.status_code=0 AND r.error_code IN ('timeout','network_error')))
+   AND COALESCE(` + beichenCurrentLastPassSQL + `
+     AND r.last_passed_at BETWEEN statement_timestamp()-interval '7 days' AND statement_timestamp(),false))))`
+
 // These predicates use the same Key evidence (e) in gateway routing.
 const BeichenCatalogAuthFailureSQL = `EXISTS (
   SELECT 1 FROM maintenance_state s
@@ -45,7 +125,7 @@ const BeichenCatalogAuthFailureSQL = `EXISTS (
 const BeichenCatalogAuthReadySQL = `NOT (` + BeichenCatalogAuthFailureSQL + `)`
 
 const BeichenCurrentCatalogProbeSQL = `r.provider_id=k.provider_id AND r.credential_id=k.credential_id
-  AND r.model=k.model_id::text AND k.status='active' AND k.catalog_source IN ` + BeichenKeyCatalogSourcesSQL + `
+  AND lower(r.model)=lower(k.model_id::text) AND k.status='active' AND k.catalog_source IN ` + BeichenKeyCatalogSourcesSQL + `
   AND ` + BeichenCurrentProbeSQL
 
 // BindingRouteReady checks catalog coverage and confirmed upstream restrictions.
@@ -62,12 +142,16 @@ func bindingRouteCredential(ctx context.Context, client *ent.Client, binding *en
 	if upstream == "" {
 		return nil, nil
 	}
-	providerRow, err := client.Provider.Get(ctx, binding.ProviderID)
-	if err != nil {
-		if ent.IsNotFound(err) {
-			return nil, nil
+	providerRow := binding.Edges.Provider
+	if providerRow == nil {
+		var err error
+		providerRow, err = client.Provider.Get(ctx, binding.ProviderID)
+		if err != nil {
+			if ent.IsNotFound(err) {
+				return nil, nil
+			}
+			return nil, err
 		}
-		return nil, err
 	}
 	if providerRow.Status != provider.StatusActive {
 		return nil, nil
@@ -75,6 +159,7 @@ func bindingRouteCredential(ctx context.Context, client *ent.Client, binding *en
 	credentialID := binding.CredentialID
 	if credentialID == nil {
 		var found bool
+		var err error
 		credentialID, found, err = FindActiveCatalogCredential(ctx, client, binding.ProviderID, upstream, uuid.Nil)
 		if err != nil || !found {
 			return nil, err
@@ -84,14 +169,15 @@ func bindingRouteCredential(ctx context.Context, client *ent.Client, binding *en
 		providercredential.IDEQ(*credentialID),
 		providercredential.ProviderIDEQ(binding.ProviderID),
 		providercredential.StatusEQ(providercredential.StatusActive),
-		providercredential.HasProviderWith(provider.StatusEQ(provider.StatusActive)),
+		providercredential.HasProviderWith(provider.StatusEQ(provider.StatusActive),
+			provider.BaseURLEQ(providerRow.BaseURL), provider.UpdatedAtEQ(providerRow.UpdatedAt)),
 		providercredential.HasModelCatalogEntriesWith(
 			providermodelcatalog.ProviderIDEQ(binding.ProviderID),
 			providermodelcatalog.StatusEQ(providermodelcatalog.StatusActive),
 			func(s *entsql.Selector) {
 				s.Where(entsql.P(func(b *entsql.Builder) {
-					b.WriteString("btrim(").WriteString(s.C(providermodelcatalog.FieldModelID)).
-						WriteString("::text)::citext = ").Arg(upstream).WriteString("::citext")
+					b.WriteString("lower(btrim(").WriteString(s.C(providermodelcatalog.FieldModelID)).
+						WriteString("::text)) = lower(").Arg(upstream).WriteByte(')')
 				}))
 			},
 		),
@@ -108,7 +194,7 @@ WHERE NOT (` + BeichenGroupUnavailableSQL + `)
   AND NOT EXISTS (
     SELECT 1 FROM provider_model_catalog k JOIN upstream_probes r ON ` + BeichenCurrentCatalogProbeSQL + `
     WHERE k.provider_id=`).Arg(binding.ProviderID).WriteString(` AND k.credential_id=e.credential_id
-      AND r.protocol=`).Arg(binding.Adapter).WriteString(` AND btrim(k.model_id::text)::citext=`).Arg(upstream).WriteString(`::citext
+      AND r.protocol=`).Arg(binding.Adapter).WriteString(` AND lower(btrim(k.model_id::text))=lower(`).Arg(upstream).WriteString(`)
       AND ` + BeichenProbeBlocksRouteSQL + `
   ))`)
 			}))

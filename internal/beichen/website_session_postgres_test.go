@@ -14,7 +14,7 @@ import (
 )
 
 func TestWebsiteSnapshotSessionVersionPostgres(t *testing.T) {
-	for _, source := range []string{"sealed", "delivered_after_clear", "database"} {
+	for _, source := range []string{"sealed", "delivered_after_clear", "database", "delivered_to_database"} {
 		t.Run(source, func(t *testing.T) {
 			ctx, db, provider, actor, _ := newActionsPostgres(t)
 			s := New(db, switchTestManager(t))
@@ -151,7 +151,7 @@ func TestWebsiteSnapshotSessionVersionPostgres(t *testing.T) {
 				if rotated, err := capture.Load(); err != nil || rotated.WebRefresh != newRefresh {
 					t.Fatalf("refresh rotation was not saved: %v", err)
 				}
-			case "database":
+			case "database", "delivered_to_database":
 				login(newAccess)
 			}
 			wait := func(done <-chan error) error {

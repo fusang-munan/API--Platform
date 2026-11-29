@@ -45,6 +45,9 @@ func (s *Service) fetchWebsiteUsageDay(ctx context.Context, bearer string, key l
 		if err != nil {
 			return websiteUsageDay{}, err
 		}
+		if len(page.Rejections) > 0 {
+			return websiteUsageDay{}, errReceiptPagination
+		}
 		if index == 1 {
 			total = *page.Data.Total
 		}

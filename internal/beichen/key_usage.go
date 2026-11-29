@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/catalog"
 	"github.com/starprince1234/Nebula-api/internal/domain"
 )
 
@@ -66,7 +67,8 @@ func (s *Service) fetchWebsiteKeyUsage(ctx context.Context, job syncJob, credent
 		check, err = readWebsiteKey(ctx, s, access, key, func(bearer string, identity listedKey) (websiteKeyCheck, error) {
 			check := websiteKeyCheck{key: identity}
 			check.catalog, check.catalogErr = s.fetchBillingCatalog(ctx, job, bearer, key, identity)
-			if panelAuthFailed(check.catalogErr) || !validWebsiteGroupID(identity.GroupID) {
+			if panelAuthFailed(check.catalogErr) || catalog.BeichenRetryAt(check.catalogErr).After(time.Now()) ||
+				!validWebsiteGroupID(identity.GroupID) {
 				return check, check.catalogErr
 			}
 			// Also refresh the most recent completed day for reconciliation.
@@ -74,7 +76,7 @@ func (s *Service) fetchWebsiteKeyUsage(ctx context.Context, job syncJob, credent
 				result, err := s.fetchWebsiteUsageDay(ctx, bearer, identity, day)
 				if err != nil {
 					check.usageErr = errors.Join(check.usageErr, fmt.Errorf("%s：%w", day, err))
-					if panelAuthFailed(err) {
+					if panelAuthFailed(err) || catalog.BeichenRetryAt(err).After(time.Now()) {
 						break
 					}
 					continue
@@ -90,7 +92,8 @@ func (s *Service) fetchWebsiteKeyUsage(ctx context.Context, job syncJob, credent
 	if check.key.ID == 0 {
 		check.catalogErr, check.usageErr = err, err
 	}
-	if (panelAuthFailed(check.catalogErr) || !validWebsiteGroupID(check.key.GroupID)) &&
+	if (panelAuthFailed(check.catalogErr) || catalog.BeichenRetryAt(check.catalogErr).After(time.Now()) ||
+		!validWebsiteGroupID(check.key.GroupID)) &&
 		len(check.days) == 0 && check.usageErr == nil {
 		check.usageErr = check.catalogErr
 	}
@@ -215,10 +218,10 @@ func (s *Service) saveWebsiteUsageDay(ctx context.Context, tx *sql.Tx, id uuid.U
 INSERT INTO beichen_key_usage_days AS prior (credential_id,key_digest,day,unit,daily_usage,model_stats,
  model_fetched_at,fetched_at,website_key_id,raw_website_pages)
 VALUES ($1,$2,$3::text::date,$4,$5::jsonb,$6::jsonb,$7,$7,$8,$9)
-ON CONFLICT (credential_id,key_digest,day) DO UPDATE SET unit=excluded.unit,daily_usage=excluded.daily_usage,
+ON CONFLICT ON CONSTRAINT beichen_key_usage_days_identity DO UPDATE SET unit=excluded.unit,daily_usage=excluded.daily_usage,
  model_stats=excluded.model_stats,model_fetched_at=excluded.model_fetched_at,fetched_at=excluded.fetched_at,
- website_key_id=excluded.website_key_id,raw_website_pages=excluded.raw_website_pages
-WHERE prior.fetched_at <= excluded.fetched_at OR prior.website_key_id IS DISTINCT FROM excluded.website_key_id`,
+ raw_website_pages=excluded.raw_website_pages
+WHERE prior.fetched_at <= excluded.fetched_at`,
 		id, digest, day.daily.Date, day.unit, string(daily), string(models), at, key, pages)
 	return err
 }

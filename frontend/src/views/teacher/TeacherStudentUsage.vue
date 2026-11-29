@@ -19,6 +19,8 @@ const pageSize = 20
 const report = ref<TeacherStudentUsagePage>()
 const loading = ref(true)
 const error = ref('')
+const listError = ref('')
+const listUpdatedAt = ref<Date>()
 const projects = ref<Project[]>([])
 const projectsLoading = ref(true)
 const projectsError = ref('')
@@ -26,6 +28,7 @@ const expanded = ref<string>()
 const detail = ref<TeacherStudentUsageDetail>()
 const detailLoading = ref(false)
 const detailError = ref('')
+const detailStale = ref(false)
 const lastPage = computed(() => Math.max(1, Math.ceil((report.value?.total ?? 0) / (report.value?.page_size ?? pageSize))))
 const projectOptions = computed(() => {
   const names = new Map<string, number>()
@@ -37,6 +40,7 @@ const projectOptions = computed(() => {
   }))
 })
 const beijingTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Asia/Shanghai' })
+const detailTimeoutMs = 8_000
 
 let listRequest: AbortController | undefined
 let detailRequest: AbortController | undefined
@@ -56,9 +60,11 @@ async function loadProjects() {
 
 function closeDetail() {
   detailRequest?.abort()
+  detailRequest = undefined
   expanded.value = undefined
   detail.value = undefined
   detailError.value = ''
+  detailStale.value = false
   detailLoading.value = false
 }
 
@@ -71,6 +77,7 @@ async function loadList(page: number, refresh = false) {
     loading.value = true
     report.value = undefined
     error.value = ''
+    listError.value = ''
   }
   try {
     const result = await teacherUsageAPI.students({ ...appliedFilters, page, page_size: pageSize }, controller.signal)
@@ -81,9 +88,15 @@ async function loadList(page: number, refresh = false) {
       return
     }
     report.value = result
+    listUpdatedAt.value = new Date()
+    listError.value = ''
     if (refresh && expanded.value && !result.items.some(item => item.user_id === expanded.value)) closeDetail()
   } catch (caught) {
-    if (!refresh && !controller.signal.aborted) error.value = apiErrorMessage(caught, '学生用量加载失败')
+    if (!controller.signal.aborted) {
+      const message = apiErrorMessage(caught, '学生用量加载失败')
+      if (refresh && report.value) listError.value = `列表刷新失败：${message}`
+      else error.value = message
+    }
   } finally {
     if (!controller.signal.aborted) loading.value = false
   }
@@ -97,17 +110,36 @@ function applyFilters() {
 async function loadDetail(userId: string, refresh = false) {
   detailRequest?.abort()
   const controller = detailRequest = new AbortController()
+  let timedOut = false
+  const timer = window.setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, detailTimeoutMs)
   expanded.value = userId
-  if (!refresh) detail.value = undefined
+  if (!refresh) {
+    detail.value = undefined
+    detailStale.value = false
+  } else {
+    detailStale.value = Boolean(detail.value)
+  }
   detailLoading.value = true
   detailError.value = ''
   try {
     const result = await teacherUsageAPI.student(userId, appliedFilters, controller.signal)
-    if (!controller.signal.aborted) detail.value = result
+    if (!controller.signal.aborted) {
+      detail.value = result
+      detailStale.value = false
+    }
   } catch (caught) {
-    if (!controller.signal.aborted) detailError.value = apiErrorMessage(caught, '学生用量明细加载失败')
+    if (timedOut) detailError.value = '学生明细读取超时；学生列表仍可用，已保留上次明细。'
+    else if (!controller.signal.aborted) detailError.value = apiErrorMessage(caught, '学生用量明细加载失败')
   } finally {
-    if (!controller.signal.aborted) detailLoading.value = false
+    window.clearTimeout(timer)
+    if (detailRequest === controller) {
+      detailRequest = undefined
+      detailLoading.value = false
+      detailStale.value = Boolean(detail.value && detailError.value)
+    }
   }
 }
 
@@ -171,6 +203,14 @@ onBeforeUnmount(() => {
         <button class="button ghost" type="button" @click="loadList(requestedPage)">重试加载</button>
       </div>
       <template v-else-if="report">
+        <div v-if="listError" class="report-message report-stale" role="alert">
+          <p class="error">{{ listError }}</p>
+          <p class="muted">
+            当前显示上次成功读取的列表。数据时间（北京时间）：
+            {{ listUpdatedAt ? beijingTime.format(listUpdatedAt) : '未知' }}。
+          </p>
+          <button class="button ghost" type="button" @click="loadList(requestedPage, true)">重试刷新列表</button>
+        </div>
         <EmptyState v-if="!report.items.length" title="所选范围内没有学生用量" />
         <template v-else>
           <table class="usage-table" aria-label="按学生汇总">
@@ -199,7 +239,12 @@ onBeforeUnmount(() => {
                   </button>
                 </th>
                 <td><span class="mobile-label" aria-hidden="true">项目 · Key 数</span>{{ student.project_count }} · {{ student.key_count }}</td>
-                <td><span class="mobile-label" aria-hidden="true">已扣积分</span><strong>{{ student.credits }}</strong></td>
+                <td>
+                  <span class="mobile-label" aria-hidden="true">已扣积分</span><strong>{{ student.credits }}</strong>
+                  <small v-if="Number(student.legacy_aggregate_gap)" class="muted">
+                    {{ student.legacy_aggregate_gap_note || '历史汇总缺明细' }} {{ student.legacy_aggregate_gap }} 积分
+                  </small>
+                </td>
                 <td>
                   <span class="mobile-label" aria-hidden="true">调用次数</span>{{ student.calls }}
                   <small class="muted">扣费 {{ student.calls - student.zero_cost_calls }} · 零额 {{ student.zero_cost_calls }}</small>
@@ -221,12 +266,17 @@ onBeforeUnmount(() => {
               <tr v-if="expanded === student.user_id" :id="`details-${student.user_id}`" class="detail-row">
                 <td colspan="7">
                   <p v-if="detailLoading && !detail" class="muted" role="status">正在加载 Key 和模型明细…</p>
-                  <div v-else-if="detailError" role="alert">
+                  <p v-if="detailLoading && detail" class="muted detail-stale" role="status">正在更新明细，页面仍保留上次结果…</p>
+                  <div v-if="detailStale && detailError && detail" class="detail-stale" role="status">
+                    <p class="error">明细陈旧：{{ detailError }}</p>
+                    <button class="button ghost" type="button" @click="loadDetail(student.user_id, true)">重试更新明细</button>
+                  </div>
+                  <div v-if="detailError && !detail" role="alert">
                     <p class="error">{{ detailError }}</p>
                     <button class="button ghost" type="button" @click="loadDetail(student.user_id)">重试明细</button>
                   </div>
-                  <TeacherStudentUsageDetails v-else-if="detail?.projects.length" :detail="detail" />
-                  <EmptyState v-else title="所选范围内没有用量明细" />
+                  <TeacherStudentUsageDetails v-if="detail?.projects.length" :detail="detail" />
+                  <EmptyState v-else-if="detail && !detailLoading" title="所选范围内没有用量明细" />
                 </td>
               </tr>
             </tbody>

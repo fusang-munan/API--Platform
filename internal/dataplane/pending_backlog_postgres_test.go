@@ -212,7 +212,9 @@ func TestBeichenPendingBacklogConfirmationPostgres(t *testing.T) {
 	}
 	t.Setenv("NEBULA_PENDING_AUTO_SETTLE", "1")
 	preview, err := usage.PendingAuditBacklog(f.ctx, f.db, f.provider, false, 200, 0, "")
-	if err != nil || preview.AutoSettle != 1 || preview.Narrow != 2 || preview.Exact != 1 || preview.Rows[0].StudentCredits != "0.01562" {
+	// The manual quote cannot price this usage from the stored split, so it is
+	// reported as unknown instead of borrowing the upstream fixed-rate range.
+	if err != nil || preview.AutoSettle != 1 || preview.Narrow != 1 || preview.Exact != 1 || preview.Unknown != 1 || preview.Rows[0].StudentCredits != "0.01562" {
 		t.Fatalf("preview=%+v err=%v", preview, err)
 	}
 	type outcome struct {

@@ -120,7 +120,7 @@ func (metrics *ResponseMetrics) applyPayload(adapter modelbinding.Adapter, paylo
 	metrics.noteResponseID(payload["id"])
 	var envelope string
 	switch adapter {
-	case modelbinding.AdapterOpenaiResponses:
+	case modelbinding.AdapterOpenaiResponses, modelbinding.AdapterOpenaiRealtime:
 		envelope = "response"
 		metrics.noteResponseID(payload["response_id"])
 	case modelbinding.AdapterAnthropic:
@@ -134,6 +134,9 @@ func (metrics *ResponseMetrics) applyPayload(adapter modelbinding.Adapter, paylo
 		}
 	}
 	metrics.MergeProtocolUsage(adapter, payload["usage"])
+	if adapter == modelbinding.AdapterCohereRerankV2 {
+		metrics.MergeProtocolUsage(adapter, jsonObject(payload["meta"])["billed_units"])
+	}
 }
 
 func (metrics ResponseMetrics) geminiTerminalComplete() bool {
@@ -157,7 +160,7 @@ func (metrics ResponseMetrics) geminiTerminalComplete() bool {
 func (metrics *ResponseMetrics) noteGeminiPricingEvidence(payload map[string]json.RawMessage) {
 	for _, field := range []string{"modelVersion", "model"} {
 		if reported := strings.TrimPrefix(rawString(payload[field]), "models/"); reported != "" {
-			if metrics.geminiModel != "" && metrics.geminiModel != reported {
+			if metrics.geminiModel != "" && !strings.EqualFold(metrics.geminiModel, reported) {
 				metrics.geminiReview = beichenModelMismatch
 			}
 			metrics.geminiModel = reported
@@ -182,7 +185,8 @@ func (metrics *ResponseMetrics) noteGeminiPricingEvidence(payload map[string]jso
 func (metrics ResponseMetrics) beichenGeminiResponseReview(expectedModel string) string {
 	// Gemini binds the model in the dispatched URL. modelVersion, when
 	// present, can invalidate that evidence. It need not appear in every frame.
-	if metrics.geminiModel != "" && metrics.geminiModel != strings.TrimPrefix(expectedModel, "models/") {
+	if metrics.geminiModel != "" &&
+		!strings.EqualFold(strings.TrimSpace(metrics.geminiModel), strings.TrimSpace(strings.TrimPrefix(expectedModel, "models/"))) {
 		return beichenModelMismatch
 	}
 	return metrics.geminiReview

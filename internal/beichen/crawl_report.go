@@ -98,8 +98,19 @@ func (s *Service) CrawlDirectory(ctx context.Context, options CrawlOptions) (Cra
 			}
 			groupSummary, err = s.auditCrawlCoverage(ctx, provider, &crawl, err)
 			if options.CompareModels && crawl.membershipComplete && crawl.ModelCount != 0 {
-				crawl.KeyModelComparisons, crawl.KeyModelError = s.crawlKeyModels(ctx, provider, &crawl, options.PanelToken)
+				var compareErr error
+				crawl.KeyModelComparisons, compareErr = s.crawlKeyModels(ctx, provider, &crawl, options.PanelToken)
+				if compareErr == nil && len(crawl.KeyModelComparisons) == 0 {
+					compareErr = errors.New("没有可核对型号的已登记北辰渠道")
+				}
+				if compareErr != nil {
+					crawl.KeyModelError = compareErr.Error()
+					err = errors.Join(err, compareErr)
+				}
 				crawl.DurationMS = time.Since(crawl.StartedAt).Milliseconds()
+			} else if options.CompareModels {
+				crawl.KeyModelError = "官网目录不完整或为空，无法核对型号"
+				err = errors.Join(err, errors.New(crawl.KeyModelError))
 			}
 		}
 	}

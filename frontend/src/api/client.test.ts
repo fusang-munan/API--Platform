@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { APIError, apiErrorMessage, networkActivity, request, token } from './client'
+import { createPinia, setActivePinia } from 'pinia'
+import { APIError, apiErrorMessage, bindSessionRefresh, networkActivity, request, token } from './client'
 import { authAPI } from './auth'
+import type { Role, Session } from './types'
+import { useAuthStore } from '../store/auth'
 
 describe('API client', () => {
-  afterEach(() => { vi.unstubAllGlobals(); token.set(null); networkActivity.reads = 0; networkActivity.writes = 0 })
+  afterEach(() => { vi.unstubAllGlobals(); bindSessionRefresh(undefined); token.set(null); networkActivity.reads = 0; networkActivity.writes = 0 })
 
   it('parses structured errors', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: { code: 'MODEL_NOT_READY', message: '模型尚未就绪', details: { model_ids: ['m1'] } } }), { status: 409, headers: { 'Content-Type': 'application/json' } })))
@@ -39,6 +42,85 @@ describe('API client', () => {
     vi.stubGlobal('fetch', fetchMock)
     await Promise.all([request<{ok:boolean}>('/api/v1/me'), request<{ok:boolean}>('/api/v1/me')])
     expect(refreshes).toBe(1)
+  })
+
+  function fixtureSession(id: string, role: Role, access: string, name = 'Fixture'): Session {
+    return {
+      identity: role, identities: [role], access_token: access, expires_in: 300, token_type: 'Bearer',
+      user: { id, role, name, email: `${id}@example.test`, status: 'active', created_at: '' },
+    }
+  }
+
+  it('updates the current user and available identities before retrying with the new token', async () => {
+    setActivePinia(createPinia())
+    const auth = useAuthStore()
+    const first = fixtureSession('first', 'student', 'initial')
+    const second = { ...fixtureSession('first', 'student', 'fresh', 'Updated'), identities: ['student', 'mentor'] }
+    let refreshes = 0
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/auth/refresh')) {
+        return Response.json({ data: ++refreshes === 1 ? first : second })
+      }
+      return new Headers(init?.headers).get('Authorization') === 'Bearer fresh'
+        ? Response.json({ data: { ok: true } })
+        : Response.json({}, { status: 401 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await auth.bootstrap()
+    await expect(request('/api/v1/student/usage')).resolves.toEqual({ ok: true })
+    expect(auth.user?.name).toBe('Updated')
+    expect(auth.identities).toEqual(['student', 'mentor'])
+    expect(auth.identity).toBe('student')
+  })
+
+  it.each([
+    ['another account', 'other', 'student'],
+    ['another identity', 'first', 'mentor'],
+  ] as const)('keeps an old write from retrying under %s', async (_, id, role) => {
+    setActivePinia(createPinia())
+    const auth = useAuthStore()
+    let refreshes = 0
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/auth/refresh')) {
+        return Response.json({ data: ++refreshes === 1
+          ? fixtureSession('first', 'student', 'initial')
+          : fixtureSession(id, role, 'other-session') })
+      }
+      return Response.json({}, { status: 401 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await auth.bootstrap()
+    const path = '/api/v1/student/api-keys'
+    await expect(request(path, { method: 'POST', body: '{}' })).rejects.toMatchObject({ code: 'SESSION_CHANGED' })
+    expect(fetchMock.mock.calls.filter(([url]) => url === path)).toHaveLength(1)
+    expect(token.get()).toBeNull()
+    expect(auth.user).toBeNull()
+  })
+
+  it.each([
+    [503, 'DEPENDENCY_UNAVAILABLE'], [409, 'REFRESH_IN_PROGRESS'],
+  ])('surfaces refresh HTTP %s without discarding the workspace or retrying public login', async (status, code) => {
+    setActivePinia(createPinia())
+    const auth = useAuthStore()
+    let refreshes = 0
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input)
+      if (path.endsWith('/auth/refresh')) {
+        return ++refreshes === 1 ? Response.json({ data: fixtureSession('first', 'student', 'initial') })
+          : Response.json({ error: { code } }, { status })
+      }
+      if (path.endsWith('/auth/login')) {
+        return Response.json({ error: { code: 'INVALID_CREDENTIALS' } }, { status: 401 })
+      }
+      return Response.json({}, { status: 401 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await auth.bootstrap()
+    await expect(request('/api/v1/student/usage')).rejects.toMatchObject({ code })
+    expect(auth.user?.id).toBe('first')
+    expect(token.get()).toBe('initial')
+    await expect(authAPI.login({ email: 'fixture@example.test', password: 'Fixture1234' })).rejects.toMatchObject({ code: 'INVALID_CREDENTIALS' })
+    expect(refreshes).toBe(2)
   })
 
   it('tracks reads and always clears activity after failures', async () => {

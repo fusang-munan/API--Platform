@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/beichen"
+	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
 )
 
 // A disabled audit principal with an invalid password hash and no login profiles.
@@ -311,7 +312,7 @@ func (s *Service) provisionChannel(ctx context.Context, tx *sql.Tx, provider uui
 		if c.Restore || current.actor.UUID != provisionActor {
 			return false, errors.New("已有渠道推理 Key 不同，请核对教师配置")
 		}
-		if err := retireProvisionCredential(ctx, tx, current, c); err != nil {
+		if err := s.retireProvisionCredential(ctx, tx, provider, current, c); err != nil {
 			return false, err
 		}
 	}
@@ -375,7 +376,7 @@ func (s *Service) provisionChannel(ctx context.Context, tx *sql.Tx, provider uui
 		if c.Restore || current.actor.UUID != provisionActor {
 			return false, errors.New("已有渠道推理 Key 不同，请核对教师配置")
 		}
-		if err := retireProvisionCredential(ctx, tx, current, c); err != nil {
+		if err := s.retireProvisionCredential(ctx, tx, provider, current, c); err != nil {
 			return false, err
 		}
 	}
@@ -414,7 +415,12 @@ func (s *Service) provisionKeyMatches(r *provisionCredential, fingerprint [sha25
 
 // New upstream credentials need their own UUID for historical usage, prices
 // and receipts. Explicit model bindings retain their original owner.
-func retireProvisionCredential(ctx context.Context, tx *sql.Tx, current *provisionCredential, c *provisionChannel) error {
+func (s *Service) retireProvisionCredential(ctx context.Context, tx *sql.Tx, provider uuid.UUID, current *provisionCredential, c *provisionChannel) error {
+	client := ent.ClientForSQLTx(tx)
+	protected, err := s.lockProviderDispatchableModels(ctx, client, provider)
+	if err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `
 UPDATE provider_credentials
 SET label=$2,status='inactive',updated_at=clock_timestamp(),retired_at=clock_timestamp()
@@ -424,7 +430,7 @@ WHERE id=$1`, current.id, c.archivedLabel(current.id)); err != nil {
 	if err := beichen.RetireCredentialCatalogTx(ctx, tx, current.id); err != nil {
 		return errors.New("旧凭据目录停用失败")
 	}
-	return nil
+	return s.requireRemainingModelRoutes(ctx, client, protected)
 }
 
 func (s *Service) restoreProvisionGemini(ctx context.Context, tx *sql.Tx, provider uuid.UUID, existing *provisionCredential, c *provisionChannel, fingerprint [sha256.Size]byte) error {

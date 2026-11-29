@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/domain"
+	security "github.com/starprince1234/Nebula-api/internal/infrastructure/crypto"
 	entmodel "github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/model"
 	"github.com/starprince1234/Nebula-api/internal/usage"
 )
@@ -61,9 +62,10 @@ type ModelCapability struct {
 // BeichenBinding links the catalog's raw upstream ID to a school model.
 // Published describes configuration; BindingReady also requires current Key evidence.
 type BeichenBinding struct {
-	SchoolModel string `json:"school_model"`
-	Priority    int    `json:"priority"`
-	Published   bool   `json:"published"`
+	SchoolModel   string `json:"school_model"`
+	Priority      int    `json:"priority"`
+	Published     bool   `json:"published"`
+	DispatchReady bool   `json:"dispatch_ready"`
 	ProtocolCapability
 }
 
@@ -85,26 +87,18 @@ type RetiredBeichenModel struct {
 const BeichenKeyEvidenceSQL = `SELECT c.id AS credential_id, c.updated_at AS revision,
    cat.last_success AS catalog_at, cat.last_error AS catalog_error,
    mv.effective_at AS multiplier_at, mv.stale_at AS multiplier_stale_at,
-   GREATEST(c.updated_at, changed.group_at, history.group_at,
-     CASE WHEN identity.key_id IS NOT NULL AND
-          (observed.key_id <> identity.key_id OR access.upstream_key_id <> identity.key_id)
-       THEN identity.checked_at END,
-     CASE WHEN COALESCE(inventory.group_id, identity.group_id)>0 AND
-          COALESCE(w.group_id, mv.group_id, access.group_id) <>
-            COALESCE(inventory.group_id, identity.group_id)
-       THEN COALESCE(history.group_at, changed.group_at, GREATEST(identity.checked_at,inventory.last_seen)) END
-   ) AS evidence_since,
+   boundary.evidence_since, inventory.enabled AS website_key_enabled,
    NULLIF(known.group_id,0) AS group_id,
-   GREATEST(CASE WHEN scan_denial.checked_at IS NOT NULL AND
+   GREATEST(CASE WHEN scan_denial.checked_at>=boundary.evidence_since AND
        (known.group_id IS NULL OR scan_denial.group_id IS NOT DISTINCT FROM known.group_id)
      THEN scan_denial.checked_at END,
      COALESCE(GREATEST(identity.checked_at,inventory.last_seen),observed.checked_at,
      w.checked_at,mv.effective_at,access.updated_at)) AS group_checked_at,
    CASE
-     WHEN scan_denial.checked_at IS NOT NULL AND
+     WHEN inventory.enabled=false THEN 'not_allowed'
+     WHEN scan_denial.checked_at>=boundary.evidence_since AND
        (known.group_id IS NULL OR scan_denial.group_id IS NOT DISTINCT FROM known.group_id) THEN 'not_allowed'
      WHEN known.group_id=0 THEN 'not_found'
-     WHEN inventory.enabled=false AND inventory.last_seen>=COALESCE(identity.checked_at,c.updated_at) THEN 'not_allowed'
      WHEN observed.state='not_allowed' AND observed.group_id IS NOT DISTINCT FROM
           known.group_id THEN observed.state
      WHEN identity.key_id IS NOT NULL AND COALESCE(inventory.group_id,identity.group_id) IS NULL THEN 'pending'
@@ -133,7 +127,8 @@ const BeichenKeyEvidenceSQL = `SELECT c.id AS credential_id, c.updated_at AS rev
  LEFT JOIN beichen_panel_access access ON access.credential_id=c.id AND access.updated_at=c.updated_at
  LEFT JOIN beichen_website_catalogs w ON w.credential_id=c.id AND w.credential_revision=c.updated_at
  LEFT JOIN LATERAL (
-   SELECT (b->>'key_id')::bigint AS key_id,(b->>'group_id')::bigint AS group_id,(b->>'checked_at')::timestamptz AS checked_at
+   SELECT (b->>'key_id')::bigint AS key_id,(b->>'group_id')::bigint AS group_id,
+     (b->>'checked_at')::timestamptz AS checked_at,(b->>'changed_at')::timestamptz AS changed_at
    FROM jsonb_extract_path(billing.website_group_observation,'confirmed_key_binding') b
    WHERE (b->>'credential_revision')::timestamptz=c.updated_at
  ) identity ON true
@@ -157,22 +152,34 @@ const BeichenKeyEvidenceSQL = `SELECT c.id AS credential_id, c.updated_at AS rev
  ) mv ON true
  LEFT JOIN LATERAL (
    SELECT max(effective_at) AS group_at FROM (
-     SELECT effective_at,group_id,lag(group_id) OVER (ORDER BY effective_at,id) AS prior_group
+     SELECT effective_at,group_id,lag(group_id) OVER ordered AS prior_group,lag(id) OVER ordered AS prior_id
      FROM beichen_multiplier_versions
-     WHERE credential_id=c.id AND group_id IS NOT NULL AND effective_at<=statement_timestamp()
-   ) versions WHERE prior_group<>group_id
+     WHERE credential_id=c.id AND effective_at<=statement_timestamp()
+     WINDOW ordered AS (ORDER BY effective_at,id)
+   ) versions WHERE prior_id IS NOT NULL AND prior_group IS DISTINCT FROM group_id
  ) changed ON true
  LEFT JOIN LATERAL (
    SELECT max(observed_at) AS group_at FROM (
-     SELECT observed_at,group_id,lag(group_id) OVER (ORDER BY id) AS prior_group
+     SELECT observed_at,group_id,lag(group_id) OVER ordered AS prior_group,lag(id) OVER ordered AS prior_id
      FROM beichen_website_key_rate_versions
      WHERE provider_id=c.provider_id AND upstream_key_id=COALESCE(inventory.upstream_key_id,identity.key_id)
-       AND group_id IS NOT NULL
-   ) versions WHERE prior_group<>group_id
+     WINDOW ordered AS (ORDER BY id)
+   ) versions WHERE prior_id IS NOT NULL AND prior_group IS DISTINCT FROM group_id
  ) history ON true
  CROSS JOIN LATERAL (
    SELECT COALESCE(inventory.group_id,identity.group_id,observed.group_id,w.group_id,mv.group_id,access.group_id) AS group_id
- ) known`
+ ) known
+ CROSS JOIN LATERAL (
+   SELECT GREATEST(c.updated_at, changed.group_at, history.group_at, identity.changed_at,
+     CASE WHEN identity.key_id IS NOT NULL AND
+          (observed.key_id <> identity.key_id OR access.upstream_key_id <> identity.key_id)
+       THEN identity.checked_at END,
+     CASE WHEN COALESCE(inventory.group_id, identity.group_id)>0 AND
+          COALESCE(w.group_id, mv.group_id, access.group_id) <>
+            COALESCE(inventory.group_id, identity.group_id)
+       THEN COALESCE(history.group_at, changed.group_at, GREATEST(identity.checked_at,inventory.last_seen)) END
+   ) AS evidence_since
+ ) boundary`
 
 const BeichenKeyEvidenceCTE = `beichen_key_evidence AS (
  ` + BeichenKeyEvidenceSQL + ` WHERE c.provider_id=$1
@@ -226,6 +233,27 @@ const BeichenFixedPriceSQL = `(price.school_input IS NOT NULL AND price.school_o
    AND price.school_cache_read IS NOT NULL AND price.school_cache_write IS NOT NULL
    AND ` + BeichenFollowPriceCurrentSQL + `
  )))`
+
+// These fragments share the quote selected for the current Key/model between
+// publication, replacement and dispatch. k.model_id retains the catalog casing.
+const BeichenRoutePriceJoinsSQL = `
+LEFT JOIN LATERAL (
+ SELECT effective_at,expires_at,credential_revision,credential_ciphertext_sha256,group_id,model_pricing
+ FROM beichen_panel_snapshots WHERE credential_id=e.credential_id AND effective_at<=statement_timestamp()
+ ORDER BY effective_at DESC LIMIT 1
+) snap ON true
+CROSS JOIN LATERAL beichen_price_at(e.credential_id,k.model_id::text,statement_timestamp()) price
+LEFT JOIN beichen_price_versions version ON version.id=price.upstream_version
+`
+
+const beichenCatalogSnapshotTermsSQL = `(
+   SELECT term.value FROM jsonb_each(snap.model_pricing) term
+   WHERE lower(term.key)=lower(k.model_id::text)
+   ORDER BY term.key COLLATE "C" LIMIT 1
+ )`
+
+const BeichenRoutePriceTermsSQL = `CASE WHEN version.source IS DISTINCT FROM 'derived_from_usage'
+ AND ` + BeichenPanelQuoteCurrentSQL + ` THEN ` + beichenCatalogSnapshotTermsSQL + ` END`
 
 // Catalog and binding join on the exact upstream ID used by the gateway
 // (trimmed and case insensitive). A website spelling variant can explain a
@@ -307,10 +335,11 @@ SELECT COALESCE(k.model_id::text,b.model,w.model),n.credential_id,COALESCE(c.lab
  COALESCE(b.routes,'[]'::jsonb),probes.observations,
  price.mode,COALESCE(` + BeichenFixedPriceSQL + `,false),
  COALESCE(version.source='derived_from_usage' AND ` + BeichenPanelQuoteCurrentSQL + `,false),
- CASE WHEN ` + BeichenPanelQuoteCurrentSQL + ` THEN snap.model_pricing->k.model_id::text END,
+ CASE WHEN ` + BeichenPanelQuoteCurrentSQL + ` THEN ` + beichenCatalogSnapshotTermsSQL + ` END,
  COALESCE(snap.expires_at<=statement_timestamp() AND ` + beichenPanelQuoteIdentitySQL + `
-   AND NULLIF(snap.model_pricing->k.model_id::text,'null'::jsonb) IS NOT NULL,false),
- COALESCE(e.multiplier_state,'not_applicable')
+   AND NULLIF(` + beichenCatalogSnapshotTermsSQL + `,'null'::jsonb) IS NOT NULL,false),
+ COALESCE(e.multiplier_state,'not_applicable'),c.credential_ciphertext,
+ NOT (` + BeichenCatalogAuthReadySQL + `)
 FROM names n JOIN providers p ON p.id=$1
 LEFT JOIN provider_credentials c ON c.id=n.credential_id AND c.provider_id=p.id
 LEFT JOIN beichen_key_evidence e ON e.credential_id=c.id
@@ -326,10 +355,10 @@ LEFT JOIN beichen_price_versions version ON version.id=price.upstream_version
 CROSS JOIN LATERAL (
  SELECT COALESCE(jsonb_object_agg(r.protocol,jsonb_build_object('checked_at',r.checked_at,
    'last_passed_at',CASE WHEN ` + beichenCurrentLastPassSQL + ` THEN r.last_passed_at END,
-   'status_code',r.status_code,'error_code',r.error_code)),'{}'::jsonb) AS observations
+   'status_code',r.status_code,'error_code',r.error_code) ORDER BY r.checked_at,r.model DESC),'{}'::jsonb) AS observations
  FROM upstream_probes r
- WHERE r.provider_id=p.id AND r.credential_id=c.id AND r.model=k.model_id::text
-  AND ` + BeichenCurrentProbeSQL + ` AND ` + BeichenKeyListsModelSQL + ` AND ` + BeichenGroupAllowsRouteSQL + `
+ WHERE ` + BeichenCurrentCatalogProbeSQL + `
+  AND ` + BeichenKeyListsModelSQL + ` AND ` + BeichenGroupAllowsRouteSQL + `
   AND p.status='active' AND c.status='active'
 ) probes
 ORDER BY n.name_key,c.label,c.id`
@@ -338,13 +367,14 @@ type capabilityRow struct {
 	ModelCapability
 	hasCredential, keyListed, websiteListed, catalogCurrent, hadCatalog bool
 	groupAllowed, groupBlocked                                          bool
+	authFailed                                                          bool
 	fixedPrice, derivedPrice, priceExpired                              bool
 	priceMode                                                           string
 	priceTerms                                                          []byte
 	entryRaw, declaredJSON, bindingsJSON, probesJSON                    []byte
 }
 
-func ReadBeichenCapabilities(ctx context.Context, db *sql.DB, providerID uuid.UUID) (BeichenCapabilities, error) {
+func ReadBeichenCapabilities(ctx context.Context, db *sql.DB, providerID uuid.UUID, crypto ...*security.Manager) (BeichenCapabilities, error) {
 	var view BeichenCapabilities
 	if db == nil {
 		return view, domain.NewError(domain.CodeDependencyUnavailable, "北辰能力目录数据库不可用")
@@ -360,7 +390,7 @@ func ReadBeichenCapabilities(ctx context.Context, db *sql.DB, providerID uuid.UU
 		return view, domain.NewError(domain.CodeNotFound, "北辰供应商不存在")
 	}
 	if err == nil {
-		view, err = ReadBeichenCapabilitySnapshot(ctx, tx, providerID)
+		view, err = ReadBeichenCapabilitySnapshot(ctx, tx, providerID, crypto...)
 	}
 	if err == nil {
 		err = tx.Commit()
@@ -373,14 +403,14 @@ func ReadBeichenCapabilities(ctx context.Context, db *sql.DB, providerID uuid.UU
 
 // ReadBeichenCapabilitySnapshot is also used by the overview so it can reuse
 // the same route evidence and retirement decisions in its read transaction.
-func ReadBeichenCapabilitySnapshot(ctx context.Context, tx *sql.Tx, providerID uuid.UUID) (BeichenCapabilities, error) {
+func ReadBeichenCapabilitySnapshot(ctx context.Context, tx *sql.Tx, providerID uuid.UUID, crypto ...*security.Manager) (BeichenCapabilities, error) {
 	view := BeichenCapabilities{Capabilities: []ModelCapability{}, Gaps: []CapabilityGap{}}
 	retired, err := readRetiredBeichenModels(ctx, tx, providerID)
 	if err != nil {
 		return view, err
 	}
 	view.RetiredModels = retired
-	return view, readCapabilityRows(ctx, tx, providerID, &view)
+	return view, readCapabilityRows(ctx, tx, providerID, &view, crypto...)
 }
 
 // An enabled legacy binding on a disabled Key remains a repair case. A
@@ -465,20 +495,33 @@ AND NOT EXISTS (
 	return retired, rows.Err()
 }
 
-func readCapabilityRows(ctx context.Context, tx *sql.Tx, providerID uuid.UUID, view *BeichenCapabilities) error {
+func readCapabilityRows(ctx context.Context, tx *sql.Tx, providerID uuid.UUID, view *BeichenCapabilities, crypto ...*security.Manager) error {
 	rows, err := tx.QueryContext(ctx, readBeichenCapabilitiesSQL, providerID)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
+	readable := make(map[uuid.UUID]bool)
 	for rows.Next() {
 		var row capabilityRow
+		var ciphertext []byte
 		if err := rows.Scan(&row.Model, &row.CredentialID, &row.CredentialLabel,
 			&row.KeyEnabled, &row.hasCredential, &row.GroupID, &row.GroupStatus, &row.GroupCheckedAt, &row.groupAllowed, &row.groupBlocked,
 			&row.keyListed, &row.websiteListed, &row.catalogCurrent, &row.hadCatalog,
 			&row.entryRaw, &row.declaredJSON, &row.Published, &row.bindingsJSON, &row.probesJSON,
-			&row.priceMode, &row.fixedPrice, &row.derivedPrice, &row.priceTerms, &row.priceExpired, &row.MultiplierState); err != nil {
+			&row.priceMode, &row.fixedPrice, &row.derivedPrice, &row.priceTerms, &row.priceExpired, &row.MultiplierState,
+			&ciphertext, &row.authFailed); err != nil {
 			return err
+		}
+		if row.hasCredential && row.CredentialID != nil && len(crypto) != 0 && crypto[0] != nil {
+			id := *row.CredentialID
+			valid, checked := readable[id]
+			if !checked {
+				clear, err := crypto[0].DecryptCredential(ciphertext)
+				valid = err == nil && strings.TrimSpace(clear) != ""
+				readable[id] = valid
+			}
+			row.hasCredential = valid
 		}
 		if _, retired := view.RetiredModels[strings.ToLower(row.Model)]; retired {
 			continue
@@ -536,7 +579,7 @@ func (row *capabilityRow) evaluate(view *BeichenCapabilities) error {
 		row.CatalogState = "catalog_missing"
 	}
 
-	routeCurrent := row.keyListed && row.KeyEnabled && row.hasCredential && row.groupAllowed
+	routeCurrent := row.keyListed && row.KeyEnabled && row.hasCredential && row.groupAllowed && !row.authFailed
 	published := make([]string, 0, len(row.Bindings))
 	for i := range row.Bindings {
 		b := &row.Bindings[i]
@@ -608,6 +651,8 @@ func (row *capabilityRow) evaluate(view *BeichenCapabilities) error {
 		row.AvailabilityReason = "维护中。校内模型已发布，这条绑定无法使用。"
 		if row.GroupStatus == "not_allowed" {
 			row.AvailabilityReason = "维护中。绑定 Key 分组无权限。"
+		} else if row.authFailed {
+			row.AvailabilityReason = "维护中。渠道 Key 未通过上游认证。"
 		}
 	case whole.ProbeState == probeFailed:
 		row.Availability = AvailabilityMaintenance
@@ -617,6 +662,10 @@ func (row *capabilityRow) evaluate(view *BeichenCapabilities) error {
 	}
 	row.reportProbeGaps(view, whole)
 	row.reportPriceGaps(view, routeCurrent)
+	for i := range row.Bindings {
+		binding := &row.Bindings[i]
+		binding.DispatchReady = row.PriceCovered && binding.canDispatch()
+	}
 	if row.Published && !row.PriceCovered && (row.PriceState == "missing" || row.PriceState == "derived") {
 		if row.PriceBlocker == nil {
 			row.PriceBlocker = &CapabilityIssue{

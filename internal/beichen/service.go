@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -131,6 +132,81 @@ func (s *Service) write(ctx context.Context, providerID, credentialID uuid.UUID,
 	return err
 }
 
+// writeWithPrice runs a price change and then moves its effective timestamp
+// past the commit. A price sampled before COMMIT is invisible to other
+// sessions until COMMIT, so settlement could otherwise apply it to a request
+// that started before the change. Staging after the transaction's deadline
+// keeps the old price in force if immediate publication fails.
+func (s *Service) writeWithPrice(ctx context.Context, providerID, credentialID uuid.UUID, action func(*sql.Tx, *[]int64) error) error {
+	if providerID == uuid.Nil || credentialID == uuid.Nil {
+		return invalid("需要供应商和凭据 ID")
+	}
+	tx, err := s.beginTeacherPriceTx(ctx)
+	if err != nil {
+		return unavailable("开启北辰数据事务失败", err)
+	}
+	defer tx.Rollback()
+	var published []int64
+	if err = s.lockCredential(ctx, tx, providerID, credentialID); err == nil {
+		err = action(tx, &published)
+	}
+	if err == nil {
+		err = tx.Commit()
+	}
+	var appErr *domain.Error
+	if err != nil && !errors.As(err, &appErr) {
+		return unavailable("保存北辰数据失败", err)
+	}
+	if err == nil {
+		s.publishPriceVersions(ctx, published)
+	}
+	return err
+}
+
+func (s *Service) publishPriceVersions(ctx context.Context, ids []int64) {
+	if len(ids) == 0 {
+		return
+	}
+	status, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if _, err := s.db.ExecContext(status, `
+WITH publish AS (SELECT clock_timestamp() AS at)
+UPDATE beichen_price_versions pending
+SET effective_at=COALESCE((
+  SELECT min(newer.effective_at) FROM beichen_price_versions newer
+  WHERE newer.credential_id=pending.credential_id AND newer.model=pending.model
+    AND newer.track='school' AND newer.id>pending.id AND newer.effective_at<=publish.at
+),publish.at)
+FROM publish
+WHERE pending.track='school' AND pending.effective_at>publish.at AND EXISTS (
+  SELECT 1 FROM beichen_price_versions requested
+  WHERE requested.id=ANY($1) AND requested.credential_id=pending.credential_id
+    AND requested.model=pending.model AND requested.track='school' AND requested.id>=pending.id
+)`, ids); err != nil {
+		slog.Warn("北辰价格生效时间发布未完成", "error", err)
+	}
+}
+
+func (s *Service) beginTeacherPriceTx(ctx context.Context) (*sql.Tx, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	// Both deployment and the test database use PostgreSQL 17. Bound the
+	// entire transaction, including lock waits, below the staging delay.
+	if _, err := tx.ExecContext(ctx, "SET LOCAL transaction_timeout = '30s'"); err != nil {
+		_ = tx.Rollback()
+		return nil, err
+	}
+	return tx, nil
+}
+
+func stagedTeacherPriceTimestamp(ctx context.Context, tx *sql.Tx) (time.Time, error) {
+	var effectiveAt time.Time
+	err := tx.QueryRowContext(ctx, "SELECT clock_timestamp() + interval '1 minute'").Scan(&effectiveAt)
+	return effectiveAt, err
+}
+
 func (s *Service) SetPrice(ctx context.Context, providerID, credentialID, actorID uuid.UUID, model string, input PriceInput) error {
 	if actorID == uuid.Nil || !validModel(model) {
 		return invalid("需要有效的教师 ID 和模型名")
@@ -138,7 +214,7 @@ func (s *Service) SetPrice(ctx context.Context, providerID, credentialID, actorI
 	if err := validatePriceInput(input); err != nil {
 		return err
 	}
-	return s.write(ctx, providerID, credentialID, func(tx *sql.Tx) error {
+	return s.writeWithPrice(ctx, providerID, credentialID, func(tx *sql.Tx, published *[]int64) error {
 		var exists bool
 		err := tx.QueryRowContext(ctx, `SELECT EXISTS (
 			SELECT 1 FROM provider_model_catalog WHERE credential_id = $1 AND model_id::text = $2
@@ -155,11 +231,15 @@ func (s *Service) SetPrice(ctx context.Context, providerID, credentialID, actorI
 		if input.Rates != nil {
 			rates = *input.Rates
 		}
-		effectiveAt, err := priceTimestamp(ctx, tx)
+		effectiveAt, err := stagedTeacherPriceTimestamp(ctx, tx)
 		if err != nil {
 			return err
 		}
-		return savePrice(ctx, tx, credentialID, model, "school", input.Mode, "teacher", &actorID, rates, effectiveAt)
+		id, err := savePrice(ctx, tx, credentialID, model, "school", input.Mode, "teacher", &actorID, rates, effectiveAt)
+		if err == nil && id != 0 {
+			*published = append(*published, id)
+		}
+		return err
 	})
 }
 
@@ -180,8 +260,66 @@ func validatePriceInput(input PriceInput) error {
 }
 
 type ModelPriceScope struct {
-	Scope         string      `json:"scope"`
-	CredentialIDs []uuid.UUID `json:"credential_ids"`
+	Scope                  string      `json:"scope"`
+	CredentialIDs          []uuid.UUID `json:"credential_ids"`
+	ConfirmedCredentialIDs []uuid.UUID `json:"confirmed_credential_ids"`
+}
+
+type ModelPriceFailure struct {
+	CredentialID uuid.UUID `json:"credential_id"`
+	Code         string    `json:"code"`
+	Message      string    `json:"message"`
+}
+
+func (s *Service) SetConfirmedModelPrice(ctx context.Context, provider, actor uuid.UUID, model string, input PriceInput, scope ModelPriceScope) (
+	[]CredentialRef, []ModelPriceFailure, string, error) {
+	if provider == uuid.Nil || actor == uuid.Nil || !validModel(model) || scope.Scope != "all" ||
+		len(scope.CredentialIDs) != 0 || len(scope.ConfirmedCredentialIDs) == 0 || len(scope.ConfirmedCredentialIDs) > 200 {
+		return nil, nil, "", invalid("请确认 1 至 200 把 Key 的全部定价范围")
+	}
+	if err := validatePriceInput(input); err != nil {
+		return nil, nil, "", err
+	}
+	if err := checkProvider(ctx, s.db, provider); err != nil {
+		return nil, nil, "", err
+	}
+	applied := []CredentialRef{}
+	failures := []ModelPriceFailure{}
+	seen := map[uuid.UUID]bool{}
+	for _, id := range scope.ConfirmedCredentialIDs {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		saved, err := s.SetModelPrice(ctx, provider, actor, model, input, ModelPriceScope{
+			Scope: "credentials", CredentialIDs: []uuid.UUID{id},
+		})
+		if err != nil {
+			var appErr *domain.Error
+			if errors.As(err, &appErr) {
+				failures = append(failures, ModelPriceFailure{id, appErr.Code, appErr.Message})
+			} else {
+				failures = append(failures, ModelPriceFailure{id, domain.CodeDependencyUnavailable, "保存此 Key 的价格失败"})
+			}
+			continue
+		}
+		applied = append(applied, saved...)
+	}
+	var inheritanceError string
+	if len(applied) > 0 {
+		var rates Rates
+		if input.Rates != nil {
+			rates = *input.Rates
+		}
+		_, err := s.db.ExecContext(ctx, `
+INSERT INTO beichen_model_price_defaults(provider_id,model,actor_id,effective_at,mode,input_rate,output_rate,cache_read_rate,cache_write_rate)
+VALUES($1,$2,$3,clock_timestamp(),$4,$5,$6,$7,$8)`, provider, model, actor, input.Mode,
+			rates.Input, rates.Output, rates.CacheRead, rates.CacheWrite)
+		if err != nil {
+			inheritanceError = "已处理所选 Key。未来新增 Key 的定价规则保存失败，请重试。"
+		}
+	}
+	return applied, failures, inheritanceError, nil
 }
 
 // SetModelPrice 按凭据 UUID 顺序加锁，以统一生效时间原子保存教师价格。
@@ -227,7 +365,7 @@ func (s *Service) SetModelPrice(ctx context.Context, provider, actor uuid.UUID, 
 		return bytes.Compare(a.CredentialID[:], b.CredentialID[:])
 	})
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginTeacherPriceTx(ctx)
 	if err != nil {
 		return nil, unavailable("开启北辰价格事务失败", err)
 	}
@@ -271,7 +409,7 @@ WHERE k.provider_id=$1 AND k.credential_id=$2 AND k.model_id=$3::citext AND k.st
 			return nil, unavailable("复核北辰模型目录失败", err)
 		}
 	}
-	effectiveAt, err := priceTimestamp(ctx, tx)
+	effectiveAt, err := stagedTeacherPriceTimestamp(ctx, tx)
 	if err != nil {
 		return nil, unavailable("读取北辰价格生效时间失败", err)
 	}
@@ -279,14 +417,20 @@ WHERE k.provider_id=$1 AND k.credential_id=$2 AND k.model_id=$3::citext AND k.st
 	if input.Rates != nil {
 		rates = *input.Rates
 	}
+	var published []int64
 	for i, credential := range credentials {
-		if err := savePrice(ctx, tx, credential.CredentialID, names[i], "school", input.Mode, "teacher", &actor, rates, effectiveAt); err != nil {
+		id, err := savePrice(ctx, tx, credential.CredentialID, names[i], "school", input.Mode, "teacher", &actor, rates, effectiveAt)
+		if err != nil {
 			return nil, unavailable("保存北辰模型价格失败", err)
+		}
+		if id != 0 {
+			published = append(published, id)
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, unavailable("保存北辰模型价格失败", err)
 	}
+	s.publishPriceVersions(ctx, published)
 	return credentials, nil
 }
 
@@ -320,10 +464,11 @@ func priceTimestamp(ctx context.Context, tx *sql.Tx) (time.Time, error) {
 	return effectiveAt, err
 }
 
-func savePrice(ctx context.Context, tx *sql.Tx, credentialID uuid.UUID, model, track, basis, source string, actor *uuid.UUID, rates Rates, effectiveAt time.Time) error {
+func savePrice(ctx context.Context, tx *sql.Tx, credentialID uuid.UUID, model, track, basis, source string, actor *uuid.UUID, rates Rates, effectiveAt time.Time) (int64, error) {
 	// The credential row is locked by the caller. Identical observations do not
 	// generate versions, but a teacher or source change is retained in the history.
-	_, err := tx.ExecContext(ctx, `
+	var id int64
+	err := tx.QueryRowContext(ctx, `
 INSERT INTO beichen_price_versions (credential_id, model, track, basis, source, actor_id, input_rate, output_rate, cache_read_rate, cache_write_rate, effective_at)
 SELECT $1::uuid, $2::text, $3::text, $4::text, $5::text, $6::uuid,
   $7::bigint, $8::bigint, $9::bigint, $10::bigint, $11::timestamptz
@@ -331,10 +476,13 @@ WHERE NOT EXISTS (
   SELECT 1 FROM (
     SELECT basis, source, actor_id, input_rate, output_rate, cache_read_rate, cache_write_rate
     FROM beichen_price_versions WHERE credential_id = $1::uuid AND model = $2::text AND track = $3::text
-    ORDER BY effective_at DESC, id DESC LIMIT 1
+    ORDER BY CASE WHEN $3::text='school' THEN id END DESC, effective_at DESC, id DESC LIMIT 1
   ) previous
   WHERE ROW(previous.basis, previous.source, previous.actor_id, previous.input_rate, previous.output_rate, previous.cache_read_rate, previous.cache_write_rate)
     IS NOT DISTINCT FROM ROW($4::text, $5::text, $6::uuid, $7::bigint, $8::bigint, $9::bigint, $10::bigint)
-)`, credentialID, model, track, basis, source, actor, rates.Input, rates.Output, rates.CacheRead, rates.CacheWrite, effectiveAt)
-	return err
+) RETURNING id`, credentialID, model, track, basis, source, actor, rates.Input, rates.Output, rates.CacheRead, rates.CacheWrite, effectiveAt).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
 }

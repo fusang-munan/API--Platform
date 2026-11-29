@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -46,7 +45,7 @@ func TestOverviewWebsiteSyncPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	paths, err := filepath.Glob("../infrastructure/db/migrations/*.sql")
+	paths, err := testutil.LegacySchemaMigrationPaths("../infrastructure/db/migrations/*.sql")
 	if err != nil || len(paths) == 0 {
 		t.Fatal("locate migrations")
 	}

@@ -82,6 +82,7 @@ type dashboardLocalUsage struct {
 type dashboardLocalLine struct {
 	dashboardLineKey
 	KeyName        string               `json:"key_name,omitempty"`
+	Currency       string               `json:"currency"`
 	Status         string               `json:"status"`
 	Website        *dashboardMetrics    `json:"website"`
 	Local          *dashboardLocalUsage `json:"local"`
@@ -193,6 +194,7 @@ func readDashboardLocalRows(ctx context.Context, tx *sql.Tx, provider uuid.UUID,
 
 func (d dashboardSession) compareLocalRows(report DashboardReport, records []dashboardUsageRecord, local map[dashboardLineKey]dashboardLocalUsage) (*dashboardLocalReport, error) {
 	web := make(map[dashboardLineKey]*dashboardSum)
+	webCurrencies := make(map[dashboardLineKey]map[string]bool)
 	for _, record := range records {
 		key := dashboardLineKey{record.CreatedAt.In(beijing).Format(dayLayout), record.Model, record.KeyID}
 		if key.KeyID == 0 {
@@ -201,6 +203,10 @@ func (d dashboardSession) compareLocalRows(report DashboardReport, records []das
 		if web[key] == nil {
 			web[key] = new(dashboardSum)
 		}
+		if webCurrencies[key] == nil {
+			webCurrencies[key] = make(map[string]bool)
+		}
+		webCurrencies[key][dashboardRecordCurrency(record)] = true
 		if err := web[key].add(record.metrics()); err != nil {
 			return nil, dashboardReadError(dashboardUsage, err)
 		}
@@ -210,7 +216,7 @@ func (d dashboardSession) compareLocalRows(report DashboardReport, records []das
 	for _, key := range report.Keys {
 		keyNames[key.ID] = key.Name
 	}
-	out := &dashboardLocalReport{Currency: dashboardUnit, Lines: make([]dashboardLocalLine, 0, len(web)+len(local))}
+	out := &dashboardLocalReport{Currency: dashboardLedgerCurrency(records), Lines: make([]dashboardLocalLine, 0, len(web)+len(local))}
 	out.Coverage.WebsiteRows, out.Coverage.LocalRows = len(web), len(local)
 	websiteTotals := make([]dashboardMetrics, 0, len(web))
 	for key, sum := range web {
@@ -222,7 +228,7 @@ func (d dashboardSession) compareLocalRows(report DashboardReport, records []das
 			matched = &localRow
 			out.Coverage.MatchedRows++
 		}
-		out.Lines = append(out.Lines, d.localLine(key, keyNames, &website, matched))
+		out.Lines = append(out.Lines, d.localLine(key, keyNames, &website, dashboardLineCurrency(webCurrencies[key]), matched))
 	}
 	for key, row := range local {
 		out.Coverage.LocalRequests += row.Requests
@@ -231,7 +237,7 @@ func (d dashboardSession) compareLocalRows(report DashboardReport, records []das
 			out.Coverage.UnmappedLocalRows++
 		}
 		if web[key] == nil {
-			out.Lines = append(out.Lines, d.localLine(key, keyNames, nil, &row))
+			out.Lines = append(out.Lines, d.localLine(key, keyNames, nil, "", &row))
 		}
 	}
 	coverage := &out.Coverage
@@ -269,9 +275,23 @@ func dashboardRatio(numerator, denominator int64) *float64 {
 	return &value
 }
 
-func (d dashboardSession) localLine(key dashboardLineKey, keyNames map[int64]string, website *dashboardMetrics, local *dashboardLocalUsage) dashboardLocalLine {
+// dashboardLineCurrency names the unit of the website amount aggregated into
+// one line. A line that mixes units cannot be subtracted as a single number.
+func dashboardLineCurrency(units map[string]bool) string {
+	switch len(units) {
+	case 0:
+		return ""
+	case 1:
+		for unit := range units {
+			return unit
+		}
+	}
+	return dashboardMixed
+}
+
+func (d dashboardSession) localLine(key dashboardLineKey, keyNames map[int64]string, website *dashboardMetrics, currency string, local *dashboardLocalUsage) dashboardLocalLine {
 	line := dashboardLocalLine{
-		dashboardLineKey: key, Status: "matched", Website: website, Local: local, MissingReasons: []string{},
+		dashboardLineKey: key, Currency: currency, Status: "matched", Website: website, Local: local, MissingReasons: []string{},
 	}
 	line.Model = d.safeText(key.Model)
 	line.KeyName = keyNames[key.KeyID]
@@ -310,9 +330,12 @@ func (d dashboardSession) localLine(key dashboardLineKey, keyNames map[int64]str
 		}
 		if local.StudentCalls < local.Requests {
 			line.MissingReasons = append(line.MissingReasons, "local_student_charges_incomplete")
-		} else {
+		} else if currency == dashboardUnit {
 			line.StudentDelta = dashboardMoneyDelta(local.StudentCNY, a.Actual)
 		}
+	}
+	if website != nil && currency != dashboardUnit {
+		line.MissingReasons = append(line.MissingReasons, dashboardCurrencyMismatch)
 	}
 	if key.KeyID <= 0 {
 		if website == nil {

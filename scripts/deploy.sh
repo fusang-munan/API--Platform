@@ -1,63 +1,27 @@
 #!/usr/bin/env bash
+set +x
 set -Eeuo pipefail
 umask 077
 
 readonly compose_project="nebula-api"
-readonly repository_root="/opt/nebula-api"
-readonly deployment_pause_seconds=10
+readonly package_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
 export COMPOSE_PARALLEL_LIMIT=1
 export DOCKER_BUILDKIT=1
 
-pause_between_stages() {
-  printf 'Waiting %s seconds before the next deployment stage\n' "$deployment_pause_seconds"
-  sleep "$deployment_pause_seconds"
-}
-
-wait_for_healthy_service() {
-  local service="$1"
-  local container_id
-  local status
-
-  for _ in $(seq 1 60); do
-    container_id="$(docker compose --project-name "$compose_project" --file compose.production.yaml ps -q "$service")"
-    if [[ -n "$container_id" ]]; then
-      status="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$container_id")"
-      if [[ "$status" == "healthy" || "$status" == "running" ]]; then
-        return 0
-      fi
-      if [[ "$status" == "unhealthy" || "$status" == "exited" || "$status" == "dead" ]]; then
-        printf 'Service %s entered terminal state: %s\n' "$service" "$status" >&2
-        return 1
-      fi
-    fi
-    sleep 2
-  done
-
-  printf 'Service %s did not become healthy within 120 seconds\n' "$service" >&2
-  return 1
-}
-
-if [[ -d "$repository_root" ]]; then
-  chmod 755 "$repository_root"
-fi
-if [[ "$(pwd -P)" != "$repository_root" ]]; then
-  cd "$repository_root"
-fi
-
-version="$(tr -d '\r\n' <VERSION)"
-if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  printf 'VERSION must contain a complete semantic version\n' >&2
-  exit 1
-fi
-
 required_secrets=(
   DATABASE_URL
+  DATABASE_RUNTIME_URL
   REDIS_URL
   JWT_SIGNING_KEY
   AUTH_STATE_HASH_PEPPER
   API_KEY_HASH_PEPPER
   PROVIDER_CREDENTIAL_ENCRYPTION_KEY
+  HTTP_TRUSTED_PROXY_CIDRS
+  CONTROL_MAX_REQUEST_BYTES
+  CONTROL_REQUEST_BODY_TIMEOUT_SECONDS
+  GATEWAY_MAX_REQUEST_BYTES
+  GATEWAY_REQUEST_BODY_TIMEOUT_SECONDS
   BOOTSTRAP_TEACHER_NAME
   BOOTSTRAP_TEACHER_EMAIL
   BOOTSTRAP_TEACHER_PASSWORD
@@ -101,9 +65,10 @@ fi
 
 mapfile -t connection_values < <(python3 <<'PY'
 import base64
+import ipaddress
 import os
 import sys
-from urllib.parse import quote, unquote, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit, urlunsplit
 
 
 def fail(message: str) -> None:
@@ -138,6 +103,20 @@ if public_url.scheme != "https" and not (
 ):
     fail("PUBLIC_APP_URL must use HTTPS unless it targets a loopback SSH tunnel")
 
+api_url = urlsplit(os.environ.get("NEBULA_PUBLIC_API_URL") or "https://api.lyn91r.cn")
+if (api_url.scheme != "https" or not api_url.hostname or "." not in api_url.hostname
+        or not api_url.hostname.isascii()
+        or api_url.username is not None or api_url.password is not None
+        or api_url.path not in ("", "/") or api_url.query or api_url.fragment
+        or api_url.port not in (None, 443)):
+    fail("NEBULA_PUBLIC_API_URL must be a bare HTTPS origin with a DNS hostname")
+try:
+    ipaddress.ip_address(api_url.hostname)
+except ValueError:
+    pass
+else:
+    fail("NEBULA_PUBLIC_API_URL must use a DNS hostname")
+
 database = urlsplit(os.environ["DATABASE_URL"])
 if database.scheme not in {"postgres", "postgresql"}:
     fail("DATABASE_URL must use the postgres or postgresql scheme")
@@ -145,6 +124,10 @@ if database.hostname not in {"localhost", "127.0.0.1", "::1", "postgres"}:
     fail("DATABASE_URL must target loopback or the postgres Compose service")
 if database.username is None or database.password is None:
     fail("DATABASE_URL must contain a username and password")
+target_options = {"host", "hostaddr", "port", "user", "password", "dbname",
+                  "database", "service", "servicefile", "options", "search_path"}
+if any(key.lower() in target_options for key, _ in parse_qsl(database.query, keep_blank_values=True)):
+    fail("DATABASE_URL query options must preserve the Compose backup and migration target")
 database_name = clean(unquote(database.path.lstrip("/")), "DATABASE_URL database name")
 if not database_name or "/" in database_name:
     fail("DATABASE_URL must contain one database name")
@@ -156,6 +139,51 @@ database_netloc = (
 container_database_url = urlunsplit(
     (database.scheme, database_netloc, f"/{quote(database_name, safe='')}", database.query, "")
 )
+
+runtime = urlsplit(os.environ["DATABASE_RUNTIME_URL"])
+if runtime.scheme not in {"postgres", "postgresql"}:
+    fail("DATABASE_RUNTIME_URL must use the postgres or postgresql scheme")
+if runtime.hostname not in {"localhost", "127.0.0.1", "::1", "postgres"}:
+    fail("DATABASE_RUNTIME_URL must target loopback or the postgres Compose service")
+if runtime.username is None or runtime.password is None:
+    fail("DATABASE_RUNTIME_URL must contain a username and password")
+if any(key.lower() in target_options for key, _ in parse_qsl(runtime.query, keep_blank_values=True)):
+    fail("DATABASE_RUNTIME_URL query options must preserve the Compose migration target")
+runtime_name = clean(unquote(runtime.path.lstrip("/")), "DATABASE_RUNTIME_URL database name")
+runtime_user = clean(unquote(runtime.username), "DATABASE_RUNTIME_URL username")
+runtime_password = clean(unquote(runtime.password), "DATABASE_RUNTIME_URL password")
+if runtime_name != database_name:
+    fail("DATABASE_RUNTIME_URL must use the same database as DATABASE_URL")
+if runtime_user == database_user:
+    fail("DATABASE_RUNTIME_URL must use a dedicated role, not the migration role")
+runtime_netloc = (
+    f"{quote(runtime_user, safe='')}:{quote(runtime_password, safe='')}@postgres:5432"
+)
+container_runtime_url = urlunsplit(
+    (runtime.scheme, runtime_netloc, f"/{quote(runtime_name, safe='')}", runtime.query, "")
+)
+
+try:
+    trusted_proxies = {
+        ipaddress.ip_network(item.strip(), strict=True)
+        for item in os.environ["HTTP_TRUSTED_PROXY_CIDRS"].split(",")
+        if item.strip()
+    }
+except ValueError:
+    fail("HTTP_TRUSTED_PROXY_CIDRS must contain valid CIDRs")
+if trusted_proxies != {ipaddress.ip_network("172.31.10.2/32")}:
+    fail("HTTP_TRUSTED_PROXY_CIDRS must be the fixed production Tunnel address 172.31.10.2/32")
+
+for name, minimum in (("CONTROL_MAX_REQUEST_BYTES", 1048576),
+                      ("GATEWAY_MAX_REQUEST_BYTES", 104857600),
+                      ("CONTROL_REQUEST_BODY_TIMEOUT_SECONDS", 1),
+                      ("GATEWAY_REQUEST_BODY_TIMEOUT_SECONDS", 1)):
+    try:
+        value = int(os.environ[name])
+    except ValueError:
+        fail(f"{name} must be a positive integer")
+    if value < minimum:
+        fail(f"{name} must be at least {minimum}")
 
 redis = urlsplit(os.environ["REDIS_URL"])
 if redis.scheme not in {"redis", "rediss"}:
@@ -172,12 +200,14 @@ for value in (
     database_password,
     database_name,
     container_redis_url,
+    container_runtime_url,
+    f"https://{api_url.netloc}",
 ):
-    print(value)
+    print(value, flush=True)
 PY
 )
 
-if ((${#connection_values[@]} != 5)); then
+if ((${#connection_values[@]} != 7)); then
   printf 'Failed to derive container connection settings\n' >&2
   exit 1
 fi
@@ -187,7 +217,8 @@ export POSTGRES_USER="${connection_values[1]}"
 export POSTGRES_PASSWORD="${connection_values[2]}"
 export POSTGRES_DB="${connection_values[3]}"
 export REDIS_URL="${connection_values[4]}"
-export NEBULA_VERSION="$version"
+export DATABASE_RUNTIME_URL="${connection_values[5]}"
+readonly public_api_origin="${connection_values[6]}"
 
 if [[ -z "${CF_TUNNEL_TOKEN:-}" || "$CF_TUNNEL_TOKEN" == replace_with* ]]; then
   printf 'CF_TUNNEL_TOKEN is required for production deployment\n' >&2
@@ -195,72 +226,7 @@ if [[ -z "${CF_TUNNEL_TOKEN:-}" || "$CF_TUNNEL_TOKEN" == replace_with* ]]; then
 fi
 export TUNNEL_TOKEN="$CF_TUNNEL_TOKEN"
 
-compose=(docker compose --project-name "$compose_project" --file compose.production.yaml)
-"${compose[@]}" config --quiet
-for service in postgres redis cloudflared; do
-  printf 'Pulling production image for %s\n' "$service"
-  "${compose[@]}" pull --quiet "$service"
-  pause_between_stages
-done
-
-printf 'Building backend image with single-core Go compilation and persistent BuildKit caches\n'
-"${compose[@]}" build backend
-pause_between_stages
-
-printf 'Starting postgres\n'
-"${compose[@]}" up -d --no-deps --force-recreate postgres
-wait_for_healthy_service postgres
-pause_between_stages
-
-printf 'Starting redis\n'
-"${compose[@]}" up -d --no-deps redis
-wait_for_healthy_service redis
-pause_between_stages
-
-printf 'Running database migration\n'
-"${compose[@]}" up --no-build --force-recreate migrate
-pause_between_stages
-
-printf 'Starting backend\n'
-"${compose[@]}" up -d --no-build --no-deps --force-recreate backend
-for _ in $(seq 1 60); do
-  if curl --fail --silent --show-error --noproxy '*' \
-    --connect-timeout 2 --max-time 5 \
-    http://127.0.0.1:8080/health/ready >/dev/null; then
-    break
-  fi
-  sleep 2
-done
-curl --fail --silent --show-error --noproxy '*' \
-  --connect-timeout 2 --max-time 5 \
-  http://127.0.0.1:8080/health/ready >/dev/null
-pause_between_stages
-
-printf 'Starting maintenance worker\n'
-"${compose[@]}" up -d --no-build --no-deps --force-recreate maintenance
-wait_for_healthy_service maintenance
-printf 'Starting provider catalog worker\n'
-"${compose[@]}" up -d --no-build --no-deps --force-recreate provider-catalog
-wait_for_healthy_service provider-catalog
-pause_between_stages
-
-printf 'Starting Cloudflare Tunnel\n'
-"${compose[@]}" up -d --no-build --no-deps --force-recreate cloudflared
-
-for _ in $(seq 1 36); do
-  if curl --fail --silent --show-error --noproxy '*' \
-    --connect-timeout 2 --max-time 5 \
-    http://127.0.0.1:8080/health/ready >/dev/null && \
-    "${compose[@]}" logs --since 30s cloudflared | \
-      grep -q 'Registered tunnel connection'; then
-    "${compose[@]}" ps
-    printf 'Nebula %s is ready\n' "$version"
-    exit 0
-  fi
-  sleep 5
-done
-
-"${compose[@]}" ps >&2
-"${compose[@]}" logs --tail 50 cloudflared >&2
-printf 'Internal health or Cloudflare edge registration did not become ready within the staged deployment timeout\n' >&2
-exit 1
+source "$package_root/scripts/backup-release.sh"
+source "$package_root/scripts/provision-database-role.sh"
+source "$package_root/scripts/production-release.sh"
+release_main "$@"

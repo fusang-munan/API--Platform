@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/starprince1234/Nebula-api/internal/dataplane"
@@ -50,5 +51,20 @@ func TestHealthEndpoints(t *testing.T) {
 				t.Fatalf("expected status %d, got %d", test.wantStatus, response.Code)
 			}
 		})
+	}
+}
+
+func TestReadinessRequiresSchemaAndIdentifiesRelease(t *testing.T) {
+	server := NewServer(nil, nil, nil, nil, HealthDependencies{
+		Database: databasePingStub{}, Cache: cachePingStub{}, Release: "fixture-release",
+		Schema: func(context.Context) error { return errors.New("private migration detail") },
+	}, Config{})
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+	body := response.Body.String()
+	if response.Code != http.StatusServiceUnavailable || response.Header().Get("Cache-Control") != "no-store" ||
+		!strings.Contains(body, `"schema":"unavailable"`) || !strings.Contains(body, `"release":"fixture-release"`) ||
+		strings.Contains(body, "private migration detail") {
+		t.Fatalf("readiness returned %d %s", response.Code, body)
 	}
 }

@@ -58,8 +58,11 @@ type CatalogKey struct {
 	Stale          bool   `json:"stale,omitempty"`
 }
 
-const keyCatalogCurrentSQL = `(d.last_error IS NULL AND COALESCE(
-  d.last_success >= c.updated_at AND d.last_success > statement_timestamp() - interval '30 minutes', false))`
+const keyCatalogCompleteSQL = `(COALESCE(d.catalog_complete_at=d.last_success,false)
+  AND ` + catalog.BeichenGroupAllowsRouteSQL + ` AND NOT EXISTS (
+    SELECT 1 FROM maintenance_state ms WHERE ms.name='beichen_catalog_shrink/'||c.id::text
+      AND (ms.last_error::jsonb->>'revision')::timestamptz=c.updated_at
+  ))`
 
 func saveWebsiteCatalog(ctx context.Context, tx *sql.Tx, credentialID uuid.UUID, revision time.Time, quote panelQuote) error {
 	if quote.websiteModels == nil {
@@ -84,6 +87,7 @@ type discoveryKey struct {
 	legacyAt     *time.Time
 	legacyGroup  *int64
 	legacyNames  []string
+	complete     bool
 	models       map[string]*Model
 	staleModels  []string
 	nonKeyNames  []string
@@ -95,18 +99,22 @@ type discoveryKey struct {
 
 func readDiscoveryKeys(ctx context.Context, tx *sql.Tx, provider uuid.UUID) ([]discoveryKey, error) {
 	rows, err := tx.QueryContext(ctx, `
+WITH `+catalog.BeichenKeyEvidenceCTE+`
 SELECT c.id, c.label::text, COALESCE(school.channel,''), COALESCE(c.group_hint,''),
   EXISTS (SELECT 1 FROM beichen_provision_channels prev JOIN provider_credentials old ON old.id=prev.credential_id
     WHERE prev.channel=school.channel AND old.provider_id=c.provider_id AND old.created_at<c.created_at),
-  COALESCE(w.group_id,a.group_id), w.group_id, w.checked_at, to_json(w.models),
-  `+keyCatalogCurrentSQL+`, d.last_error IS NOT NULL, d.last_success IS NOT NULL,
+  e.group_id, w.group_id,
+  CASE WHEN w.checked_at>=e.evidence_since AND w.checked_at>statement_timestamp()-interval '30 minutes' THEN w.checked_at END,
+  to_json(w.models),
+  `+catalog.BeichenCatalogCurrentSQL+`, `+keyCatalogCompleteSQL+`,
+  d.last_error IS NOT NULL, d.last_success IS NOT NULL,
   to_json(ARRAY(SELECT m.model_id::text FROM provider_model_catalog m
     WHERE m.credential_id=c.id AND m.status='active' AND m.catalog_source NOT IN `+catalog.BeichenKeyCatalogSourcesSQL+`))
 FROM provider_credentials c JOIN providers p ON p.id = c.provider_id
 LEFT JOIN beichen_datasets d ON d.credential_id = c.id AND d.kind = 'catalog'
 LEFT JOIN beichen_website_catalogs w ON w.credential_id = c.id AND w.credential_revision = c.updated_at
-LEFT JOIN beichen_panel_access a ON a.credential_id=c.id AND a.updated_at=c.updated_at
 LEFT JOIN beichen_provision_channels school ON school.credential_id=c.id
+JOIN beichen_key_evidence e ON e.credential_id=c.id
 WHERE c.provider_id = $1 AND c.status = 'active' AND p.status = 'active'
 ORDER BY c.label, c.id`, provider)
 	if err != nil {
@@ -119,7 +127,7 @@ ORDER BY c.label, c.id`, provider)
 		var website, nonKeyModels []byte
 		var scanned, failed, previouslyScanned bool
 		if err := rows.Scan(&key.CredentialID, &key.Label, &key.SchoolChannel, &key.hint, &key.Replacement,
-			&key.GroupID, &key.legacyGroup, &key.legacyAt, &website, &scanned, &failed, &previouslyScanned, &nonKeyModels); err != nil {
+			&key.GroupID, &key.legacyGroup, &key.legacyAt, &website, &scanned, &key.complete, &failed, &previouslyScanned, &nonKeyModels); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(nonKeyModels, &key.nonKeyNames); err != nil {
@@ -133,6 +141,7 @@ ORDER BY c.label, c.id`, provider)
 		default:
 			key.State, key.Stale = "pending", previouslyScanned
 		}
+		key.complete = key.complete && scanned
 		if key.legacyAt != nil {
 			at := key.legacyAt.UTC()
 			key.legacyAt = &at
@@ -203,11 +212,10 @@ func readCatalogDifferences(ctx context.Context, tx *sql.Tx, provider uuid.UUID,
 	}
 	view.CatalogDifferences = make([]CatalogDifference, 0, len(keys))
 	view.WebsiteOnlyStatus = "unverified"
-	allKeysScanned, anyWebsite := true, len(platforms) != 0
+	allKeysCompared := len(keys) != 0
 	for _, key := range keys {
 		names, checked := websiteGroupCatalog(platforms, key.GroupID)
-		if len(platforms) == 0 && key.legacyAt != nil && key.GroupID != nil && *key.legacyGroup == *key.GroupID {
-			anyWebsite = true
+		if len(platforms) == 0 && key.legacyAt != nil && key.GroupID != nil && key.legacyGroup != nil && *key.legacyGroup == *key.GroupID {
 			names, checked = key.legacyNames, key.legacyAt
 			for _, name := range names {
 				lower := strings.ToLower(name)
@@ -218,20 +226,19 @@ func readCatalogDifferences(ctx context.Context, tx *sql.Tx, provider uuid.UUID,
 		}
 		diff := CatalogDifference{CredentialID: key.CredentialID, Label: key.Label, GroupID: key.GroupID,
 			CheckedAt: checked, State: "unverified", WebsiteOnly: []string{}, KeyOnly: []string{}}
-		scanned := key.State == "missing"
-		allKeysScanned = allKeysScanned && scanned
-		if scanned && names != nil {
+		if key.complete && key.State == "missing" && names != nil {
 			diff.State = "compared"
 			if stale || key.GroupStale {
 				diff.State = "stale"
 			}
 			diff.WebsiteOnly, diff.KeyOnly = diffModelNames(names, key)
 		}
+		allKeysCompared = allKeysCompared && diff.State == "compared"
 		view.CatalogDifferences = append(view.CatalogDifferences, diff)
 	}
 	if stale {
 		view.WebsiteOnlyStatus = "stale"
-	} else if anyWebsite && allKeysScanned {
+	} else if allKeysCompared {
 		view.WebsiteOnlyStatus = "compared"
 	}
 	mergeCatalogDiscovery(view, keys, web)
@@ -330,24 +337,11 @@ func websiteGroupCatalog(platforms []directoryPlatform, groupID *int64) ([]strin
 	if groupID == nil {
 		return nil, nil
 	}
-	var names []string
-	var checked *time.Time
-	for _, section := range platforms {
-		if namesGroup(section.Groups, *groupID) {
-			if names == nil {
-				names = []string{}
-			}
-			for _, model := range section.Models {
-				if namesGroup(directoryModelGroups(section, model), *groupID) {
-					names = append(names, model.Name)
-				}
-			}
-			if checked == nil || section.ObservedAt.After(*checked) {
-				checked = &section.ObservedAt
-			}
-		}
+	group, err := selectWebsiteGroupCatalog(platforms, *groupID, false)
+	if err != nil {
+		return nil, nil
 	}
-	return names, checked
+	return crawlModelIDs(group.entries), &group.at
 }
 
 func namesGroup(groups []directoryGroup, id int64) bool {

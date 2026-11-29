@@ -12,7 +12,7 @@
 
 教师在模型页确认已发现的模型、当前倍率与启用权限，在项目中给学生分配额度、查看开销。维护者可从学校已核实的 HTTPS 入口读取收件公钥，随下一次 GitHub 自动部署交付加密的渠道 Key。学校的北辰网页会话在可信 HTTPS 教师页保存，点「测试抓取」即可核对服务器读取结果。
 
-0.13.0 的学校 HTTPS 应能匿名读取 `/teacher/providers`、`/student/api-keys`、网页引用的 JS/CSS 和 `/.well-known/nebula-release.txt`。使用已独立核实的学校 PEM 证书执行 `curl --cacert school.pem https://106.55.103.208:25555/teacher/providers` 应返回官方控制台 HTML。同样请求 `/api/v1/teacher/providers` 时，匿名应返回 401。页面返回 502 而 API 能访问时，检查前后端均已更新，且学校前端容器的静态服务正在 8082 监听。浏览器报告未知签发机构时，需解决该设备对学校证书的信任，再录入密码或密钥。
+生产控制台应通过 Cloudflare Tunnel 的生产 HTTPS 入口匿名读取 `/teacher/providers`、`/student/api-keys`、网页引用的 JS/CSS 和 `/.well-known/nebula-release.txt`；具体主机名以生产部署配置为准。同样请求 `/api/v1/teacher/providers` 时，匿名应返回 401。页面返回 502 而 API 能访问时，检查前后端均已更新，且学校前端容器的静态服务正在 8082 监听。本机 `25555` 只用于 `http://127.0.0.1:25555/` 的浏览器验收，不能作为公网入口。
 
 0.12.0 起实验室配置默认关闭单次证书邮件批准。后续获同意的通知可在发布时配置 `LAB_CERTIFICATE_NOTICE_REQUEST_SHA256` 和 `LAB_CERTIFICATE_NOTICE_EXPIRES_AT`，两项为空时通知路径返回 404。维护 HTTPS 和正常登录可以继续使用。
 
@@ -20,7 +20,49 @@
 
 0.10.2 的学校前端通过宿主机目录加载启动文件。若部署程序移动源码或该目录仅允许宿主用户读取，容器里的用户 10001 无法启动 Nginx。0.10.3 已把两个启动文件随镜像打包，并去掉这个目录挂载。在隔离的 Linux Docker 环境运行 `bash scripts/test-lab-port.sh`，可检查学校 Compose 的启动参数、镜像版本、同端口 HTTP 与 HTTPS、错误证书拒绝以及更换后端后的连接恢复。若版本已更新而仍收不到证书，还需区分校内后端证书卷、8443 监听与公网转发。
 
-PR 中的 `Lab backend TLS integration` 在独立 Linux 环境启动真实迁移和后端程序，使用临时 PostgreSQL、Redis 和证书卷。它检查第一次启动时的证书文件权限、重建后的证书一致性，以及无凭据访问教师接口时 HTTP 和 HTTPS 的 401 响应。
+PR 中的 `Lab backend TLS integration` 在独立 Linux 环境启动真实迁移和后端程序，使用临时 PostgreSQL、Redis 和证书卷。它检查第一次启动时的证书文件权限、重建后的证书一致性、明文业务 API 返回 426 以及匿名 HTTPS 请求返回 401。
+
+## 入口安全与密钥轮换
+
+1. 业务 API 使用生产 Cloudflare Tunnel 的 `https://` 入口，旧 SDK 出现 426 时改用该 HTTPS 地址，WebSocket 使用 `wss://`。本机 Compose 的 `25555` 只绑定 `127.0.0.1`，禁止通过 FRP、frpc 或端口转发到公网。本机前端到后端使用 `compose.local.yaml` 的固定代理地址和回环 Host，`X-Forwarded-Proto: http` 只在该固定来源、回环 Host 和 local/development/test 下放行。其他容器来源和非回环 Host 继续返回 426。
+2. TLS 由外层代理处理时，在后端容器内注入 `HTTP_TRUSTED_PROXY_CIDRS`。生产 Compose 把 cloudflared 固定在 `edge` 的 `172.31.10.2`，Doppler 值必须是 `172.31.10.2/32`，部署脚本拒绝其他 CIDR 值，发布测试拒绝 mihomo 或额外代理网络。代理须删除客户端提供的协议标记并覆盖成自己观测的单个值。发布核验需同时覆盖已校验证书的 HTTPS 匿名 `/v1/models` 返回原生 401、公网明文业务入口拒绝，以及非代理连接伪造转发标记仍返回 426。
+3. 收到 408 时，核对客户端从发送请求头到发完整正文所用的时间。收到 413 时核对原始字节数，包含 JSON、Base64 和 multipart 边界。收到 503 `request_spool_unavailable` 时检查后端临时目录权限、容量和并发上传量。Compose 后端 `/tmp` 固定为 256 MiB；实测 40 MiB 分块正文进入业务解析，超过 100 MiB 的请求返回 413。修改正文上限时必须同步核对临时卷和上层代理缓冲，不得用降低 100 MiB 默认值规避容量问题。
+4. 如果邮件调试用途是本机演示，使用 `APP_ENV=local`、`SMTP_MODE=log`，再单独开启需要的验证码回显或日志项。服务器模式采用 SMTP 投递。SMTP 配置无效时，邮件相关操作返回依赖错误。会话状态密钥配置无效时，登录续期和邀请入口返回依赖错误，持有有效 Access Token 的访问仍按账号和会话状态校验。健康检查和独立的网关鉴权可继续使用。
+
+轮换时把 pepper 理解为用来计算 API Key 校验值的服务器秘密。AES 密钥保护数据库里可恢复的供应商和学生密文。两个写入开关可独立启用。
+
+1. 先保留两个现行变量 `API_KEY_HASH_PEPPER` 和 `PROVIDER_CREDENTIAL_ENCRYPTION_KEY`。通过密钥库注入 `API_KEY_HASH_PEPPER_NEXT` 和 `PROVIDER_CREDENTIAL_ENCRYPTION_KEY_NEXT`。两项 `*_WRITE_NEXT` 均维持 `false`。全部后端、目录 worker 和使用数据库的北辰命令先换成支持双读的版本。
+2. 在隔离数据上分别验证旧与新 Key 的 `GET /v1/models`、旧学生密文回显、旧渠道登录及新密文读取。验证后，分别在需要切换的写入进程设置 `API_KEY_HASH_PEPPER_WRITE_NEXT=true` 或 `PROVIDER_CREDENTIAL_ENCRYPTION_KEY_WRITE_NEXT=true`。这两个开关都要求对应的现行值和 NEXT 值存在且有效。回退写入时将开关设回 `false`，保留两套读密钥。
+3. 新签发、逐个重签和重新保存材料使用新写入密钥。确认客户可更新 Key 后，可消费 `POST /api/v1/student/api-keys/:api_key_id/regenerate` 生成替代值。该操作沿用原记录 ID 和历史账，旧客户端凭据会被替换。只有旧哈希的 Key 无法凭哈希换成新 pepper，客户仍需使用旧 Key 时继续保留旧 pepper。北辰凭据与官网授权关联涉及密文摘要，需走已有的渠道核对流程并确认目录、分组和账单读回。
+4. 保留旧 AES 密钥，直至旧学生 Key、供应商凭据、北辰网页账户、采价授权和保留期内依赖旧密文的原始证据已处理并通过恢复验证。加密材料的批量重写需要同时核对密文摘要关联，属于独立的受控操作。验证全部旧 Key 客户迁移且无需旧数据解密后，才把 NEXT 提升为现行变量，并清空 NEXT、关掉对应的写入开关。恢复旧备份时使用同一时期的两套读密钥。
+
+### 本机 Compose 25555 启动或登录失败
+
+- 容器启动报 `Address already in use` 时，用 `docker compose -f compose.yaml -f compose.local.yaml config` 核对 `edge` 网络。后端先启动，使用 `172.30.10.3`。前端保留后端唯一信任的 `172.30.10.2/32`。查看有效配置时避免把凭据输出到日志。
+- 首页能打开但同源登录返回 403 时，核对 25555 的 Nginx 生成配置是否保留了完整 Host（含 `:25555`）。`bash scripts/test-lab-port.sh` 会检查地址分配、代理请求头和 `/teacher/projects` 的直接访问。非回环 HTTP 和冒充 HTTPS 的业务请求应继续返回 426。
+- 容器拒绝启动并提示 25555 通过 FRP 暴露时，先运行 `scripts/check-25555-local-only.sh` 查看具体配置。护栏会递归解析 `includes`；读到 25555 与 remote/TLS/代理语义、include 缺失/不可读/目录为空/循环，或检测到 frpc 进程但找不到可读配置时都会拒绝。删除映射和公网防火墙规则后重试；若配置不在默认路径，用 `LAB_FRPC_CONFIG` 显式指定。护栏回归命令是 `bash scripts/test-lab-public-entry-guard.sh`。`ssh -R`、`iptables DNAT` 和别的机器上的 `frps` 无法由本护栏检测，任何把 25555 暴露到公网的配置一律禁止。
+
+### Doppler 凭据注入
+
+`scripts/fetch-deploy-credentials.sh` 和 `scripts/fetch-production-configuration.sh` 都在第一行关闭 xtrace，通过标准输入把鉴权头交给 curl，再由不继承 Doppler token 的 Python 在内存校验响应并执行目标命令。目标命令只收到所需部署字段，其环境不含 Doppler token。curl 的参数与环境、响应内容和 Bash 跟踪均不承载凭据或 Base64 副本。`scripts/ci-deploy.sh` 也关闭 xtrace，直接经标准输入传递原始 token，远程进程不继承该变量。成功和失败路径都只输出通用原因；运行 `python scripts/test-doppler-credentials.py -v` 在 `bash -x` 下检查原值、Base64 和临时目录。
+
+### 安全清理调用历史
+
+数据库应用本版本迁移后，运行 `bash scripts/wipe-gateway-call-history.sh` 预览数据库名称、阻断计数和候选调用。确认目标与范围后，用同一目标显式传入 `--yes`。当 `blocked=t` 时先排查正在派发、待核队列、终态任务与额度月桶，清理会失败并回滚。脚本以账本精确金额核对所有月份，无法匹配的范围计入 `unbalanced_scopes`。独立本机 PostgreSQL 可用 `--local-postgres`，通过 `PGHOST`、`PGPORT`、`PGDATABASE`、`PGUSER` 指定回环测试库。
+
+### 安全回归命令
+
+```powershell
+go test ./internal/config ./internal/infrastructure/crypto ./internal/infrastructure/mail -run 'Test.*(Security|AuthMail|Ingress|Rotat|LocalMail|Scoped)'
+go test ./internal/api/http -run 'Test(SensitiveIngressRequiresHTTPS|AuthCacheControlAndScopedKeys|ControlBodyTotalDeadline)'
+go test ./internal/api/http -run 'TestAuth(LoginAudit|ChallengeAndPasswordReset|RegisterAndTeacherInvitation)HTTPPostgres' -count=1
+go test ./internal/dataplane -run 'Test(GatewayBodyLimitsAndLegacyKeyPostgres|GatewayLargeBodySpoolKeepsLimitAndCleansUp|GeminiRejectsQueryAPIKeyBeforeAuthentication)' -count=1
+python scripts/test-doppler-credentials.py
+bash scripts/test-database-role.sh
+bash scripts/test-lab-public-entry-guard.sh
+```
+
+PostgreSQL 用例使用 `NEBULA_TEST_POSTGRES` 指定的独立本机测试库。认证审计用例同时要求隔离的 `NEBULA_TEST_REDIS`。角色脚本回归使用同一台独立 PostgreSQL 的 `PGHOST`、`PGPORT`、`PGDATABASE` 和 `PGUSER`，创建随机角色并验证现有行数不变、运行角色可读写业务表、不能建表且不能修改迁移历史。清理脚本 SQL 回归用同样的环境运行 `bash scripts/test-wipe-gateway-call-history.sh`，验证预览、在途、待核、额度差额及显式后的限定删除。
 
 ## 登录页星轨夜视觉验证
 
@@ -40,7 +82,25 @@ PR 中的 `Lab backend TLS integration` 在独立 Linux 环境启动真实迁移
 
 若登录页仍显示旧样式，检查页面加载的带 hash JS/CSS 是否与最新 frontend/dist/index.html 一致，并重新部署前端静态产物。若其他认证页发生视觉变化，检查是否误将独立 LoginShell 用于其他页面；公共 AuthShell 保留原有用途。此变更不涉及 API 或数据库契约。
 
-本次验证中，现有 `auth.test.ts` 的会话恢复断言和 `client.test.ts` 的导师重复指派文案断言失败；恢复改造前的 Login.vue 后仍可复现。前者的 mock 未覆盖当前 bootstrap 的 `/me` 读取，后者的期望文案与现实现不一致，需在对应认证/API 工作中同步。排查命令：`npm run test -- src/store/auth.test.ts src/api/client.test.ts`。本机 node_modules 若由其他用户拥有，Vue 类型缓存可能报 EACCES；可复制前端到当前用户可写的临时目录后执行构建，避免改动共享依赖目录权限。
+认证前端回归覆盖旧服务端通过 `/me` 补充可用身份、并发刷新、跨标签页切换账号或身份，以及依赖故障后的退出与注册提示。本机若出现 Vue 类型缓存 `EACCES`，从当前用户可写的前端目录运行类型检查和构建。
+
+### 认证、项目导师与实时连接
+
+对原 HTTP 路由运行回归时，`NEBULA_TEST_POSTGRES` 指向本机独立测试库，`NEBULA_TEST_REDIS` 指向明确提供的隔离 Redis 实例。用例只使用自建测试账号、项目和短期凭证。
+
+```powershell
+go test -p 1 ./internal/api/http ./internal/infrastructure/db ./cmd/server -run 'Test(Auth.*HTTPPostgres|MentorProjectAuthorizationHTTPPostgres|MigrationChecksumsPostgres|SchoolFrontend)$' -count=1 -v
+go test -p 1 ./internal/api/http -run '^TestAuthEventsPermissionDeadlineHTTPPostgres$' -count=2 -v
+go test ./internal/controlplane -run 'TestBootstrapTestAccounts(CreatesMissingUser|LeavesMatchingExistingUserUnchanged)$' -count=1
+cd frontend
+npm run test -- src/api/client.test.ts src/store/auth.test.ts src/views/auth/authFlows.test.ts src/router/index.test.ts
+```
+
+- 学生兼任导师后看不到原学生项目的调用时，检查该人是否仍具备项目所在组织关系和活跃导师档案，并核对 `project_mentor_assignments`。历史审批和旧版直接指派可在迁移用的夹具中对照，回归同时验证教师读取和学生原 Key 继续可用。
+- 刷新返回 `409 REFRESH_IN_PROGRESS` 表示首个轮换仍在进行，客户端可等待成功的 Cookie 生效。写出 200 前，Redis 同时写入完成标记并清除进行中标记。回归在客户端完整读到 200、首个请求尚未退出时立即重放旧凭证，检查 401 以及继任 access 和 refresh 已被撤销。若重放仍返回 409，核对 Redis 轮换代码的部署版本。若刷新返回 503，检查该请求日志和就绪探针。
+- 邀请邮件应打开学校 HTTPS 的 `/activate-teacher`，激活请求返回 `201`。密码修改完成后，旧令牌和旧登录挑战会被拒绝。若密码写入以前数据库失败，已消费的改密验证码需重新申请。若注册页面收到 `201` 后自动登录暂时失败，页面会确认账号已创建并进入登录页。
+- 浏览器事件流到期会重连。服务端默认每 12 秒复核权限，配置更长时仍限制在 12 秒。Redis 等待和权限查询合用 2 秒余量。停用账号或身份、改密和退出后，从撤权到连接关闭必须不超过 15 秒。回归在原 `/api/v1/events` 收到心跳后撤权，分别用默认设置和 15 秒配置重复测量到服务端关闭的耗时。若超时，核对部署版本、`SSE_HEARTBEAT_SECONDS`、Redis 与 PostgreSQL 的响应耗时。
+- 手工执行 SQL 的业务夹具停在 `0077`。 `TestMigrationChecksumsPostgres` 单独用正式迁移器从旧记录升级到 `0078`，覆盖历史校验值回填、重复运行、非法校验值及记录篡改拒绝。
 
 ## 1. 文档职责
 
@@ -55,6 +115,40 @@ PR 中的 `Lab backend TLS integration` 在独立 Linux 环境启动真实迁移
 本文档不得记录真实邮箱验证码、JWT、refresh token、API Key、供应商凭据、加密密钥、数据库 DSN 或用户隐私数据。日志和工单只允许使用 request ID、资源 ID、Key prefix 和脱敏邮箱。
 
 ## 2. 标准验证流程
+
+### 教师项目、额度与邀请回归
+
+将 `NEBULA_TEST_POSTGRES` 指向独占的本机 PostgreSQL 测试库，将 `NEBULA_TEST_REDIS` 指向只供本次测试的本机 Redis。回归使用模拟邮件和临时数据库 schema，覆盖项目资料与额度一起回滚、两位教师的旧版本冲突、成员调额和移除导师并发、跨月拒绝、历史缺账部分返回、停用学生分配、导师审批前权限复核，以及 `0084_teacher_invitation_lease.sql` 的旧数据升级和邮箱释放。
+
+```powershell
+go test -p 1 ./internal/api/http ./internal/usage -run 'Test(Teacher(AtomicProjectAndBudget|HistoricalProjectReports|MemberQuotaAndMentorRemoval|OrganizationAndMentorApplicationScope|InvitationLease)|ProjectUsageIncludesMemberPendingCredits|BeichenLedgerPostgres)' -count=1
+cd frontend
+npm run typecheck
+npm test -- TeacherProjectQuotaDialog TeacherProjectSpend schoolBillingFlow
+npm run build
+```
+
+1. 在「项目管理」保留一个编辑弹窗，由另一教师更新同一项目。旧弹窗会保留草稿并提示读取最新资料。使用新版本核对后重试。项目额度不足返回最低可写积分，资料与已记账额度仍可从原入口核对。
+2. 成员调额返回账月冲突时，切换到北京时间本月，核对成员原额度后重试。预算下限包含零额度成员的历史补扣、小数余数和预留。
+3. 监控提示部分项目读取失败时，核对 `meta.errors` 的项目编号和所选账月。成功项目仍可查看，学生小计只覆盖已读项目。打开详情后编辑搜索词并切换窗口焦点，查询范围在点击「查询」后生效。加载和失败时不会同时显示无数据。
+4. 待核笔数与未匹配回执笔数不同属于可核对的两项统计。核对正式待核状态、调用账月和 Token 总量，空 Token 总量显示未知。历史分配须核对当月月桶和加入时间，当前停用状态仍可在历史行查看。
+5. 导师审批返回状态冲突时，检查导师档案、组织、目标项目及其组织内的现有指派。若仍需初次纳入该组织，由教师完成首次项目指派。教师邀请重发后旧邮件链接会失效，邮件失败或到期可从原入口重发，也可用同邮箱走学生验证码注册。
+
+导师只在甲组织有独立指派时，访问乙组织的项目列表、申请乙组织项目和读取其项目用量必须返回 `409 MENTOR_NOT_IN_ORGANIZATION`，响应不带 `data` 或目标组织、项目标识。运行 `TestTeacherOrganizationAndMentorApplicationScopeHTTPPostgres` 覆盖三条原 HTTP 路径。若返回 `404`，检查三个入口是否都经过组织级指派判定。已有组织资格但未负责具体项目仍应为 `404`。
+### 模型绑定、目录重置与倍率回归
+
+设置 `NEBULA_TEST_POSTGRES` 指向独占的本机测试库后，从仓库根目录执行以下命令。HTTP 测试使用原教师、学生和网关入口，上游目录由回环测试服务提供。
+
+```powershell
+go test ./internal/api/http -count=1 -run 'Test(TeacherModelBindingSave|OrdinaryCatalogResetKeepsModelHistory|TeacherModelMultiplier|TeacherModelEnableValidatesStoredMultiplier)HTTPPostgres$' -v
+npm --prefix frontend run test -- src/views/teacher/TeacherModels.test.ts
+```
+
+- 保存路由失败后，从模型详情核对该批的各协议和原线路状态。测试在第二个协议写入时制造失败，要求原线路保持启用且新线路整批回滚。并发换线和同协议并发停用各只允许一个请求成功。遇到 `409 INVALID_STATE_TRANSITION`，刷新模型详情后按当前线路重试。
+- 重置后，在教师模型列表核对已消失型号状态，并在教师项目用量、学生月用量按相同账月核对型号和金额。测试覆盖存在与不存在历史调用的模型、其他供应商仍有可用线路、显式空目录及上游错误，并在数据库写入失败时校验本次目录回滚。
+- 原倍率直接启用要用四个值核对。`0.001` 和 `1.251` 必须返回 `409 MODEL_NOT_READY`，数据库保持 `inactive` 并保留毫单位 `1`、`1251`；`0.01` 和 `1.25` 返回 `200`，分别保存 `10`、`1250`。页面在启用步骤直接显示原因和倍率输入，修正后无需刷新即可启用。测试还通过原网关入口完成真实调用，调用行的 `multiplier_milli`、`credit_milli` 和结算状态分别与新倍率一致。迁移前已经启用的同类旧值会在 `0087` 中停用，历史明细、授权和审计不删除。
+
+自定义独占库名不在测试工具默认白名单时，可用 `go test -overlay` 在临时副本中只增加该库名；仓库内的生产代码和测试白名单仍保持原状。库名、版本和临时覆盖路径都应写入本次验收记录。
 
 ### 2.1 静态与单元验证
 
@@ -93,6 +187,25 @@ npm run build
 - 解决方案：等待北京时间下月刷新或使用 0 倍率模型；按 request ID 检查调用尝试；在导师项目范围内打开详情。
 - 排查命令或观察点：`go test ./...`、`go vet ./...`、`cd frontend; npm run typecheck`；查看 `gateway_calls`、`gateway_call_attempts` 的脱敏状态和 `monthly_usage_cube` 聚合。
 - 不得记录的敏感信息：完整 API Key、供应商凭据、数据库 DSN、refresh token、JWT、提示词原文和上游原始响应 body。
+
+#### 导师轮次归属与提示词审计
+
+将 `NEBULA_TEST_POSTGRES` 指向独占的本机 PostgreSQL 测试库后，在仓库根目录运行以下命令。网关用例使用假上游，导师用例在临时 schema 中先写入旧版串组、保留期清理和单行异常数据，再执行 0088、0089 和 0090。
+
+```powershell
+go test -p 1 ./internal/dataplane ./internal/api/http ./internal/usage -run 'TestGatewayClientTurnCorrelationScopePostgres|TestMentorTurnScopeAndPromptAuditHTTPPostgres|TestResolveTurn' -count=1 -v
+go test ./internal/usage -count=1 -run 'TestGatewayTurnScopeLegacyCompatibilityPostgres|TestBeichenLedgerPostgres/external-receipts' -v
+go test ./internal/infrastructure/db -count=1 -run 'TestGatewayTurnScopeFaultIsolatesOneAggregatePostgres' -v
+go test ./internal/beichen -count=1 -run '^(TestReceiptSweepPostgresG3|TestArchiveUsageOrdersHealthyChannelsFirstPostgres|TestReconciliationUsesVerifiedArchiveWithoutRecentSnapshot|TestCatalogQualityAliasCRUDAndRebindPostgres|TestRebind(RestoresOnlyTheSelectedSchoolModel|RequiresCurrentKeyCatalog|RejectsGroupVersionChange)Postgres)$' -v
+```
+
+相同客户端关联值应在不同归属下生成各自的轮次，同一归属的工具续轮应留在原轮次。导师在自己负责的项目内能打开正确的旧轮次。跨项目的列表筛选返回 `403`，跨项目的轮次、调用和输入详情返回 `404`。审计写入失败时，列表和详情应返回 `500`，响应里没有提示词。保留期清理后的轮次应返回 `history_read_only: true`、`history_scope_unknown: true`、原积分和原提示词，同时 `linked_call_count` 与实际调用明细数一致。
+
+同一用例还使用教师令牌读取 `GET /api/v1/teacher/usage/students/{user_id}?month=<当月>`。即使两条历史轮次的 `started_at` 已在一年前，`historical_turns` 仍必须同时包含 1.250/15 Token 和 2.500/30 Token 两行，提示词全文可见，并与当月账单汇总并列返回，同时写入 `teacher_history` 审计；同月 `GET /api/v1/teacher/usage/students/{user_id}/calls` 按 Key 和模型返回现存调用，并包含仍保留的那一笔历史调用。教师访问导师轮次接口、导师访问教师详情与教师逐笔接口、学生访问教师详情与教师逐笔接口分别返回预期的 403。
+
+如果外部回执、归档补账或换 Key 后的旧调用更新返回 `gateway_calls_turn_scope_fkey`，先确认已应用 0089。兼容迁移应只清空失效的 `gateway_calls.turn_id`，匹配的 `gateway_call_turns` 行和调用金额保持不变。不要手工改账或删回执来绕过约束。若详情中的调用与项目对不上，按 `turn_id` 对比 `gateway_calls` 和 `gateway_call_turns` 的 `project_id`、`user_id`、`api_key_id`。如果导师在有效指派内仍收到 `500`，用响应的 `request_id` 定位日志，再核对 `prompt_access_audits` 的写入状态和对应审计条数。
+
+单行迁移故障用 `TestGatewayTurnScopeFaultIsolatesOneAggregatePostgres` 复现：一条金额为 `9223372036854775807` 的历史调用与一条正常调用共处一轮，迁移必须退出成功；正常轮次应重算到 `2.500`，异常轮次保留原值并写入 `gateway_call_turn_scope_faults`，`evidence->>'credit_milli'` 应等于 `9223372036854777057`。同一测试再次调用迁移器，故障行仍只有一条。
 
 - API Key 合法/非法状态迁移及驳回、撤销原因规则；
 - bcrypt、JWT audience/issuer、API Key HMAC、AES-GCM 防篡改；
@@ -143,20 +256,22 @@ Invoke-RestMethod http://127.0.0.1:8080/health/ready
 .\scripts\compose.ps1 logs --tail 100 backend
 ```
 
-本地 Compose 期望：`postgres`、`redis`、`backend` 为 healthy，`frontend` 为 running，`migrate` 为 exited (0)。生产 Compose 使用 `compose.production.yaml`，期望 `postgres`、`redis`、`backend`、`maintenance`、`model-catalog`、`cloudflared` 运行，`migrate` exited (0)，且不运行 frontend。健康响应不得包含 DSN、secret 或异常文本。
+本地 Compose 的 `postgres`、`redis`、`backend`、`maintenance` 应为 healthy，`frontend` 应在运行，`migrate` 应为 exited (0)。生产环境另有 `provider-catalog`、`cloudflared` 两个常驻进程。学校后端还要完成维护 HTTPS 握手才会标为 healthy。健康响应只公开依赖状态和发布标识。
 
 ### 2.5 生产部署验证
 
-push 到 `main` 后，在 GitHub Actions 的 `Deploy production` workflow 中确认源码已同步到服务器、第三方镜像依次拉取、单核 Go 构建、分阶段 service 启动、显式 migrate 和两个 HTTP 健康检查均成功。服务器端只读检查：
+从发布日志核对源码包校验、镜像构建、恢复点、迁移退出码和本地及公网就绪检查。服务器端可用以下命令只读核对。
 
 ```bash
 cd /opt/nebula-api
+export NEBULA_VERSION="$(tr -d '\r\n' < VERSION)"
+readlink -f /opt/nebula-api
 docker compose --project-name nebula-api --file compose.production.yaml ps
-curl --fail http://127.0.0.1:8080/health/ready
-curl --fail https://api.lyn91r.cn/health/ready
+curl --noproxy '*' --fail http://127.0.0.1:8080/health/ready
+curl --noproxy '*' --fail --proto '=https' https://api.lyn91r.cn/health/ready
 ```
 
-期望 `/opt/nebula-api` 保存当前部署源码，`postgres`、`redis`、`backend`、`maintenance`、`cloudflared` 正在运行，`migrate` 成功退出，内部和公网 readiness 均返回 200。GitHub 日志不得出现 SSH 密码、Doppler token、DSN 或应用 secret。公网访问通过 Cloudflare Tunnel 的 `https://api.lyn91r.cn`，production 登录和 API Key 传输必须经过 HTTPS。
+内外两次应返回 HTTP 200，`checks.schema` 为 `ok`，`release` 都与本次发布目录名一致。Tunnel 的连接日志只能确认已连接 Cloudflare。发布验证对同一公网 HTTPS 源再请求不带 Key 的 `/v1/models`，必须收到 `401`、`type=authentication_error`、`code=invalid_api_key` 和非空消息；`5xx`、`200`、错误 JSON、重定向或证书错误都会让发布失败。
 
 Vercel 项目必须将 Root Directory 设置为 `frontend`。前端部署完成后，直接请求 history 路由应返回控制台 HTML，而不是 Vercel 404：
 
@@ -166,6 +281,61 @@ Vercel 项目必须将 Root Directory 设置为 `frontend`。前端部署完成�
 ```
 
 两项均应返回 `200`，随后由 Vue Router 和认证守卫决定页面内容及登录跳转。
+
+### 发布与恢复
+
+生产服务器的 `/opt/nebula-api-releases` 保存上传暂存、发布目录、事务记录和恢复点。运行入口仍是 `/opt/nebula-api`，Compose 项目仍为 `nebula-api`。首次接管旧的实体目录需要 Linux 的同一文件系统原子交换能力。交换失败时脚本退出，旧目录继续可访问。新镜像构建成功后才停止旧应用。每次发布使用带提交及随机后缀的镜像标签，保留旧容器使用的镜像版本。
+
+1. 查看 `/opt/nebula-api-releases/pending` 和其中发布标识对应的 `transactions/<发布标识>/phase`。上传、校验或构建失败发生在停止旧应用前。正常退出失败会触发恢复，连接掉线或进程被强制杀死后可以重跑恢复。
+2. `prepared` 阶段或数据库迁移清单与恢复点一致时，恢复程序切回原目录并用已保留的镜像启动旧应用。恢复完成后清除 `pending`。保留的版本目录、恢复点和镜像由维护者确认用途与保留期限后再清理。
+3. 看到 `Database recovery required` 时，核对恢复点中的 `schema-versions.txt` 与事务记录中的 `schema-versions-observed.txt`。部分迁移可能已经提交。在有最新业务写入时先保存新的保护性副本，确认可能丢失的时间段和恢复目标。应用保持停机，直到数据库恢复或经核验的向前修复可用。
+4. 只有变更负责人事先核对过新数据库与确切上一版镜像的兼容性，才在 Doppler `nebula-api/prd` 设置 `NEBULA_ROLLBACK_COMPATIBLE_COMMIT` 为该次发布的完整 Git 提交号。该选择只适用于已经确认成功退出的迁移。旧应用可自动恢复，数据库仍使用已升级的结构。配置及加密密钥的更换应另行发布，否则旧镜像重建后也会读到当前配置。
+
+通过已获授权的方式注入 Doppler 凭据后，可从这次失败的发布目录执行恢复。下列命令中的 `release_id` 取自 `pending`。请先核对备份并处理上述数据库状态。
+
+```bash
+store=/opt/nebula-api-releases
+read -r release_id < "$store/pending"
+cd "$store/releases/$release_id"
+bash scripts/fetch-production-configuration.sh bash scripts/deploy.sh recover
+```
+
+生产恢复点自动保留在 `restore-points/<发布标识>`。脚本在停止应用写入后用运行容器里已有的配置转储 PostgreSQL，完整读取转储以检测损坏，再保存并核验 Redis 的 RDB 文件。RDB 是 Redis 键值的快照。运行中的数据库容器和发布配置须指向同一个数据库和账号，凭据也须一致。若失败信息提示数据库目标不一致，先核对获授权的配置版本。对外独立保存的加密副本、密钥库版本和真实接管授权都由运维保管。
+
+学校更新前，先停止接收新调用并让其他写入任务暂停。确认数据库和 Redis 仍在运行。用下面的命令生成含学校证书、私钥和北辰配置收件密钥的恢复点，`SCHOOL_RESTORE_POINT` 指校方批准的绝对路径。
+
+```bash
+bash scripts/compose-local.sh stop -t 40 frontend backend maintenance
+bash scripts/backup-release.sh create "$SCHOOL_RESTORE_POINT" school -- bash scripts/compose-local.sh
+bash scripts/backup-release.sh verify "$SCHOOL_RESTORE_POINT"
+```
+
+演练时输入恢复点和宿主机已安装的相同 PostgreSQL 主版本、Redis 镜像名或镜像 ID。学校恢复点再提供本机已安装的旧后端镜像作为证书卷归档工具。脚本使用新的 `nebula-recovery-*` 容器与卷，在隔离网络中载入数据库并核对迁移清单，验证 Redis 持久化文件，学校演练还会检查证书私钥的所有人和权限。
+
+```bash
+bash scripts/backup-release.sh verify "$RESTORE_POINT"
+bash scripts/restore-release.sh "$RESTORE_POINT" "$POSTGRES_IMAGE" "$REDIS_IMAGE"
+# 学校演练
+bash scripts/restore-release.sh "$SCHOOL_RESTORE_POINT" "$POSTGRES_IMAGE" "$REDIS_IMAGE" "$BACKEND_IMAGE"
+```
+
+真实恢复的顺序是先核验隔离演练，再由运维确定要接管的时间点，准备安全的 PostgreSQL、Redis 和学校证书卷目标。通过已批准的密钥库恢复同一时期的 `PROVIDER_CREDENTIAL_ENCRYPTION_KEY`、`API_KEY_HASH_PEPPER` 和认证配置。核对数据库迁移清单与抽样账单、应用对凭据的解密、学校证书指纹及 HTTPS、Redis 会话状态和正式域名。按审批完成数据目标切换后再对外恢复业务。隔离演练使用临时数据库身份，真实接管所需的角色、凭据和远端存储配置应由运维提供。
+
+### 发布、迁移与停机回归
+
+```bash
+bash scripts/test-production-release.sh
+bash scripts/test-repair-call-turns-wrapper.sh
+python3 scripts/test-release-public-probe.py
+go test ./scripts ./cmd/server ./internal/api/http ./internal/dataplane
+go test ./internal/infrastructure/db ./internal/usage -run 'TestConcurrentMigrations|TestMigrationChecksums|TestMaintenance|TestRepairCallTurns' -count=1 -v
+```
+
+最后一条命令需要指向一次性本机 PostgreSQL 的 `NEBULA_TEST_POSTGRES`，关键信息是可核验的 0078 校验值、同一会话执行迁移、超过一批的清理与外键保护、独立的维护状态和带数据的修复预览。Shell 模拟覆盖上传中断、损坏包、备份失败、迁移失败、错误证书、公网目标及业务路由 5xx，以及切换途中进程被终止后的恢复。`test-release-public-probe.py` 使用真实证书验证的本地 HTTPS，确认标准 401 放行，503、畸形 401 和 200 均拒绝。学校真实容器环境另可运行 `bash scripts/test-lab-backend-tls.sh`。
+
+配置已改但自动任务行为不变时，核对 Doppler 与 `compose.production.yaml` 是否同时包含 `NEBULA_TERMINAL_PENDING_POLICY`、`NEBULA_PENDING_AUTO_SETTLE`、`BEICHEN_PROBES_ENABLED`、`BEICHEN_PROBE_DAILY_LIMIT` 及其他额度保护项。紧急关停的示例值依次为 `off`、`0`、`false`。每日探活上限也作用于手动探活。只核对配置名称和非敏感开关。
+
+收到 `shutdown timed out` 时，从日志确认未结束的请求数与后台任务名。前 20 秒允许已开始的任务收尾，后端在 30 秒时结束等待并返回失败。若维护容器一直不健康，读取 `maintenance_state` 的 `credit-maintenance-recovery` 和 `credit-maintenance-hourly` 各自的 `last_success_at`、`last_error`。手工重算历史轮次前先核验恢复点，暂停调用和维护写入，再使用 `bash scripts/repair-call-turns.sh --dry-run` 核对将修改的范围。包装器只接受 `--dry-run` 或不带参数；未知参数、拼写错误、重复参数和附带额外参数会以状态 2 退出，且不会启动 Docker。
 
 ### 2.6 首期业务验收
 
@@ -194,7 +364,39 @@ Vercel 项目必须将 Root Directory 设置为 `frontend`。前端部署完成�
 
 ## 3. 常见问题矩阵
 
+### 学生 Key 生命周期与网关权限
+
+在独占的本机 PostgreSQL 测试库设置 `NEBULA_TEST_POSTGRES` 后执行以下用例。前端在 `frontend` 运行 `npm test -- StudentKeys keyStatusEvents`。
+
+```powershell
+go test -p 1 ./internal/dataplane ./internal/infrastructure/db ./internal/usage -run 'Test(KeyLifecycle|KeyGatewayAccess|KeyResponsesBeforeFirstFrame|KeyVideoResourceOwnership|KeyDeactivationReleasesUnsent|KeyLifecycleMigration|GatewayQuota)Postgres|TestWebSocketAccessHighFrequencyUsesPeriodicChecks' -count=1 -v
+```
+
+用例在真实 PostgreSQL 注入第二次写入失败并重试，验证并发重置、撤回与审批互斥、旧同名 Key 迁移、零和小数余额、停用释放未派发预留、长连接限时收回和跨 Key 视频拒绝。Responses 在发送首帧前分别经历停用、重置和身份停用，三种情况都等待 1008 policy close；remix 返回的新视频 ID 由创建 Key 登记，其他 Key 仍为 404。高频用例模拟 80,000 次普通帧的权限检查，查库次数只随时间增加。WebSocket 每秒核对权限，已认证普通帧最长约两秒失效。新生成另在预留和派发时校验。
+
+旧 Key 可调用但详情缺少明文时，先确认本人项目访问资格。历史记录可能没有密文或密文与哈希不符，可在详情确认重置后更新客户端。显示余额异常时，对照列表和详情的 `available_effective` 与项目成员额度，零值代表当前确实没有付费额度。排查停用后连接仍存活时，记录账号、学生身份、项目、模型授权和状态变更时间，再核对连接关闭码。长期仍能发出普通帧时，检查网关是否已升级到包含周期鉴权的版本。
+
 ### 学生 Key 模型授权
+
+用 `npm test -- StudentModels TeacherModels` 核对首屏请求失败的可读错误和重试、跨标签页完整授权名单、学生倍率，以及教师新增模型至配置首条线路、显式启用和独立编辑绑定的原页面入口。用 `go test ./internal/controlplane -run 'TestTeacherModelReadKeepsPendingModelUnpublishedPostgres|TestOrdinaryCatalogRefreshKeepsTeacherDisabledAndPinnedBindingsPostgres'` 核对 GET 保持待配置、后台扫描保留既有绑定。
+
+当已授权模型的某个协议突然不能用，先在本人 Key 详情核对 `access_active`，再核对该型号的 `available_protocols` 与 `callable_protocols`。过期目录或失败探活不会进入自动清理清单。局部失败保留原授权，待后台扫描或报价恢复后重新获得资格。新版历史清理逐项提交，单项失败显示该型号的原因。
+
+同一模型只有部分协议可用时，切换广场协议并核对卡片状态。失败协议会显示原因。向原添加接口提交该协议应返回 `409 MODEL_NOT_READY`，切到 `addable_protocols` 列出的协议后可以添加。若停用渠道返回 `MODEL_ROUTING_REQUIRED`，按 `details.model_ids` 为这些模型配置可用备用线路后再试。
+
+若上游报告的型号和派发名仅大小写不同，核对账本的 `upstream_model_name`、`beichen_dispatch_model` 和 `beichen_price_at`。前两个字段分别用于查看实际派发名和原目录计价名。按派发时间查询不同拼写时应得到同一报价版本。有实际模型差异的请求仍需待核。
+
+```powershell
+go test -p 1 ./internal/api/http -run '^TestProviderCredentialDeactivateProtectsLastUsableRouteHTTPPostgres$' -count=1
+go test -p 1 ./internal/dataplane -run 'TestStudentKeyModelAuthorizationPostgres/only_the_callable_selected_protocol' -count=1
+go test -p 1 ./internal/dataplane -run '^TestBeichen(ReportedModelCaseUsesDispatchQuote|GeminiIncompleteGenerationStaysPending)Postgres$' -count=1
+go test -p 1 ./internal/usage -run '^TestBeichenConditionalSnapshotAndSchoolPriceMatchModelCasePostgres$' -count=1
+npm --prefix frontend test -- StudentModels
+```
+
+在隔离的本机 PostgreSQL 上运行 `go test -p 1 ./internal/dataplane ./internal/beichen -run 'Test(StudentKeyModelAuthorization|BeichenBatchQualificationContinuesPastTwoUnpricedModels|ConfirmedPriceScopeKeepsUnconfirmedKeyAndAutomaticallyPricesFutureKey|TeacherPricePublishFailureKeepsDispatchTimePrice|RebindRestoresOnlyTheSelectedSchoolModel)Postgres' -count=1`。关注普通 401 和分组拒绝、过期目录、缺价 Gemini 不影响有价模型、项目停用后原授权仍可查看、旧绑定凭据可读取、最后线路保护。调价回归模拟提交后发布时间更新失败，通过实际结算核对提交前派发沿用旧价、到点后派发自动按新价入账。前端运行 `npm test -- StudentModels BeichenSchoolModels BeichenPriceDrawer groupPriceRows`。
+
+用 `go test ./internal/dataplane -run 'TestGatewayOnlyAdvancesToBackupWhenReplayIsSafe|TestUpstreamRetryAfterDateAndSeconds'` 核对首选连接失败后自动切线、限流等候和已派发时的错误保留。测试使用模拟上游。
 
 设置 `NEBULA_TEST_POSTGRES` 为隔离的本机测试库，运行 `go test ./internal/dataplane ./internal/infrastructure/db -run 'TestStudentKey(ApplicationWithoutModels|ModelAuthorization|ModelRemovalMigration)Postgres' -count=1`。测试覆盖零模型申请、批准和领取，九条旧授权中两条进入默认目录，待验证告警、原 Key 即时生效、越权拒绝、审计失败回滚及迁移保留历史。Key 列表和模型广场都验证最近探活时间，包括探活失败和 `null`。调用使用假上游。
 
@@ -255,7 +457,7 @@ go test ./internal/dataplane ./internal/usage -run 'TestBeichenGemini' -count=1
 
 浏览器价格弹层从 `channels/available` 的 `supported_models[].pricing` 读取，悬停和切换型号不会请求另一份价表。价格结构中的缓存 1h/12h、图片、视频单价、分档和推理强度倍率按发布值保留。遇到 Key 只列出少数型号时，查看「Key 实际型号核对」中的分组 ID 和错误。只有该 Key 的 `GET /v1/models` 返回成功且匹配其当前分组时，才计入匹配。HTTP 403 或分组待核实时，确认支持目录读取的 Key 与目标分组已经匹配，再刷新官网目录。
 
-网页通过 `GET /api/v1/groups/rates` 在分组默认倍率之外显示当前账号的倍率。该端点只返回分组 ID 和倍率，不提供来源或 Key 编号；目录分组直接命中时省略 `account_rate_source` 和 `account_rate_key_id`。核对分组报价时同时比较默认倍率、账户倍率和有效倍率。该请求整张失败、缺少当前分组或只有其他分组单条损坏时，会继续检查当前分组下每把 Key 的账单证据；无冲突且标准余额计费、默认倍率有效、高峰明确关闭时可以回退，有冲突时保持待核并保留冲突原因。`website_directory.last_run.account_rate_error` 在无冲突整表失败时记录「官网账户倍率表读取失败」，有冲突时记录「北辰账户倍率证据冲突」及具体原因。回归用例分别改变默认倍率、价格和个人倍率，并验证失败前后不会产生虚假的历史版本。
+网页通过 `GET /api/v1/groups/rates` 在分组默认倍率之外显示当前账号的倍率。该端点只返回分组 ID 和倍率，不提供来源或 Key 编号；目录分组直接命中时省略 `account_rate_source` 和 `account_rate_key_id`。核对分组报价时同时比较默认倍率、账户倍率和有效倍率。该请求整张失败、缺少当前分组或只有其他分组单条损坏时，会继续检查当前分组下每把 Key 的账单证据；无冲突且标准余额计费、默认倍率有效、高峰明确关闭时可以回退，有冲突时保持待核并保留冲突原因。返回 402、429 或带 `Retry-After` 的暂时错误时不采用回退：本轮保持 `stale`，保留上次成功时间与倍率，`billing.last_error` 记录 `rate_limited` 或 `budget_exhausted`，`next_attempt` 取上游截止时间，等待期内不重复请求。`website_directory.last_run.account_rate_error` 在无冲突整表失败时记录「官网账户倍率表读取失败」，有冲突时记录「北辰账户倍率证据冲突」及具体原因。回归用例分别改变默认倍率、价格和个人倍率，并验证失败前后不会产生虚假的历史版本。
 
 CC1 的账单提示「北辰官网账户倍率未核实」时，先区分无证据和证据冲突。`官网账户倍率表读取失败` 表示整张表失败，但仍要继续检查当前 Key 账单是否给出与分组默认不同的明确倍率；没有冲突时可按分组默认值回退，有冲突时整组待核。响应成功但缺少当前分组、账单 404 或账单没有有效倍率同样属于无账户证据，不代表可以忽略其他 Key 已给出的冲突。同一分组多把 Key 冲突时，`account_rate_error` 必须保留「北辰账户倍率证据冲突」原因。
 
@@ -320,6 +522,7 @@ Group 16 的渠道目录缺少正式价时，查看模型页是否标记「反�
 三路部署配置使用 `scripts/seal-beichen.ps1 -SkipGemini` 加密。如果提示缺少渠道，核对 CC1、GM1 和 G3 是否都已填入且 Key 各自唯一。运行 `go test ./internal/infrastructure/schoolseal ./cmd/seal-beichen -count=1` 核对三路密文往返、旧四路密文读取及证书校验。
 
 - 若 Key 的型号总数比上一份目录减少至少一半，检查 `catalog.last_error` 中的确认进度。第三次连续返回同一完整型号集合时接受这次变化。不同集合重新从第一次计数，读取失败会清除计数并保留上次目录。HTTP 429 和单次请求超时按剩余时限最多重试一次。超过 2 秒的 `Retry-After` 留待下一轮处理。
+- 同一页 Key 型号清单或同一官网分组数组里出现重复型号时，本轮证据视为有歧义：每个 Key 和全局状态都保持待核对，`beichen-crawl --compare-models` 以非零退出并给出 `complete=false`。不要把它当作重复项忽略，正常跨页分页和大小写不敏感匹配仍按原规则处理。
 - 若官网目录缺少平台或分组，检查 `website_directory.last_run.failures` 及 `website_directory.groups` 中的采集时间和 `retained`。缺席或缩水的平台各需要三个连续一致的完整型号及分组观察。报价错误仍记录在本轮失败项中，清单完整时可以累计确认。平台确认下线后从快照移除，其他待核验平台继续沿用。整页没有可读型号时保留快照并记录读取失败。`beichen-crawl --match-db` 可查询对照结果，确认轮数由持久化抓取推进。
 - 如果官网 Key 清单未更新，先用 `last_seen` 找最近一次完整成功，再查 `failed_page` 与 `last_error`。多页清单完整复读一次，两次结果一致才更新。如果翻页时一删一增导致结果不同，页面保留旧清单并提示待核验，等上游清单稳定后可再点「刷新官网 Key」。`match_issues` 用于区分遮罩或归属证据不足、同强度候选、多个校内渠道认领同一官网 Key。
 - 如果目录或 Key 清单提示「北辰网页会话已更换」，说明本轮完成读取时使用的会话已经被续期或替换。目录可核对 `website_directory.last_run.failures` 的 `path=session` 与 `last_success`。Key 清单显示 `unavailable`，可核对 `last_error` 和 `last_seen`。两处都保留上次成功数据，当前扫描结束后可分别点「测试抓取」和「刷新官网 Key」。
@@ -347,12 +550,30 @@ Group 16 的渠道目录缺少正式价时，查看模型页是否标记「反�
 
 #### 探活与目录差异
 
-设置 `NEBULA_TEST_POSTGRES` 为隔离的本机 `nebula_test` 后运行 `go test ./internal/beichen -run 'TestBeichenProbeAndCatalogPostgres|TestSingleAndBatchEnableUseSamePricesPostgres' -count=1`。探活测试使用模拟 HTTP 响应，核对协议请求的输出限制、重复排队、每小时触发、结果脱敏和 Key 轮换后的隔离。前端运行 `npm test -- BeichenSchoolModels TeacherProviders` 验证健康项、探活状态和目录差异。
+供应商和扫描回归使用本机模拟上游。将 `NEBULA_TEST_POSTGRES` 指向独占的本机 PostgreSQL 测试库 `nebula_test_rev_c1`，再从项目根目录串行运行下方命令。
+
+```powershell
+go test -p 1 ./internal/infrastructure/db -count=1
+go test -p 1 ./internal/api/http ./internal/controlplane ./internal/catalog ./internal/usage -run 'Test(ProviderWritesWithNewCredential|ProviderHostAndCredentialBatch|ProviderCredentialDelete|ProviderCatalogWorker|CatalogDifferenceRejectsDuplicateModels|BillingAccountRateLimitKeepsLastSuccess|BeichenPostgresDailyComparison|BeichenScanRobustness|BeichenModelSnapshot|MaintenanceHealthRequiresIndependentFreshCycles)' -count=1
+go test -p 1 ./internal/beichen -run 'Test(Review|BeichenPanelAccount|CapturedWebSession|WebsiteSnapshotSessionVersion|BeichenProbe|BeichenWebsiteKeys|BillingSyncReadsKeyCatalog|ReceiptSweep|ReconciliationUsesVerifiedArchive|BeichenScanRobustness)' -count=1
+```
+
+在 `frontend` 运行 `npm test -- --run BeichenWebsiteKeys BeichenSchoolModels TeacherProviders`。重点查看更新地址时模拟新主机收到的 Key、批量失败后的原目录、并发删除结果、切组后是否重新探活，以及 Key 清单的上次成功时间和失败页码。
+
+| 症状 | 原因与检查 |
+| --- | --- |
+| 更改供应商地址被拒绝 | 检查所有保留 Key 是否同时提供新密钥。符合条件后重试整个表单，成功返回才会保存地址、Key 和目录。 |
+| 目录仍显示上次记录 | 核对 `last_success`、`last_error` 和 `next_attempt`。普通供应商查看 `provider_catalog_retries`。Key 清单的 `failed_page` 指出读取失败的位置。 |
+| 探活显示本轮未完成 | 查看 `probe_run.error_code` 和 `next_attempt`。预算不足等北京时间下一天。上游 402/429 带 `Retry-After` 时等该时间再继续。 |
+| 官网目录有型号但仍待对比 | 核对 Key 当前分组及 `catalog_complete_at`。官网分组有歧义、仅收到部分型号或疑似缩水等待确认时保留待核对。 |
+| 独立账单正在重扫 | 对照 `beichen_usage_checkpoints.confirmed_through`、当前页和 `last_error`。已确认的历史账日仍可参与对账，逐笔回执可从持久化页码继续处理。 |
+
+在同一隔离测试库运行 `go test ./internal/beichen -run 'TestBeichenProbeAndCatalogPostgres|TestSingleAndBatchEnableUseSamePricesPostgres' -count=1`。探活测试使用模拟 HTTP 响应，核对协议请求的输出限制、重复排队、每小时触发、结果脱敏和 Key 轮换后的隔离。前端运行 `npm test -- BeichenSchoolModels TeacherProviders` 验证健康项、探活状态和目录差异。
 
 - 「待探活」时先核对该 Key 是否启用、目录是否已同步，以及模型是否登记了可限制为 1 个输出 Token 的生成协议。检查 `BEICHEN_PROBES_ENABLED` 后可点「立即探活」，再用教师探活 GET 查看状态、错误代码及 HTTP 状态。北辰若拒绝 1 Token 限制，失败结果会保留，方便核实当前协议及其参数要求。
 - 「已启用 · 线路异常」时查看模型下的说明，并在供应商页核对 Key 状态和目录差异。目录差异显示「待核对」时，先核实网页读取授权和渠道分组，再同步。纯 Token 条件价需有有效的输入、输出费率及可判定的档位，才能计入报价覆盖。
 
-用 `go test ./internal/usage -run 'TestBeichenTokenQuoteBlocker|TestEvaluateBeichenConditional' -count=1` 验证空计价模式、非 Token 报价、分档缺价及结算。为本机测试库设置 `NEBULA_TEST_POSTGRES` 后，上面的启用测试还会核对概览、单个启用和批量启用的报价提示是否一致，以及线路不可用时是否优先显示线路原因。
+用 `go test ./internal/usage -run 'TestBeichenTokenQuoteBlocker|TestEvaluateBeichenConditional' -count=1` 验证空计价模式、非 Token 报价、分档缺价及结算。为本机测试库设置 `NEBULA_TEST_POSTGRES` 后，上面的启用测试还会核对概览、单个启用和批量启用的报价提示是否一致，以及线路不可用时是否优先显示线路原因。`go test ./internal/api/http -run '^TestBeichenBatchProbeDiagnosticsKeepSingleRouteCodesHTTPPostgres$' -count=1` 通过原 HTTP 入口核对探活 404 的单个、批量和概览诊断；消息必须包含“探活失败”和 HTTP 状态，批量返回 `probe_failed`，详情保留 `model_probe_404`、`endpoint_unsupported`，同批下一项仍使用自己的结果。
 
 #### 教师目录的校内模型身份
 
@@ -457,9 +678,53 @@ go test ./...
 
 在上述本机测试库运行 `go test ./internal/dataplane -run 'TestBeichenUsageProtocolMatrix|TestBeichenPostgresGatewayReconciliation' -count=1 -v`。假上游的 41 笔调用覆盖完整用量、缺缓存明细及缺用量，且检验逐笔回执补记、回执重放和差额精度。完整检查使用 `go build ./...` 与 `go test ./...`。
 
+### 北辰回执补记与恢复队列
+
+#### 官网 CSV 和历史账日
+
+- 导入明细后有 USD 实扣而人民币差额为空时，核对 `beichen_daily_usage.currency` 与对账的 `upstream.unit`。诊断应返回 USD 原额，`upstream_credits` 和 `diff_credits` 应为空。本机回归用自造 CSV 和金额，汇率缺失时保持原币。
+- 单型号更正后，按日期和渠道核对手工型号以及其他官网型号。如果快照未列全模型，核对 `coverage.missing_days`，账日的更正合计保持未知。
+- 停用或换 Key 后，在「北辰对账」或「按日对账」核对官网 Key 编号。检查快照的 `website_key_id` 及旧检查点的账号、`upstream_key_id`、修订时间和 `confirmed_through`。旧数据若在升级前已被覆盖或级联删除，需要取得原账单证据。
+- 未关联流水有多个候选时，核对派发固定的官网 Key、型号、响应号和时间窗。缺少唯一证据的调用保持待核。
+
+在独占的本机 PostgreSQL 17.12（本次为 `nebula_test_hjc1`）设置 `NEBULA_TEST_POSTGRES` 后运行以下回归。检查 0086 与 0091 迁移、旧 USD 诊断清除、两模型更正、换 Key、停止级联、唯一认领、新旧账目积分合计和坏行隔离。
+
+```powershell
+go test -p 1 ./internal/beichen ./internal/api/http ./internal/infrastructure/db -run 'Test(Reconciliation|UpstreamArchiveIsolatesMalformedRowsPostgres|UpstreamUsageWithoutSchoolCallsPostgres|ReceiptSweepPostgresG3|Beichen(BillingDiagnosticsPostgres|DiagnosticsHandler|ProviderDeletesRetainReconciliationEvidenceHTTPPostgres|ReconciliationEvidenceMigrationPostgres))' -count=1
+```
+
+前端在 `frontend` 运行 `npm test -- BeichenReconcile TeacherBeichenDialog`，核对 USD 原额、历史 Key 编号和禁用跨币种金额对比。
+
+本次复核的固定断言：纯 CSV 为 3.5346 USD；再加入 0.25 北辰余额单位后，请求数 4、`mixed_units=true`、`actual_cost` 与 `actual_yuan` 均为 `null`，分项仍为 USD 3.5346 和 CNY 0.25。同一官网 Key 81/42 的 1 笔 0.75 在另一校内凭据刷新同日账后仍为 1 笔 0.75；同 Key 的两份相同手工导入也只保留 1 笔 0.90。含 1 条 `actual_cost="malformed"` 和 2 条合法流水的页面，合法行写入 2 条，坏行原因码为 `invalid_actual_cost`；再次刷新后坏行修复，3 条均入库且拒绝记录写入 `resolved_at`。
+
+#### 回执补记
+
+在隔离库设置 `NEBULA_TEST_POSTGRES` 后，运行以下定向回归。并发调价测试在发布事务暂停时登记派发，提交后才结算。档位与手动价用例校验派发报价、差额和重复回执。恢复用例核对三层月桶的整数进位与余数，以及导师轮次的结束时间。
+
+```powershell
+go test -p 1 -count=1 ./internal/usage ./internal/beichen ./internal/api/http -run 'TestBeichen(DispatchKeepsCommittedPrice|TieredReceiptSupplement|TrialMatchesDispatchQuote|ManualGapReceiptUsesDispatchFollowQuote)Postgres|TestRecoverExpired(RebuildsMissingBucket|FinishesUndispatchedTurn)Postgres|TestTeacherPricePublishFailureKeepsDispatchTimePricePostgres|TestComparisonTrialMatchesConditionalChargePostgres|TestStudentUsageEffectiveBalanceHTTPPostgres|TestTeacherStudentUsageUnattributedReceiptHTTPPostgres'
+```
+
+调价窗口内出现晚到调用按新价扣款时，核对 `gateway_calls.beichen_dispatch_quote` 保存的校内版本和倍率。原按发送时间回查的方式会读到随后提交的更新，派发登记现在直接保存当时可见的生效版本。缺桶重建后与明细有整数档差额时，对同账月的 `monthly_usage_cube` 求和 `charged_milli + charged_milli_remainder`，再与项目、成员、Key 月桶核对。未派发恢复后缺少轮次结束时间时，检查原 `turn_id`、`call_index` 及调用 `finalized_at`。
+
+回执补记失败、封顶金额跳到上限或零额笔数不回落时，先在隔离库运行 `go test ./internal/usage -run 'TestBeichen(SchoolReceiptSupplement|ZeroChargeReceiptRecounts|ReceiptMissingRateNeverCaps|TieredReceiptSupplement|RecoverExpiredContinuesPastBadRow|LegacyDispatchReleasesReserve|MixedCacheWritePricing)Postgres|TestTerminalPendingGeminiReasoningPostgres' -count=1 -v`。这些用例按问题编号覆盖 1.10 缓存写补记、零额补记后的次数迁移、缺费率不按封顶扣款、纯档位回执、坏恢复行后续继续、普通线路失败释放北辰预留、Gemini 思考与工具计数，以及两种缓存时长的分档计价。
+
+- 学校渠道 1.10 下补记回滚：旧代码把 `credits_booked` 写成 `actual_cost*100`，与 `base_credits*school_multiplier` 约束冲突。现在回执行先以未应用状态保存证据，入账后按调用实际学生扣分回写 `credits_booked`、基础积分、学校系数和封顶。
+- 补记金额等于额度封顶：历史封顶调用的缓存写缺价使基础价为空，`LEAST(NULL,cap)` 会返回封顶。现在缺任一必需费率就不补记，保留原扣款与 `applied=false` 证据，绝不把封顶当差额。
+- 零额调用补记后仍计入零额：补记只加积分未改 `charged_count/zero_cost_count`。现在首次扣款为 0 的调用在补记成功后移出零额统计。
+- 纯档位回执金额或教师试算与账本不符时，先核对派发时的渠道倍率和学校系数。首扣与补记走同一条件报价器，基础积分乘渠道倍率一次，教师试算和实际扣分再乘学校系数。
+- 手动价缺缓存费率时，按派发快照中的官网报价重算整笔。首扣走官网价后补记继续沿用官网价，补记依据记录于 `pricing_detail.receipt_quote_source`。
+- Anthropic 同时上报 5 分钟与 1 小时正写入时被零元核销：现在两侧都有费率时分别计价，只有一侧费率时保留 `unknown_cache_ttl` 待核。
+- 恢复队列停在一笔坏行：`RecoverExpired` 改为逐笔独立事务、逐行记录错误并继续后续记录，同时关闭遗留的 `connecting` 尝试；成功行照常入账。
+- 普通线路失败却占北辰待核：混合候选中实际派发普通线路的调用现在释放北辰预留，不再写入 `pending_review/unconfirmed_dispatch`。
+- 回执批处理首笔失败后整批等待：失败回执留在进程内重试队列，同批其他回执立即入账；重启后仍由完整分页巡检兜底。分页失败不会被记成读取失败，归档检查点增加 2 分钟失败退避，持续失败的渠道不再永久占用每轮开头。
+
+
 ### 学生月度用量与待核
 
 在隔离的本机 PostgreSQL 设置 `NEBULA_TEST_POSTGRES` 后运行 `go test ./internal/usage -run 'TestStudentUsageContractPostgres|TestStudentCallReceipt|TestBeichenLedgerPostgres' -count=1 -v`。测试以真实查询和响应 JSON 验证跨项目和 Key 的精确求和、完整及部分 Token、缺失历史证据、停用 Key 的零额调用、待核补记与回执访问校验。
+
+最近调用的边界、游标和失败金额可用 `go test ./internal/usage ./internal/api/http -run 'TestStudentRecent|TestStudentPersonalUsageResponsesAreNotStored|TestRequestContextReturnsOneQueryableRequestID' -count=1 -v` 验证；指定隔离库后，教师逐笔和同账期交叉核对用 `go test ./internal/usage -run 'TestTeacherStudentUsageCallsPostgres|TestTeacherStudentUsagePostgres' -count=1 -v`。前端运行 `npm test -- StudentUsage`：核对失败/待核的积分不是已消费、已知 Token 总量保留、今天/本月翻页跨北京时间边界仍命中首屏区间。
 
 - Token 总量大于四项之和时，查看 `token_coverage.unclassified_tokens`。分项为 `null` 时，用同一账月的逐笔 `usage_state`、`usage_reason` 和原始协议计数核对。缓存命中率的实际样本数在 `cache_hit_coverage.sample_calls`。
 - 待核与在途金额差异可用同一账月的 `pending_review_calls`、`pending_review_credits` 和 `in_flight_credits` 复核。账页间的已用和次数应比较同一账月的服务端汇总 `data.totals`、`data.models`，最近调用分页可用来查对应的逐笔状态。
@@ -484,6 +749,10 @@ npm test -- TeacherStudentUsage router
 npm run typecheck
 npm run build
 ```
+
+教师逐笔记录使用 `go test ./internal/usage -run TestTeacherStudentUsageCallsPostgres -count=1 -v` 核对成功调用的 1.10 倍率、基础积分、北辰实扣、金额来源与 Token，以及失败调用没有已扣积分且 Token 总量仍可见。前端 `npm test -- TeacherStudentUsage` 检查按学生/Key/模型自动读取，查询超时后保留旧数据并标记陈旧；学生列表继续响应。
+
+历史 Key 可见性使用 `go test ./internal/usage -run TestStudentUsageDoesNotBorrowQuotaBeforeMembershipOrKeyApprovalPostgres -count=1 -v` 核对：目标历史月之前未加入项目或未获批的 Key 不出现；该月已有真实账目的旧 Key 仍出现。另运行 `go test ./internal/api/http -run 'TestStudentUsage(ReadRoutesSetNoStoreBeforeAuthRejections|TeacherRoleRejectionIsPrivateNoStorePostgres)' -count=1 -v`，确认匿名 401 和教师角色 403 都带 `Cache-Control: private, no-store`。前端 `npm test -- TeacherStudentUsage` 还检查列表轮询失败保留旧结果、`role=alert` 陈旧提示与数据时间，以及项目合计、跨 Key 模型合计和在途积分。
 
 PostgreSQL 样例覆盖两位同名学生、共享两个项目、每个项目多把历史 Key 和多模型，核对精确积分、调用和已知 Token 的逐层加总，以及停用或退出项目后的历史、零额、待核、账月边界、归档归属和分页排序。HTTP 测试验证教师鉴权、禁缓存、无效参数和明细为空的状态码。前端测试覆盖查询、翻页、下钻、空态、加载失败重试及切换条件后的过期明细。
 
@@ -594,7 +863,7 @@ ORDER BY j.channel;
 | Realtime WebSocket 连接失败 | token 放在 query、模型不允许、subprotocol 不匹配 | 使用 Authorization 或约定 subprotocol | 检查 Upgrade 响应、模型 query 和白名单；禁止记录 token |
 | Codex CLI 普通请求可用但 compact 或 WebSocket 失败 | 缺少 `/v1/responses/compact`、Responses WebSocket Upgrade 未转发、`OpenAI-Beta` 被删除，或 compact output 被代理裁剪 | 使用 `openai_responses` Binding，确认 HTTP 与 WS 都指向支持 Responses 的上游 | compact 必须保留完整 output/`encrypted_content`；检查 `prompt_cache_key`、`previous_response_id` 与 Upgrade Header，不要打印加密内容 |
 | Realtime WebSocket 生成失败 | 连接未使用 `/v1/realtime` WebSocket、模型不在 Key 白名单或额度耗尽 | 使用 WebSocket 并在连接 query 指定允许模型；额度耗尽时等待下月或使用 0 倍率模型 | 检查协议 error event 与 request ID；不再提供 WebRTC client secret/calls 路由 |
-| Video 创建成功但查询、下载或 remix 404 | Redis 资源路由过期、Video 创建响应没有标准 `id`，或原 Binding/provider 已停用 | 在 TTL 内使用标准 video ID，恢复对应 Binding/provider；必要时重新创建 Video | 检查 `gateway:resource-route:video:{id}` 是否存在；不要把 video ID 当模型重新路由 |
+| Video 创建或 remix 成功但新 ID 查询、下载或再次 remix 404 | Redis 资源路由过期、响应用了 `task_id` 以外的非标准 ID 字段，或原 Binding/provider 已停用 | 在 TTL 内使用响应中的标准 `id` 或 `task_id`，恢复对应 Binding/provider；必要时重新创建 | 检查 `gateway:resource-route:v2:{key_id}:video:{id}`；确认请求使用创建该资源的同一把 Key，不要把 video ID 当模型重新路由 |
 | Backend 启动时报 `GATEWAY_RESOURCE_ROUTE_TTL_HOURS` 配置错误 | Doppler 仍只保存旧视频任务 TTL 字段或值不是正整数小时 | 在 `nebula-api` 对应 config 中写入 `GATEWAY_RESOURCE_ROUTE_TTL_HOURS=24` 并删除旧字段 | 使用按名配置读取确认新字段存在；不要输出整份 secret 配置 |
 | `/v1/files`、`/v1/uploads` 或 `/v1/batches` 返回 404 | 这些是有状态资源 API，当前按模型 Binding 的首期网关未实现 | 不要映射到任意默认模型；如需该能力先设计资源归属、权限和生命周期契约 | NewAPI 参考实现同样把多项 Files 路由标为未实现；透明代理无法解决后续 resource ID 应回到哪个上游的问题 |
 | 供应商凭据配置后仍不可用 | 加密主密钥不一致或密文损坏 | 恢复原主密钥，无法恢复时重新录入凭据 | 不输出密文/明文；检查 AEAD 解密错误和 key 长度 |
@@ -610,13 +879,13 @@ ORDER BY j.channel;
 | `redis` 一直 unhealthy | Redis 启动失败、AOF 损坏或 Docker 磁盘异常 | 根据 Redis 日志修复；不要擅自删除数据卷 | `.\scripts\compose.ps1 logs --tail 100 redis` 和 `docker system df` |
 | `migrate` exited (1) | PostgreSQL 未就绪、凭据不匹配、`citext`/Ent schema 创建失败 | 修正本地 DSN或数据库权限后重建一次性 service | `.\scripts\compose.ps1 logs --tail 100 migrate`；确认目标是 Docker 本地卷 |
 | `backend` 不启动 | migrate 未成功、Redis 不健康或 Doppler 必填配置错误 | 先恢复依赖，再重新 `up -d` backend | 按 postgres -> redis -> migrate -> backend 顺序查看 `ps` 和日志 |
-| `maintenance` 反复记录 `last_success_at` 类型错误，或一直处于 `health: starting` | heartbeat SQL 未显式约束 text/timestamptz 参数类型，或 maintenance 继承了只适用于 backend 的 HTTP healthcheck | heartbeat 参数显式使用 `::text`/`::timestamptz`；maintenance service 禁用继承的 HTTP healthcheck并由 Docker running 状态监控 | 运行 `go test ./internal/usage -run TestRunMaintenanceUsesTypedHeartbeatParameters`；查看 maintenance 日志确认不再出现 `SQLSTATE 42804` |
+| `maintenance` 一直处于 `health: starting` 或 unhealthy | 分钟恢复或小时维护未在本进程启动后成功、最近有错误，或两项心跳超过各自时限 | 分别修复分钟与小时任务；容器健康同时核对两项状态 | 检查 `maintenance_state` 的两行 `last_success_at`、`last_error`，再运行 `go test ./internal/usage -run 'TestMaintenance' -count=1 -v` |
 | backend 报测试账号配置或角色冲突 | 某组 `TEST_*_{NAME,EMAIL,PASSWORD}` 未成套填写、格式不合法，或该邮箱已属于另一角色 | 补齐 Doppler 三元组或使用角色正确且唯一的测试邮箱；禁止修改既有用户角色 | 根据错误中的变量前缀或通用角色冲突定位，不打印 Secret；生产必须配置三组学生和三组导师 |
-| `/health/live` 成功但 `/health/ready` 503 | 进程存活但 PostgreSQL 或 Redis ping 失败 | 修复显示为 unavailable 的依赖 | 响应只给依赖类别；进一步查看对应容器日志 |
-| 公网 API 返回 Cloudflare `530`，Tunnel 控制台显示 `Active replicas: 0 / Down`，浏览器同时报告 CORS 缺少 `Access-Control-Allow-Origin` | backend 正常但 cloudflared 到 Cloudflare edge 的长连接不可达；CORS 报错只是 530 页面没有业务 CORS Header 的二次表现 | 恢复服务器到 Cloudflare edge 的直连网络；服务器等待 edge 注册，GitHub Runner 从公网验证 readiness | 检查 `docker compose -p nebula-api -f compose.production.yaml logs --tail 100 cloudflared` 和 `https://api.lyn91r.cn/health/live`；Tunnel 日志应出现 `Registered tunnel connection`，不得只检查容器 running |
+| `/health/live` 成功但 `/health/ready` 503 | PostgreSQL、Redis、数据库迁移校验或停机流程未达到就绪条件 | 核对故障依赖与迁移记录 | 根据 `checks` 或后台停机日志定位 |
+| 公网 API 返回 Cloudflare `530`，Tunnel 控制台显示 `Active replicas: 0 / Down`，浏览器同时报告 CORS 缺少 `Access-Control-Allow-Origin` | backend 正常但 cloudflared 到 Cloudflare edge 的长连接不可达；CORS 报错只是 530 页面没有业务 CORS Header 的二次表现 | 恢复服务器到 Cloudflare edge 的直连网络；发布同时验证 readiness、发布标识和不带 Key 的 `/v1/models` 标准 401 | 检查 cloudflared 日志和两个公网响应；不得把 `Registered tunnel connection` 或健康页 200 单独当成业务可用 |
 | 8080 端口被占用 | 本机其他程序已监听 `127.0.0.1:8080` | 停止冲突程序；端口契约变更需同步 Compose 和文档 | `Get-NetTCPConnection -LocalPort 8080 -State Listen` |
 | 修改代码后仍运行旧行为 | 未重建镜像或 `VERSION`/image tag 与预期不一致 | 执行 `.\scripts\compose.ps1 up -d --build`，发布时按 SemVer 更新 `VERSION` | `.\scripts\compose.ps1 images` 与 `docker image inspect nebula-api-backend:<version>` |
-| 2C2G 服务器部署时 CPU、内存或磁盘 I/O 突增 | 首次冷构建、Go 版本或依赖变化导致缓存失效，Go 编译仍需计算资源，或 Compose 同时 pull/start 多个 service | 生产 Dockerfile 固定单核 Go 构建；BuildKit 使用稳定命名的 module/build cache 复用未变化 package；部署脚本以 `COMPOSE_PARALLEL_LIMIT=1` 逐个 pull，并按 postgres -> redis -> migrate -> backend -> maintenance -> cloudflared 串行启动，每阶段间隔十秒 | 运行 `go test ./scripts` 检查缓存契约；Actions 日志应显示 `persistent BuildKit caches` 且同一时间只有一个 pull/build/start 操作；服务器可用 `docker stats --no-stream`、`uptime` 和 `iostat -xz 1 3` 观察，不要并发重跑 workflow |
+| 2C2G 服务器部署时 CPU、内存或磁盘 I/O 突增 | 冷构建或依赖变动导致缓存失效，转储核验也需要磁盘 I/O | BuildKit 复用稳定命名的缓存，并通过 `COMPOSE_PARALLEL_LIMIT=1` 控制并行度 | 用 `go test ./scripts` 检查缓存约定，用 `docker stats --no-stream` 和 `iostat -xz 1 3` 观察 |
 | 后续发布仍反复下载全部 Go module 或全量编译 | Docker builder 首次运行、BuildKit 未启用、Go 版本/`go.mod`/`go.sum` 变化，或 builder cache 被人工清理 | 保持 `DOCKER_BUILDKIT=1` 和 Dockerfile 中的 `nebula-go-mod`/`nebula-go-build` cache mount；允许首次冷构建完成，后续构建自动复用 | 使用 `docker system df -v` 只读检查 Build Cache；不得在部署脚本中自动执行 `docker builder prune`，磁盘确有压力时必须先确认清理范围并获得授权 |
 | main push 后没有部署 | workflow 未进入 `production` environment，或 GitHub 缺少 `DOPPLER_TOKEN` | 检查 Actions 运行记录和 environment secret；不要把 token 改写到 workflow | `gh run list --workflow deploy.yml` 和 `gh secret list --env production`，只核对名称 |
 | 部署在读取 Doppler 配置时超时 | GitHub Runner 或云服务器到 Doppler API 的网络波动；旧的 CLI 完整配置下载特别容易受 dynamic secrets 影响 | 两端均使用 `curl` 的按名 REST 查询并对同一请求最多重试五次；生产服务器必须能直连 Doppler HTTPS API | 查看 `Sync source and deploy` 日志并在服务器执行不输出 secret 的 Doppler API 连通性检查；不要将生产配置复制到 GitHub secret |
@@ -682,3 +951,23 @@ ORDER BY j.channel;
 先在供应商对账页回放，查看全量 `terminal_missing` 和策略开关。尚在宽限期的调用继续等待上游；到期后可等下次 60 秒扫描，也可确认「立即处理缺终态」。若仍积压，检查策略是否为 `hold`、调用结束时间、批量上限及服务日志中的调用 ID。数据库错误会回滚该笔，其他调用继续处理。已结清但积分为 0 时查看 `pricing_detail.reason`，并核对保存的计数与派发时报价。
 
 设置本机测试库 `NEBULA_TEST_POSTGRES` 后运行 `go test -p 1 ./internal/dataplane -run TestTerminalPending -count=1 -v`。测试核对 15 笔样本的实扣和零元核销、宽限期、暂停策略、并发、迟到用量和月度账本，并单测 OpenAI 缓存包含在输入总数中的计费口径。教师端确认流程用 `npm test -- src/views/teacher/BeichenReconcile.test.ts` 验证。
+
+### 网关完整性回归
+
+先运行非数据库回归，再用独占的本机 PostgreSQL 测试库串行运行网关、用量和迁移用例。上游形态由本机测试程序提供。
+
+```powershell
+go test ./internal/dataplane ./internal/usage ./internal/controlplane ./internal/api/http -count=1
+go test -p 1 ./internal/dataplane ./internal/usage ./internal/infrastructure/db -run 'TestGatewayIntegrity|TestBeichenPostgresGatewayReconciliation|TestKeyVideoResourceOwnershipPostgres|TestRecoverExpired|TestMigrationChecksums' -count=1
+```
+
+| 现象 | 排查依据 |
+| --- | --- |
+| 供应商返回 3xx 或地址校验失败 | 检查绑定填写的供应商主机、DNS 解析和 `gateway_call_attempts.http_status`。网关拒绝上游重定向，解析到回环、内网、链路本地或多播地址的结果不会被拨号。 |
+| SSE 输出已出现，同学生下一笔返回 429 | 检查前笔的 `gateway_calls.billing_state` 与 `gateway_call_attempts.status`。出现首段输出时仍应为 `pending` 和 `connecting`，终帧或断流后才释放。客户端收到传输错误时，应对照 `usage_state` 和已保留的计数。 |
+| 正文中断或终态存储失败 | 正文读取在写出任何字节前失败时返回 502。已经开始传输时检查客户端读取错误。终态事务失败后，网关会重试写入 `gateway_call_finalizations`；成功时客户端流不受影响。只有该队列也写不进去才会出现 `retry_queued=false`。检查 `gateway_call_finalizations.retry_at` 与分钟维护回报，确认排队的调用重放后清除且只扣一次。 |
+| WebSocket 打不开或生成一直在途 | 检查版本 13、Origin 和首帧时限。核对响应 ID、`lease_expires_at` 与对应尝试状态。上游明确返回 401、403 或 429 时应有失败尝试，且没有北辰待核占用。 |
+| remix 新 ID 查询 404 | 以创建 Key 和新 ID 查询 `gateway_calls`，确认创建或 remix 的成功行、原 binding 和凭据。Redis 缓存缺失时由成功调用记录确认归属。 |
+| 已归属视频 GET 在账本故障时返回 404 | 资源不存在、Key 不匹配和依赖故障必须分开。检查日志 SQL 错误；账本、binding 或模型授权资料读取失败应返回 `503 dependency_unavailable`，只有无行或授权不符才返回 404。 |
+| 空 Realtime 连接导致后续 HTTP 返回 429 | `gateway_calls` 不应有开连占位行，`gateway_call_attempts` 不应有连接尝试。检查会话是否发送了 `response.create`，以及 VAD 的 `response.created` 是否在准入成功后转发。关闭 VAD 时收到无关联 `response.*` 应由 `untracked_response` 关闭连接且不产生调用。 |
+| WebSocket 两端子协议不同 | Realtime 应在客户端 101 前返回 502 `subprotocol_mismatch`。Responses 在首帧前无法确定上游，网关只在客户端已选协议上向上游协商；上游未选中同一协议时在首帧转发前返回错误并以 1002 关闭。检查请求与上游的 `Sec-WebSocket-Protocol` 日志和主动拨号记录。 |

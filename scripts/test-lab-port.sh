@@ -68,7 +68,11 @@ esac
 import json
 import sys
 
-frontend = json.load(sys.stdin)["services"]["frontend"]
+services = json.load(sys.stdin)["services"]
+frontend = services["frontend"]
+backend = services["backend"]
+frontend_ip = frontend["networks"]["edge"].get("ipv4_address")
+backend_ip = backend["networks"]["edge"].get("ipv4_address")
 checks = {
     "frontend must have no bind mounts": not any(
         volume["type"] == "bind" for volume in frontend.get("volumes", [])
@@ -76,6 +80,9 @@ checks = {
     "frontend must use the image user": not frontend.get("user"),
     "frontend entrypoint differs from the smoke test": frontend.get("entrypoint") == sys.argv[1:3],
     "frontend command differs from the smoke test": frontend.get("command") == sys.argv[3:],
+    "backend and frontend need distinct fixed edge addresses": frontend_ip and backend_ip and frontend_ip != backend_ip,
+    "only the fixed frontend address may be trusted": backend["environment"]["HTTP_TRUSTED_PROXY_CIDRS"] == f"{frontend_ip}/32",
+    "backend must keep database network access": "data" in backend["networks"],
 }
 for message, passed in checks.items():
     if not passed:
@@ -93,6 +100,7 @@ run_backend() {
 server {
     listen 8080;
     location = /api/smoke { return 200 "http-$generation"; }
+    location = /api/smoke-origin { return 200 "\$http_host|\$http_origin|\$http_x_forwarded_proto"; }
 }
 server {
     listen 8443 ssl;
@@ -191,6 +199,12 @@ pin="sha256//$(openssl x509 -in "$work/cert.pem" -pubkey -noout |
 run_backend "$backend_a" first
 wait_for_body http-first "$http_url"
 wait_for_body tls-first --cacert "$work/cert.pem" --pinnedpubkey "$pin" "$tls_url"
+
+origin="http://$address"
+wait_for_body "$address|$origin|http" --header "Origin: $origin" "$origin/api/smoke-origin"
+wait_for_body "$address|$origin|" --header "Origin: $origin" \
+    --header 'X-Forwarded-Proto: https' "$origin/api/smoke-origin"
+request "$origin/teacher/projects" | cmp - "$work/homepage"
 
 status=0
 request --cacert "$work/wrong-cert.pem" "$tls_url" >/dev/null 2>"$work/cert-error" || status=$?

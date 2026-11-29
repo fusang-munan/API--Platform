@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -86,7 +87,9 @@ func (s *Store) ApplyBeichenReceipt(ctx context.Context, credentialID uuid.UUID,
 	if credentialID == uuid.Nil || receipt.ResponseID == uuid.Nil || receipt.RowID <= 0 || receipt.APIKeyID <= 0 ||
 		strings.TrimSpace(receipt.Model) == "" || len(receipt.Model) > 256 || strings.ContainsRune(receipt.Model, 0) ||
 		receipt.OccurredAt.IsZero() || !beichenReceiptCost.MatchString(receipt.ActualCost) ||
-		receipt.InputTokens < 0 || receipt.OutputTokens < 0 || receipt.CacheReadTokens < 0 || receipt.CacheWriteTokens < 0 {
+		receipt.InputTokens < 0 || receipt.OutputTokens < 0 || receipt.CacheReadTokens < 0 || receipt.CacheWriteTokens < 0 ||
+		receipt.InputTokens > math.MaxInt64-receipt.CacheReadTokens ||
+		receipt.InputTokens+receipt.CacheReadTokens > math.MaxInt64-receipt.CacheWriteTokens {
 		return false, errors.New("invalid Beichen receipt")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -120,9 +123,16 @@ func (s *Store) ApplyBeichenReceipt(ctx context.Context, credentialID uuid.UUID,
 		  AND c.beichen_dispatch_kind='beichen' AND c.beichen_dispatch_credential_id=$2
 		  AND c.beichen_receipt_api_key_id=$3 AND a.upstream_key_id=$3
 		  AND a.updated_at=c.beichen_receipt_panel_revision
-		  AND c.beichen_dispatch_model=$4 AND c.beichen_state IN ('pending_review','charged')
+		  AND lower(c.beichen_dispatch_model)=lower($4) AND c.beichen_state IN ('pending_review','charged')
 		  AND $5::timestamptz BETWEEN c.sent_at-interval '2 seconds' AND c.finalized_at+interval '2 minutes'
-		FOR UPDATE OF c FOR SHARE OF panel`, receipt.ResponseID, credentialID, receipt.APIKeyID, receipt.Model, receipt.OccurredAt).
+		  AND NOT EXISTS (SELECT 1 FROM gateway_calls other
+		    WHERE other.beichen_receipt_response_id=$1 AND other.id<>c.id)
+		  AND (SELECT count(*)<=1 AND count(*)=count(*) FILTER (WHERE u.row_id=$6 AND u.occurred_at=$5)
+		    FROM beichen_upstream_usage_rows u
+		    WHERE u.provider_id=(SELECT pc.provider_id FROM provider_credentials pc WHERE pc.id=$2)
+		      AND u.upstream_key_id=$3 AND u.request_id='client:'||r.response_id::text AND lower(u.model)=lower($4)
+		      AND u.occurred_at BETWEEN c.sent_at-interval '2 seconds' AND c.finalized_at+interval '2 minutes')
+		FOR UPDATE OF c FOR SHARE OF panel`, receipt.ResponseID, credentialID, receipt.APIKeyID, receipt.Model, receipt.OccurredAt, receipt.RowID).
 		Scan(&callID, &state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -151,16 +161,14 @@ func (s *Store) ApplyBeichenReceipt(ctx context.Context, credentialID uuid.UUID,
 			CASE WHEN cost.manual IS NOT NULL THEN 'teacher_manual_price' ELSE 'receipt_actual_cost' END,
 			CASE WHEN cost.manual IS NOT NULL THEN p.upstream_version END,
 			CASE WHEN cost.manual IS NOT NULL THEN p.multiplier_version END
-			FROM gateway_calls c
-			LEFT JOIN LATERAL beichen_price_at(c.beichen_dispatch_credential_id,c.beichen_dispatch_model,coalesce(c.beichen_price_at,c.sent_at)) p
-			  ON p.mode='manual'
+			FROM gateway_calls c`+beichenDispatchQuoteJoin+`
 			CROSS JOIN LATERAL (SELECT
-			  coalesce(CASE WHEN c.usage_state='reported' AND c.usage_reason IS NULL
+			  CASE WHEN p.mode='manual' THEN coalesce(CASE WHEN c.usage_state='reported' AND c.usage_reason IS NULL
 			    AND c.beichen_review_reason NOT IN ('unsupported_text_pricing','upstream_model_mismatch','upstream_model_unconfirmed') THEN
 			    beichen_token_credits(c.protocol,c.prompt_tokens,c.completion_tokens,c.cache_hit_tokens,c.cache_miss_tokens,
 			      c.cache_write_tokens,p.school_input,p.school_output,p.school_cache_read,p.school_cache_write)/100 END,
 			    beichen_weighted_tokens($3,$4,$5,$6,p.school_input,p.school_output,p.school_cache_read,p.school_cache_write)
-			      *0.000000000001::numeric) AS manual) cost
+			      *0.000000000001::numeric) END AS manual) cost
 			WHERE c.id=$1`, callID, receipt.ActualCost, receipt.InputTokens, receipt.OutputTokens, receipt.CacheReadTokens,
 			receipt.CacheWriteTokens).Scan(
 			&charge.base, &charge.source, &charge.upstreamVersion, &charge.multiplierVersion)
@@ -168,18 +176,17 @@ func (s *Store) ApplyBeichenReceipt(ctx context.Context, credentialID uuid.UUID,
 			return false, err
 		}
 	}
-	// The receipt's legacy check ties credits_booked to its full base and
-	// school multiplier. The gateway call records the debit and cap split.
+	// Record the receipt evidence before booking. The row starts unapplied so a
+	// capped completion can be marked only after the call row and the receipt
+	// row describe the same student debit.
 	result, err := tx.ExecContext(ctx, `INSERT INTO beichen_call_receipts
 		(row_id,call_id,credential_id,response_id,api_key_id,model,occurred_at,actual_cost,
-		 input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,credits_booked,applied,base_credits,school_multiplier)
+		 input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,credits_booked,applied)
 		SELECT $2,c.id,$3,$4,$5,$6,$7,$8::numeric,$9,$10,$11,$12,
-		  CASE WHEN $13::boolean THEN NULLIF($14,'')::numeric*coalesce(c.beichen_school_multiplier,1)
-		       ELSE coalesce(c.actual_credits,c.beichen_credit_exact) END,$13,
-		  coalesce(NULLIF($14,'')::numeric,`+beichenBaseCreditsSQL+`),coalesce(c.beichen_school_multiplier,1)
+		  COALESCE(c.actual_credits,c.beichen_credit_exact,0),false
 		FROM gateway_calls c WHERE c.id=$1 ON CONFLICT DO NOTHING`, callID, receipt.RowID, credentialID,
 		receipt.ResponseID, receipt.APIKeyID, receipt.Model, receipt.OccurredAt, receipt.ActualCost,
-		receipt.InputTokens, receipt.OutputTokens, receipt.CacheReadTokens, receipt.CacheWriteTokens, applied, charge.base)
+		receipt.InputTokens, receipt.OutputTokens, receipt.CacheReadTokens, receipt.CacheWriteTokens)
 	if err != nil {
 		return false, err
 	}
@@ -191,16 +198,16 @@ func (s *Store) ApplyBeichenReceipt(ctx context.Context, credentialID uuid.UUID,
 		if err := bookBeichenCharge(ctx, tx, callID, charge); err != nil {
 			return false, err
 		}
+		if err := markReceiptBooking(ctx, tx, callID, charge.base); err != nil {
+			return false, err
+		}
 	} else {
-		supplemented, err := applyReceiptSupplement(ctx, tx, callID, receipt)
+		supplemented, base, err := applyReceiptSupplement(ctx, tx, callID, receipt)
 		if err != nil {
 			return false, err
 		}
 		if supplemented {
-			if _, err := tx.ExecContext(ctx, `UPDATE beichen_call_receipts r SET
-				applied=true,credits_booked=r.actual_cost*100,
-				base_credits=COALESCE(c.beichen_base_credits,r.actual_cost*100/COALESCE(r.school_multiplier,1))
-				FROM gateway_calls c WHERE r.call_id=$1 AND c.id=r.call_id`, callID); err != nil {
+			if err := markReceiptBooking(ctx, tx, callID, base); err != nil {
 				return false, err
 			}
 			applied = true
@@ -212,87 +219,129 @@ func (s *Store) ApplyBeichenReceipt(ctx context.Context, credentialID uuid.UUID,
 	return applied, nil
 }
 
-// applyReceiptSupplement adds only the amount left unknown by an earlier
-// partial charge. The receipt row and response lock make this idempotent.
-func applyReceiptSupplement(ctx context.Context, tx *sql.Tx, callID uuid.UUID, receipt BeichenReceipt) (bool, error) {
-	var supplemented bool
-	var deltaMilli string
-	err := tx.QueryRowContext(ctx, `WITH price AS (
-		SELECT p.* FROM gateway_calls c
-		CROSS JOIN LATERAL beichen_price_at(c.beichen_dispatch_credential_id,
-			c.beichen_dispatch_model,COALESCE(c.beichen_price_at,c.sent_at)) p
-		WHERE c.id=$1
-	), weighted AS (
-		SELECT c.id,
-			COALESCE(c.student_credits,0) AS old_student,
-			COALESCE(c.actual_credits,0) AS old_actual,
-			CASE WHEN c.student_cap_milli IS NOT NULL
-				THEN GREATEST(c.student_cap_milli,0)*0.001::numeric END AS cap,
-			COALESCE(c.beichen_school_multiplier,1) AS school_multiplier,
-			beichen_weighted_tokens($2::bigint,$3::bigint,$4::bigint,$5::bigint,
-				COALESCE(p.school_input,p.upstream_input),
-				COALESCE(p.school_output,p.upstream_output),
-				COALESCE(p.school_cache_read,p.upstream_cache_read),
-				COALESCE(p.school_cache_write,p.upstream_cache_write))
-				* 0.0000000001::numeric / CASE WHEN p.mode='manual' THEN 100 ELSE 1 END AS base
-		FROM gateway_calls c CROSS JOIN price p
-		WHERE c.id=$1 AND c.beichen_state='charged'
-		  AND c.usage_state='partial'
-		  AND COALESCE(c.pricing_detail->>'amount_source','') IN ('confirmed_tokens_only','estimated_unique_amount')
-	), amount AS (
-		SELECT id,old_student,old_actual,base,base*school_multiplier AS actual,
-			LEAST(base*school_multiplier,cap) AS allowed
-		FROM weighted
-	), next AS (
-		SELECT id,old_student,old_actual,base,actual,
-			old_student + GREATEST(0,COALESCE(allowed,actual)-old_student) AS student
-		FROM amount
-	), updated AS (
-		UPDATE gateway_calls c SET
-			beichen_credit_exact=next.student,
-			credit_milli=trunc(next.student*1000)::bigint,
-			student_credits=next.student,
-			actual_credits=GREATEST(next.old_actual,next.actual),
-			school_absorbed_credits=GREATEST(next.old_actual,next.actual)-next.student,
-			beichen_base_credits=CASE WHEN next.student=GREATEST(next.old_actual,next.actual)
-				THEN next.base END,
-			beichen_base_source=CASE WHEN next.student=GREATEST(next.old_actual,next.actual)
-				THEN 'receipt_usage_price' END,
-			pricing_detail=COALESCE(c.pricing_detail,'{}'::jsonb) || jsonb_build_object(
-				'receipt_supplement_credits',trim_scale(next.student-next.old_student)::text,
-				'receipt_supplement_student_credits',trim_scale(next.student)::text)
-		FROM next WHERE c.id=next.id AND next.student>next.old_student
-		RETURNING c.id
-	)
-	SELECT true,trim_scale((next.student-next.old_student)*1000)::text
-	FROM updated JOIN next ON next.id=updated.id`,
-		callID, receipt.InputTokens, receipt.OutputTokens, receipt.CacheReadTokens, receipt.CacheWriteTokens).
-		Scan(&supplemented, &deltaMilli)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if err := postReceiptSupplement(ctx, tx, callID, deltaMilli); err != nil {
-		return false, err
-	}
-	if err := refreshLedgerTurn(ctx, tx, callID, deltaMilli, true); err != nil {
-		return false, err
-	}
-	return supplemented, nil
+// markReceiptBooking ties the receipt row to the debit the call actually kept.
+// The stored base is the pre-multiplier price; the cap keeps a partially
+// charged student inside the dispatch limit even when the school adds 1.10.
+func markReceiptBooking(ctx context.Context, tx *sql.Tx, callID uuid.UUID, base string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE beichen_call_receipts r SET
+		applied=true,credits_booked=COALESCE(c.beichen_credit_exact,0),
+		base_credits=NULLIF($2,'')::numeric,
+		school_multiplier=CASE WHEN NULLIF($2,'') IS NULL THEN NULL ELSE COALESCE(c.beichen_school_multiplier,1) END,
+		cap_credits=CASE WHEN c.student_cap_milli IS NOT NULL THEN GREATEST(c.student_cap_milli,0)*0.001::numeric END
+		FROM gateway_calls c WHERE r.call_id=$1 AND c.id=r.call_id`, callID, base)
+	return err
 }
 
-func postReceiptSupplement(ctx context.Context, tx *sql.Tx, callID uuid.UUID, milli string) error {
+// applyReceiptSupplement adds only the amount left unknown by an earlier
+// partial charge. The receipt row and response lock make this idempotent.
+// A price that cannot be determined never falls back to the cap: charging the
+// cap would invent a debit from a missing cache-write rate.
+func applyReceiptSupplement(ctx context.Context, tx *sql.Tx, callID uuid.UUID, receipt BeichenReceipt) (bool, string, error) {
+	var state, usageState, amountSource, protocol, oldStudent string
+	var capMilli sql.NullInt64
+	var hasPrice bool
+	err := tx.QueryRowContext(ctx, `SELECT beichen_state,COALESCE(usage_state,''),
+		COALESCE(pricing_detail->>'amount_source',''),protocol,
+		trim_scale(COALESCE(student_credits,0))::text,student_cap_milli,beichen_price_at IS NOT NULL
+		FROM gateway_calls WHERE id=$1 FOR UPDATE`, callID).Scan(
+		&state, &usageState, &amountSource, &protocol, &oldStudent, &capMilli, &hasPrice)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, "", nil
+	}
+	if err != nil {
+		return false, "", err
+	}
+	if state != "charged" || usageState != "partial" || !hasPrice {
+		return false, "", nil
+	}
+	switch amountSource {
+	case "confirmed_tokens_only", "estimated_unique_amount":
+	default:
+		return false, "", nil
+	}
+	charge, _, _, err := quoteBeichenCall(ctx, tx, callID, receiptMetrics(protocol, receipt), false)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, "", nil
+	}
+	if err != nil {
+		return false, "", err
+	}
+	base := charge.base
+	if base == "" {
+		return false, "", nil
+	}
+	var deltaMilli string
+	err = tx.QueryRowContext(ctx, `WITH amount AS (
+		SELECT $2::numeric AS base,
+		  CASE WHEN $3::bigint IS NOT NULL THEN GREATEST($3::bigint,0)*0.001::numeric END AS cap
+	), priced AS (
+		SELECT c.id,a.base,a.cap,a.base*COALESCE(c.beichen_school_multiplier,1) AS actual,
+		  COALESCE(c.student_credits,0) AS old_student,COALESCE(c.actual_credits,0) AS old_actual
+		FROM amount a CROSS JOIN gateway_calls c WHERE c.id=$1
+	), booked AS (
+		SELECT *,old_student+GREATEST(0,LEAST(actual,cap)-old_student) AS student FROM priced
+	), updated AS (
+		UPDATE gateway_calls c SET
+			beichen_credit_exact=b.student,credit_milli=trunc(b.student*1000)::bigint,
+			student_credits=b.student,actual_credits=GREATEST(b.old_actual,b.actual),
+			school_absorbed_credits=GREATEST(b.old_actual,b.actual)-b.student,
+			beichen_base_credits=CASE WHEN b.student=GREATEST(b.old_actual,b.actual) THEN b.base END,
+			beichen_base_source=CASE WHEN b.student=GREATEST(b.old_actual,b.actual)
+				THEN 'receipt_usage_price' END,
+			pricing_detail=COALESCE(c.pricing_detail,'{}'::jsonb) || jsonb_build_object(
+				'receipt_quote_source',$4::text,
+				'receipt_supplement_credits',trim_scale(b.student-b.old_student)::text,
+				'receipt_supplement_student_credits',trim_scale(b.student)::text)
+		FROM booked b WHERE c.id=b.id AND c.beichen_state='charged' AND b.student>b.old_student
+		RETURNING trim_scale((b.student-b.old_student)*1000)::text AS delta_milli
+	)
+	SELECT delta_milli FROM updated`, callID, base, capMilli, charge.source).Scan(&deltaMilli)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, "", nil
+	}
+	if err != nil {
+		return false, "", err
+	}
+	if err := postReceiptSupplement(ctx, tx, callID, deltaMilli, oldStudent); err != nil {
+		return false, "", err
+	}
+	if err := refreshLedgerTurn(ctx, tx, callID, deltaMilli, true); err != nil {
+		return false, "", err
+	}
+	return true, base, nil
+}
+
+// receiptMetrics rebuilds the protocol's native counters from the receipt's
+// disjoint parts. OpenAI prompt counts include cache; Anthropic prompt counts
+// exclude it; Gemini prompt counts include cache reads only.
+func receiptMetrics(protocol string, receipt BeichenReceipt) CallMetrics {
+	input, output, read, write := receipt.InputTokens, receipt.OutputTokens, receipt.CacheReadTokens, receipt.CacheWriteTokens
+	prompt := input + read + write
+	switch protocol {
+	case "anthropic":
+		prompt = input
+	case "google_gemini_v1beta":
+		prompt = input + read
+	}
+	return CallMetrics{State: UsageReported, PromptTokens: &prompt, CompletionTokens: &output,
+		CacheHitTokens: &read, CacheMissTokens: &input, CacheWriteTokens: &write}
+}
+
+func postReceiptSupplement(ctx context.Context, tx *sql.Tx, callID uuid.UUID, milli, oldStudent string) error {
 	if err := postLedgerBuckets(ctx, tx, callID, 0, milli); err != nil {
 		return err
 	}
+	// A call first booked at zero was counted as a zero-cost call. Completing it
+	// with a positive debit must move it out of the zero-cost reports, or the
+	// monthly totals keep contradicting the call ledger.
 	_, err := tx.ExecContext(ctx, `UPDATE monthly_usage_cube u SET
 		charged_milli=u.charged_milli+trunc(u.charged_milli_remainder+$2::numeric)::bigint,
 		charged_milli_remainder=mod(u.charged_milli_remainder+$2::numeric,1),
+		charged_count=u.charged_count+CASE WHEN $3::numeric=0 THEN 1 ELSE 0 END,
+		zero_cost_count=GREATEST(u.zero_cost_count-CASE WHEN $3::numeric=0 THEN 1 ELSE 0 END,0),
 		updated_at=now()
 		FROM gateway_calls c WHERE c.id=$1 AND u.month=c.month
 		  AND u.project_id=c.project_id AND u.user_id=c.user_id
-		  AND u.api_key_id=c.api_key_id AND u.model_id=c.model_id`, callID, milli)
+		  AND u.api_key_id=c.api_key_id AND u.model_id=c.model_id`, callID, milli, oldStudent)
 	return err
 }

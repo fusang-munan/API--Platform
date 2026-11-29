@@ -2,7 +2,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { ChevronDown } from 'lucide-vue-next'
 import { teacherAPI } from '../../api/teacher'
-import type { Organization, Project, ProjectBudget } from '../../api/types'
+import type { Organization, OrganizationUpdate, Project, ProjectBudget, ProjectReadError } from '../../api/types'
 import { APIError } from '../../api/client'
 import StatusBadge from '../../components/StatusBadge.vue'
 import AppDialog from '../../components/AppDialog.vue'
@@ -10,20 +10,27 @@ import EmptyState from '../../components/EmptyState.vue'
 import LoadingRegion from '../../components/LoadingRegion.vue'
 import { useLoadState } from '../../composables/useLoadState'
 import { useToast } from '../../composables/useToast'
+import { schoolMonth } from '../../utils/format'
 
 const orgs = ref<Organization[]>([])
 const projects = ref<Project[]>([])
 const budgets = ref<ProjectBudget[]>([])
-const month = ref(new Date().toISOString().slice(0, 7))
+const budgetErrors = ref<ProjectReadError[]>([])
 const drawer = ref(false)
 const editing = ref<Organization | null>(null)
+const editError = ref('')
+const editConflict = ref(false)
+const saving = ref(false)
 const expandedOrg = ref<string | null>(null)
 const inviteOpen = ref(false)
 const inviteEmail = ref('')
+const inviteError = ref('')
+const inviting = ref(false)
 const error = ref('')
 const toast = useToast()
 const loadState = useLoadState()
 const form = reactive({ name: '', description: '', status: 'active' as 'active' | 'inactive' })
+let loadRequest = 0
 
 const projectsByOrg = computed(() => {
   const map = new Map<string, Project[]>()
@@ -58,43 +65,88 @@ function toggleProjects(orgId: string) {
 }
 
 async function load() {
+  const request = ++loadRequest
   await loadState.run(async () => {
     try {
-      const params = new URLSearchParams({ month: month.value })
-      ;[orgs.value, projects.value, budgets.value] = await Promise.all([
+      const params = new URLSearchParams({ month: schoolMonth() })
+      const [organizations, nextProjects, nextBudgets] = await Promise.all([
         teacherAPI.organizations(),
         teacherAPI.projects(),
         teacherAPI.projectBudgets(params.toString()),
       ])
+      if (request !== loadRequest) return
+      orgs.value = organizations
+      projects.value = nextProjects
+      budgets.value = nextBudgets.data
+      budgetErrors.value = nextBudgets.meta.errors ?? []
       error.value = ''
     } catch (e) {
-      error.value = msg(e)
+      if (request === loadRequest) error.value = msg(e)
     }
   })
 }
 
 function open(row?: Organization) {
+  if (saving.value) return
   editing.value = row ?? null
+  editError.value = ''
+  editConflict.value = false
   Object.assign(form, { name: row?.name ?? '', description: row?.description ?? '', status: row?.status ?? 'active' })
   drawer.value = true
 }
 
 async function save() {
+  if (saving.value || editConflict.value) return
+  saving.value = true
+  editError.value = ''
   try {
-    if (editing.value) await teacherAPI.updateOrganization(editing.value.id, form)
+    const row = editing.value
+    if (row) {
+      const body: OrganizationUpdate = {
+        expected_updated_at: row.updated_at ?? '',
+        ...(form.name !== row.name ? { name: form.name } : {}),
+        ...(form.description !== (row.description ?? '') ? { description: form.description } : {}),
+      }
+      if (Object.keys(body).length > 1) await teacherAPI.updateOrganization(row.id, body)
+    }
     else await teacherAPI.createOrganization(form)
     toast.success(editing.value ? '组织已更新' : '组织已创建')
+    drawer.value = false
     await load()
-    if (!editing.value) drawer.value = false
   } catch (e) {
-    error.value = msg(e)
+    editError.value = msg(e)
+    editConflict.value = e instanceof APIError && e.code === 'INVALID_STATE_TRANSITION'
+  } finally {
+    saving.value = false
+  }
+}
+
+async function refreshEditVersion() {
+  const original = editing.value
+  if (!original || saving.value) return
+  saving.value = true
+  try {
+    const latest = (await teacherAPI.organizations()).find(row => row.id === original.id)
+    if (!latest) {
+      editError.value = '未能读取该组织的最新资料，请重试。'
+      return
+    }
+    if (form.name === original.name) form.name = latest.name
+    if (form.description === (original.description ?? '')) form.description = latest.description ?? ''
+    editing.value = latest
+    editConflict.value = false
+    editError.value = `已读取最新资料，组织当前为${latest.status === 'active' ? '启用' : '停用'}。请核对草稿后再次保存。`
+  } catch (e) {
+    editError.value = msg(e)
+  } finally {
+    saving.value = false
   }
 }
 
 async function toggle(row: Organization) {
-  if (row.status === 'active' && !confirm('停用组织将阻止新的学生申请，是否继续？')) return
+  if (row.status === 'active' && !confirm('停用后会阻止新申请和已有密钥的新调用。是否继续？')) return
   try {
-    await teacherAPI.updateOrganization(row.id, { status: row.status === 'active' ? 'inactive' : 'active' })
+    await teacherAPI.updateOrganization(row.id, { expected_updated_at: row.updated_at ?? '', status: row.status === 'active' ? 'inactive' : 'active' })
     await load()
   } catch (e) {
     error.value = msg(e)
@@ -102,24 +154,31 @@ async function toggle(row: Organization) {
 }
 
 async function invite() {
+  if (inviting.value) return
+  inviting.value = true
+  inviteError.value = ''
   try {
     await teacherAPI.invite(inviteEmail.value)
     toast.success('老师邀请已发送')
     inviteOpen.value = false
     inviteEmail.value = ''
   } catch (e) {
-    error.value = msg(e)
+    inviteError.value = msg(e)
+  } finally {
+    inviting.value = false
   }
 }
 
 function budgetLine(project: Project) {
   const stats = budgetsById.value.get(project.id)
+  if (budgetErrors.value.some(error => error.project_id === project.id)) return '本月额度读取失败'
   if (!stats) return `月额度 ${project.monthly_credit_quota}`
   return `月额度 ${stats.quota} · 已分配 ${stats.allocated} · 可再分配 ${stats.available} · 已消耗 ${stats.charged}`
 }
 
 function msg(e: unknown) {
-  return e instanceof APIError ? e.message : '请求失败'
+  if (!(e instanceof APIError)) return '请求失败，请重试。'
+  return e.code === 'INVALID_STATE_TRANSITION' ? e.serverMessage : e.message
 }
 
 onMounted(load)
@@ -135,11 +194,12 @@ onMounted(load)
       </div>
       <div class="actions">
         <button type="button" class="button secondary" @click="load">刷新</button>
-        <button type="button" class="button secondary" @click="inviteOpen = true">邀请老师</button>
+        <button type="button" class="button secondary" @click="inviteError = ''; inviteOpen = true">邀请老师</button>
         <button type="button" class="button primary" @click="open()">添加组织</button>
       </div>
     </div>
     <p v-if="error" class="error banner">{{ error }}</p>
+    <p v-if="budgetErrors.length" class="error banner" role="alert">部分项目额度读取失败。{{ budgetErrors.map(item => item.project_name).join('、') }}</p>
     <LoadingRegion :initial-loading="loadState.initialLoading.value" :refreshing="loadState.refreshing.value" variant="list" label="正在加载组织">
       <section class="panel org-panel">
         <article v-for="row in orgs" :key="row.id" class="org-card" :class="{ expanded: expandedOrg === row.id }">
@@ -212,17 +272,22 @@ onMounted(load)
         </article>
       </section>
     </LoadingRegion>
-    <AppDialog :open="drawer" :title="editing ? '编辑组织' : '创建组织'" @update:open="drawer = $event">
+    <AppDialog :open="drawer" :title="editing ? '编辑组织' : '创建组织'" @update:open="open => !saving && (drawer = open)">
       <form @submit.prevent="save">
-        <label>名称<input v-model="form.name" maxlength="128" required /></label>
-        <label>说明<textarea v-model="form.description" rows="4" /></label>
-        <label>状态<select v-model="form.status"><option value="active">启用</option><option value="inactive">停用</option></select></label>
-        <button class="button primary">保存</button>
+        <label>名称<input v-model="form.name" maxlength="128" :disabled="saving" required /></label>
+        <label>说明<textarea v-model="form.description" rows="4" :disabled="saving" /></label>
+        <label v-if="!editing">状态<select v-model="form.status" :disabled="saving"><option value="active">启用</option><option value="inactive">停用</option></select></label>
+        <p v-if="editError" class="error" role="alert">{{ editError }}</p>
+        <button v-if="editConflict" type="button" class="button secondary" :disabled="saving" @click="refreshEditVersion">读取最新资料</button>
+        <button class="button primary" :disabled="saving || editConflict">保存</button>
       </form>
     </AppDialog>
-    <AppDialog :open="inviteOpen" title="邀请老师" @update:open="inviteOpen = $event">
-      <label>老师邮箱<input v-model="inviteEmail" type="email" required /></label>
-      <button class="button primary" @click="invite">发送邀请</button>
+    <AppDialog :open="inviteOpen" title="邀请老师" @update:open="open => !inviting && (inviteOpen = open)">
+      <form @submit.prevent="invite">
+        <label>老师邮箱<input v-model="inviteEmail" type="email" :disabled="inviting" required /></label>
+        <p v-if="inviteError" class="error" role="alert">{{ inviteError }}</p>
+        <button class="button primary" :disabled="inviting">发送邀请</button>
+      </form>
     </AppDialog>
   </section>
 </template>

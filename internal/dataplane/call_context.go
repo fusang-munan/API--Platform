@@ -3,7 +3,6 @@ package dataplane
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -12,16 +11,17 @@ import (
 	"github.com/starprince1234/Nebula-api/internal/usage"
 )
 
+const agentTurnHeader = "X-Agent-Turn-Id"
+
 type CallCorrelation struct {
 	TaskKey            string
 	PreviousResponseID string
-	ExplicitTurnID     string
 	AgentTurnHeader    string
 	QuestionState      string
 }
 
 func extractCallCorrelation(requestPath, contentType string, replay *replayBody, headers http.Header) CallCorrelation {
-	correlation := CallCorrelation{AgentTurnHeader: strings.TrimSpace(headers.Get("X-Agent-Turn-Id"))}
+	correlation := CallCorrelation{AgentTurnHeader: strings.TrimSpace(headers.Get(agentTurnHeader))}
 	if replay == nil {
 		return correlation
 	}
@@ -44,13 +44,11 @@ func extractCallCorrelation(requestPath, contentType string, replay *replayBody,
 		form := multipart.NewReader(reader, params["boundary"])
 		for {
 			part, partErr := form.NextPart()
-			if partErr == io.EOF {
-				break
+			if partErr != nil {
+				return correlation
 			}
-			if partErr != nil || part.FormName() != "json" {
-				if part != nil {
-					_ = part.Close()
-				}
+			if part.FormName() != "json" {
+				_ = part.Close()
 				continue
 			}
 			_ = json.NewDecoder(part).Decode(&payload)

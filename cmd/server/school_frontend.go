@@ -36,11 +36,11 @@ func schoolStaticPath(path string) string {
 		return path
 	}
 	switch strings.TrimSuffix(path, "/") {
-	case "/login", "/register", "/recovery",
+	case "/login", "/register", "/recovery", "/activate-teacher",
 		"/student/api-keys", "/student/models", "/student/usage",
 		"/mentor/projects", "/mentor/reviews", "/mentor/call-review", "/mentor/call-logs", "/mentor/input-monitor",
 		"/teacher/students", "/teacher/organizations", "/teacher/project-budgets", "/teacher/projects",
-		"/teacher/project-spend", "/teacher/providers", "/teacher/models":
+		"/teacher/project-spend", "/teacher/student-usage", "/teacher/providers", "/teacher/models":
 		return "/index.html"
 	}
 	if schoolAsset.MatchString(path) {

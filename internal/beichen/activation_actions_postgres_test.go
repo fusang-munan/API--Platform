@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -46,7 +45,7 @@ func newActionsPostgres(t *testing.T) (context.Context, *sql.DB, uuid.UUID, uuid
 	cfg.RuntimeParams["search_path"] = schema + ",public"
 	isolated := stdlib.OpenDB(*cfg)
 	t.Cleanup(func() { isolated.Close() })
-	paths, err := filepath.Glob("../infrastructure/db/migrations/*.sql")
+	paths, err := testutil.LegacySchemaMigrationPaths("../infrastructure/db/migrations/*.sql")
 	if err != nil || len(paths) == 0 {
 		t.Fatal("未找到迁移文件")
 	}
@@ -101,7 +100,7 @@ VALUES(gen_random_uuid(),$1,$2,'blocked',now(),now(),now(),now()),
 	exec("UPDATE provider_credentials SET status='inactive' WHERE id=$1", keys[3])
 	exec(`INSERT INTO beichen_datasets(credential_id,kind,last_success)
 VALUES($1,'catalog',clock_timestamp()),($2,'catalog',clock_timestamp())`, keys[0], keys[1])
-	for _, name := range []string{"flat", "mixed-price", "fail-enable", "fresh"} {
+	for _, name := range []string{"already", "flat", "mixed-price", "fail-enable", "fresh"} {
 		exec(`INSERT INTO beichen_price_versions(credential_id,model,track,basis,source,input_rate,output_rate,cache_read_rate,cache_write_rate)
 VALUES($1,$2,'upstream','effective','billing',0,2000000,0,0)`, keys[0], name)
 	}

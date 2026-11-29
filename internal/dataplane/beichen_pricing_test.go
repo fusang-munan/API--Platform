@@ -18,6 +18,7 @@ func TestBeichenTextPricingReview(t *testing.T) {
 		{"tool available", `{"tools":[{"type":"web_search"}]}`, beichenUnsupportedPrice, true},
 		{"unknown context", `{"previous_response_id":"resp_1"}`, beichenUnsupportedPrice, true},
 		{"model substitution", `{"response":{"model":"different"}}`, beichenModelMismatch, false},
+		{"model spelling from the dispatched route", `{"response":{"model":"BoUnD"}}`, "", false},
 		{"alternate tariff", `{"model":"bound","service_tier":"priority"}`, beichenUnsupportedPrice, false},
 		{"audio counters", `{"model":"bound","usage":{"output_tokens_details":{"audio_tokens":7}}}`, beichenUnsupportedPrice, false},
 		{"tool output frame", `{"type":"response.output_item.added","item":{"type":"function_call"}}`, beichenUnsupportedPrice, false},
@@ -81,6 +82,7 @@ func TestBeichenGeminiTextPricingReview(t *testing.T) {
 	}
 	for _, tc := range []struct{ payload, want string }{
 		{`[{"modelVersion":"models/bound"},{"candidates":[{"finishReason":"STOP"}]}]`, ""},
+		{`[{"modelVersion":"models/BoUnD"},{"candidates":[{"finishReason":"STOP"}]}]`, ""},
 		{`[{"modelVersion":"different"},{"modelVersion":"bound"}]`, beichenModelMismatch},
 		{`{"usageMetadata":{"cacheTokensDetails":[{"modality":"IMAGE","tokenCount":2}]}}`, beichenUnsupportedPrice},
 	} {

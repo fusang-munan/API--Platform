@@ -21,10 +21,11 @@ type UserView struct {
 }
 
 type OrganizationView struct {
-	ID          string  `json:"id"`
-	Name        string  `json:"name"`
-	Description *string `json:"description"`
-	Status      string  `json:"status"`
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Description *string   `json:"description"`
+	Status      string    `json:"status"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 type StudentProjectView struct {
@@ -45,8 +46,9 @@ type ProjectView struct {
 	HasMentor          bool                `json:"has_mentor"`
 	IsResponsible      bool                `json:"is_responsible,omitempty"`
 	ApplicationStatus  *string             `json:"application_status,omitempty"`
-	MonthlyCreditQuota string              `json:"monthly_credit_quota"`
+	MonthlyCreditQuota string              `json:"monthly_credit_quota,omitempty"`
 	Mentors            []MentorSummaryView `json:"mentors,omitempty"`
+	UpdatedAt          time.Time           `json:"updated_at"`
 }
 
 type StudentModelPlazaView struct {
@@ -56,29 +58,31 @@ type StudentModelPlazaView struct {
 
 type ModelView struct {
 	*catalog.ModelAvailability
-	ModelID            string         `json:"model_id"`
-	DisplayName        string         `json:"display_name"`
-	Description        *string        `json:"description"`
-	Category           string         `json:"category"`
-	Capabilities       []string       `json:"capabilities"`
-	InputModalities    []string       `json:"input_modalities"`
-	OutputModalities   []string       `json:"output_modalities"`
-	ContextWindow      *int           `json:"context_window"`
-	MaxInputTokens     *int           `json:"max_input_tokens"`
-	MaxOutputTokens    *int           `json:"max_output_tokens"`
-	IsCommon           bool           `json:"is_common"`
-	Status             string         `json:"status"`
-	RouteReady         bool           `json:"route_ready"`
-	CreditMultiplier   *string        `json:"credit_multiplier"`
-	UpstreamMetadata   map[string]any `json:"upstream_metadata"`
-	ProviderID         string         `json:"provider_id,omitempty"`
-	ProviderName       string         `json:"provider_name,omitempty"`
-	PrimaryAdapter     string         `json:"primary_adapter,omitempty"`
-	SupportedProtocols []string       `json:"supported_protocols,omitempty"`
-	AnthropicReady     bool           `json:"anthropic_ready"`
-	ResponsesReady     bool           `json:"responses_ready"`
-	CredentialID       string         `json:"credential_id,omitempty"`
-	CredentialLabel    string         `json:"credential_label,omitempty"`
+	ModelID            string            `json:"model_id"`
+	DisplayName        string            `json:"display_name"`
+	Description        *string           `json:"description"`
+	Category           string            `json:"category"`
+	Capabilities       []string          `json:"capabilities"`
+	InputModalities    []string          `json:"input_modalities"`
+	OutputModalities   []string          `json:"output_modalities"`
+	ContextWindow      *int              `json:"context_window"`
+	MaxInputTokens     *int              `json:"max_input_tokens"`
+	MaxOutputTokens    *int              `json:"max_output_tokens"`
+	IsCommon           bool              `json:"is_common"`
+	Status             string            `json:"status"`
+	RouteReady         bool              `json:"route_ready"`
+	Addable            *bool             `json:"addable,omitempty"`
+	CreditMultiplier   *string           `json:"credit_multiplier"`
+	BindingRevisions   map[string]string `json:"binding_revisions,omitempty"`
+	UpstreamMetadata   map[string]any    `json:"upstream_metadata"`
+	ProviderID         string            `json:"provider_id,omitempty"`
+	ProviderName       string            `json:"provider_name,omitempty"`
+	PrimaryAdapter     string            `json:"primary_adapter,omitempty"`
+	SupportedProtocols []string          `json:"supported_protocols,omitempty"`
+	AnthropicReady     bool              `json:"anthropic_ready"`
+	ResponsesReady     bool              `json:"responses_ready"`
+	CredentialID       string            `json:"credential_id,omitempty"`
+	CredentialLabel    string            `json:"credential_label,omitempty"`
 }
 
 func (view *ModelView) setAvailability(availability catalog.ModelAvailability) {
@@ -118,6 +122,7 @@ type APIKeyView struct {
 	Project                 ProjectView      `json:"project"`
 	Models                  []ModelView      `json:"models"`
 	RouteReady              bool             `json:"route_ready"`
+	AccessActive            *bool            `json:"access_active,omitempty"`
 	Audits                  []AuditView      `json:"audits,omitempty"`
 	KeyPrefix               *string          `json:"key_prefix"`
 	APIKey                  *string          `json:"api_key,omitempty"`
@@ -130,6 +135,7 @@ type APIKeyView struct {
 	MemberMonthlyCredits    *string          `json:"member_monthly_credits,omitempty"`
 	MemberUsedCredits       *string          `json:"member_used_credits,omitempty"`
 	MemberPendingCredits    *string          `json:"member_pending_credits,omitempty"`
+	AvailableEffective      *string          `json:"available_effective,omitempty"`
 }
 
 type SessionView struct {
@@ -138,6 +144,7 @@ type SessionView struct {
 	ExpiresIn    int64    `json:"expires_in"`
 	RefreshToken string   `json:"-"`
 	Identity     string   `json:"identity"`
+	Identities   []string `json:"identities"`
 	User         UserView `json:"user"`
 }
 
@@ -199,7 +206,7 @@ func userView(user *ent.User) UserView {
 func organizationView(organization *ent.Organization) OrganizationView {
 	return OrganizationView{
 		ID: organization.ID.String(), Name: organization.Name,
-		Description: organization.Description, Status: string(organization.Status),
+		Description: organization.Description, Status: string(organization.Status), UpdatedAt: organization.UpdatedAt,
 	}
 }
 
@@ -217,6 +224,7 @@ func projectView(project *ent.Project, hasMentor bool) ProjectView {
 		Name: project.Name, Description: project.Description,
 		Status: string(project.Status), HasMentor: hasMentor,
 		MonthlyCreditQuota: domain.FormatCredits(project.MonthlyCreditQuotaMilli),
+		UpdatedAt:          project.UpdatedAt,
 	}
 }
 

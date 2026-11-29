@@ -47,6 +47,9 @@ func (APIKey) Fields() []ent.Field {
 			Values("pending_mentor", "pending_teacher", "approved", "active", "rejected", "inactive").
 			Default("pending_mentor"),
 		field.Bytes("key_hash").Optional().Nillable().Sensitive().Unique(),
+		field.Bytes("key_ciphertext").Optional().Nillable().Sensitive(),
+		field.Int64("key_version").Default(0).NonNegative(),
+		field.Bool("legacy_name_duplicate").Default(false),
 		field.String("key_prefix").Optional().Nillable().MaxLen(32),
 		field.Time("claimed_at").Optional().Nillable(),
 		field.Time("revoked_at").Optional().Nillable(),
@@ -82,7 +85,11 @@ func (APIKey) Indexes() []ent.Index {
 	return []ent.Index{
 		index.Fields("owner_user_id", "name").
 			Unique().
-			Annotations(entsql.IndexWhere("status IN ('pending_mentor', 'pending_teacher', 'approved', 'active', 'inactive')")),
+			StorageKey("api_keys_owner_name_live").
+			Annotations(entsql.IndexWhere("NOT legacy_name_duplicate AND status IN ('pending_mentor', 'pending_teacher', 'approved', 'active', 'inactive')")),
+		index.Fields("owner_user_id", "name").
+			StorageKey("api_keys_owner_name_legacy_live").
+			Annotations(entsql.IndexWhere("legacy_name_duplicate AND status IN ('pending_mentor', 'pending_teacher', 'approved', 'active', 'inactive')")),
 		index.Fields("owner_user_id", "project_id").
 			Unique().
 			Annotations(entsql.IndexWhere("status IN ('pending_mentor', 'pending_teacher', 'approved', 'active', 'inactive')")),

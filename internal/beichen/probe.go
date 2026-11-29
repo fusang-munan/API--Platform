@@ -12,11 +12,12 @@ import (
 )
 
 type ProbeRun struct {
-	State      string       `json:"state"`
-	StartedAt  *time.Time   `json:"started_at"`
-	FinishedAt *time.Time   `json:"finished_at"`
-	ErrorCode  *string      `json:"error_code"`
-	Budget     *ProbeBudget `json:"budget,omitempty"`
+	State       string       `json:"state"`
+	StartedAt   *time.Time   `json:"started_at"`
+	FinishedAt  *time.Time   `json:"finished_at"`
+	ErrorCode   *string      `json:"error_code"`
+	NextAttempt *time.Time   `json:"next_attempt,omitempty"`
+	Budget      *ProbeBudget `json:"budget,omitempty"`
 }
 
 // ProbeBudget counts attempts reserved for dispatch across providers, including retries.
@@ -114,12 +115,13 @@ func readProbeRun(ctx context.Context, db rowQueryer, providerID uuid.UUID) (Pro
 	var run ProbeRun
 	err := db.QueryRowContext(ctx, `
 SELECT CASE WHEN lease_until > statement_timestamp() THEN 'running'
+            WHEN next_attempt > statement_timestamp() AND last_error IS NOT NULL THEN 'failed'
             WHEN requested_at IS NOT NULL THEN 'queued'
             WHEN last_error IS NOT NULL THEN 'failed'
             WHEN finished_at IS NOT NULL THEN 'completed'
             ELSE 'idle' END,
-       started_at, finished_at, last_error
-FROM beichen_probe_jobs WHERE provider_id = $1`, providerID).Scan(&run.State, &run.StartedAt, &run.FinishedAt, &run.ErrorCode)
+       started_at, finished_at, last_error, next_attempt
+FROM beichen_probe_jobs WHERE provider_id = $1`, providerID).Scan(&run.State, &run.StartedAt, &run.FinishedAt, &run.ErrorCode, &run.NextAttempt)
 	if errors.Is(err, sql.ErrNoRows) {
 		run = ProbeRun{State: "idle"}
 		err = nil

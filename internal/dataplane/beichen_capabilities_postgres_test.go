@@ -48,9 +48,12 @@ func TestBeichenCapabilitiesAndGatewayPostgres(t *testing.T) {
 	exec(`INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at)
  VALUES($1,'Teacher','t-capabilities@example.test','fixture','teacher',now(),now()),
        ($2,'Student','s-capabilities@example.test','fixture','student',now(),now())`, teacher, student)
+	exec(`INSERT INTO student_profiles(id,user_id,created_at,updated_at) VALUES(gen_random_uuid(),$1,now(),now())`, student)
 	exec(`INSERT INTO organizations(id,name,created_at,updated_at) VALUES($1,'Fixture',now(),now())`, org)
 	exec(`INSERT INTO projects(id,organization_id,name,monthly_credit_quota_milli,created_at,updated_at)
  VALUES($1,$2,'Fixture',10000,now(),now())`, project, org)
+	exec(`INSERT INTO project_members(id,project_id,user_id,monthly_credit_quota_milli,created_at)
+		VALUES(gen_random_uuid(),$1,$2,10000,now())`, project, student)
 	exec(`INSERT INTO api_keys(id,owner_user_id,project_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at)
  VALUES($1,$2,$3,'Fixture','active',$4,'fixture',now(),now(),now())`, keyID, student, project, manager.HashAPIKey(studentKey))
 	type line struct {
@@ -112,7 +115,7 @@ func TestBeichenCapabilitiesAndGatewayPostgres(t *testing.T) {
 	}
 	serve := func(method, path, token, body string, status int) *httptest.ResponseRecorder {
 		t.Helper()
-		req := httptest.NewRequest(method, path, strings.NewReader(body)).WithContext(ctx)
+		req := httptest.NewRequest(method, "https://school.example"+path, strings.NewReader(body)).WithContext(ctx)
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}

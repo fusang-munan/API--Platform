@@ -91,6 +91,10 @@ type APIKeyMutation struct {
 	name                                    *string
 	status                                  *apikey.Status
 	key_hash                                *[]byte
+	key_ciphertext                          *[]byte
+	key_version                             *int64
+	addkey_version                          *int64
+	legacy_name_duplicate                   *bool
 	key_prefix                              *string
 	claimed_at                              *time.Time
 	revoked_at                              *time.Time
@@ -486,6 +490,147 @@ func (m *APIKeyMutation) KeyHashCleared() bool {
 func (m *APIKeyMutation) ResetKeyHash() {
 	m.key_hash = nil
 	delete(m.clearedFields, apikey.FieldKeyHash)
+}
+
+// SetKeyCiphertext sets the "key_ciphertext" field.
+func (m *APIKeyMutation) SetKeyCiphertext(b []byte) {
+	m.key_ciphertext = &b
+}
+
+// KeyCiphertext returns the value of the "key_ciphertext" field in the mutation.
+func (m *APIKeyMutation) KeyCiphertext() (r []byte, exists bool) {
+	v := m.key_ciphertext
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldKeyCiphertext returns the old "key_ciphertext" field's value of the APIKey entity.
+// If the APIKey object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *APIKeyMutation) OldKeyCiphertext(ctx context.Context) (v *[]byte, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldKeyCiphertext is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldKeyCiphertext requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldKeyCiphertext: %w", err)
+	}
+	return oldValue.KeyCiphertext, nil
+}
+
+// ClearKeyCiphertext clears the value of the "key_ciphertext" field.
+func (m *APIKeyMutation) ClearKeyCiphertext() {
+	m.key_ciphertext = nil
+	m.clearedFields[apikey.FieldKeyCiphertext] = struct{}{}
+}
+
+// KeyCiphertextCleared returns if the "key_ciphertext" field was cleared in this mutation.
+func (m *APIKeyMutation) KeyCiphertextCleared() bool {
+	_, ok := m.clearedFields[apikey.FieldKeyCiphertext]
+	return ok
+}
+
+// ResetKeyCiphertext resets all changes to the "key_ciphertext" field.
+func (m *APIKeyMutation) ResetKeyCiphertext() {
+	m.key_ciphertext = nil
+	delete(m.clearedFields, apikey.FieldKeyCiphertext)
+}
+
+// SetKeyVersion sets the "key_version" field.
+func (m *APIKeyMutation) SetKeyVersion(i int64) {
+	m.key_version = &i
+	m.addkey_version = nil
+}
+
+// KeyVersion returns the value of the "key_version" field in the mutation.
+func (m *APIKeyMutation) KeyVersion() (r int64, exists bool) {
+	v := m.key_version
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldKeyVersion returns the old "key_version" field's value of the APIKey entity.
+// If the APIKey object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *APIKeyMutation) OldKeyVersion(ctx context.Context) (v int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldKeyVersion is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldKeyVersion requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldKeyVersion: %w", err)
+	}
+	return oldValue.KeyVersion, nil
+}
+
+// AddKeyVersion adds i to the "key_version" field.
+func (m *APIKeyMutation) AddKeyVersion(i int64) {
+	if m.addkey_version != nil {
+		*m.addkey_version += i
+	} else {
+		m.addkey_version = &i
+	}
+}
+
+// AddedKeyVersion returns the value that was added to the "key_version" field in this mutation.
+func (m *APIKeyMutation) AddedKeyVersion() (r int64, exists bool) {
+	v := m.addkey_version
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetKeyVersion resets all changes to the "key_version" field.
+func (m *APIKeyMutation) ResetKeyVersion() {
+	m.key_version = nil
+	m.addkey_version = nil
+}
+
+// SetLegacyNameDuplicate sets the "legacy_name_duplicate" field.
+func (m *APIKeyMutation) SetLegacyNameDuplicate(b bool) {
+	m.legacy_name_duplicate = &b
+}
+
+// LegacyNameDuplicate returns the value of the "legacy_name_duplicate" field in the mutation.
+func (m *APIKeyMutation) LegacyNameDuplicate() (r bool, exists bool) {
+	v := m.legacy_name_duplicate
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldLegacyNameDuplicate returns the old "legacy_name_duplicate" field's value of the APIKey entity.
+// If the APIKey object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *APIKeyMutation) OldLegacyNameDuplicate(ctx context.Context) (v bool, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldLegacyNameDuplicate is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldLegacyNameDuplicate requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldLegacyNameDuplicate: %w", err)
+	}
+	return oldValue.LegacyNameDuplicate, nil
+}
+
+// ResetLegacyNameDuplicate resets all changes to the "legacy_name_duplicate" field.
+func (m *APIKeyMutation) ResetLegacyNameDuplicate() {
+	m.legacy_name_duplicate = nil
 }
 
 // SetKeyPrefix sets the "key_prefix" field.
@@ -1094,7 +1239,7 @@ func (m *APIKeyMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *APIKeyMutation) Fields() []string {
-	fields := make([]string, 0, 13)
+	fields := make([]string, 0, 16)
 	if m.created_at != nil {
 		fields = append(fields, apikey.FieldCreatedAt)
 	}
@@ -1115,6 +1260,15 @@ func (m *APIKeyMutation) Fields() []string {
 	}
 	if m.key_hash != nil {
 		fields = append(fields, apikey.FieldKeyHash)
+	}
+	if m.key_ciphertext != nil {
+		fields = append(fields, apikey.FieldKeyCiphertext)
+	}
+	if m.key_version != nil {
+		fields = append(fields, apikey.FieldKeyVersion)
+	}
+	if m.legacy_name_duplicate != nil {
+		fields = append(fields, apikey.FieldLegacyNameDuplicate)
 	}
 	if m.key_prefix != nil {
 		fields = append(fields, apikey.FieldKeyPrefix)
@@ -1156,6 +1310,12 @@ func (m *APIKeyMutation) Field(name string) (ent.Value, bool) {
 		return m.Status()
 	case apikey.FieldKeyHash:
 		return m.KeyHash()
+	case apikey.FieldKeyCiphertext:
+		return m.KeyCiphertext()
+	case apikey.FieldKeyVersion:
+		return m.KeyVersion()
+	case apikey.FieldLegacyNameDuplicate:
+		return m.LegacyNameDuplicate()
 	case apikey.FieldKeyPrefix:
 		return m.KeyPrefix()
 	case apikey.FieldClaimedAt:
@@ -1191,6 +1351,12 @@ func (m *APIKeyMutation) OldField(ctx context.Context, name string) (ent.Value, 
 		return m.OldStatus(ctx)
 	case apikey.FieldKeyHash:
 		return m.OldKeyHash(ctx)
+	case apikey.FieldKeyCiphertext:
+		return m.OldKeyCiphertext(ctx)
+	case apikey.FieldKeyVersion:
+		return m.OldKeyVersion(ctx)
+	case apikey.FieldLegacyNameDuplicate:
+		return m.OldLegacyNameDuplicate(ctx)
 	case apikey.FieldKeyPrefix:
 		return m.OldKeyPrefix(ctx)
 	case apikey.FieldClaimedAt:
@@ -1261,6 +1427,27 @@ func (m *APIKeyMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetKeyHash(v)
 		return nil
+	case apikey.FieldKeyCiphertext:
+		v, ok := value.([]byte)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetKeyCiphertext(v)
+		return nil
+	case apikey.FieldKeyVersion:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetKeyVersion(v)
+		return nil
+	case apikey.FieldLegacyNameDuplicate:
+		v, ok := value.(bool)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetLegacyNameDuplicate(v)
+		return nil
 	case apikey.FieldKeyPrefix:
 		v, ok := value.(string)
 		if !ok {
@@ -1311,6 +1498,9 @@ func (m *APIKeyMutation) SetField(name string, value ent.Value) error {
 // this mutation.
 func (m *APIKeyMutation) AddedFields() []string {
 	var fields []string
+	if m.addkey_version != nil {
+		fields = append(fields, apikey.FieldKeyVersion)
+	}
 	if m.addrequested_monthly_credit_quota_milli != nil {
 		fields = append(fields, apikey.FieldRequestedMonthlyCreditQuotaMilli)
 	}
@@ -1328,6 +1518,8 @@ func (m *APIKeyMutation) AddedFields() []string {
 // was not set, or was not defined in the schema.
 func (m *APIKeyMutation) AddedField(name string) (ent.Value, bool) {
 	switch name {
+	case apikey.FieldKeyVersion:
+		return m.AddedKeyVersion()
 	case apikey.FieldRequestedMonthlyCreditQuotaMilli:
 		return m.AddedRequestedMonthlyCreditQuotaMilli()
 	case apikey.FieldMentorMonthlyCreditQuotaMilli:
@@ -1343,6 +1535,13 @@ func (m *APIKeyMutation) AddedField(name string) (ent.Value, bool) {
 // type.
 func (m *APIKeyMutation) AddField(name string, value ent.Value) error {
 	switch name {
+	case apikey.FieldKeyVersion:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddKeyVersion(v)
+		return nil
 	case apikey.FieldRequestedMonthlyCreditQuotaMilli:
 		v, ok := value.(int64)
 		if !ok {
@@ -1375,6 +1574,9 @@ func (m *APIKeyMutation) ClearedFields() []string {
 	if m.FieldCleared(apikey.FieldKeyHash) {
 		fields = append(fields, apikey.FieldKeyHash)
 	}
+	if m.FieldCleared(apikey.FieldKeyCiphertext) {
+		fields = append(fields, apikey.FieldKeyCiphertext)
+	}
 	if m.FieldCleared(apikey.FieldKeyPrefix) {
 		fields = append(fields, apikey.FieldKeyPrefix)
 	}
@@ -1406,6 +1608,9 @@ func (m *APIKeyMutation) ClearField(name string) error {
 	switch name {
 	case apikey.FieldKeyHash:
 		m.ClearKeyHash()
+		return nil
+	case apikey.FieldKeyCiphertext:
+		m.ClearKeyCiphertext()
 		return nil
 	case apikey.FieldKeyPrefix:
 		m.ClearKeyPrefix()
@@ -1450,6 +1655,15 @@ func (m *APIKeyMutation) ResetField(name string) error {
 		return nil
 	case apikey.FieldKeyHash:
 		m.ResetKeyHash()
+		return nil
+	case apikey.FieldKeyCiphertext:
+		m.ResetKeyCiphertext()
+		return nil
+	case apikey.FieldKeyVersion:
+		m.ResetKeyVersion()
+		return nil
+	case apikey.FieldLegacyNameDuplicate:
+		m.ResetLegacyNameDuplicate()
 		return nil
 	case apikey.FieldKeyPrefix:
 		m.ResetKeyPrefix()
@@ -24129,6 +24343,8 @@ type UserMutation struct {
 	name                                 *string
 	email                                *string
 	password_hash                        *string
+	auth_version                         *int64
+	addauth_version                      *int64
 	role                                 *user.Role
 	status                               *user.Status
 	clearedFields                        map[string]struct{}
@@ -24447,6 +24663,62 @@ func (m *UserMutation) OldPasswordHash(ctx context.Context) (v string, err error
 // ResetPasswordHash resets all changes to the "password_hash" field.
 func (m *UserMutation) ResetPasswordHash() {
 	m.password_hash = nil
+}
+
+// SetAuthVersion sets the "auth_version" field.
+func (m *UserMutation) SetAuthVersion(i int64) {
+	m.auth_version = &i
+	m.addauth_version = nil
+}
+
+// AuthVersion returns the value of the "auth_version" field in the mutation.
+func (m *UserMutation) AuthVersion() (r int64, exists bool) {
+	v := m.auth_version
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldAuthVersion returns the old "auth_version" field's value of the User entity.
+// If the User object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UserMutation) OldAuthVersion(ctx context.Context) (v int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldAuthVersion is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldAuthVersion requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldAuthVersion: %w", err)
+	}
+	return oldValue.AuthVersion, nil
+}
+
+// AddAuthVersion adds i to the "auth_version" field.
+func (m *UserMutation) AddAuthVersion(i int64) {
+	if m.addauth_version != nil {
+		*m.addauth_version += i
+	} else {
+		m.addauth_version = &i
+	}
+}
+
+// AddedAuthVersion returns the value that was added to the "auth_version" field in this mutation.
+func (m *UserMutation) AddedAuthVersion() (r int64, exists bool) {
+	v := m.addauth_version
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetAuthVersion resets all changes to the "auth_version" field.
+func (m *UserMutation) ResetAuthVersion() {
+	m.auth_version = nil
+	m.addauth_version = nil
 }
 
 // SetRole sets the "role" field.
@@ -25065,7 +25337,7 @@ func (m *UserMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *UserMutation) Fields() []string {
-	fields := make([]string, 0, 7)
+	fields := make([]string, 0, 8)
 	if m.created_at != nil {
 		fields = append(fields, user.FieldCreatedAt)
 	}
@@ -25080,6 +25352,9 @@ func (m *UserMutation) Fields() []string {
 	}
 	if m.password_hash != nil {
 		fields = append(fields, user.FieldPasswordHash)
+	}
+	if m.auth_version != nil {
+		fields = append(fields, user.FieldAuthVersion)
 	}
 	if m.role != nil {
 		fields = append(fields, user.FieldRole)
@@ -25105,6 +25380,8 @@ func (m *UserMutation) Field(name string) (ent.Value, bool) {
 		return m.Email()
 	case user.FieldPasswordHash:
 		return m.PasswordHash()
+	case user.FieldAuthVersion:
+		return m.AuthVersion()
 	case user.FieldRole:
 		return m.Role()
 	case user.FieldStatus:
@@ -25128,6 +25405,8 @@ func (m *UserMutation) OldField(ctx context.Context, name string) (ent.Value, er
 		return m.OldEmail(ctx)
 	case user.FieldPasswordHash:
 		return m.OldPasswordHash(ctx)
+	case user.FieldAuthVersion:
+		return m.OldAuthVersion(ctx)
 	case user.FieldRole:
 		return m.OldRole(ctx)
 	case user.FieldStatus:
@@ -25176,6 +25455,13 @@ func (m *UserMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetPasswordHash(v)
 		return nil
+	case user.FieldAuthVersion:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetAuthVersion(v)
+		return nil
 	case user.FieldRole:
 		v, ok := value.(user.Role)
 		if !ok {
@@ -25197,13 +25483,21 @@ func (m *UserMutation) SetField(name string, value ent.Value) error {
 // AddedFields returns all numeric fields that were incremented/decremented during
 // this mutation.
 func (m *UserMutation) AddedFields() []string {
-	return nil
+	var fields []string
+	if m.addauth_version != nil {
+		fields = append(fields, user.FieldAuthVersion)
+	}
+	return fields
 }
 
 // AddedField returns the numeric value that was incremented/decremented on a field
 // with the given name. The second boolean return value indicates that this field
 // was not set, or was not defined in the schema.
 func (m *UserMutation) AddedField(name string) (ent.Value, bool) {
+	switch name {
+	case user.FieldAuthVersion:
+		return m.AddedAuthVersion()
+	}
 	return nil, false
 }
 
@@ -25212,6 +25506,13 @@ func (m *UserMutation) AddedField(name string) (ent.Value, bool) {
 // type.
 func (m *UserMutation) AddField(name string, value ent.Value) error {
 	switch name {
+	case user.FieldAuthVersion:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddAuthVersion(v)
+		return nil
 	}
 	return fmt.Errorf("unknown User numeric field %s", name)
 }
@@ -25253,6 +25554,9 @@ func (m *UserMutation) ResetField(name string) error {
 		return nil
 	case user.FieldPasswordHash:
 		m.ResetPasswordHash()
+		return nil
+	case user.FieldAuthVersion:
+		m.ResetAuthVersion()
 		return nil
 	case user.FieldRole:
 		m.ResetRole()

@@ -131,7 +131,7 @@ VALUES($1,$2,$3,$4,'active',$5,sha256($6::bytea),'matched')`, provider, id, key.
 				for _, id := range ids {
 					entries = append(entries, map[string]string{"id": id})
 				}
-				data, _ := json.Marshal(map[string]any{"data": entries})
+				data, _ := json.Marshal(map[string]any{"data": entries, "total": len(entries)})
 				return reply(http.StatusOK, data)
 			}
 		}
@@ -192,6 +192,11 @@ VALUES($1,$2,$3,$4,'active',$5,sha256($6::bytea),'matched')`, provider, id, key.
 	}
 	if normalized != 1 {
 		t.Fatalf("wanted one unambiguous normalized match, got %d", normalized)
+	}
+	report, err := service.CrawlDirectory(ctx, CrawlOptions{ProviderID: provider, CompareModels: true})
+	if err == nil || report.Complete || report.KeyModelError == "" {
+		t.Fatalf("explicit comparison hid the refused Gemini Key: complete=%t error=%q err=%v",
+			report.Complete, report.KeyModelError, err)
 	}
 	changed := strings.Replace(string(body), `"rate_multiplier": 0.1,`, `"rate_multiplier": 0.12,`, 1)
 	if changed == string(body) {

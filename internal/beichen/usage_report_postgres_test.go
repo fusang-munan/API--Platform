@@ -61,16 +61,22 @@ CREATE TABLE users(id uuid PRIMARY KEY);
 CREATE TABLE models(id uuid PRIMARY KEY, model_id citext NOT NULL UNIQUE);
 CREATE TABLE gateway_calls(
  provider_id uuid, provider_credential_id uuid, binding_id uuid, upstream_model_name text,
- created_at timestamptz, sent_at timestamptz, outcome text, protocol text, usage_state text,
+ created_at timestamptz, sent_at timestamptz, finalized_at timestamptz, outcome text, protocol text, usage_state text,
  prompt_tokens int, completion_tokens int, total_tokens int, cache_hit_tokens bigint, cache_miss_tokens bigint, cache_write_tokens bigint,
  reasoning_tokens bigint, tool_prompt_tokens bigint, usage_reason text,
  beichen_state text, beichen_credit_exact numeric, beichen_dispatch_kind text, beichen_dispatch_at timestamptz,
  beichen_dispatch_credential_id uuid, beichen_dispatch_model text, beichen_price_at timestamptz,
  project_id uuid, project_name text, user_id uuid, user_name text, api_key_id uuid, api_key_name text,
- beichen_base_credits numeric, beichen_school_multiplier numeric,
+ beichen_base_credits numeric, beichen_school_multiplier numeric, student_credits numeric,
  model_id uuid, billing_state text, credit_milli bigint, unresolved_credit_milli bigint NOT NULL DEFAULT 0
 )`)
+	execTestSQL(t, ctx, tx, `ALTER TABLE gateway_calls ADD COLUMN pricing_detail jsonb, ADD COLUMN beichen_base_source text, ADD COLUMN beichen_dispatch_quote jsonb`)
 	applyBeichenTestMigrations(t, ctx, tx, "0030_beichen.sql", "0046_beichen_billing_checks_and_aliases.sql")
+	execTestSQL(t, ctx, tx, `CREATE FUNCTION beichen_dispatch_quote_at(p_credential uuid,p_model text,p_time timestamptz)
+RETURNS jsonb LANGUAGE sql STABLE AS $$ SELECT to_jsonb(p) FROM beichen_price_at(p_credential,p_model,p_time) p $$`)
+	execTestSQL(t, ctx, tx, `CREATE FUNCTION beichen_token_credits(protocol text, input_tokens bigint, output_tokens bigint,
+  cache_read bigint, cache_miss bigint, cache_write bigint, input_rate numeric, output_rate numeric,
+  read_rate numeric, write_rate numeric) RETURNS numeric LANGUAGE sql IMMUTABLE AS $$ SELECT NULL::numeric $$`)
 	return ctx, isolated, tx
 }
 
@@ -349,7 +355,7 @@ func TestReportsPostgresModelsStudentsKeysAndReconciliation(t *testing.T) {
 	seedVerifiedKeyDay(t, ctx, tx, first, 41, "2026-11-18", now, "unknown",
 		`{"requests":0,"input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"actual_cost":0}`, `[]`)
 	seedVerifiedKeyDay(t, ctx, tx, first, 41, "2026-11-20", now, "CNY",
-		`{"requests":3,"actual_cost":0.37}`, `[{"model":"matched","actual_cost":0.33},{"model":"one-sided","actual_cost":0.04}]`)
+		`{"requests":3,"actual_cost":0.37}`, `[{"model":"matched","requests":2,"actual_cost":0.33},{"model":"one-sided","requests":1,"actual_cost":0.04}]`)
 	period, _ := reportPeriod("day", now)
 	usage, err := readModelUsage(ctx, tx, &provider, period)
 	if err != nil {
@@ -393,6 +399,9 @@ func TestReportsPostgresModelsStudentsKeysAndReconciliation(t *testing.T) {
 	for _, row := range view.Models {
 		if row.MarginAvailable || row.MarginYuan != nil || row.MarginRate != nil {
 			t.Errorf("区间缺账日时模型差额须为空: %+v", row)
+		}
+		if row.Local.Requests > 0 && row.TrialUnpricedCalls == nil {
+			t.Errorf("历史试算未按模型填充: %+v", row)
 		}
 		switch row.Model {
 		case "matched":
@@ -451,21 +460,21 @@ func TestReportsPostgresModelsStudentsKeysAndReconciliation(t *testing.T) {
 		}
 	}
 	seedVerifiedKeyDay(t, ctx, tx, first, 41, "2026-11-19", now, "CNY",
-		`{"requests":1,"actual_cost":0.5}`, `[{"model":"prior","actual_cost":0.5}]`)
+		`{"requests":1,"actual_cost":0.5}`, `[{"model":"prior","requests":1,"actual_cost":0.5}]`)
 	seedVerifiedKeyDay(t, ctx, tx, second, 42, "2026-11-20", now, "CNY",
-		`{"requests":1,"actual_cost":0.01}`, `[{"model":"matched","actual_cost":0.01}]`)
+		`{"requests":1,"actual_cost":0.01}`, `[{"model":"matched","requests":1,"actual_cost":0.01}]`)
 	view, err = readReconciliation(ctx, tx, provider, period, now)
 	if err != nil || view.Coverage.ComparableDays != 3 || len(view.Coverage.MissingDays) != 0 ||
 		!view.Totals.Money.MarginAvailable || reportDecimal(view.Totals.Money.MarginYuan) != "-0.4739999999999999999999" ||
 		view.Totals.Money.MarginRate == nil {
 		t.Fatalf("补齐账日后应恢复差额: %+v, err=%v", view, err)
 	}
-	// 凭据删除不删除已归档账单，本地存在 provider_id 的调用也仍可追溯。
-	execTestSQL(t, ctx, tx, "DELETE FROM provider_credentials WHERE id=$1", second)
+	// 停用后仍从原凭据和官网 Key 读取账日。
+	execTestSQL(t, ctx, tx, "UPDATE provider_credentials SET status='inactive',retired_at=$2 WHERE id=$1", second, now)
 	period, _ = reportPeriod("day", now)
 	view, err = readReconciliation(ctx, tx, provider, period, now)
-	if err != nil || len(view.Keys) != 2 || view.Coverage.ComparableDays != 0 ||
-		strings.Join(view.Coverage.MissingDays, ",") != "2026-11-20" || view.Totals.Money.MarginAvailable {
+	if err != nil || len(view.Keys) != 2 || view.Coverage.ComparableDays != 1 ||
+		len(view.Coverage.MissingDays) != 0 || !view.Totals.Money.MarginAvailable {
 		t.Fatalf("历史凭据记录丢失: %+v, err=%v", view, err)
 	}
 }
@@ -518,21 +527,19 @@ func TestReconciliationPostgresMissingCostRemainsUnknown(t *testing.T) {
 	execTestSQL(t, ctx, tx, `INSERT INTO provider_credentials VALUES
  ($1,$4,'已知渠道','2026-11-20 00:00+08'),($2,$4,'未知渠道','2026-11-20 00:00+08'),($3,$4,'零扣款渠道','2026-11-20 00:00+08')`, first, second, zero, provider)
 	execTestSQL(t, ctx, tx, `INSERT INTO beichen_daily_usage(provider_id,credential_id,day,model,requests,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,billed_upstream_micros,source,actor_id)
- VALUES($1,$2,'2026-11-20','partial',1,10,1,0,0,5000,'csv',$5),
- ($1,$3,'2026-11-20','partial',1,10,1,0,0,NULL,'csv',$5),
- ($1,$3,'2026-11-20','unknown',1,10,1,0,0,NULL,'csv',$5),
- ($1,$4,'2026-11-20','zero',1,0,0,0,0,0,'csv',$5)`, provider, first, second, zero, reportImportActor)
+ VALUES($1,$2,'2026-11-20','partial',1,10,1,0,0,5000,'csv',$4),
+ ($1,$3,'2026-11-20','zero',1,0,0,0,0,0,'csv',$4)`, provider, first, zero, reportImportActor)
 	call := reportCallFixture{provider: provider, credential: first, project: uuid.New(), user: uuid.New(), key: uuid.New(),
 		model: "partial", protocol: "anthropic", state: "charged", usage: "reported", credits: "11", base: "10", multiplier: "1.1",
 		sent: "2026-11-20T00:10:00+08:00", prompt: 10, output: 1, read: 0, write: 0}
 	insertReportCall(t, ctx, tx, call)
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, beijing)
 	seedVerifiedKeyDay(t, ctx, tx, first, 41, "2026-11-20", now, "CNY",
-		`{"requests":1,"actual_cost":0.005}`, `[{"model":"partial","actual_cost":0.005}]`)
+		`{"requests":1,"actual_cost":0.005}`, `[{"model":"partial","requests":1,"actual_cost":0.005}]`)
 	seedVerifiedKeyDay(t, ctx, tx, second, 42, "2026-11-20", now, "CNY",
-		`{"requests":2,"actual_cost":null}`, `[{"model":"partial"},{"model":"unknown"}]`)
+		`{"requests":2,"actual_cost":null}`, `[{"model":"partial","requests":1},{"model":"unknown","requests":1}]`)
 	seedVerifiedKeyDay(t, ctx, tx, zero, 43, "2026-11-20", now, "CNY",
-		`{"requests":1,"actual_cost":0}`, `[{"model":"zero","actual_cost":0}]`)
+		`{"requests":1,"actual_cost":0}`, `[{"model":"zero","requests":1,"actual_cost":0}]`)
 	period, _ := reportPeriod("day", now)
 	view, err := readReconciliation(ctx, tx, provider, period, now)
 	if err != nil {

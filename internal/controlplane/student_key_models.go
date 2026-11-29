@@ -13,9 +13,6 @@ import (
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/apikeyaudit"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/apikeymodel"
 	entmodel "github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/model"
-	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/organization"
-	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/project"
-	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/projectmember"
 )
 
 type StudentAPIKeyModelsView struct {
@@ -35,7 +32,10 @@ type StudentAPIKeyModelRemovalView struct {
 	RemovedModelIDs []string `json:"removed_model_ids"`
 }
 
-func (s *Service) AddStudentAPIKeyModels(ctx context.Context, studentID, keyID uuid.UUID, modelIDs []string) (StudentAPIKeyModelsView, error) {
+func (s *Service) AddStudentAPIKeyModels(ctx context.Context, studentID, keyID uuid.UUID, modelIDs []string, protocol string) (StudentAPIKeyModelsView, error) {
+	if protocol != "" && !validBindingAdapter(protocol) {
+		return StudentAPIKeyModelsView{}, domain.NewError(domain.CodeValidation, "无效的调用协议")
+	}
 	requested, err := normalizeStudentKeyModelIDs(modelIDs)
 	if err != nil {
 		return StudentAPIKeyModelsView{}, err
@@ -54,12 +54,7 @@ func (s *Service) AddStudentAPIKeyModels(ctx context.Context, studentID, keyID u
 	if key.Status != apikey.StatusActive {
 		return StudentAPIKeyModelsView{}, domain.NewError(domain.CodeInvalidTransition, "API key must be active to add models")
 	}
-	projectActive, err := tx.Project.Query().Where(
-		project.IDEQ(key.ProjectID),
-		project.StatusEQ(project.StatusActive),
-		project.HasOrganizationWith(organization.StatusEQ(organization.StatusActive)),
-		project.HasMembershipsWith(projectmember.UserIDEQ(studentID)),
-	).Exist(ctx)
+	projectActive, err := catalog.StudentKeyAccessActive(ctx, tx.Client(), key)
 	if err != nil {
 		return StudentAPIKeyModelsView{}, domain.WrapError(domain.CodeDependencyUnavailable, "verify API key project access", err)
 	}
@@ -81,15 +76,22 @@ func (s *Service) AddStudentAPIKeyModels(ctx context.Context, studentID, keyID u
 		authorized[link.ModelID] = true
 		view.ModelIDs = append(view.ModelIDs, link.Edges.Model.ModelID)
 	}
+	// Match the order of teacher route writes when multiple models are locked.
+	rows, err := tx.Model.Query().Where(entmodel.ModelIDIn(requested...)).
+		Order(ent.Asc(entmodel.FieldID)).ForShare().All(ctx)
+	if err != nil {
+		return StudentAPIKeyModelsView{}, domain.WrapError(domain.CodeDependencyUnavailable, "resolve key models", err)
+	}
+	models := make(map[string]*ent.Model, len(rows))
+	for _, row := range rows {
+		models[strings.ToLower(row.ModelID)] = row
+	}
 	for _, modelID := range requested {
-		row, err := tx.Model.Query().Where(entmodel.ModelIDEQ(modelID)).ForShare().Only(ctx)
-		if ent.IsNotFound(err) {
+		row := models[strings.ToLower(modelID)]
+		if row == nil {
 			return StudentAPIKeyModelsView{}, studentKeyModelError(domain.CodeNotFound, "model not found in platform catalog", modelID)
 		}
-		if err != nil {
-			return StudentAPIKeyModelsView{}, domain.WrapError(domain.CodeDependencyUnavailable, "resolve key model", err)
-		}
-		if authorized[row.ID] {
+		if protocol == "" && authorized[row.ID] {
 			continue
 		}
 		protocols, err := catalog.LoadPublishedProtocols(ctx, tx.Client(), []uuid.UUID{row.ID}, s.security)
@@ -97,11 +99,18 @@ func (s *Service) AddStudentAPIKeyModels(ctx context.Context, studentID, keyID u
 			return StudentAPIKeyModelsView{}, domain.WrapError(domain.CodeDependencyUnavailable, "query model availability", err)
 		}
 		availability := catalog.SummarizeModelAvailability(row.ModelID, row.Status, protocols[row.ID])
-		if availability.Availability == catalog.AvailabilityMaintenance {
-			return StudentAPIKeyModelsView{}, studentKeyModelError(domain.CodeModelNotReady, availability.AvailabilityReason, row.ModelID)
+		if !availability.AddableForProtocol(protocol) {
+			reason := availability.AvailabilityReason
+			if availability.Addable() {
+				reason = "所选协议当前不可用，或渠道目录仍在等待核验。"
+			}
+			return StudentAPIKeyModelsView{}, studentKeyModelError(domain.CodeModelNotReady, reason, row.ModelID)
 		}
 		if issue := studentModelPublicationIssue(row); issue != "" {
 			return StudentAPIKeyModelsView{}, studentKeyModelError(domain.CodeModelNotReady, issue, row.ModelID)
+		}
+		if authorized[row.ID] {
+			continue
 		}
 		switch availability.Availability {
 		case catalog.AvailabilityUnverified:
@@ -131,7 +140,7 @@ func (s *Service) AddStudentAPIKeyModels(ctx context.Context, studentID, keyID u
 	return view, nil
 }
 
-func (s *Service) RemoveStudentAPIKeyModels(ctx context.Context, studentID, keyID uuid.UUID, modelIDs []string) (StudentAPIKeyModelRemovalView, error) {
+func (s *Service) RemoveStudentAPIKeyModels(ctx context.Context, studentID, keyID uuid.UUID, modelIDs []string, onlyHistorical ...bool) (StudentAPIKeyModelRemovalView, error) {
 	requested, err := normalizeStudentKeyModelIDs(modelIDs)
 	if err != nil {
 		return StudentAPIKeyModelRemovalView{}, err
@@ -162,6 +171,21 @@ func (s *Service) RemoveStudentAPIKeyModels(ctx context.Context, studentID, keyI
 		if !remove[strings.ToLower(modelID)] {
 			view.ModelIDs = append(view.ModelIDs, modelID)
 			continue
+		}
+		if len(onlyHistorical) != 0 && onlyHistorical[0] {
+			protocols, err := catalog.LoadPublishedProtocols(ctx, tx.Client(), []uuid.UUID{link.ModelID}, s.security)
+			if err != nil {
+				return StudentAPIKeyModelRemovalView{}, domain.WrapError(domain.CodeDependencyUnavailable, "verify authorization before cleanup", err)
+			}
+			model := link.Edges.Model
+			availability := catalog.SummarizeModelAvailability(model.ModelID, model.Status, protocols[link.ModelID])
+			availability.SetStudentState(model.ModelID, model.Status, nil)
+			switch availability.AvailabilityState {
+			case "disabled", "not_published", "channel_unavailable", catalog.AvailabilityMaintenance:
+			default:
+				return StudentAPIKeyModelRemovalView{}, studentKeyModelError(domain.CodeModelNotReady,
+					"此模型仍可用或正在等待恢复，已保留授权。", modelID)
+			}
 		}
 		if err := tx.APIKeyModel.DeleteOneID(link.ID).Exec(ctx); err != nil {
 			return StudentAPIKeyModelRemovalView{}, domain.WrapError(domain.CodeDependencyUnavailable, "remove API key model authorization", err)

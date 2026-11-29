@@ -114,9 +114,7 @@ func TestReceiptWorkerContinuesBusyDayAndRejectsLateDuplicate(t *testing.T) {
 	mock.ExpectQuery("SELECT EXISTS.*jsonb_array_elements_text").WithArgs(credential, sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
 	expectAccess("panel-fixture")
-	// A short-lived bearer may refresh at the final check without changing
-	// the account, numeric key, or dispatch-time binding revision.
-	expectAccess("renewed-panel-fixture")
+	expectAccess("panel-fixture")
 	entries := make([]receiptRow, 502)
 	for i := range entries {
 		entries[i] = receiptFixture(now, int64(i+1), "")
@@ -160,9 +158,9 @@ func TestReceiptWorkerNoPendingDoesNotFetch(t *testing.T) {
 		t.Fatal("queried the panel without a pending call")
 		return nil, nil
 	})
-	mock.ExpectQuery("SELECT credential_id FROM").WithArgs(uuid.Nil, receiptMaxKeys).
+	mock.ExpectQuery("SELECT pending.credential_id FROM").WithArgs(uuid.Nil, receiptMaxKeys).
 		WillReturnRows(sqlmock.NewRows([]string{"credential_id"}))
-	if err := s.sweepReceipts(context.Background(), &receiptTestLedger{}, new(uuid.UUID), make(map[uuid.UUID]*receiptProgress)); err != nil {
+	if err := s.sweepReceipts(context.Background(), &receiptTestLedger{}, new(uuid.UUID)); err != nil {
 		t.Fatal(err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {

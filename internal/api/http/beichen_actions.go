@@ -45,7 +45,8 @@ func (s *Server) enableBeichenModelsBatch(c *gin.Context) {
 		return
 	}
 	var input struct {
-		Models []string `json:"models"`
+		Models         []string          `json:"models"`
+		UpstreamModels map[string]string `json:"upstream_models,omitempty"`
 	}
 	if !bindBeichenJSON(c, &input, false) {
 		return
@@ -54,7 +55,11 @@ func (s *Server) enableBeichenModelsBatch(c *gin.Context) {
 		writeError(c, domain.NewError(domain.CodeValidation, "每批请提交 1 至 200 个模型"))
 		return
 	}
-	result, err := s.service.Beichen().EnableModelsBatch(c.Request.Context(), provider, identity(c).UserID, input.Models)
+	if len(input.UpstreamModels) > len(input.Models) {
+		writeError(c, domain.NewError(domain.CodeValidation, "上游名称须与本批模型对应"))
+		return
+	}
+	result, err := s.service.Beichen().EnableModelsBatch(c.Request.Context(), provider, identity(c).UserID, input.Models, input.UpstreamModels)
 	if err != nil {
 		writeError(c, err)
 		return
@@ -126,7 +131,16 @@ func (s *Server) setBeichenModelPrice(c *gin.Context) {
 		}
 		price.Rates = rates
 	}
-	credentials, err := s.service.Beichen().SetModelPrice(c.Request.Context(), provider, identity(c).UserID, input.Model, price, input.ModelPriceScope)
+	var credentials []beichen.CredentialRef
+	var failures []beichen.ModelPriceFailure
+	var inheritanceError string
+	var err error
+	if input.ConfirmedCredentialIDs != nil {
+		credentials, failures, inheritanceError, err = s.service.Beichen().SetConfirmedModelPrice(c.Request.Context(), provider,
+			identity(c).UserID, input.Model, price, input.ModelPriceScope)
+	} else {
+		credentials, err = s.service.Beichen().SetModelPrice(c.Request.Context(), provider, identity(c).UserID, input.Model, price, input.ModelPriceScope)
+	}
 	if err != nil {
 		writeError(c, err)
 		return
@@ -135,5 +149,9 @@ func (s *Server) setBeichenModelPrice(c *gin.Context) {
 	for i, credential := range credentials {
 		applied[i] = credential.CredentialID
 	}
-	respond(c, http.StatusOK, gin.H{"saved": true, "credentials": credentials, "applied_credential_ids": applied})
+	result := gin.H{"saved": len(applied) > 0, "credentials": credentials, "applied_credential_ids": applied}
+	if input.ConfirmedCredentialIDs != nil {
+		result["failures"], result["inheritance_error"] = failures, inheritanceError
+	}
+	respond(c, http.StatusOK, result)
 }

@@ -42,14 +42,16 @@ function modelUsage(): BeichenModelUsage {
 }
 
 function projectUsage(): ProjectUsage {
-  const member = { is_student: true, user_id: 's', user_name: '学生甲', quota, credits: '11', available: quota === '100' ? '89' : '0',
+  const noPending = { pending: '0', in_flight_credits: '0', pending_review_credits: '0', pending_review_calls: 0, pending_review_tokens: null }
+  const member = { ...noPending, is_student: true, student_status: 'active' as const,
+    user_id: 's', user_name: '学生甲', quota, credits: '11', available: quota === '100' ? '89' : '0',
     beichen_actual_cost: '0.09999999999999', beichen_unmatched_calls: 1,
     keys: [{ id: 'student-key', name: '实验', status: 'active' as const, used: '11', models: [
       { id: 'shared', name: 'shared', credits: '11', calls: 2, beichen_actual_cost: '0.09999999999999',
         beichen_base_credits: '10', beichen_school_multiplier: '1.10', beichen_charged_credits: '11',
         beichen_base_source: 'gateway_usage_price', beichen_unmatched_calls: 1 },
     ] }], free_models: [] }
-  return { month, project_id: 'p', project_name: project.name, quota: '500', allocated: quota, available: '400', charged: '11', pending: '0',
+  return { ...noPending, month, project_id: 'p', project_name: project.name, quota: '500', allocated: quota, available: '400', charged: '11', spendable: '489',
     models: [], free_models: [], members: [member] }
 }
 
@@ -693,7 +695,9 @@ it('教师查看超用、设置学生额度、从服务器刷新余额，历史�
   await flushPromises()
   dialog = page().get('.quota-dialog')
   member = dialog.get('.quota-member[data-member-id="s"]')
-  expect(writes).toHaveBeenLastCalledWith('/api/v1/teacher/projects/p/members/s/monthly-credit-quota', { monthly_credits: '100' })
+  expect(writes).toHaveBeenLastCalledWith('/api/v1/teacher/projects/p/members/s/monthly-credit-quota', {
+    monthly_credits: '100', expected_monthly_credits: '10', month,
+  })
   expect(member.text()).toContain('剩余')
   expect(member.text()).toContain('89')
   expect(writes).toHaveBeenCalledTimes(2)
@@ -721,11 +725,48 @@ it('教师从项目监控进入学生模型明细，看到学校已记积分和�
   expect(model.get('th').text()).toBe('shared')
   expect(model.findAll('td')[0].text()).toBe('11.000')
   expect(model.text()).toContain('北辰实扣 0.09999999999999 余额单位')
-  expect(model.text()).toContain('待核 1 笔')
+  expect(model.text()).toContain('未匹配回执 1 笔')
   await model.get('summary').trigger('click')
   expect(model.text()).toContain('基础积分 10 · 入账倍率 1.10×')
   expect(model.text()).toContain('学校已记 11 积分')
   expect(writes).not.toHaveBeenCalled()
+})
+
+it('导师从原项目入口读取扣除预留后的可用额并带账月调额', async () => {
+  const view: ProjectUsage = {
+    ...projectUsage(), quota: '100', allocated: '10', pending: '5', spendable: '84',
+    in_flight_credits: '3', pending_review_credits: '2', pending_review: true, pending_review_calls: 1,
+  }
+  request.mockImplementation(async (url, init) => {
+    const path = new URL(url, 'https://school.test').pathname
+    if (path === '/api/v1/mentor/organizations') return reply([{ id: 'org', name: '教学组织', status: 'active' }])
+    if (path === '/api/v1/mentor/organizations/org/projects') {
+      return reply([{ ...project, is_responsible: true }, { id: 'other', name: '申请候选项目', status: 'active' }])
+    }
+    if (path === '/api/v1/mentor/project-applications') return reply([])
+    if (path === '/api/v1/mentor/projects/p/usage') return reply(view)
+    return fetchFixture(url, init)
+  })
+  try {
+    await enter('mentor', '/mentor/projects')
+    const otherProject = page().findAll('article').find(item => item.text().includes('申请候选项目'))!
+    expect(otherProject.text()).not.toContain('月额度')
+    await button('查看额度与用量').trigger('click')
+    await flushPromises()
+    const summary = page().get('.usage-dialog-summary')
+    expect(summary.text()).toContain('可用额度84')
+    expect(summary.text()).toContain('在途 3 · 待核预留 2')
+    await button('调整月额度').trigger('click')
+    const modal = page().findAll('[role="dialog"]').find(dialog => dialog.text().includes('确认调额'))!
+    await modal.get('input').setValue('40')
+    await button('确认调额', modal).trigger('click')
+    await flushPromises()
+    expect(writes).toHaveBeenCalledExactlyOnceWith('/api/v1/mentor/api-keys/student-key/monthly-credit-quota', {
+      monthly_credits: '40', expected_monthly_credits: '10', month,
+    })
+  } finally {
+    request.mockImplementation(fetchFixture)
+  }
 })
 
 it('学生从个人用量读取 100、11、89，超额时展示精确超用，北辰回执不重算学校余额', async () => {

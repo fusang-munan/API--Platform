@@ -2,9 +2,12 @@ package controlplane
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/catalog"
@@ -14,18 +17,17 @@ import (
 	entmodel "github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/model"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/organization"
-	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/organizationmember"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/project"
-	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/projectmember"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/provider"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/providercredential"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/providermodelcatalog"
 )
 
 type OrganizationInput struct {
-	Name        string
-	Description *string
-	Status      *string
+	Name              string
+	Description       *string
+	Status            *string
+	ExpectedUpdatedAt time.Time
 }
 
 type ProjectInput struct {
@@ -35,13 +37,16 @@ type ProjectInput struct {
 	Status                  *string
 	MonthlyCreditQuotaMilli *int64
 	QuotaChangeReason       string
+	ExpectedUpdatedAt       time.Time
+	QuotaMonth              time.Time
 }
 
 type ProviderInput struct {
-	Name       string
-	BaseURL    string
-	Credential *string
-	Status     *string
+	Name        string
+	BaseURL     string
+	Credential  *string
+	Status      *string
+	Credentials []ProviderCredentialChange
 }
 
 type ModelInput struct {
@@ -90,12 +95,13 @@ func encodeMentorCandidateCursor(name string, id uuid.UUID) string {
 }
 
 type BindingInput struct {
-	ProviderID        uuid.UUID
-	UpstreamModelName string
-	Adapter           string
-	Priority          int
-	Status            string
-	ProbedAdapters    []string
+	ProviderID               uuid.UUID
+	UpstreamModelName        string
+	Adapter                  string
+	Priority                 int
+	Status                   string
+	ProbedAdapters           []string
+	ExpectedBindingRevisions map[string]string
 }
 
 func (s *Service) TeacherOrganizations(ctx context.Context) ([]OrganizationView, error) {
@@ -119,7 +125,8 @@ func (s *Service) CreateOrganization(ctx context.Context, input OrganizationInpu
 	if err != nil {
 		return OrganizationView{}, err
 	}
-	builder := s.db.Organization.Create().SetName(name).SetStatus(organization.Status(status))
+	builder := s.db.Organization.Create().SetName(name).SetStatus(organization.Status(status)).
+		SetUpdatedAt(s.now().UTC().Truncate(time.Microsecond))
 	if input.Description != nil && strings.TrimSpace(*input.Description) != "" {
 		builder.SetDescription(strings.TrimSpace(*input.Description))
 	}
@@ -134,41 +141,32 @@ func (s *Service) CreateOrganization(ctx context.Context, input OrganizationInpu
 }
 
 func (s *Service) UpdateOrganization(ctx context.Context, id uuid.UUID, input OrganizationInput) (OrganizationView, error) {
-	builder := s.db.Organization.UpdateOneID(id)
-	if input.Name != "" {
-		name, err := ValidateName(input.Name, 128)
-		if err != nil {
-			return OrganizationView{}, err
-		}
-		builder.SetName(name)
-	}
-	if input.Description != nil {
-		if strings.TrimSpace(*input.Description) == "" {
-			builder.ClearDescription()
-		} else if len([]rune(*input.Description)) > 1024 {
-			return OrganizationView{}, domain.NewError(domain.CodeValidation, "description is too long")
-		} else {
-			builder.SetDescription(strings.TrimSpace(*input.Description))
-		}
-	}
-	if input.Status != nil {
-		status, err := resourceStatus(input.Status, "")
-		if err != nil {
-			return OrganizationView{}, err
-		}
-		builder.SetStatus(organization.Status(status))
-	}
-	row, err := builder.Save(ctx)
-	if ent.IsNotFound(err) {
-		return OrganizationView{}, domain.NewError(domain.CodeNotFound, "organization not found")
-	}
-	if ent.IsConstraintError(err) {
-		return OrganizationView{}, domain.NewError(domain.CodeNameConflict, "organization name already exists")
-	}
+	edit, err := prepareResourceEdit(input.Name, input.Description, input.Status, input.ExpectedUpdatedAt)
 	if err != nil {
-		return OrganizationView{}, domain.WrapError(domain.CodeDependencyUnavailable, "update organization", err)
+		return OrganizationView{}, err
 	}
-	return organizationView(row), nil
+	if edit.name == nil && edit.description == nil && edit.status == nil {
+		return OrganizationView{}, domain.NewError(domain.CodeValidation, "at least one organization field is required")
+	}
+	var view OrganizationView
+	err = s.sqlDB.QueryRowContext(ctx, `
+		UPDATE organizations SET name=COALESCE($2,name),
+			description=CASE WHEN $3::text IS NULL THEN description ELSE NULLIF($3,'') END,
+			status=COALESCE($4,status),updated_at=GREATEST(clock_timestamp(),updated_at+interval '1 microsecond')
+		WHERE id=$1 AND updated_at=$5
+		RETURNING id,name,description,status,updated_at`, id, edit.name, edit.description, edit.status, input.ExpectedUpdatedAt).
+		Scan(&view.ID, &view.Name, &view.Description, &view.Status, &view.UpdatedAt)
+	if err == sql.ErrNoRows {
+		exists, err := s.db.Organization.Query().Where(organization.IDEQ(id)).Exist(ctx)
+		if err != nil {
+			return view, domain.WrapError(domain.CodeDependencyUnavailable, "query organization", err)
+		}
+		if !exists {
+			return view, domain.NewError(domain.CodeNotFound, "organization not found")
+		}
+		return view, staleResourceEdit()
+	}
+	return view, resourceEditWriteError(err, "update organization", "组织名称已存在")
 }
 
 func (s *Service) TeacherProjects(ctx context.Context, organizationID *uuid.UUID, status *string) ([]ProjectView, error) {
@@ -209,7 +207,8 @@ func (s *Service) CreateProject(ctx context.Context, input ProjectInput) (Projec
 	builder := s.db.Project.Create().
 		SetOrganizationID(input.OrganizationID).
 		SetName(name).
-		SetStatus(project.Status(status))
+		SetStatus(project.Status(status)).
+		SetUpdatedAt(s.now().UTC().Truncate(time.Microsecond))
 	if input.MonthlyCreditQuotaMilli == nil {
 		return ProjectView{}, domain.NewError(domain.CodeValidation, "monthly credit quota is required")
 	}
@@ -228,41 +227,8 @@ func (s *Service) CreateProject(ctx context.Context, input ProjectInput) (Projec
 }
 
 func (s *Service) UpdateProject(ctx context.Context, actorID, id uuid.UUID, input ProjectInput) (ProjectView, error) {
-	builder := s.db.Project.UpdateOneID(id)
-	if input.Name != "" {
-		name, err := ValidateName(input.Name, 128)
-		if err != nil {
-			return ProjectView{}, err
-		}
-		builder.SetName(name)
-	}
-	if input.Description != nil {
-		if strings.TrimSpace(*input.Description) == "" {
-			builder.ClearDescription()
-		} else if len([]rune(*input.Description)) > 1024 {
-			return ProjectView{}, domain.NewError(domain.CodeValidation, "description is too long")
-		} else {
-			builder.SetDescription(strings.TrimSpace(*input.Description))
-		}
-	}
-	if input.Status != nil {
-		status, err := resourceStatus(input.Status, "")
-		if err != nil {
-			return ProjectView{}, err
-		}
-		builder.SetStatus(project.Status(status))
-	}
-	row, err := builder.Save(ctx)
-	if ent.IsNotFound(err) {
-		return ProjectView{}, domain.NewError(domain.CodeNotFound, "project not found")
-	}
-	if ent.IsConstraintError(err) {
-		return ProjectView{}, domain.NewError(domain.CodeNameConflict, "project name already exists in this organization")
-	}
-	if err != nil {
-		return ProjectView{}, domain.WrapError(domain.CodeDependencyUnavailable, "update project", err)
-	}
-	return projectView(row, false), nil
+	view, _, err := s.editProject(ctx, actorID, id, input, false)
+	return view, err
 }
 
 func (s *Service) TeacherMentorApplications(ctx context.Context, status *string) ([]MentorProjectApplicationView, error) {
@@ -302,50 +268,59 @@ func (s *Service) ReviewMentorApplication(
 	if len([]rune(comment)) > 1000 {
 		return domain.NewError(domain.CodeValidation, "comment is too long")
 	}
-	tx, err := s.db.Tx(ctx)
+	tx, err := s.sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.WrapError(domain.CodeDependencyUnavailable, "start project application transaction", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	application, err := tx.MentorProjectApplication.Query().Where(
-		mentorprojectapplication.IDEQ(applicationID),
-		mentorprojectapplication.StatusEQ(mentorprojectapplication.StatusPending),
-	).WithProject().Only(ctx)
-	if ent.IsNotFound(err) {
+	var projectID, mentorID uuid.UUID
+	err = tx.QueryRowContext(ctx, `
+		SELECT project_id,mentor_id FROM mentor_project_applications WHERE id=$1 AND status='pending'
+	`, applicationID).Scan(&projectID, &mentorID)
+	if err == sql.ErrNoRows {
 		return domain.NewError(domain.CodeInvalidTransition, "project application is no longer pending")
 	}
 	if err != nil {
 		return domain.WrapError(domain.CodeDependencyUnavailable, "query project application", err)
 	}
 	status := mentorprojectapplication.StatusRejected
+	var orgID uuid.UUID
 	if approve {
+		orgID, err = lockActiveProject(ctx, tx, projectID)
+		if domain.ErrorCode(err) == domain.CodeNotFound {
+			return domain.NewError(domain.CodeInvalidTransition, "项目或组织已经停用，无法批准申请")
+		}
+		if err != nil {
+			return err
+		}
+		allowed, err := lockMentorOrganization(ctx, tx, orgID, mentorID)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return domain.NewError(domain.CodeInvalidTransition, "导师已失去该组织的申请资格，无法批准申请")
+		}
 		status = mentorprojectapplication.StatusApproved
-		if application.Edges.Project == nil {
-			return domain.NewError(domain.CodeNotFound, "project not found")
-		}
-		// Already a member means the teacher assigned them directly. Approving
-		// still closes the pending application instead of leaving it under review.
-		if err := ensureOrganizationMember(ctx, tx, application.Edges.Project.OrganizationID, application.MentorID); err != nil {
-			return err
-		}
-		if err := ensureProjectMember(ctx, tx, application.ProjectID, application.MentorID); err != nil {
-			return err
-		}
 	}
-	now := s.now().UTC()
-	update := tx.MentorProjectApplication.Update().Where(
-		mentorprojectapplication.IDEQ(applicationID),
-		mentorprojectapplication.StatusEQ(mentorprojectapplication.StatusPending),
-	).SetStatus(status).SetReviewedBy(teacherID).SetReviewedAt(now)
-	if comment != "" {
-		update.SetReviewComment(comment)
-	}
-	updated, err := update.Save(ctx)
+	result, err := tx.ExecContext(ctx, `
+		UPDATE mentor_project_applications
+		SET status=$2,reviewed_by=$3,review_comment=COALESCE(NULLIF($4,''),review_comment),reviewed_at=$5
+		WHERE id=$1 AND status='pending'
+	`, applicationID, status, teacherID, comment, s.now().UTC())
 	if err != nil {
 		return domain.WrapError(domain.CodeDependencyUnavailable, "review project application", err)
 	}
-	if updated != 1 {
-		return domain.NewError(domain.CodeInvalidTransition, "project application was reviewed concurrently")
+	count, err := result.RowsAffected()
+	if err != nil {
+		return domain.WrapError(domain.CodeDependencyUnavailable, "check project application status", err)
+	}
+	if count == 0 {
+		return domain.NewError(domain.CodeInvalidTransition, "project application is no longer pending")
+	}
+	if approve {
+		if _, err := addProjectMentor(ctx, tx, projectID, orgID, mentorID); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return domain.WrapError(domain.CodeDependencyUnavailable, "commit project application review", err)
@@ -371,67 +346,7 @@ func (s *Service) TeacherProviders(ctx context.Context) ([]ProviderView, error) 
 }
 
 func (s *Service) CreateProvider(ctx context.Context, input ProviderInput) (ProviderView, error) {
-	name, err := ValidateName(input.Name, 128)
-	if err != nil {
-		return ProviderView{}, err
-	}
-	baseURL, err := ValidateBaseURL(input.BaseURL)
-	if err != nil {
-		return ProviderView{}, err
-	}
-	if input.Credential == nil {
-		return ProviderView{}, domain.NewError(domain.CodeValidation, "credential is required")
-	}
-	status, err := resourceStatus(input.Status, string(provider.StatusActive))
-	if err != nil {
-		return ProviderView{}, err
-	}
-	ciphertext, err := s.security.EncryptCredential(*input.Credential)
-	if err != nil {
-		return ProviderView{}, domain.NewError(domain.CodeValidation, err.Error())
-	}
-
-	tx, err := s.db.Tx(ctx)
-	if err != nil {
-		return ProviderView{}, domain.WrapError(domain.CodeDependencyUnavailable, "start provider create transaction", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	row, err := tx.Provider.Create().
-		SetName(name).
-		SetBaseURL(baseURL).
-		SetStatus(provider.Status(status)).
-		Save(ctx)
-	if ent.IsConstraintError(err) {
-		return ProviderView{}, domain.NewError(domain.CodeNameConflict, "provider name already exists")
-	}
-	if err != nil {
-		return ProviderView{}, domain.WrapError(domain.CodeDependencyUnavailable, "create provider", err)
-	}
-	credentialRow, err := tx.ProviderCredential.Create().
-		SetProviderID(row.ID).
-		SetLabel("default").
-		SetCredentialCiphertext(ciphertext).
-		SetStatus(providercredential.StatusActive).
-		Save(ctx)
-	if err != nil {
-		return ProviderView{}, domain.WrapError(domain.CodeDependencyUnavailable, "create provider credential", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return ProviderView{}, domain.WrapError(domain.CodeDependencyUnavailable, "commit provider create", err)
-	}
-
-	view := providerView(row)
-	view.Credentials = []ProviderCredentialView{providerCredentialView(credentialRow)}
-	if row.Status == provider.StatusActive {
-		syncView, syncErr := s.SyncProviderCatalog(ctx, row.ID)
-		if syncErr != nil {
-			_ = s.DeleteProvider(ctx, row.ID)
-			return ProviderView{}, syncErr
-		}
-		view.LastCatalogSync = &syncView
-	}
-	return view, nil
+	return s.writeProvider(ctx, uuid.Nil, input, true)
 }
 
 func (s *Service) TeacherProvider(ctx context.Context, id uuid.UUID) (ProviderView, error) {
@@ -451,124 +366,55 @@ func (s *Service) TeacherProvider(ctx context.Context, id uuid.UUID) (ProviderVi
 }
 
 func (s *Service) UpdateProvider(ctx context.Context, id uuid.UUID, input ProviderInput) (ProviderView, error) {
-	tx, err := s.db.Tx(ctx)
-	if err != nil {
-		return ProviderView{}, domain.WrapError(domain.CodeDependencyUnavailable, "start provider update transaction", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	query := tx.Provider.Query().Where(provider.IDEQ(id))
-	if input.BaseURL != "" {
-		query.ForUpdate()
-	}
-	current, err := query.Only(ctx)
-	if ent.IsNotFound(err) {
-		return ProviderView{}, domain.NewError(domain.CodeNotFound, "provider not found")
-	}
-	if err != nil {
-		return ProviderView{}, domain.WrapError(domain.CodeDependencyUnavailable, "query provider", err)
-	}
-	builder := current.Update()
-	if input.Name != "" {
-		name, err := ValidateName(input.Name, 128)
-		if err != nil {
-			return ProviderView{}, err
-		}
-		builder.SetName(name)
-	}
-	if input.BaseURL != "" {
-		baseURL, err := ValidateBaseURL(input.BaseURL)
-		if err != nil {
-			return ProviderView{}, err
-		}
-		if catalog.IsBeichenBaseURL(current.BaseURL) && catalog.IsBeichenBaseURL(baseURL) {
-			// Different official URL spellings use the same upstream.
-			input.BaseURL = ""
-		} else if baseURL != current.BaseURL {
-			if catalog.IsBeichenBaseURL(current.BaseURL) {
-				exists, err := current.QueryCredentials().Exist(ctx)
-				if err != nil {
-					return ProviderView{}, domain.WrapError(domain.CodeDependencyUnavailable, "核对北辰凭据失败", err)
-				}
-				if exists {
-					return ProviderView{}, domain.NewError(domain.CodeInvalidTransition, "供应商已有北辰凭据，不能修改接口地址")
-				}
-			}
-			builder.SetBaseURL(baseURL)
-		}
-	}
-	if input.Status != nil {
-		status, err := resourceStatus(input.Status, "")
-		if err != nil {
-			return ProviderView{}, err
-		}
-		builder.SetStatus(provider.Status(status))
-	}
-	row, err := builder.Save(ctx)
-	if ent.IsNotFound(err) {
-		return ProviderView{}, domain.NewError(domain.CodeNotFound, "provider not found")
-	}
-	if ent.IsConstraintError(err) {
-		return ProviderView{}, domain.NewError(domain.CodeNameConflict, "provider name already exists")
-	}
-	if err != nil {
-		return ProviderView{}, domain.WrapError(domain.CodeDependencyUnavailable, "update provider", err)
-	}
-	if row.Status == provider.StatusInactive && current.Status == provider.StatusActive {
-		if err := catalog.DeactivateProviderResources(ctx, tx.Client(), row.ID); err != nil {
-			return ProviderView{}, domain.WrapError(domain.CodeDependencyUnavailable, "deactivate provider routes", err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return ProviderView{}, domain.WrapError(domain.CodeDependencyUnavailable, "commit provider update", err)
-	}
-	view := providerView(row)
-	if refreshed, refreshErr := s.TeacherProvider(ctx, row.ID); refreshErr == nil {
-		view = refreshed
-	}
-	if shouldSyncProviderCatalog(current, row, input) {
-		syncView, syncErr := s.SyncProviderCatalog(ctx, row.ID)
-		if syncErr != nil {
-			return ProviderView{}, syncErr
-		}
-		view.LastCatalogSync = &syncView
-	}
-	return view, nil
+	return s.writeProvider(ctx, id, input, true)
 }
 
 func (s *Service) DeleteProvider(ctx context.Context, id uuid.UUID) error {
-	tx, err := s.db.Tx(ctx)
+	tx, err := s.sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.WrapError(domain.CodeDependencyUnavailable, "start provider delete transaction", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if exists, err := tx.Provider.Query().Where(provider.IDEQ(id)).Exist(ctx); err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "query provider", err)
-	} else if !exists {
-		return domain.NewError(domain.CodeNotFound, "provider not found")
+	client := ent.ClientForSQLTx(tx)
+	owner, err := lockProvider(ctx, client, id)
+	if err != nil {
+		return err
 	}
-	if _, err := tx.ModelBinding.Delete().Where(modelbinding.ProviderIDEQ(id)).Exec(ctx); err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "delete provider bindings", err)
+	protected, err := s.lockProviderDispatchableModels(ctx, client, id)
+	if err != nil {
+		return err
 	}
-	if err := tx.Provider.DeleteOneID(id).Exec(ctx); err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "delete provider", err)
+	north := catalog.IsBeichenBaseURL(owner.BaseURL)
+	if north {
+		keys, err := owner.QueryCredentials().Order(ent.Asc(providercredential.FieldID)).IDs(ctx)
+		if err != nil {
+			return domain.WrapError(domain.CodeDependencyUnavailable, "读取北辰 Key 失败", err)
+		}
+		for _, key := range keys {
+			if err := retireBeichenCredential(ctx, tx, key); err != nil {
+				return err
+			}
+		}
+		if owner.Status == provider.StatusActive {
+			if err := owner.Update().SetStatus(provider.StatusInactive).Exec(ctx); err != nil {
+				return domain.WrapError(domain.CodeDependencyUnavailable, "停用北辰供应商失败", err)
+			}
+		}
+	} else if _, err := client.ModelBinding.Delete().Where(modelbinding.ProviderIDEQ(id)).Exec(ctx); err != nil {
+		return providerDeleteError(err, "delete provider bindings")
+	}
+	if err := s.requireRemainingModelRoutes(ctx, client, protected); err != nil {
+		return err
+	}
+	if !north {
+		if err := client.Provider.DeleteOneID(id).Exec(ctx); err != nil {
+			return providerDeleteError(err, "delete provider")
+		}
 	}
 	if err := tx.Commit(); err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "commit provider delete", err)
+		return providerDeleteError(err, "commit provider delete")
 	}
 	return nil
-}
-
-func shouldSyncProviderCatalog(before, after *ent.Provider, input ProviderInput) bool {
-	if after.Status != provider.StatusActive {
-		return false
-	}
-	if before == nil {
-		return true
-	}
-	if before.Status != provider.StatusActive {
-		return true
-	}
-	return input.BaseURL != "" && strings.TrimSpace(input.BaseURL) != before.BaseURL
 }
 
 func (s *Service) TeacherModels(ctx context.Context) ([]ModelView, error) {
@@ -578,33 +424,42 @@ func (s *Service) TeacherModels(ctx context.Context) ([]ModelView, error) {
 	if err != nil {
 		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "list active providers", err)
 	}
-	if len(activeProviders) == 0 {
-		return []ModelView{}, nil
-	}
 	result := make([]ModelView, 0)
+	listed := make(map[string]bool)
 	for _, providerRow := range activeProviders {
 		lines, lineErr := s.teacherModelLinesForProvider(ctx, providerRow)
 		if lineErr != nil {
 			return nil, lineErr
 		}
+		for _, line := range lines {
+			listed[strings.ToLower(line.ModelID)] = true
+		}
 		result = append(result, lines...)
+	}
+	// Keep standalone drafts and retired ordinary models reachable even when
+	// their public model ID is absent from current provider catalogs.
+	models, err := s.db.Model.Query().Where(entmodel.StatusIn(entmodel.StatusPendingConfiguration, entmodel.StatusInactive)).
+		WithBindings(func(q *ent.ModelBindingQuery) { q.WithProvider() }).
+		Order(ent.Asc(entmodel.FieldModelID)).All(ctx)
+	if err != nil {
+		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "list unpublished models", err)
+	}
+	for _, row := range models {
+		if listed[strings.ToLower(row.ModelID)] {
+			continue
+		}
+		if row.Status == entmodel.StatusInactive && len(row.Edges.Bindings) > 0 &&
+			!slices.ContainsFunc(row.Edges.Bindings, func(binding *ent.ModelBinding) bool {
+				return binding.Edges.Provider != nil && !catalog.IsBeichenBaseURL(binding.Edges.Provider.BaseURL)
+			}) {
+			continue // Retired Beichen-only models have their own view.
+		}
+		result = append(result, modelView(row))
 	}
 	return result, nil
 }
 
 func (s *Service) teacherModelLinesForProvider(ctx context.Context, providerRow *ent.Provider) ([]ModelView, error) {
-	if err := catalog.RestoreReadyGovernedModels(ctx, s.db, providerRow.ID); err != nil {
-		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "restore governed models", err)
-	}
-	needsSync, err := s.activeProviderCatalogNeedsSync(ctx, providerRow.ID)
-	if err != nil {
-		return nil, err
-	}
-	if needsSync {
-		if _, syncErr := s.SyncProviderCatalog(ctx, providerRow.ID); syncErr != nil {
-			return nil, syncErr
-		}
-	}
 	credentials, err := s.db.ProviderCredential.Query().
 		Where(
 			providercredential.ProviderIDEQ(providerRow.ID),
@@ -617,7 +472,7 @@ func (s *Service) teacherModelLinesForProvider(ctx context.Context, providerRow 
 	}
 	var evidence map[uuid.UUID]map[string]catalog.ModelCapability
 	if catalog.IsBeichenBaseURL(providerRow.BaseURL) {
-		snapshot, err := catalog.ReadBeichenCapabilities(ctx, s.sqlDB, providerRow.ID)
+		snapshot, err := catalog.ReadBeichenCapabilities(ctx, s.sqlDB, providerRow.ID, s.security)
 		if err != nil {
 			return nil, err
 		}
@@ -641,22 +496,6 @@ func (s *Service) teacherModelLinesForProvider(ctx context.Context, providerRow 
 		result = append(result, lines...)
 	}
 	return result, nil
-}
-
-func (s *Service) activeProviderCatalogNeedsSync(ctx context.Context, providerID uuid.UUID) (bool, error) {
-	count, err := s.db.ProviderModelCatalog.Query().
-		Where(
-			providermodelcatalog.ProviderIDEQ(providerID),
-			providermodelcatalog.StatusEQ(providermodelcatalog.StatusActive),
-			providermodelcatalog.HasCredentialWith(
-				providercredential.StatusEQ(providercredential.StatusActive),
-			),
-		).
-		Count(ctx)
-	if err != nil {
-		return false, domain.WrapError(domain.CodeDependencyUnavailable, "count provider catalog", err)
-	}
-	return count == 0, nil
 }
 
 func (s *Service) teacherModelLinesForCredential(
@@ -718,7 +557,7 @@ func (s *Service) teacherModelLinesForCredential(
 			item.setAvailability(availability)
 			item.SupportedProtocols = row.SupportedProtocols
 		} else if modelRow := modelByPublicID[modelID]; modelRow != nil {
-			ready, readyErr := catalog.CredentialLineHasActiveRoute(ctx, s.db, modelRow.ID, credential.ID)
+			ready, readyErr := s.modelHasDispatchRoute(ctx, s.db, modelRow.ID, credential.ID)
 			if readyErr != nil {
 				return nil, domain.WrapError(domain.CodeDependencyUnavailable, "query model route", readyErr)
 			}
@@ -797,6 +636,9 @@ func dedupeCatalogRows(rows []*ent.ProviderModelCatalog) []*ent.ProviderModelCat
 }
 
 func (s *Service) CreateModel(ctx context.Context, input ModelInput) (ModelView, error) {
+	if err := validateModelCreditMultiplier(input.CreditMultiplierMilli); err != nil {
+		return ModelView{}, err
+	}
 	modelID, err := normalizeSingleModelID(input.ModelID)
 	if err != nil {
 		return ModelView{}, err
@@ -874,19 +716,33 @@ func (s *Service) TeacherModel(ctx context.Context, publicModelID string, creden
 	if err != nil {
 		return ModelView{}, nil, domain.WrapError(domain.CodeDependencyUnavailable, "query model", err)
 	}
-	bindingQuery := s.db.ModelBinding.Query().Where(modelbinding.ModelIDEQ(row.ID))
+	var resolved map[uuid.UUID]catalog.ModelRoute
 	if credentialID != nil {
-		bindingQuery = bindingQuery.Where(modelbinding.CredentialIDEQ(*credentialID))
+		resolved, err = catalog.LoadModelRoutes(ctx, s.db, []uuid.UUID{row.ID}, s.security)
+		if err != nil {
+			return ModelView{}, nil, domain.WrapError(domain.CodeDependencyUnavailable, "read legacy model bindings", err)
+		}
 	}
-	bindings, err := bindingQuery.Order(ent.Asc(modelbinding.FieldPriority), ent.Asc(modelbinding.FieldID)).All(ctx)
+	bindings, err := s.db.ModelBinding.Query().Where(modelbinding.ModelIDEQ(row.ID)).
+		Order(ent.Asc(modelbinding.FieldPriority), ent.Asc(modelbinding.FieldID)).All(ctx)
 	if err != nil {
 		return ModelView{}, nil, domain.WrapError(domain.CodeDependencyUnavailable, "query model bindings", err)
 	}
 	result := make([]BindingView, 0, len(bindings))
 	for _, binding := range bindings {
+		if credentialID != nil {
+			id := resolved[binding.ID].CredentialID
+			if binding.CredentialID != nil {
+				id = *binding.CredentialID
+			}
+			if id != *credentialID {
+				continue
+			}
+		}
 		result = append(result, s.bindingView(ctx, binding))
 	}
 	view := modelView(row)
+	view.BindingRevisions = bindingRevisions(bindings)
 	if credentialID != nil {
 		view.CredentialID = credentialID.String()
 		if credentialRow, credErr := s.db.ProviderCredential.Get(ctx, *credentialID); credErr == nil {
@@ -896,7 +752,7 @@ func (s *Service) TeacherModel(ctx context.Context, publicModelID string, creden
 				view.ProviderName = providerRow.Name
 			}
 		}
-		view.RouteReady, err = catalog.CredentialLineHasActiveRoute(ctx, s.db, row.ID, *credentialID)
+		view.RouteReady, err = s.modelHasDispatchRoute(ctx, s.db, row.ID, *credentialID)
 	} else {
 		view.RouteReady, err = s.modelHasActiveRoute(ctx, row.ID)
 	}
@@ -907,6 +763,9 @@ func (s *Service) TeacherModel(ctx context.Context, publicModelID string, creden
 }
 
 func (s *Service) UpdateModel(ctx context.Context, actorID uuid.UUID, publicModelID string, input ModelInput) (ModelView, error) {
+	if err := validateModelCreditMultiplier(input.CreditMultiplierMilli); err != nil {
+		return ModelView{}, err
+	}
 	modelID, normalizeErr := normalizeSingleModelID(publicModelID)
 	if normalizeErr != nil {
 		return ModelView{}, normalizeErr
@@ -916,12 +775,28 @@ func (s *Service) UpdateModel(ctx context.Context, actorID uuid.UUID, publicMode
 		return ModelView{}, domain.WrapError(domain.CodeDependencyUnavailable, "start model update transaction", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	current, err := tx.Model.Query().Where(entmodel.ModelIDEQ(modelID)).Only(ctx)
+	current, err := tx.Model.Query().Where(entmodel.ModelIDEQ(modelID)).ForUpdate().Only(ctx)
 	if ent.IsNotFound(err) {
 		return ModelView{}, domain.NewError(domain.CodeNotFound, "model not found")
 	}
 	if err != nil {
 		return ModelView{}, domain.WrapError(domain.CodeDependencyUnavailable, "query model", err)
+	}
+	status := current.Status
+	if input.Status != nil {
+		status, err = modelStatus(*input.Status)
+		if err != nil {
+			return ModelView{}, err
+		}
+	}
+	multiplier := current.CreditMultiplierMilli
+	if input.CreditMultiplierMilli != nil {
+		multiplier = input.CreditMultiplierMilli
+	}
+	if status == entmodel.StatusActive {
+		if err := domain.ValidatePublishedMultiplier(multiplier); err != nil {
+			return ModelView{}, err
+		}
 	}
 	builder := current.Update()
 	multiplierChanged := input.CreditMultiplierMilli != nil && (current.CreditMultiplierMilli == nil || *current.CreditMultiplierMilli != *input.CreditMultiplierMilli)
@@ -996,19 +871,8 @@ func (s *Service) UpdateModel(ctx context.Context, actorID uuid.UUID, publicMode
 		builder.SetIsCommon(*input.IsCommon)
 	}
 	if input.Status != nil {
-		status, err := modelStatus(*input.Status)
-		if err != nil {
-			return ModelView{}, err
-		}
 		if status == entmodel.StatusActive {
-			multiplier := current.CreditMultiplierMilli
-			if input.CreditMultiplierMilli != nil {
-				multiplier = input.CreditMultiplierMilli
-			}
-			if multiplier == nil || *multiplier <= 0 {
-				return ModelView{}, domain.NewError(domain.CodeModelNotReady, "configure a positive credit multiplier before activating the model")
-			}
-			ready, err := modelHasActiveRouteTx(ctx, tx, current.ID)
+			ready, err := s.modelHasDispatchRoute(ctx, tx.Client(), current.ID, uuid.Nil)
 			if err != nil {
 				return ModelView{}, err
 			}
@@ -1046,6 +910,13 @@ func (s *Service) UpdateModel(ctx context.Context, actorID uuid.UUID, publicMode
 	return modelView(row), nil
 }
 
+func validateModelCreditMultiplier(multiplier *int64) error {
+	if multiplier != nil {
+		return domain.ValidateConfiguredMultiplier(*multiplier)
+	}
+	return nil
+}
+
 func (s *Service) CreateBinding(ctx context.Context, publicModelID string, input BindingInput) (BindingView, error) {
 	normalized, normalizeErr := normalizeSingleModelID(publicModelID)
 	if normalizeErr != nil {
@@ -1058,6 +929,10 @@ func (s *Service) CreateBinding(ctx context.Context, publicModelID string, input
 		return BindingView{}, domain.WrapError(domain.CodeDependencyUnavailable, "query model", err)
 	}
 	if err := validateBindingInput(input); err != nil {
+		return BindingView{}, err
+	}
+	expected, err := readBindingRevisions(ctx, s.db, modelRow.ID, input.ExpectedBindingRevisions)
+	if err != nil {
 		return BindingView{}, err
 	}
 	providerExists, err := s.db.Provider.Query().Where(provider.IDEQ(input.ProviderID)).Exist(ctx)
@@ -1075,13 +950,32 @@ func (s *Service) CreateBinding(ctx context.Context, publicModelID string, input
 	if err != nil {
 		return BindingView{}, err
 	}
-	adapters, err := bindingAdaptersFromInput(modelRow.ModelID, input)
+	adapters := catalog.ExpandChatGatewayAdapters(modelRow.ModelID, probed)
+	tx, err := s.db.Tx(ctx)
+	if err != nil {
+		return BindingView{}, domain.WrapError(domain.CodeDependencyUnavailable, "start model binding transaction", err)
+	}
+	defer tx.Rollback()
+	if _, err := lockProvider(ctx, tx.Client(), input.ProviderID); err != nil {
+		return BindingView{}, err
+	}
+	modelRow, err = tx.Model.Query().Where(entmodel.IDEQ(modelRow.ID)).ForUpdate().Only(ctx)
+	if ent.IsNotFound(err) {
+		return BindingView{}, domain.NewError(domain.CodeNotFound, "model not found")
+	}
+	if err != nil {
+		return BindingView{}, domain.WrapError(domain.CodeDependencyUnavailable, "lock binding model", err)
+	}
+	if err := checkBindingRevisions(ctx, tx.Client(), modelRow.ID, expected, adapters...); err != nil {
+		return BindingView{}, err
+	}
+	protected, err := s.modelsWithDispatchRoutes(ctx, tx.Client(), []*ent.Model{modelRow})
 	if err != nil {
 		return BindingView{}, err
 	}
 	var primary *ent.ModelBinding
 	for _, adapter := range adapters {
-		exists, err := s.db.ModelBinding.Query().Where(
+		exists, err := tx.ModelBinding.Query().Where(
 			modelbinding.ModelIDEQ(modelRow.ID),
 			modelbinding.ProviderIDEQ(input.ProviderID),
 			modelbinding.AdapterEQ(adapter),
@@ -1099,7 +993,7 @@ func (s *Service) CreateBinding(ctx context.Context, publicModelID string, input
 				return BindingView{}, domain.WrapError(domain.CodeDependencyUnavailable, "update model binding", saveErr)
 			}
 			if modelbinding.Status(input.Status) == modelbinding.StatusActive {
-				if err := catalog.EnforceSingleActiveBinding(ctx, s.db, modelRow.ID, adapter, row.ID); err != nil {
+				if err := catalog.EnforceSingleActiveBinding(ctx, tx.Client(), modelRow.ID, adapter, row.ID); err != nil {
 					return BindingView{}, domain.WrapError(domain.CodeDependencyUnavailable, "enforce single active binding", err)
 				}
 			}
@@ -1111,7 +1005,7 @@ func (s *Service) CreateBinding(ctx context.Context, publicModelID string, input
 		if !ent.IsNotFound(err) {
 			return BindingView{}, domain.WrapError(domain.CodeDependencyUnavailable, "query model binding", err)
 		}
-		builder := s.db.ModelBinding.Create().
+		builder := tx.ModelBinding.Create().
 			SetModelID(modelRow.ID).
 			SetProviderID(input.ProviderID).
 			SetUpstreamModelName(strings.TrimSpace(input.UpstreamModelName)).
@@ -1129,7 +1023,7 @@ func (s *Service) CreateBinding(ctx context.Context, publicModelID string, input
 			return BindingView{}, domain.WrapError(domain.CodeDependencyUnavailable, "create model binding", saveErr)
 		}
 		if modelbinding.Status(input.Status) == modelbinding.StatusActive {
-			if err := catalog.EnforceSingleActiveBinding(ctx, s.db, modelRow.ID, adapter, row.ID); err != nil {
+			if err := catalog.EnforceSingleActiveBinding(ctx, tx.Client(), modelRow.ID, adapter, row.ID); err != nil {
 				return BindingView{}, domain.WrapError(domain.CodeDependencyUnavailable, "enforce single active binding", err)
 			}
 		}
@@ -1139,6 +1033,12 @@ func (s *Service) CreateBinding(ctx context.Context, publicModelID string, input
 	}
 	if primary == nil {
 		return BindingView{}, domain.NewError(domain.CodeDependencyUnavailable, "create model binding")
+	}
+	if err := s.requireRemainingModelRoutes(ctx, tx.Client(), protected); err != nil {
+		return BindingView{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return BindingView{}, domain.WrapError(domain.CodeDependencyUnavailable, "commit model binding", err)
 	}
 	return s.bindingView(ctx, primary), nil
 }
@@ -1175,14 +1075,6 @@ func (s *Service) ProbeModelBindingRoute(ctx context.Context, input BindingRoute
 	}
 	probe := catalog.NewRouteProbe(providerRow.BaseURL, credentialPlain)
 	return probe.ProbeStep(ctx, upstreamModelName, endpoint)
-}
-
-func bindingAdaptersFromInput(modelID string, input BindingInput) ([]modelbinding.Adapter, error) {
-	probed, err := probedAdaptersFromInput(input)
-	if err != nil {
-		return nil, err
-	}
-	return catalog.ExpandChatGatewayAdapters(modelID, probed), nil
 }
 
 func probedAdaptersFromInput(input BindingInput) ([]modelbinding.Adapter, error) {
@@ -1231,26 +1123,56 @@ func (s *Service) resolveProbeCredentialID(ctx context.Context, providerID uuid.
 }
 
 func (s *Service) UpdateBinding(ctx context.Context, bindingID uuid.UUID, input BindingInput) (BindingView, error) {
-	tx, err := s.db.Tx(ctx)
-	if err != nil {
-		return BindingView{}, domain.WrapError(domain.CodeDependencyUnavailable, "start binding update transaction", err)
+	if input.Adapter != "" && !validBindingAdapter(input.Adapter) {
+		return BindingView{}, domain.NewError(domain.CodeValidation, "invalid binding adapter")
 	}
-	defer func() { _ = tx.Rollback() }()
-	current, err := tx.ModelBinding.Query().Where(modelbinding.IDEQ(bindingID)).Only(ctx)
+	current, err := s.db.ModelBinding.Get(ctx, bindingID)
 	if ent.IsNotFound(err) {
 		return BindingView{}, domain.NewError(domain.CodeNotFound, "model binding not found")
 	}
 	if err != nil {
 		return BindingView{}, domain.WrapError(domain.CodeDependencyUnavailable, "query model binding", err)
 	}
+	expected, err := readBindingRevisions(ctx, s.db, current.ModelID, input.ExpectedBindingRevisions)
+	if err != nil {
+		return BindingView{}, err
+	}
+	previousAdapter := current.Adapter
+	tx, err := s.db.Tx(ctx)
+	if err != nil {
+		return BindingView{}, domain.WrapError(domain.CodeDependencyUnavailable, "start binding update transaction", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	model, err := tx.Model.Query().Where(entmodel.IDEQ(current.ModelID)).ForUpdate().Only(ctx)
+	if err != nil {
+		return BindingView{}, domain.WrapError(domain.CodeDependencyUnavailable, "lock binding model", err)
+	}
+	current, err = tx.ModelBinding.Query().Where(modelbinding.IDEQ(bindingID)).ForUpdate().Only(ctx)
+	if ent.IsNotFound(err) {
+		return BindingView{}, domain.NewError(domain.CodeNotFound, "model binding not found")
+	}
+	if err != nil {
+		return BindingView{}, domain.WrapError(domain.CodeDependencyUnavailable, "lock model binding", err)
+	}
+	adapters := []modelbinding.Adapter{previousAdapter, current.Adapter}
+	if input.Adapter != "" {
+		adapters = append(adapters, modelbinding.Adapter(input.Adapter))
+	}
+	if err := checkBindingRevisions(ctx, tx.Client(), current.ModelID, expected, adapters...); err != nil {
+		return BindingView{}, err
+	}
+	var protected []*ent.Model
+	if model.Status == entmodel.StatusActive {
+		protected, err = s.modelsWithDispatchRoutes(ctx, tx.Client(), []*ent.Model{model})
+		if err != nil {
+			return BindingView{}, err
+		}
+	}
 	builder := current.Update()
 	if input.UpstreamModelName != "" {
 		builder.SetUpstreamModelName(strings.TrimSpace(input.UpstreamModelName))
 	}
 	if input.Adapter != "" {
-		if !validBindingAdapter(input.Adapter) {
-			return BindingView{}, domain.NewError(domain.CodeValidation, "invalid binding adapter")
-		}
 		builder.SetAdapter(modelbinding.Adapter(input.Adapter))
 	}
 	if input.Priority >= 0 {
@@ -1269,10 +1191,13 @@ func (s *Service) UpdateBinding(ctx context.Context, bindingID uuid.UUID, input 
 	if err != nil {
 		return BindingView{}, domain.WrapError(domain.CodeDependencyUnavailable, "update model binding", err)
 	}
-	if row.Status == modelbinding.StatusActive {
+	if row.Status == modelbinding.StatusActive && (current.Status != row.Status || current.Adapter != row.Adapter) {
 		if err := catalog.EnforceSingleActiveBinding(ctx, tx.Client(), current.ModelID, row.Adapter, row.ID); err != nil {
 			return BindingView{}, domain.WrapError(domain.CodeDependencyUnavailable, "enforce single active binding", err)
 		}
+	}
+	if err := s.requireRemainingModelRoutes(ctx, tx.Client(), protected); err != nil {
+		return BindingView{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return BindingView{}, domain.WrapError(domain.CodeDependencyUnavailable, "commit binding update", err)
@@ -1283,6 +1208,10 @@ func (s *Service) UpdateBinding(ctx context.Context, bindingID uuid.UUID, input 
 func (s *Service) populateRouteReadiness(ctx context.Context, view *APIKeyView) error {
 	for i := range view.Models {
 		modelRow, err := s.db.Model.Query().Where(entmodel.ModelIDEQ(view.Models[i].ModelID)).Only(ctx)
+		if ent.IsNotFound(err) {
+			view.Models[i].setAvailability(catalog.SummarizeModelAvailability(view.Models[i].ModelID, entmodel.StatusInactive, nil))
+			continue
+		}
 		if err != nil {
 			return domain.WrapError(domain.CodeDependencyUnavailable, "query model route identity", err)
 		}
@@ -1320,52 +1249,45 @@ func (s *Service) populateKeyAvailability(ctx context.Context, view *APIKeyView)
 	return nil
 }
 
-func ensureOrganizationMember(ctx context.Context, tx *ent.Tx, organizationID, userID uuid.UUID) error {
-	exists, err := tx.OrganizationMember.Query().Where(
-		organizationmember.OrganizationIDEQ(organizationID),
-		organizationmember.UserIDEQ(userID),
-	).Exist(ctx)
-	if err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "query organization membership", err)
-	}
-	if exists {
-		return nil
-	}
-	if _, err := tx.OrganizationMember.Create().
-		SetOrganizationID(organizationID).
-		SetUserID(userID).
-		Save(ctx); err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "create organization membership", err)
-	}
-	return nil
-}
-
-func ensureProjectMember(ctx context.Context, tx *ent.Tx, projectID, userID uuid.UUID) error {
-	exists, err := tx.ProjectMember.Query().Where(
-		projectmember.ProjectIDEQ(projectID),
-		projectmember.UserIDEQ(userID),
-	).Exist(ctx)
-	if err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "query project membership", err)
-	}
-	if exists {
-		return nil
-	}
-	if _, err := tx.ProjectMember.Create().
-		SetProjectID(projectID).
-		SetUserID(userID).
-		Save(ctx); err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "create project membership", err)
-	}
-	return nil
-}
-
 func (s *Service) modelHasActiveRoute(ctx context.Context, modelID uuid.UUID) (bool, error) {
-	return catalog.ModelHasActiveRoute(ctx, s.db, modelID)
+	return s.modelHasDispatchRoute(ctx, s.db, modelID, uuid.Nil)
 }
 
-func modelHasActiveRouteTx(ctx context.Context, tx *ent.Tx, modelID uuid.UUID) (bool, error) {
-	return catalog.ModelHasActiveRoute(ctx, tx.Client(), modelID)
+func (s *Service) modelHasDispatchRoute(ctx context.Context, client *ent.Client, id, credential uuid.UUID) (bool, error) {
+	routes, err := catalog.LoadModelRoutes(ctx, client, []uuid.UUID{id}, s.security)
+	if err != nil {
+		return false, domain.WrapError(domain.CodeDependencyUnavailable, "read dispatchable model routes", err)
+	}
+	for _, route := range routes {
+		if (credential == uuid.Nil || route.CredentialID == credential) && route.DispatchCredential() != "" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Service) modelsWithDispatchRoutes(ctx context.Context, client *ent.Client, models []*ent.Model) ([]*ent.Model, error) {
+	models, err := catalog.DispatchableModels(ctx, client, models, s.security)
+	if err != nil {
+		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "read dispatchable model routes", err)
+	}
+	return models, nil
+}
+
+func (s *Service) lockProviderDispatchableModels(ctx context.Context, client *ent.Client, providerID uuid.UUID) ([]*ent.Model, error) {
+	models, err := catalog.LockProviderDispatchableModels(ctx, client, providerID, s.security)
+	if err != nil {
+		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "lock affected model routes", err)
+	}
+	return models, nil
+}
+
+func (s *Service) requireRemainingModelRoutes(ctx context.Context, client *ent.Client, before []*ent.Model) error {
+	err := catalog.RequireRemainingModelRoutes(ctx, client, before, s.security)
+	if err != nil && domain.ErrorCode(err) != domain.CodeModelRoutingRequired {
+		return domain.WrapError(domain.CodeDependencyUnavailable, "check affected model routes", err)
+	}
+	return err
 }
 
 func credentialIDString(value *uuid.UUID) *string {

@@ -149,3 +149,25 @@ func TestBeichenScanRobustnessModelPageCountDrift(t *testing.T) {
 		t.Fatalf("changed page count was accepted: reads=%d entries=%v error=%v", reads, entries, err)
 	}
 }
+
+func TestBeichenModelSnapshotRejectsDuplicateModelsInOnePage(t *testing.T) {
+	for name, body := range map[string]string{
+		"exact duplicate": `{"data":[{"id":"same"},{"id":"same","description":"other"}],"total":1}`,
+		"case duplicate":  `{"data":[{"id":"Same"},{"id":"same","display_name":"other"}],"total":1}`,
+		"paged duplicate": `{"data":[{"id":"first"},{"id":"first"}],"total":2}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			reads := 0
+			client := &http.Client{Transport: modelScanTransport(func(r *http.Request) (*http.Response, error) {
+				reads++
+				return &http.Response{StatusCode: http.StatusOK,
+					Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			snapshot, err := FetchBeichenModelSnapshot(context.Background(), "fixture", client)
+			if err == nil || snapshot.Complete || len(snapshot.Entries) != 0 || reads != 1 {
+				t.Fatalf("duplicate page became a snapshot: reads=%d complete=%t entries=%d error=%v",
+					reads, snapshot.Complete, len(snapshot.Entries), err)
+			}
+		})
+	}
+}

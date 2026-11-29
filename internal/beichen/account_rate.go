@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/catalog"
 )
 
 const (
@@ -29,6 +31,36 @@ func accountRateUnverified(reason string) error {
 
 func accountRateConflict(reason string) error {
 	return fmt.Errorf("%w：%w：%s", errWebsiteAccountRateUnverified, errAccountRateConflict, reason)
+}
+
+// A limited or deferred account-rate table read is not a usable fallback.
+// The round keeps its previous success and waits for the upstream deadline.
+func accountRateRoundFailure(err error) error {
+	if err == nil {
+		return nil
+	}
+	var status upstreamHTTPStatus
+	if !errors.As(err, &status) {
+		return nil
+	}
+	at := catalog.BeichenRetryAt(err)
+	code := int(status)
+	switch {
+	case code == http.StatusPaymentRequired:
+		return accountRateRoundDeadline(err, fmt.Sprintf("官网账户倍率表读取失败：budget_exhausted（HTTP %d）", code), at)
+	case code == http.StatusTooManyRequests:
+		return accountRateRoundDeadline(err, fmt.Sprintf("官网账户倍率表读取失败：rate_limited（HTTP %d）", code), at)
+	case !at.IsZero():
+		return accountRateRoundDeadline(err, fmt.Sprintf("官网账户倍率表读取失败（HTTP %d）", code), at)
+	default:
+		// A plain outage still allows the already accepted group fallback.
+		return nil
+	}
+}
+
+func accountRateRoundDeadline(err error, reason string, at time.Time) error {
+	failure := fmt.Errorf("%w：%w：%s", errWebsiteAccountRateUnverified, err, reason)
+	return catalog.WithRetryDeadline(failure, at)
 }
 
 func accountRateReadFailed(reason string, err error) error {

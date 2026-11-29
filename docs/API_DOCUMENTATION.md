@@ -19,13 +19,17 @@
 | 方法 | 路由 | 鉴权 | 成功 | 用途 |
 | --- | --- | --- | --- | --- |
 | GET | `/health/live` | 无 | `200` | 进程存活探针，不访问依赖 |
-| GET | `/health/ready` | 无 | `200` | PostgreSQL 与 Redis 均可用时就绪 |
+| GET | `/health/ready` | 无 | `200` | PostgreSQL、Redis 与嵌入的迁移清单核验通过时就绪 |
 
-`/health/ready` 依赖不可用时返回 `503`。健康响应不使用控制面 envelope，且只暴露 `ok/unavailable`，不得返回 DSN、host、账号、异常栈或其他内部连接细节。
+`/health/ready` 返回 `Cache-Control: no-store`。依赖或迁移校验失败时返回 `503`，`checks.postgres`、`checks.redis`、`checks.schema` 的值是 `ok` 或 `unavailable`。开始停机后仍到达的请求可能收到 `503` 和 `{"status":"unavailable"}`。生产发布时响应还带公开的 `release` 标识，用于从公网确认请求命中了本次发布。不返回数据库连接信息、账号或内部异常。
+
+开始停机时，控制面的 SSE 状态流关闭，客户端重连后通过 REST 刷新状态。已在途的网关 SSE 和 WebSocket 可在 20 秒宽限内继续处理。Responses WebSocket 和逐请求计费的 Realtime WebSocket 在宽限期以 `server_draining` 拒绝新的 `response.create`。仍未关闭的网关 WebSocket 在强制收尾时尽量发送关闭码 `1001`，待核或中断的调用沿用原结算规则。
 
 ### 2.1 传输与格式
 
-- 控制面请求和响应使用 HTTPS + UTF-8 JSON；SSE 除外。
+- 控制面使用 HTTPS 和 UTF-8 JSON，事件流使用 SSE。网关的 HTTP 与 WebSocket 客户端使用 `https://` 和 `wss://`。本机开发可直接通过回环地址使用 HTTP。
+- 非回环明文访问 `/api/v1`、`/v1`、`/v1beta` 或 `/v2` 返回 426，并提示更换 HTTPS Base URL。后端在校验凭据、读取正文前拒绝。使用受信代理时，只有配置中的代理连接发送单个 `X-Forwarded-Proto: https` 才能证明 HTTPS。本机 Compose 的 25555 由固定 `172.30.10.2` 前端代理访问回环 Host，只有该来源的单个 `X-Forwarded-Proto: http` 在 local/development/test 下放行；任意客户端自填的协议头不会放行。学校前端的明文 426 返回简化 JSON `error.code=HTTPS_REQUIRED`。
+- 控制面正文默认最多 1 MiB、读取合计 15 秒。北辰网页登录的上限为 32 KiB，导出确认和本机会话请求各为 1 KiB。网关正文默认最多 100 MiB、读取合计 120 秒，支持大正文落入临时文件。声明长度和分块传输都受字节上限约束。读取时限约束请求正文，后续流式响应可继续。
 - 控制面时间字段使用 RFC 3339 UTC，例如 `2026-08-18T09:30:00Z`。
 - 资源 ID 为 UUID 字符串；模型的对外 `model_id` 为字符串。
 - 未知 JSON 字段应拒绝并返回 `VALIDATION_ERROR`。
@@ -35,8 +39,11 @@
 
 - 受保护接口使用 `Authorization: Bearer <access_token>`。
 - Access token 为短期 JWT；Refresh token 为不透明随机值，只通过 `Secure; HttpOnly; SameSite=Lax` Cookie 传输。
-- Refresh token 每次刷新都轮换；Redis 中保存 token hash、session family 和 TTL。复用已轮换 token 时撤销整个 family。
-- 禁用用户、退出登录、重置密码后，其相关 refresh session 必须撤销。
+- Refresh token 每次刷新都轮换。轮换进行中，同一旧凭证的并发请求返回 `409 REFRESH_IN_PROGRESS`，且不写 Cookie。服务器在写出 200 前，在 Redis 同一次原子操作中写入完成标记并清除进行中标记。此后重放旧凭证立即返回 401 并撤销会话组，旧 access、继任 access 和继任 refresh 一并失效。
+- 登录成功和失败、密码重置及教师激活写入 PostgreSQL `auth_audits`。记录事件、结果、用户、规范化邮箱、身份、失败码和请求编号，不记录密码、验证码、JWT 或 refresh token。重置和激活的审计与状态更新同事务；审计失败不会留下未审计的状态变化。
+- 退出撤销该次登录及其续期后的 access 和 refresh。重置密码通过 PostgreSQL 密码版本使个人全部旧 access、refresh 和已发登录挑战失效。受保护请求会校验当前账号和身份，新格式 access token 同时检查会话组。
+- `/api/v1/auth` 及其子路径的响应统一使用 `Cache-Control: private, no-store`，覆盖登录、选择身份、刷新、错误与预检响应。HTTPS 下的登录挑战和刷新 Cookie 始终具有 `Secure`。
+- 鉴权 Cookie 的入口校验 `Origin` 和 `Sec-Fetch-Site`。允许配置的前端或请求自身来源。同源客户端可省略 `Origin`，不发这两项头的旧客户端也可继续调用。同站跨源浏览器请求需要匹配配置的 `Origin`，跨站或来源不符返回 `403`。
 - RBAC 以服务端 JWT 身份和数据库中的最新用户状态为准，客户端不得提交或覆盖角色。
 
 ### 2.3 成功响应
@@ -76,8 +83,11 @@
 | 401 | `AUTHENTICATION_REQUIRED`, `INVALID_CREDENTIALS`, `TOKEN_EXPIRED` | 未登录或凭据失效 |
 | 403 | `FORBIDDEN`, `ACCOUNT_DISABLED` | 角色或资源范围不允许 |
 | 404 | `RESOURCE_NOT_FOUND` | 资源不存在或调用者不可见 |
-| 409 | `EMAIL_ALREADY_REGISTERED`, `RESOURCE_NAME_CONFLICT`, `INVALID_STATE_TRANSITION`, `PROJECT_HAS_NO_MENTOR`, `MENTOR_NOT_IN_ORGANIZATION`, `MENTOR_ALREADY_PROJECT_MEMBER`, `MODEL_NOT_READY`, `KEY_ALREADY_CLAIMED` | 唯一性或状态冲突；老师审批导师项目申请时会区分导师未加入组织和已加入项目 |
+| 408 | `REQUEST_BODY_TIMEOUT` | 请求正文未在总时限内读完 |
+| 409 | `EMAIL_ALREADY_REGISTERED`, `RESOURCE_NAME_CONFLICT`, `INVALID_STATE_TRANSITION`, `PROJECT_HAS_NO_MENTOR`, `MENTOR_NOT_IN_ORGANIZATION`, `MENTOR_ALREADY_PROJECT_MEMBER`, `MODEL_NOT_READY`, `KEY_ALREADY_CLAIMED`, `REFRESH_IN_PROGRESS` | 唯一性、状态或首个轮换尚未完成时的并发刷新 |
+| 413 | `REQUEST_BODY_TOO_LARGE` | 请求正文字节数超限 |
 | 422 | `VERIFICATION_CODE_INVALID`, `VERIFICATION_CODE_EXPIRED`, `INVITATION_INVALID` | 可解析但无法完成认证流程 |
+| 426 | `HTTPS_REQUIRED` | 业务 API 需要可信 HTTPS 连接 |
 | 429 | `RATE_LIMITED`, `VERIFICATION_LOCKED` | 冷却或失败锁定 |
 | 500 | `INTERNAL_ERROR` | 未预期服务端错误，不泄露内部细节 |
 | 503 | `DEPENDENCY_UNAVAILABLE` | PostgreSQL、Redis 或邮件服务不可用 |
@@ -134,9 +144,9 @@
 | POST | `/api/v1/auth/login` | 无 | 校验账号密码，返回可选身份列表并写入 login challenge cookie |
 | POST | `/api/v1/auth/session` | Login Challenge Cookie | 选择 `student` / `mentor` / `teacher` 身份并签发 JWT + refresh cookie |
 | POST | `/api/v1/auth/refresh` | Refresh Cookie | 轮换 refresh token 并签发 access token（保留 session 身份） |
-| POST | `/api/v1/auth/logout` | Refresh Cookie，可带 Access token | 撤销当前 refresh session 并清除 Cookie |
+| POST | `/api/v1/auth/logout` | Refresh Cookie，或无 Cookie 时的现行 Access token | 撤销当前会话组，成功后清除 Cookie |
 | POST | `/api/v1/auth/password/forgot` | 无 | 向已注册邮箱发送重置验证码；始终返回同一结果以避免枚举用户 |
-| POST | `/api/v1/auth/password/reset` | 无 | 使用验证码重置密码并撤销全部 refresh session |
+| POST | `/api/v1/auth/password/reset` | 无 | 使用验证码重置密码并使该用户旧会话及挑战失效 |
 | POST | `/api/v1/auth/teacher-invitations/activate` | 无 | 受邀老师设置姓名和密码并激活账户 |
 | GET | `/api/v1/me` | 任意登录用户 | 获取当前用户、session 身份与全部可用身份 |
 
@@ -148,7 +158,7 @@
 {"email":"alice@example.com","purpose":"student_registration"}
 ```
 
-`purpose` 只能为 `student_registration`。成功返回 `202 Accepted`，响应不包含验证码。
+`purpose` 只能为 `student_registration`。成功返回 `202 Accepted`。在 `APP_ENV=local` 或 `test`、`SMTP_MODE=log` 且显式设置 `EXPOSE_VERIFICATION_CODE_IN_RESPONSE=true` 时，调试响应加入 `data.verification_code`。其他环境的成功响应仅含发送状态。
 
 学生注册请求：
 
@@ -161,7 +171,7 @@
 }
 ```
 
-注册成功返回 `201 Created` 和 `user`（`role=student`），并创建 `student_profiles` 行。导师身份只能由老师后续授予。
+注册成功返回 `201 Created` 和 `user`（`role=student`），并创建 `student_profiles` 行。账号与档案在同一事务提交。写入回滚后，可在验证码的原有效期内重新提交。导师身份只能由老师后续授予。
 
 部署可通过运行时 Secret 配置固定学生/导师测试账号。bootstrap 会为 mentor 测试账号创建 `users.role=student` 及 student + mentor profile；已有同邮箱用户不会被 Secret 覆盖。
 
@@ -176,7 +186,7 @@
 }
 ```
 
-同时写入 httpOnly `nebula_login_challenge` cookie。第二步选择身份：
+同时写入 HttpOnly `nebula_login_challenge` Cookie。挑战绑定校验密码当时的版本，5 分钟内仅一次消费。第二步选择身份：
 
 ```json
 {"identity":"mentor"}
@@ -189,8 +199,9 @@
   "data": {
     "access_token": "jwt",
     "token_type": "Bearer",
-    "expires_in": 900,
+    "expires_in": 299,
     "identity": "mentor",
+    "identities": ["student", "mentor"],
     "user": {"id":"uuid","name":"Alice","email":"alice@example.com","role":"mentor","status":"active"}
   }
 }
@@ -216,9 +227,9 @@
 {"email":"alice@example.com","password":"user-provided-password"}
 ```
 
-登录和 refresh 成功均设置新的 Refresh Cookie，并返回带 `identity` 的 session（见上）。
+建立会话与 refresh 成功时设置新的 refresh Cookie，并返回当前身份和允许的身份列表。Refresh 失败响应不写 Cookie，避免覆盖另一请求成功设置的值。Redis 暂时失联时，接触该依赖的请求返回 `503 DEPENDENCY_UNAVAILABLE`，退出失败也保留 Cookie。既有的 refresh 记录可以续期到当前格式。旧版 access token 无法定位会话组，退出后仍可能在签发后 5 分钟内使用，且受原到期时间和密码版本限制。
 
-忘记密码请求只包含 `email`。重置请求包含 `email`、`verification_code`、`new_password`。老师邀请激活请求包含 `token`、`name`、`password`。
+忘记密码请求只包含 `email`。重置请求包含 `email`、`verification_code`、`new_password`。老师邀请邮件指向 `/activate-teacher#token=…`。学校 HTTPS 提供同一个页面。前端从片段读取令牌，向原激活 API 发送 `token`、`name`、`password`，成功返回 `201 Created`，受邀老师随后可登录。
 
 ## 4. 实时事件
 
@@ -226,7 +237,7 @@
 | --- | --- | --- | --- |
 | GET | `/api/v1/events` | 任意登录用户 | `text/event-stream` |
 
-客户端使用支持自定义 Header 的 fetch streaming 方式携带 Bearer token。服务端发送心跳注释，并支持标准 `Last-Event-ID`。事件只用于提示刷新，不作为权威状态。
+客户端使用 fetch 流式请求携带 Bearer token，支持 `Last-Event-ID`。服务器默认每 12 秒复核账号、当前身份、密码版本和会话组。环境值更大时仍以 12 秒为复核间隔上限。Redis 等待和权限查询合用复核时点后的 2 秒余量，逾时关闭连接。从撤权到关闭连接不得超过 15 秒。令牌到期、授权失效或复核依赖失败时也会关闭连接。客户端会重新连接，收到 `401` 时可通过既有 refresh Cookie 续期。事件用于提示重新读取 REST 数据。
 
 ```text
 id: 01K2...
@@ -238,7 +249,7 @@ event: models.common_changed
 data: {"revision":"01K2..."}
 ```
 
-`api_key.status_changed` 仅发给该 Key 的学生；`models.common_changed` 发给全部已认证用户。断线重连、事件过期或 revision 变化后，客户端必须重新调用对应 REST 列表接口。
+`api_key.status_changed` 仅发给该 Key 的学生。领取与重置事件包含 `action`，值为 `student_claimed` 或 `student_regenerated`。重置保留原状态，撤回事件的 `status` 为 `withdrawn`。事件只含 Key ID、状态、更新时间及相应动作。`models.common_changed` 发给全部已认证用户。断线重连、事件过期或 revision 变化后，客户端必须重新调用对应 REST 列表接口。
 
 ## 5. 学生接口
 
@@ -256,6 +267,8 @@ data: {"revision":"01K2..."}
 | POST | `/api/v1/student/api-keys/{api_key_id}/models` | 为自己的生效 Key 添加已开放的模型 |
 | POST | `/api/v1/student/api-keys/{api_key_id}/models/remove` | 移除自己 Key 上的模型授权 |
 | POST | `/api/v1/student/api-keys/{api_key_id}/claim` | 一次性领取已批准 Key |
+| POST | `/api/v1/student/api-keys/{api_key_id}/regenerate` | 为本人的已领取 Key 重置凭据 |
+| POST | `/api/v1/student/api-keys/{api_key_id}/withdraw` | 带原因撤回待审申请 |
 
 组织和项目列表可供学生浏览。项目列表返回真实状态和 `has_mentor`。提交申请时组织和项目须为 ACTIVE，项目须属于该组织。
 
@@ -278,7 +291,7 @@ data: {"revision":"01K2..."}
 
 - 旧客户端可继续发送 `models`，服务端忽略该字段。新申请的模型授权为空。
 - 服务端校验组织归属并存储 `project_id`。
-- 同一学生进行中或生效 Key 名称大小写不敏感唯一；`rejected/revoked` 后可复用。
+- 同一学生的待审、已批准、已启用和已停用 Key 均占用名称，大小写不敏感。驳回或撤回后可复用。旧数据已有同名的 Key 保留当前名称，仍占用该名称。
 
 创建成功返回 `201 Created`：
 
@@ -300,9 +313,9 @@ data: {"revision":"01K2..."}
 }
 ```
 
-详情额外返回按时间升序的 `audits`，每项含 `action`、`actor_role`、`comment` 和 `created_at`。不向学生返回审核人邮箱。
+详情返回按时间升序的 `audits`，每项含 `action`、执行动作时对应的 `actor_role`、`comment` 和 `created_at`。不向学生返回审核人邮箱。详情返回本人仍有项目访问资格的已领取 Key 的可验证明文，列表只包含前缀。详情、领取、重置响应带 `Cache-Control: private, no-store`。
 
-领取仅允许 `approved` 状态。成功时原子地切换到 `active`，并且只在本次响应返回完整 secret：
+领取要求 Key 为 `approved`，学生账号、学生身份、项目和组织均为启用状态，且仍有该项目成员资格。成功时在一个事务中切换到 `active`、写入凭据和审计，返回以下字段。
 
 ```json
 {
@@ -315,19 +328,29 @@ data: {"revision":"01K2..."}
 }
 ```
 
-重复领取返回 `409 KEY_ALREADY_CLAIMED`。负责导师批准时自动建立学生的组织和项目成员关系。Key 停用后仍保有成员关系。
+重复领取返回 `409 KEY_ALREADY_CLAIMED`。资格失效或未批准时返回 `409 INVALID_STATE_TRANSITION`。事务失败可重试。重置适用于 `active` 或 `inactive` 的本人 Key，返回相同字段，保留原状态及首次领取时间。同一版本的并发重置只有一个成功，其他请求返回 `409 INVALID_STATE_TRANSITION`。未加密保存过的旧 Key 可以继续通过网关鉴权，恢复可查看明文需要重置。
+
+撤回接受 `{"reason":"改选项目"}`，去除首尾空白后须为 1 至 1000 个字符。仅 `pending_mentor`、`pending_teacher` 可撤回，成功返回 `data.withdrawn=true`。保留申请、授权、额度和历史审计，状态为兼容客户端的 `rejected`，进度为 `withdrawn`，审计动作为 `student_withdrawn`。并发审批已先完成时返回 `409 INVALID_STATE_TRANSITION`。
+
+本人 Key 列表和详情从同一项目成员月账读取 `member_monthly_credits`、`member_used_credits`、`member_pending_credits` 和 `available_effective`。最后一项是项目和个人两者的剩余额度中较小的数值，最低为零。字段使用十进制字符串，零值保留。
 
 ### 5.1 查看和修改 Key 的模型授权
+
+广场使用添加或移除响应中的完整 `model_ids` 刷新当前 Key，目录卡片与检索结果均展示模型倍率。
+
+学生 Key 列表和详情新增 `access_active`，表示 Key 行、学生身份、项目成员关系、项目和组织均允许调用。资格失效时保留原 Key 与模型授权。模型响应新增 `callable_protocols`，与 `available_protocols`（有当前成功探活的协议）配合区分可尝试、已验证和受阻协议。停用或缺价线路可以出现在诊断，缺价返回 `availability_state=price_missing`。明确的认证、分组拒绝、缺少当前北辰报价，以及没有近期成功证据的失败探活，都阻止相应线路派发和新增授权。目录陈旧时旧授权留待自动核验。
+
+清理历史授权可在原 remove 请求中附加 `only_historical:true`，每次提交一个型号。服务端在写入前复核该项，正在核验、报价待恢复或已经恢复可用时返回 `409 MODEL_NOT_READY` 并保留授权。旧请求继续支持明确移除指定授权。
 
 Key 列表和详情保留全部模型授权。Key 的授权模型和模型广场条目都返回 `protocols`、`available_protocols`、`recommended_protocol`、`probe_state`、`availability`、`availability_reason` 和 `last_probe_at`。`protocols` 是已配置且凭据有效的协议，`available_protocols` 是最近探活通过的协议。`availability` 为 `available`、`degraded`、`unverified` 或 `maintenance`，与网关的判断一致。`last_probe_at` 是当前线路最近一次探活的 UTC 时间，含失败结果，缺少有效探活记录时为 `null`。学生目录搜索在 `raw_entry` 中返回这些状态字段。
 
 学生模型广场和 Key 的授权模型返回 `availability_state`，目录搜索在 `raw_entry.availability_state` 返回同一状态。`available` 和 `degraded` 表示可用及近期探活异常仍可尝试，`unverified` 表示证据尚未核验，`maintenance` 和 `probe_failed` 分别表示线路维护和已配置线路的探活均失败。`channel_unavailable` 表示可核实的渠道目录均未开放该型号，包含北辰分组明确拒绝、Key 未分组或成功扫描的目录未列出型号的情况。`disabled` 和 `not_published` 来自校内停用和待配置状态。北辰绑定线路和教师能力接口共用分组权限条件。凭据或分组变化后，旧分组的目录记录等待重新核验。历史导入的新鲜 Key 条目可证明该模型已列出，确认未列出需要当前目录的成功快照。
 
-`POST /api/v1/student/api-keys/{api_key_id}/models` 接受 `{"model_ids":["gpt-4.1-mini"]}`，每批 1 至 100 个公开模型 ID。添加要求本人的 `active` Key、有效的项目访问权限及模型报价。已有线路且待验证的模型可新增授权；维护中的模型返回 `MODEL_NOT_READY`。收藏与授权各自独立。
+`POST /api/v1/student/api-keys/{api_key_id}/models` 接受 `{"model_ids":["gpt-4.1-mini"],"protocol":"openai_responses"}`，每批 1 至 100 个公开模型 ID。可省略 `protocol`，此时任一符合条件的协议均可新增授权。提交协议时，服务端要求该协议在 `callable_protocols` 中且具备当前目录证据，响应中的 `addable_protocols` 列出满足线路条件的协议。目录搜索在 `raw_entry` 返回这两个字段。所选协议不可用或渠道目录待核验时，接口返回 `409 MODEL_NOT_READY`。添加还要求本人的 `active` Key、有效的项目访问权限及模型报价。收藏与授权各自独立。
 
 添加返回 HTTP 200。 `data.model_ids` 是当前完整授权列表，`data.added_model_ids` 是实际新增的模型。每个新加入的待验证模型在 `data.warnings` 中有一项 `{"model_id":"gpt-4.1-mini","code":"MODEL_UNVERIFIED","message":"已有绑定线路，当前还没有通过探活的协议。"}`。
 
-`POST /api/v1/student/api-keys/{api_key_id}/models/remove` 接受同样的请求体。学生可移除自己 Key 的有效或历史授权，包括维护中的模型。HTTP 200 返回完整的 `data.model_ids` 和本次实际移除的 `data.removed_model_ids`。重复添加和重复移除返回空的变更数组。整批关联与审计写入同时提交或回滚，原 Key 的下一次网关请求立即读取更新后的授权。
+`POST /api/v1/student/api-keys/{api_key_id}/models/remove` 接受 `model_ids` 和可选的 `only_historical`。学生可移除自己 Key 的有效或历史授权，包括维护中的模型。HTTP 200 返回完整的 `data.model_ids` 和本次实际移除的 `data.removed_model_ids`。重复添加可用的协议和重复移除返回空的变更数组。整批关联与审计写入同时提交或回滚，原 Key 的下一次网关请求立即读取更新后的授权。
 
 | HTTP 状态 | 错误码 | 含义 |
 | --- | --- | --- |
@@ -339,12 +362,14 @@ Key 列表和详情保留全部模型授权。Key 的授权模型和模型广场
 
 ## 6. 导师接口
 
+导师审批、调用日志、调用轮次、输入监控及项目用量的范围，以活跃导师档案、当前组织成员关系和明确的项目指派共同决定。导师在目标组织没有独立项目指派时，组织项目列表、项目申请和项目用量返回 `409 MENTOR_NOT_IN_ORGANIZATION`，响应不含组织或项目数据。已有组织资格但未负责具体项目时，项目详情返回 `404`。老师使用独立的管理授权读取项目报表。
+
 以下接口要求 `role=mentor` 且用户为 `active`。
 
 | 方法 | 路由 | 用途 |
 | --- | --- | --- |
-| GET | `/api/v1/mentor/organizations` | 列出导师所属 ACTIVE 组织 |
-| GET | `/api/v1/mentor/organizations/{organization_id}/projects` | 列出该组织全部 ACTIVE 项目并标明负责状态和申请状态 |
+| GET | `/api/v1/mentor/organizations` | 列出本人已有有效项目指派的启用组织 |
+| GET | `/api/v1/mentor/organizations/{organization_id}/projects` | 列出范围内启用项目的资料、负责状态和申请状态 |
 | POST | `/api/v1/mentor/project-applications` | 申请负责项目 |
 | GET | `/api/v1/mentor/project-applications` | 查看自己的项目申请历史 |
 | GET | `/api/v1/mentor/api-key-reviews` | 列出负责项目中待初审申请 |
@@ -352,7 +377,8 @@ Key 列表和详情保留全部模型授权。Key 的授权模型和模型广场
 | POST | `/api/v1/mentor/api-key-reviews/{api_key_id}/approve` | 批准申请并分配项目额度 |
 | POST | `/api/v1/mentor/api-key-reviews/{api_key_id}/reject` | 驳回申请 |
 | GET | `/api/v1/mentor/projects/{project_id}/api-keys` | 列出负责项目的 ACTIVE Key |
-| POST | `/api/v1/mentor/api-keys/{api_key_id}/revoke` | 撤销负责项目的 ACTIVE Key |
+| POST | `/api/v1/mentor/api-keys/{api_key_id}/deactivate` | 停用负责项目的 ACTIVE Key |
+| POST | `/api/v1/mentor/api-keys/{api_key_id}/activate` | 恢复仍有项目访问资格的 INACTIVE Key |
 
 项目申请请求：
 
@@ -360,15 +386,15 @@ Key 列表和详情保留全部模型授权。Key 的授权模型和模型广场
 {"project_id":"uuid"}
 ```
 
-只能申请导师所属组织中的 ACTIVE 项目；同项目已有负责关系或 pending 申请时返回 `409 INVALID_STATE_TRANSITION`。
+导师需要在该启用组织中已有有效项目指派，才可申请其启用项目。首次项目指派由教师完成。组织列表中的未负责项目和导师申请历史省略 `monthly_credit_quota`。同项目已有负责关系或待审申请时返回 `409 INVALID_STATE_TRANSITION`。
 
 审核列表和详情展示申请学生的 `id/name/email`、组织、项目、额度及创建时间。任一负责导师可处理 `pending_mentor` 申请。并发后续请求返回 `409 INVALID_STATE_TRANSITION`。
 
-通过请求接受 `{"monthly_credits":"20.00","comment":"optional"}`。允许批准零模型申请，事务校验项目和额度，写入成员关系、额度和审核记录，再切换状态为 `approved`。依赖失败时返回 `503 DEPENDENCY_UNAVAILABLE`，详情含 `{"operation":"api_key_approval","state_changed":false}`。驳回和撤销须提供原因。
+通过请求接受 `{"monthly_credits":"20.00","comment":"optional"}`。允许批准零模型申请，事务校验项目和额度，写入成员关系、额度和审核记录，再切换状态为 `approved`。依赖失败时返回 `503 DEPENDENCY_UNAVAILABLE`，详情含 `{"operation":"api_key_approval","state_changed":false}`。驳回须提供原因。导师停用的备注可选。停用保留 Key、授权、已派发记录和历史账，尚未派发的预留释放为零扣费。
 
 ## 7. 老师接口
 
-以下接口要求 `role=teacher` 且用户为 `active`。老师拥有平台级管理权限，但没有项目成员或 ACTIVE Key 浏览接口。
+以下接口要求 `role=teacher` 且用户为 `active`。老师使用平台级管理权限读取项目和成员用量，并通过专用接口调整项目成员额度。
 
 ### 7.1 路由
 
@@ -380,19 +406,26 @@ Key 列表和详情保留全部模型授权。Key 的授权模型和模型广场
 | 邀请 | POST | `/api/v1/teacher/invitations` | 邀请老师 |
 | 组织 | GET | `/api/v1/teacher/organizations` | 组织列表 |
 | 组织 | POST | `/api/v1/teacher/organizations` | 添加组织 |
-| 组织 | PATCH | `/api/v1/teacher/organizations/{organization_id}` | 修改名称、说明或状态 |
-| 组织 | GET | `/api/v1/teacher/organizations/{organization_id}/mentor-candidates` | 搜索 ACTIVE 导师候选 |
-| 组织 | POST | `/api/v1/teacher/organizations/{organization_id}/mentors/{mentor_id}` | 幂等分配导师到组织 |
+| 组织 | PATCH | `/api/v1/teacher/organizations/{organization_id}` | 按读取版本修改明确提交的名称、说明或状态 |
 | 项目 | GET | `/api/v1/teacher/projects` | 项目列表，可按 `organization_id/status` 筛选 |
 | 项目 | POST | `/api/v1/teacher/projects` | 添加项目 |
-| 项目 | PATCH | `/api/v1/teacher/projects/{project_id}` | 修改名称、说明或状态 |
+| 项目 | PATCH | `/api/v1/teacher/projects/{project_id}` | 在同一事务修改项目资料和本月额度 |
+| 项目 | GET | `/api/v1/teacher/project-budgets` | 读取账月内项目预算，支持部分结果 |
+| 项目 | PATCH | `/api/v1/teacher/project-budgets/{project_id}` | 按版本和账月单独调整项目额度 |
+| 项目 | GET | `/api/v1/teacher/projects/{project_id}/usage` | 查看项目账月余额和成员用量 |
+| 项目 | GET | `/api/v1/teacher/project-spend` | 读取项目监控报表，支持部分结果 |
+| 项目 | GET | `/api/v1/teacher/projects/{project_id}/mentor-candidates` | 搜索导师候选，`is_member` 表示已有导师指派 |
+| 项目 | POST | `/api/v1/teacher/projects/{project_id}/mentors/{mentor_id}` | 确保组织成员关系并分配项目导师 |
+| 项目 | DELETE | `/api/v1/teacher/projects/{project_id}/mentors/{mentor_id}` | 移除导师指派，保留学生资格和额度 |
 | 项目申请 | GET | `/api/v1/teacher/mentor-project-applications` | 导师项目申请列表 |
-| 项目申请 | POST | `/api/v1/teacher/mentor-project-applications/{application_id}/approve` | 批准并幂等加入项目 |
+| 项目申请 | POST | `/api/v1/teacher/mentor-project-applications/{application_id}/approve` | 批准并幂等创建导师指派 |
 | 项目申请 | POST | `/api/v1/teacher/mentor-project-applications/{application_id}/reject` | 驳回，原因必填 |
 | 供应商 | GET | `/api/v1/teacher/providers` | 供应商列表 |
 | 供应商 | POST | `/api/v1/teacher/providers` | 添加供应商并加密凭据 |
 | 供应商 | GET | `/api/v1/teacher/providers/{provider_id}` | 供应商详情，不返回凭据密文或明文 |
 | 供应商 | PATCH | `/api/v1/teacher/providers/{provider_id}` | 修改名称、URL、状态；可替换凭据 |
+| 供应商 | DELETE | `/api/v1/teacher/providers/{provider_id}` | 北辰停用供应商及其 Key。普通供应商仍检查历史和线路约束后执行删除 |
+| 供应商凭据 | POST / PATCH / DELETE | `/api/v1/teacher/providers/{provider_id}/credentials[/{credential_id}]` | 新增、修改或移除单把 Key。北辰的移除请求执行停用 |
 | 模型 | GET | `/api/v1/teacher/models` | 全部模型去重视图与 `route_ready` |
 | 模型 | POST | `/api/v1/teacher/models` | 主动添加模型 |
 | 模型 | GET | `/api/v1/teacher/models/detail?model_id=...` | 按业务模型 ID 查询模型及 binding 详情 |
@@ -426,17 +459,33 @@ Key 列表和详情保留全部模型授权。Key 的授权模型和模型广场
 | 北辰校内试算价 | PATCH | `/api/v1/teacher/providers/{provider_id}/beichen/price` | 指定模型手动设价或恢复跟随 |
 | 北辰报价或账单导入 | POST | `/api/v1/teacher/providers/{provider_id}/beichen/import` | 按凭据导入受支持的 CSV |
 
-首期不提供任何 DELETE 接口。资源通过 `status=inactive/disabled` 停用。
+官网 Key 清单可额外返回 `last_error`、`failed_page` 和 `match_issues`。读取失败时 `last_seen` 保留为上次成功读取时间，`keys` 返回已保存的清单。官网显示停用且已唯一匹配的 Key 仍返回 `credential_id` 和 `enabled=false`。
+
+支持删除的资源以上表及各路由说明为准。供应商和 Key 也可通过 `status=inactive` 停用。
+
+北辰 DELETE 保留供应商与凭据 ID，设置停用状态并保留相关账单和扫描进度。重复停用沿用原停用时间，仍可按原供应商 ID 查询对账。操作会核对已发布模型的剩余可用线路。
 
 ### 7.2 管理请求
 
-组织创建/修改字段为 `name`、`description`、`status`；项目创建字段为 `organization_id`、`name`、`description`，修改字段为 `name`、`description`、`status`。
+组织创建接受 `name`、`description`、`status`。项目创建要求 `organization_id`、`name`、`monthly_credit_quota`，另可提交 `description`、`status`。
+
+组织和项目返回 `updated_at`。写入时把原值完整传入 `expected_updated_at`，并提交要改的字段 `name`、`description` 或 `status`。用空字符串清除说明。项目同时接受 `monthly_credit_quota`（积分字符串）。调整项目额度时同时提交北京时间账月 `month`（`YYYY-MM`）与可选 `quota_change_reason`。专用预算 PATCH 使用相同的额度字段、版本和账月规则。
+
+```json
+{"expected_updated_at":"2026-11-29T02:30:00.123456Z","name":"实验项目","monthly_credit_quota":"80.000","month":"2026-11"}
+```
+
+版本或账月已变化时返回 `409 INVALID_STATE_TRANSITION`。预算不足以覆盖已分配和账务承诺时返回 `409 PROJECT_QUOTA_ALLOCATION_EXCEEDED`，`error.details.minimum` 给出可保存的最低额度。项目资料、默认额度、当前月桶与调额审计作为一次提交。项目审批在事务内复核导师账号、活跃导师档案、在该组织的独立项目指派、目标项目及组织状态。资格失效返回 `409 INVALID_STATE_TRANSITION`，申请仍待审。
+
+普通供应商的创建和更新可以提交 `credentials` 数组。新 Key 提交 `label` 和 `credential`，更新 Key 以 `id` 指定，可修改 `label`、`group_hint`、`credential` 和 `status`，删除仅提交 `id` 和 `remove: true`。省略的 Key 保持原配置。单字段 `credential` 仍可创建首把 Key，更新时仅适用于供应商恰有一把 Key。提交新密钥需要可信 HTTPS，返回 `Cache-Control: no-store`。跨主机、端口或协议更新要求替换或移除所有旧 Key。新增、移除、替换和读取新目录一起提交，任一失败整批回滚。至少保留一把 Key，删除有探活等关联历史的供应商或 Key 返回 `409 INVALID_STATE_TRANSITION`，可改为停用。
 
 老师邀请请求：
 
 ```json
 {"email":"teacher2@example.com"}
 ```
+
+成功后只有最新教师邀请可激活，重复或过期的链接返回 `422 INVITATION_INVALID`。发送失败返回 `503`。邀请到期或发信失败后，同邮箱可重发邀请或走学生注册验证码流程。有效邀请期间，请求学生注册验证码返回 `409 EMAIL_ALREADY_REGISTERED`。
 
 迁移预置北辰供应商。学校部署随后按发布配置建立启用渠道，以官网登录身份关联分组和数字 Key ID。教师模型页读取已同步的可用模型、当前首选线路倍率和启用状态。项目用量按学生、模型汇总。其他供应商可用现有接口配置。
 
@@ -464,9 +513,11 @@ Key 列表和详情保留全部模型授权。Key 的授权模型和模型广场
 
 北辰接口限老师访问，凭据必须属于指定的北辰供应商。教师通过 `POST /api/v1/teacher/providers/{provider_id}/credentials` 新增凭据时，可提交 `channel` 登记独立的 `CC1`、`G3`、`GM1` 或 `Gemini` 渠道，或提交 `replaces_credential_id` 接替原渠道，两字段互斥。有官网 Key ID `12098`、Gemini 登记或 0065 实际退役记录的停用凭据，可通过 `PATCH .../credentials/{credential_id}` 一并提交新 `credential` 和 `status: "active"` 原地恢复。仅有退役时间窗线索时，教师核实后须加上 `"confirm_retired_channel": "Gemini"`，否则响应 `400 VALIDATION_ERROR` 并提示待确认。创建凭据及携带新 Key 的更新需要可信 HTTPS，响应设置 `Cache-Control: no-store`。有凭据的北辰供应商保留北辰接口地址。
 
-手动同步接受空请求体或 `{}`。概览中的 `datasets`、`models`、`comparison` 分别提供同步状态、报价和当日对账。`models[].catalog_source` 返回该目录行的来源（`key`、`website` 或 `both`）。`both` 只有在当前 Key 目录、分组和探活证据有效时才作为 Key 线路候选。成本的 `_micros` 字段以百万分之一北辰余额单位表示。`trial_credits` 和 `charged_credits` 用十进制字符串分别返回试算与实际结算积分，`pending_review_calls` 给出待核账笔数。未知值为 `null`，可确认的零单独返回。原有 `trial_credit_milli` 保留千分之一积分精度。
+手动同步接受空请求体或 `{}`。概览中的 `datasets`、`models`、`comparison` 分别提供同步状态、报价和当日对账。`models[].catalog_source` 返回该目录行的来源（`key`、`website` 或 `both`）。`both` 只有在当前 Key 目录、分组和探活证据有效时才作为 Key 线路候选。成本的 `_micros` 字段以百万分之一北辰余额单位表示。`trial_credits` 和 `charged_credits` 用十进制字符串分别返回试算与实际结算积分，`pending_review_calls` 给出待核账笔数。`trial_credits` 与结算调用同一派发报价器和同一份 Token 证据：固定价、纯档位条件价、5 分钟/1 小时缓存、reasoning effort 倍率和教师手动价缺项回退都按该次调用的派发快照评估。试算积分包含派发时保存的学校系数，学校渠道为 1.10，显示额度封顶前的金额。无法定价的调用只计入 `trial_unpriced_calls`，不会显示为零。未知值为 `null`，可确认的零单独返回。原有 `trial_credit_milli` 由同一试算总额精确舍入到千分之一积分，不经过二进制浮点。
 
 `credentials[].health` 包含 `credential`、`catalog`、`pricing`、`probe` 四个维度，各返回 `state`（`available`、`unavailable` 或 `pending`）和说明 `message`。`available_dimensions` 统计可用项。报价维度按当前可计算报价数判断。探活维度按有至少一种协议通过的模型占可探活模型的比例判断。
+
+目录超过 30 分钟，或目录早于本次凭据或分组变更时，显示待重新读取。目录任一页明确返回 HTTP 401/403 时，凭据维度显示不可用。指定 `credential_id` 手动重扫时先更新官网 Key 清单，再同步该渠道的用量和计费目录。官网清单未成功刷新时返回同步未完整，已成功写入的其他数据可在概览查看。
 
 `model_catalog[].bound_routes` 按绑定返回 `school_model`、`upstream_model`、`credential_id`、`credential_label`、`key_enabled`、`protocol`、`priority`、`group_id`、`group_status`、`group_checked_at`、`catalog_state`、`price_state`、`price_covered`、`probe_state` 与最近探活 `probe`。`published` 表示校内模型和绑定已启用。`binding_ready` 还要求当前 Key 和分组的目录可核实。`bound_key_count` 按启用的绑定 Key 去重，`covered_bound_key_count` 只计目录当前确实列出绑定上游名的 Key。`bound_catalog_pending=true` 表示至少一条绑定的目录或分组待复核。`ready_count` 按已发布且就绪的 Key 和协议去重。部分已发布线路失去目录证据也会返回 `binding_issue`。
 
@@ -514,9 +565,13 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 `catalog_differences` 按启用 Key 返回已知分组、核对时间、`website_only` 和 `key_only`。官网分组与当前 Key 目录均可对比时标为 `compared`。比较使用保留的官网数据时标为 `stale`。缺少一方证据时标为 `unverified`。`website_only_models` 汇总当前 Key 均未匹配的官网型号及候选渠道，`website_only_status` 表示该汇总的核对状态。
 
+相同分组号来自不同渠道、平台分组信息不一致、Key 没有完整分页证据，或缺失型号仍在确认时，目录差异显示待核对。全局结果只有在全部启用 Key 都可对比时才为 `compared`。命令行 `beichen-crawl --compare-models` 在核对不完整时输出 `key_model_error`、`complete=false`，并以非零退出码结束。
+
 `website_directory.groups` 按平台和分组返回 `observed_at` 与 `retained`。`retained=true` 表示整组或组内部分型号沿用以前的快照。`incomplete` 表示该片段本轮未完整解析。`website_directory.last_run.failures` 记录待核验的平台及其连续确认轮数，也会单独记录报价错误。覆盖待核验时 `expected_model_count` 纳入前一次保存的覆盖规模，已确认下线的平台退出快照。抓取所用的数据库网页登录或版本交付会话在保存前更换时，`failures` 出现 `path=session`，已保存的目录标记为 `stale`，展示上次成功时间。`kind=catalog` 的 `last_error` 会说明目录缩水的确认进度或模型分页失败的页码。对 Key 日用量，`kind=key_usage` 的 `last_error` 及 Key 用量错误可列出失败账日、页码和沿用快照的采集时间。
 
 探活 POST 返回任务对象，GET 返回 `{run, results}`。概览中的 `probe_run` 使用相同任务对象。任务对象含 `state`（`idle`、`queued`、`running`、`completed` 或 `failed`）、`started_at`、`finished_at` 和 `error_code`。同一供应商在排队或执行时收到重复 POST 会合并。没有启用且已同步目录的 Key 时 POST 返回 400，供应商不存在或并非北辰时返回 404。未登录返回 401，角色不符返回 403。两个接口均返回 `Cache-Control: private, no-store`。
+
+`budget_exhausted` 表示仍有探活未派发且当日预算用尽。`sweep_limit_reached` 表示达到单轮尝试上限。`retry_after` 表示上游要求延迟该 Key 的下一次请求。等待期间返回 `state=failed` 和可选的 `next_attempt`。日预算在北京时间零点恢复。
 
 `results` 按 `checked_at` 倒序，每个当前组合只保留最新结果。每项包括 `provider_id`、`credential_id`、`model`、`protocol`、`status_code`、`error_code`、`duration_ms`、`checked_at` 和 `detail`。尚未收到 HTTP 状态时 `status_code=0`，通过时 `error_code=null`。`detail` 只记录输出限制 `max_output_tokens: 1`。
 
@@ -532,7 +587,7 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 `datasets` 的 `billing` 条目包含 `billing_state` 和 `effective_multiplier`。有对应记录时还包含保留小数精度的 `effective_multiplier_text`、`group_id`、`group_rate`、`peak_enabled`、`peak_rate` 和倍率版本的 `observed_at`。`effective_multiplier` 是采集时已应用账户倍率和高峰规则的有效倍率，`group_rate` 是分组默认倍率。`account_rate_multiplier` 和 `account_rate_source` 只在 `billing_state=current` 且来源为 `key_billing` 或 `group_rate` 时返回。官网账户倍率表直接命中时，`effective_multiplier` 以表值为基础并按高峰规则计算，该 `Dataset` 不单独返回表值或其来源。直接命中值出现在 `website_locations[].groups`，来源和 Key 编号省略。`Dataset` 本身没有 `account_rate_key_id`，该字段只在目录或 `key_capabilities[].website_group` 的 `key_billing` 来源出现。`account_rate_multiplier` 为 `key_billing` 时取 Key 账单生效倍率，为 `group_rate` 时等于标准分组默认倍率。返回账户倍率的版本中，高峰关闭时 `effective_multiplier` 与账户倍率相同，高峰开启时 `effective_multiplier` 可能等于账户倍率乘以高峰倍率。`current` 表示最近一次读取已确认，`stale` 保留上次倍率和 `last_success`，`unverified` 表示还没有可用依据。官网已列分组没有表值直接命中，也没有形成上述回退来源时，`group_rate` 只供展示，新跟随价保持待核。官网目录没有列出该组时，通过该 Key 的账单与型号清单核实。连续失败记录在 `failure_count`，最多记到六次，达到三次时 `alert` 为真。
 
-`billing` 的 `account_rate_multiplier` 和 `account_rate_source` 只在 current 的 `key_billing` 或 `group_rate` 出现。目录 `website_locations[].groups` 在官网表直接命中时返回表值，省略来源和 Key 编号。`key_capabilities[].website_group` 的分组 ID、名称和默认倍率来自分组观察或当前清单；首次成功计费前，官网直读账户倍率可来自该 Key 自己的官网核对快照，要求 30 分钟新鲜度且分组配对；之后 `group_rate` 账户倍率从匹配的当前倍率版本直接填充，不依赖 `billing_account_rate` 轮次匹配；官网表直接值和 `key_billing` 账户倍率才需要该子对象的 `credential_revision` 和 `last_success` 与当前计费轮次一致。直接命中官网表的值不产生 Key 编号；有效 `key_billing` 证据才带来源和可验证的该 Key 数字编号；`group_rate` 带来源但不带个人 Key 编号。账户倍率证据的轮次或修订不匹配时只隐藏账户倍率，不单独撤销报价；确认 Key 编号变化、同 Key 换组或明确无组时，失效旧倍率和报价并撤销在途采价。清单省略分组时，同一 Key 沿用既有确认绑定，已核实的新 Key 编号仍会使旧报价失效。旧快照失效时以当前 billing 成功轮次写入的官网直接表值优先；计费陈旧或本轮报错时清除旧账户倍率、来源和 Key 编号。`key_billing` 表示同一把 Key 的账单与最近 30 分钟完整用量通过核验，只有该组仅有一把活跃 Key 的共用目录才发布。`group_rate` 表示 Key 证据不足后采用的标准分组默认倍率，只有高峰开关明确关闭时才发布。同一分组任意 Key 存在倍率、分组号或高峰冲突时，冲突优先阻断该组的 `key_billing` 和 `group_rate`。`billing.last_error` 中的「北辰官网账户倍率未核实」类错误只在官网已列分组无法形成可结算来源时写入；整表失败、缺组、单条损坏或账单缺少有效倍率都进入回退判断，但存在冲突时必须保留「北辰账户倍率证据冲突」及具体原因。Key 账单 404、缺少 `group_id` 等回退校验原因只在 `group_rate` 也无法形成时才可能出现在这里。Key 账单或型号清单明确返回 `GROUP_NOT_ALLOWED` 时，已确认的分组标为 `not_allowed`，当前报价失效。如果 `group_rate` 成功，不因 Key 证据不足写这个错误。目录抓取整表失败且无冲突时，`website_directory.last_run.account_rate_error` 记录「官网账户倍率表读取失败」；有冲突时记录冲突原因。标准 Key 账单格式允许省略分组号，Key 回退核验仍要求响应明确提供对应的 `group_id`。缺失或为 0 时记录「Key 账单缺少分组号（group_id 未提供或为 0）」。
+`billing` 的 `account_rate_multiplier` 和 `account_rate_source` 只在 current 的 `key_billing` 或 `group_rate` 出现。目录 `website_locations[].groups` 在官网表直接命中时返回表值，省略来源和 Key 编号。`key_capabilities[].website_group` 的分组 ID、名称和默认倍率来自分组观察或当前清单；首次成功计费前，官网直读账户倍率可来自该 Key 自己的官网核对快照，要求 30 分钟新鲜度且分组配对；之后 `group_rate` 账户倍率从匹配的当前倍率版本直接填充，不依赖 `billing_account_rate` 轮次匹配；官网表直接值和 `key_billing` 账户倍率才需要该子对象的 `credential_revision` 和 `last_success` 与当前计费轮次一致。直接命中官网表的值不产生 Key 编号；有效 `key_billing` 证据才带来源和可验证的该 Key 数字编号；`group_rate` 带来源但不带个人 Key 编号。账户倍率证据的轮次或修订不匹配时只隐藏账户倍率，不单独撤销报价；确认 Key 编号变化、同 Key 换组或明确无组时，失效旧倍率和报价并撤销在途采价。清单省略分组时，同一 Key 沿用既有确认绑定，已核实的新 Key 编号仍会使旧报价失效。旧快照失效时以当前 billing 成功轮次写入的官网直接表值优先；计费陈旧或本轮报错时清除旧账户倍率、来源和 Key 编号。`key_billing` 表示同一把 Key 的账单与最近 30 分钟完整用量通过核验，只有该组仅有一把活跃 Key 的共用目录才发布。`group_rate` 表示 Key 证据不足后采用的标准分组默认倍率，只有高峰开关明确关闭时才发布。同一分组任意 Key 存在倍率、分组号或高峰冲突时，冲突优先阻断该组的 `key_billing` 和 `group_rate`。`billing.last_error` 中的「北辰官网账户倍率未核实」类错误只在官网已列分组无法形成可结算来源时写入；整表失败、缺组、单条损坏或账单缺少有效倍率都进入回退判断，但存在冲突时必须保留「北辰账户倍率证据冲突」及具体原因。官网倍率表返回 402 或 429，或返回带 `Retry-After` 的其他暂时错误时，本轮不生成回退倍率，也不推进 `last_success`：`last_error` 记录 `rate_limited` 或 `budget_exhausted`，`next_attempt` 取上游截止时间，旧倍率和时间继续可查。Key 账单 404、缺少 `group_id` 等回退校验原因只在 `group_rate` 也无法形成时才可能出现在这里。Key 账单或型号清单明确返回 `GROUP_NOT_ALLOWED` 时，已确认的分组标为 `not_allowed`，当前报价失效。如果 `group_rate` 成功，不因 Key 证据不足写这个错误。目录抓取整表失败且无冲突时，`website_directory.last_run.account_rate_error` 记录「官网账户倍率表读取失败」；有冲突时记录冲突原因。标准 Key 账单格式允许省略分组号，Key 回退核验仍要求响应明确提供对应的 `group_id`。缺失或为 0 时记录「Key 账单缺少分组号（group_id 未提供或为 0）」。
 
 `catalog_keys[].group_diagnosis` 的 `model_outside_key_group` 表示型号在其他官网分组且当前 Key 的目录未列出，`price_outside_key_group` 表示型号有其他分组报价、当前 Key 分组缺价，`group_rate_mismatch` 表示同一分组的官网与 Key 计费规则不一致。`website_locations[].groups` 返回官网分组倍率和可用的高峰规则。`website_locations[].price_conditions_exact` 以十进制字符串保存可显示的单价数字，供报价对比使用。Key 分组沿用陈旧记录时，`group_stale` 为真。
 
@@ -583,6 +638,12 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 ### 7.1 北辰批量启用与按模型定价
 
+概览的 `bound_routes[].dispatch_ready` 表示这条已发布线路可按对应协议派发，包含报价与探活判断。宽限期内可尝试的协议仍计入当前可用。主表学生价只可由同协议线路提供。
+
+新版批量启用可附加 `upstream_models`（校内 UUID 对应预览所选上游名称的映射）。每项在自己的事务中按确认行重新校验，缺价、目录失效或写入失败单独返回。已有发布也要通过报价校验后才返回 `already_active`。重建预览的 `skipped` 记录缺价或候选不唯一的线路，被跳过的线路保留原绑定。
+
+全部 Key 定价可附加 `confirmed_credential_ids`，限定此次确认的 Key 清单。响应 `applied_credential_ids` 只列成功项，`failures` 列各失败 Key 的编号、错误码和原因。`inheritance_error` 报告未来 Key 规则的保存错误。该规则供保存后新建、且随后发现该型号的 Key 自动采用。旧客户端省略确认清单时使用原接口语义。
+
 这两个接口仅允许教师访问，使用控制面响应 envelope。不存在或非北辰的 `provider_id` 返回 `404 RESOURCE_NOT_FOUND`；未登录为 401，非教师为 403。JSON 未知字段、模型名无效、数组长度或价格格式错误返回 `400 VALIDATION_ERROR`，数据库不可用返回 503。
 
 `POST .../beichen/models/enable-batch` 接收 `models` 数组，每批 1 至 200 个模型。每项可传校内模型 UUID（`school_model_id`）或最长 256 字符的上游名称。教师页优先提交 UUID，旧客户端可提交唯一的上游名称。响应的 `model` 使用请求项，成功的 `model_id` 是校内 UUID。
@@ -593,9 +654,11 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 首次启用选中有旧 `inactive` 绑定的协议时原地恢复该绑定。已发布且仍有当前网站目录证据的旧线路，只在没有任何可接替的当前 Key 目录时支持幂等启用，批量返回 `already_active`。存在可接替的当前 Key 时，名称或陈旧别名查询返回 `no_candidate` / `route_not_ready`，且不占批量去重位；同一校内 UUID 随后可按 Key 候选修复绑定，并保留原绑定 UUID 和优先级。同批按校内模型 UUID 去重，事务成功提交或确认 `already_active` 后占用去重位置。
 
-单个启用被阻断时，HTTP `400 VALIDATION_ERROR` 的 `error.details.code` 返回具体原因。批量启用在 `skipped[].code` 返回相同的阻断码，教师概览的 `model_catalog[].blockers[].code` 使用同一组阻断码和提示。`no_candidate` 表示没有符合当前目标的线路，`multi_school` 表示按上游名称无法唯一选中当前校内目标，`multi_candidate` 表示候选线路不唯一，`auth_failed` 表示原绑定认证失败，`price_missing` 表示缺少可用报价或校内倍率。上游名称有多个活跃或待配置目标时，拆分的各阻断行返回 `multi_school`，提示“该上游名称对应多个活跃校内模型，请指定校内模型 ID”。
+单个启用被阻断时，HTTP `400 VALIDATION_ERROR` 的 `error.details.code` 返回具体原因。批量启用在 `skipped[].code` 返回相同的阻断码，教师概览的 `model_catalog[].blockers[].code` 使用同一组阻断码和提示。`no_candidate` 表示没有符合当前目标的线路，`multi_school` 表示按上游名称无法唯一选中当前校内目标，`multi_candidate` 表示候选线路不唯一，`auth_failed` 表示原绑定认证失败，`price_missing` 表示缺少可用报价或校内倍率，`probe_failed` 表示已配置协议都因当前探活证据无法派发。上游名称有多个活跃或待配置目标时，拆分的各阻断行返回 `multi_school`，提示“该上游名称对应多个活跃校内模型，请指定校内模型 ID”。
 
-`no_candidate` 的只读诊断同时出现在单个响应的 `error.details` 和批量项的 `skipped[].details`。`rows` 是读取到的候选目录行数，`available` 是通过 Key、供应商和目录新鲜度基础检查的行数，`catalog_current` 是通过完整目录、分组和密钥可读检查的行数，`alias_missing` 是别名存在但目标模型不存在的行数，`target_missing` 是别名与上游名都找不到目标的行数，`key_listed` 是通过当前 Key 目录检查的行数，`group_allowed` 是通过分组权限检查的行数。`candidate_rows` 是生成的目标候选数，`matching_school` 是直接命中当前唯一目标的候选数，`fallback_school` 是通过唯一目标回退命中的候选数，`schools` 是当前可选校内目标数。计划状态包含布尔值 `north_ready`、`ambiguous`、`catalog_blocked`、`foreign_active`、`multiplier_set`，以及整数 `writes`、`routes`。诊断只包含这些布尔和整数，不返回凭据、Key 或上游响应内容。
+`no_candidate` 的只读诊断同时出现在单个响应的 `error.details` 和批量项的 `skipped[].details`。`rows` 是读取到的候选目录行数，`available` 是通过 Key、供应商和目录新鲜度基础检查的行数，`catalog_current` 是通过完整目录、分组和密钥可读检查的行数，`alias_missing` 是别名存在但目标模型不存在的行数，`target_missing` 是别名与上游名都找不到目标的行数，`key_listed` 是通过当前 Key 目录检查的行数，`group_allowed` 是通过分组权限检查的行数。`candidate_rows` 是生成的目标候选数，`matching_school` 是直接命中当前唯一目标的候选数，`fallback_school` 是通过唯一目标回退命中的候选数，`schools` 是当前可选校内目标数。计划状态包含布尔值 `north_ready`、`ambiguous`、`catalog_blocked`、`foreign_active`、`multiplier_set`，以及整数 `writes`、`routes`。这些诊断不返回凭据、Key 或上游响应正文。
+
+`probe_failed` 使用同一组计数，并额外返回 `probe_failures` 和 `probe_codes`。每项探活证据包含协议、`status_code`、`error_code`、`failure_code`、检查时间和稳定代码，例如 HTTP 404 为 `model_probe_404`。单个、批量和教师概览共用这一诊断；其他仍然健康的型号继续独立处理。
 
 ```json
 {
@@ -604,7 +667,7 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 }
 ```
 
-`no_candidate` 批量项示例中的 `details` 使用 `{"rows":1,"available":1,"catalog_current":0,"alias_missing":1,"target_missing":0,"key_listed":1,"group_allowed":0,"candidate_rows":0,"matching_school":0,"fallback_school":0,"schools":1,"north_ready":false,"ambiguous":false,"catalog_blocked":false,"foreign_active":false,"multiplier_set":false,"writes":0,"routes":0}`；其他阻断码不附加诊断。
+`no_candidate` 批量项示例中的 `details` 使用 `{"rows":1,"available":1,"catalog_current":0,"alias_missing":1,"target_missing":0,"key_listed":1,"group_allowed":0,"candidate_rows":0,"matching_school":0,"fallback_school":0,"schools":1,"north_ready":false,"ambiguous":false,"catalog_blocked":false,"foreign_active":false,"multiplier_set":false,"writes":0,"routes":0}`。`probe_failed` 附带 `{"probe_codes":["model_probe_404"],"probe_failures":[{"protocol":"openai_responses","probe_code":"model_probe_404","status_code":404,"error_code":"http_error","failure_code":"endpoint_unsupported","checked_at":"2026-11-29T09:03:41Z"}]}`。其他阻断码不附加诊断。
 
 `reason` 包括 `not_found`、`already_active`、`duplicate_school_model`、`route_not_ready`、`no_price` 和 `enable_failed`。各模型独立提交，已健康启用的模型再次提交时返回 `already_active`。可计算的纯 Token 条件价可用于启用，空或省略的 `billing_mode` 默认按 Token 处理。单个启用的错误提示和批量结果的 `message` 使用与概览相同的报价说明。
 
@@ -627,6 +690,10 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 **存量待核回放与结算**
 
 回放响应的 `terminal_missing` 表示该供应商全部待核中可由缺终态策略处理的笔数，包含宽限期内调用，跨页保持全量口径。解析冲突（缓存分项矛盾、计数矛盾等）不计入，保留人工待核。`terminal_enabled` 表示已开启按已知用量结清。此类调用由独立策略处理，排除在回放的缓存拆分可自动项之外。
+
+缺终态扫描每分钟自动运行，教师确认不是必需步骤。Anthropic 同时上报 5 分钟和 1 小时缓存写入且两侧都有报价时按各自费率计价；Gemini 的工具提示与思考计数从原始用量回读，不再只按可见输出结算。
+
+待核回放的 `min`、`max`、`recommended` 由结算使用的同一派发报价器计算。能定价的行返回单点金额并可直接自动结算；纯档位条件价或教师手动价无法从现有分项确定时标为待核并返回报价原因，不再借用固定费率区间。
 
 教师确认后可向 `POST /api/v1/teacher/providers/:provider_id/beichen/resolve-terminal-pending` 发送 `{"confirm":true}`。仅处理该供应商已过宽限期的一批缺终态调用，返回 `resolved`（成功结清笔数，含零元）和 `errors`（单笔事务失败数）。策略关闭或重复执行且无到期记录时两项均为 0。缺少确认返回 400，其他角色返回 403。接口使用教师路由的 private, no-store 缓存策略。
 
@@ -692,21 +759,21 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 | 对账字段 | 内容 |
 | --- | --- |
 | `totals.local` | `requests`、`credits`、`pending_calls`、`tokens` 及四项 Token 拆分、可空 `estimated_micros`（本地按调用时有效上游价加权估算的微元） |
-| `totals.upstream` | `requests`、`tokens` 及四项 Token 拆分。`actual_cost` 是精确实扣字符串，`unit` 为已知的上游原单位，`billed_micros` 兼容旧日账。`source` 是按字母排序去重的来源，多个来源以逗号连接。`mixed_units` 为真时按 `amounts_by_unit` 分别返回各单位金额。`stale` 标示所用金额含陈旧观测。 |
+| `totals.upstream` | `requests`、`tokens` 及四项 Token 拆分。`actual_cost` 是实扣十进制字符串，`unit` 为上游原单位，`billed_micros` 兼容旧日账。`website_key_ids` 给出证据保存的官网 Key 编号。`source` 是按字母排序去重的来源，多个来源以逗号连接。`mixed_units` 为真时按 `amounts_by_unit` 返回各单位金额。`stale` 标示所用金额含陈旧观测。 |
 | `totals.money` | `student_yuan`、`base_yuan` 为十进制字符串；`actual_yuan`、`margin_yuan`、`margin_rate` 为十进制字符串或 `null` |
 | `models[]` | `model`、`local`、`upstream`、上述五个金额字段、`local_share` / `upstream_share`，按模型名排序 |
-| `keys[]` | 按供应商凭据聚合的 `credential_id`、`label`、`local`、`upstream`、金额、占比；不是学生的学校 API Key，已删除渠道的标签可空，历史账单仍保留 |
+| `keys[]` | 按供应商渠道聚合的 `credential_id`、`label`、`local`、`upstream`、金额及占比。渠道复用时，`upstream.website_keys` 返回各原官网 Key 编号、笔数及按原单位列出的金额。旧版已删除渠道的标签可空 |
 | `models[].match_status` / `keys[].match_status` | `matched`、`local_only`、`upstream_only`，表示该分组两侧是否有记录，不表示逐笔账单已全部核对成功 |
-| `coverage` | `days_expected`、`days_present`（按“渠道 × 账日”计数）、去重 `missing_days` 日期数组和逐渠道 `credentials[]`。`key_usage_days`、`key_usage_model_days`、`stale_key_usage_days` 分别记录使用网页 Key 账日数、附有已核对模型实付的账日数、沿用陈旧快照的账日数。另含 `pending_calls`、`unpriced_calls` 和 `multiplier_mixed`。 |
+| `coverage` | `days_expected`、`days_present`（按“渠道 × 账日”计数）、去重 `missing_days` 日期数组和逐渠道 `credentials[]`。`key_usage_days`、`key_usage_model_days`、`stale_key_usage_days` 分别记录使用网页 Key 账日数、附有已核对模型实付的账日数、沿用陈旧快照的账日数。另含 `pending_calls`、`unpriced_calls`、`multiplier_mixed`，以及未解决的 `rejected_rows` 和去重 `rejection_reasons`。坏行不计入合法金额，只在页面和此字段提示。 |
 | `coverage.eligible_dates` / `comparable_only` | 已结束、同步完整且有可比较实扣金额的账日，以及这些日期的汇总。没有可比日期时汇总字段为 `null`。 |
-| `unmatched_upstream` | 每页最多 50 条未取得已验证扣款关联的归档流水。`local_source=unique_claim` 表示有唯一认领，`local_status` 提供可读取的本地状态。认领可在回执明细缺失时单独显示，此时 `receipt_id` 为空。 |
+| `unmatched_upstream` | 每页最多 50 条未取得已验证扣款关联的归档流水。`website_key_id` 是流水的原官网 Key。`local_source=unique_claim` 要求响应号、渠道、派发时固定的官网 Key、不区分大小写的型号和时间窗吻合，双方候选唯一且无冲突。时间窗从发送前 2 秒到结束后 2 分钟。没有结算回执时仍可显示核实的认领，`receipt_id` 为空。 |
 | `unmatched_total` / `unmatched_next_cursor` / `unmatched_scope` | 当前口径的流水总数、下一页游标和当前口径。末页游标为 `null`。 |
 
-本地侧与学校用量使用同一归属和 Token 口径。每个渠道账日依次选用人工导入、确认完整的长期归档流水和官网单 Key 快照，归档标记 `website_receipts`，近期快照标记 `key_usage`。历史归档可独立确认账日，核对范围包括已停用渠道。账日是否完整取决于官网核对结果。日和模型实付均汇总网页流水的 `actual_cost`。明确回报的零提供 `"0"`，缺失金额或混合单位的总金额为 `null`。按模型和按渠道分别合并两侧，保留仅一侧存在的记录。`estimated_micros` 需要完整报价和用量。
+本地侧与学校用量使用同一归属、Token 和学生扣分口径。现代账目取记录的精确扣分，已结算的旧账使用 `credit_milli × 0.001`。同一笔只计入一次。历史日账以供应商、官网 Key 和北京时间账日为逻辑范围；同一官网 Key 被另一校内凭据刷新或重复导入时，仍只选一份快照并把能确定 Key 的重复导入归到同一份证据。官网归档回执的 `actual_cost` 沿用北辰余额单位并归为 `CNY`，官网 CSV 的 `Billed Cost` 保持 `USD`。两种来源同时出现时合计为 `null`、`mixed_units=true`，各源金额分别列在 `amounts_by_unit`，不得相加。手工导入只更正该型号，其余官网记录继续参与汇总。快照无法重建更正后的合计时账日标为不完整。明确回报的零提供 `"0"`，缺失或混币合计为 `null`。`estimated_micros` 需要完整报价和用量。
 
-学校金额按 **100 积分 = 1 元** 换算。`student_yuan` 取已扣积分乘 0.01，`base_yuan` 取保存的基础积分或按该笔学校系数反推后的折算值。`actual_yuan` 适用于同为 CNY 的上游金额或沿用旧日账口径的数据。金额差额需要完整日账、同一金额单位及未陈旧的实扣。USD 等原单位通过 `unit` 返回，`actual_yuan`、`margin_yuan`、`margin_rate` 为空。`local_share` / `upstream_share` 分别是模型或渠道 Token 占对应侧总 Token 的 0 至 1 十进制字符串，总 Token 为零时为 `"0"`。
+学校金额按 **100 积分 = 1 元** 换算。`student_yuan` 取已扣积分乘 0.01，`base_yuan` 取保存的基础积分或按该笔学校系数反推后的折算值。`actual_yuan` 适用于明确为 CNY 的上游金额和既有手工日汇总余额口径。官网 CSV 的 `Billed Cost` 使用 USD。当前无历史汇率来源，USD 原额可查，`actual_yuan`、`margin_yuan`、`margin_rate` 留空，相关账日排除原因为 `incompatible_unit`。账务诊断的 `daily_checks` 返回 `upstream_currency` 与 `upstream_actual_cost`，不可换算时 `upstream_credits` 和 `diff_credits` 为 `null`，状态为 `missing`。`local_share` / `upstream_share` 是 Token 占比，总 Token 为零时为 `"0"`。
 
-覆盖范围从每条当前供应商凭据的北京时间创建日与所选区间起点较晚者开始。在用渠道要求同步至今天，停用渠道要求同步至停用当天，两者均含当天。`beichen_usage_days` 中明确确认的空账日也算已同步。`missing_days` 按日期排序且去重，`credentials[]` 给出各渠道的 `credential_id`、`label`、`expected_days`、`synced_days`、`missing_days`，可定位同一天缺哪条渠道。`unpriced_calls` 是已扣款但未保存基础积分的调用数，`multiplier_mixed` 表示范围内出现过不同学校系数。尚未整日确认的今天可能显示缺失，日账覆盖不等同于分钟级流水扫描进度。
+覆盖范围从渠道的北京时间创建日与所选区间起点较晚者开始。在用渠道算至今天，停用渠道算至停用当天，均含当天。官网快照明确确认的零用量账日也算已同步。区间内保存的历史证据沿用原归属。`missing_days` 按日期排序且去重，`credentials[]` 可定位同一天缺哪条渠道。`comparable_days` 统计同步完成的日期数，符合严格金额比较条件的具体日期见 `eligible_dates`。`unpriced_calls` 是已扣款但未保存基础积分的调用数，`multiplier_mixed` 表示范围内出现过不同学校系数。
 
 #### Key 网页核对
 
@@ -716,23 +783,30 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 `GET .../beichen?day=YYYY-MM-DD` 响应的 `key_capabilities[]` 按渠道提供 `models`、`has_claude`、`balance`、`unit` 和模型、用量各自的状态、时间与错误。`daily_usage` 为所选北京时间日期的数据。`model_stats` 给出模型分项，模型日期未确认时 `model_stats_day` 为空。`observed_multiplier` 等于 `actual_cost/cost`，原价缺失或为零时留空。`multiplier_diff` 表示相对 `stored_multiplier` 的偏差严格超过 5%。`stored_multiplier` 只在当前版本不是未绑定的 `key_billing` 个人倍率时返回；旧 Key 的个人倍率不会显示在新 Key 上。金额和倍率以十进制字符串返回。`group_check` 为 `old_group`、`mismatch`、`target_observed` 或 `pending`。
 
-导入请求包含 `credential_id`、`kind`、`csv`。报价表头为 `model,input,output,cache_read,cache_write`，价格为每百万 Token 的百万分之一北辰余额单位。用 `prices` 导入已应用倍率的最终报价，用 `prices_base` 导入需乘北辰倍率的已确认基础报价。日用量 `usage` 表头为 `date,model,requests,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,billed_upstream_micros`，日期为北京时间，缓存和实际扣款留空表示缺失。
+导入请求包含 `credential_id`、`kind`、`csv`。报价表头为 `model,input,output,cache_read,cache_write`，价格为每百万 Token 的百万分之一北辰余额单位。用 `prices` 导入已应用倍率的最终报价，用 `prices_base` 导入需乘北辰倍率的已确认基础报价。日用量 `usage` 表头为 `date,model,requests,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,billed_upstream_micros`。日期为北京时间，实扣使用百万分之一北辰余额单位，空白表示缺失。概览 `comparison[]` 返回 `upstream_actual_cost`、`upstream_currency` 和可查到的 `website_key_ids`。
 
 `usage_export` 接受北辰用量页的逐笔导出原始表头，并要求 `full_day_confirmed: true`。先在北辰选择一把 Key 和一个已结束的完整北京时间账日，取消模型、请求类别等可能使记录不完整的筛选，再导出。每行 `Time` 须含时区，换算出的北京时间日期须一致。每行 `API Key Name` 须与所选供应商凭据标签匹配。行数和文件大小仍受 CSV 限制。服务按模型汇总 Token 和以裸十进制表示的美元实付 `Billed Cost`，再统一换算成微美元。某字段在任一记录中缺失时，该模型日汇总的字段保持为空。记录内的 IP 和请求细节不入库。
 
-明细导入只用于补账。文件内容可以验证日期，覆盖整个账日仍需导入者核对筛选范围。所选 Key 已在账日结束后取得官网快照时，拒绝再导入同日的逐笔文件。补账可替换同日、同模型的旧补账，已有手工汇总优先。成功同步官网日账后保留原有导入记录。概览的 `upstream_usage_source` 沿用 `usage`（官网 Key 快照或已确认归档）、`csv`（手工汇总）、`export`（逐笔导入补账）或 `null`（来源缺失）。
+明细导入只用于补账。文件内容可以验证日期，覆盖整个账日仍需导入者核对筛选范围。渠道账日已有已确认的官网快照或归档流水时，拒绝再导入该日逐笔文件。补账可替换同日、同模型的旧补账。成功同步官网日账后，读侧使用官网记录及对应模型的手工更正，逐笔导入原额继续保留。概览的 `upstream_usage_source` 沿用 `usage`（官网 Key 快照或已确认归档）、`csv`（手工汇总）、`export`（逐笔导入补账）或 `null`（来源缺失）。
 
-模型创建/修改使用核心模型字段。将模型改为 `active` 前必须至少存在一个 ACTIVE binding，且对应 provider 为 ACTIVE。更新请求中的 `credit_multiplier` 只有在已有倍率且值确实改变时才要求 `multiplier_change_reason` 并写倍率审计；原值为 NULL 的首次设置默认倍率不要求原因。Binding 请求形状：
+模型创建和修改可提交 `credit_multiplier` 十进制字符串，范围为 `0.01` 至 `1000000000`，最多两位小数。零、负数、超精度和空字符串返回 `400 VALIDATION_ERROR`。待配置模型可先省略倍率。启用时，请求新倍率或沿用数据库中已有倍率都必须通过同一规则；已有 `0.001`、`1.251` 等值时返回 `409 MODEL_NOT_READY`，消息写明“低于 0.01”或“超过两位小数，请先修正”。候选模型还需有可派发线路。教师页面的启用步骤提供倍率输入，可直接修正后点击启用，无需刷新或重新打开。已有倍率变化时追加倍率审计，`multiplier_change_reason` 省略时记录 `update`。原倍率为空时的首次设置无需原因。
 
-`context_window`、`max_input_tokens` 和 `max_output_tokens` 在 PATCH 中支持三态：省略保持不变、`null` 清空、正整数更新；它们只表示模型容量，不参与计费。`model_id` 创建后只读。能力只允许 `reasoning`、`vision`、`tool_calling`、`structured_output`、`web_search`、`coding`、`embeddings`、`rerank`、`realtime`、`image_generation`、`video_generation`、`speech_to_text`、`text_to_speech`。激活模型、停用 provider 或停用 binding 会在事务内锁定相关路由记录；若操作会令 ACTIVE 模型失去最后可用路由，返回 `409 MODEL_ROUTING_REQUIRED`，并在 `details.model_ids` 给出受影响模型。
+教师模型列表只读，包含尚无首条线路的待配置模型和失去目录覆盖的已停用通用模型。`GET /api/v1/teacher/models/detail` 的 `model.binding_revisions` 按协议返回当前线路版本，只有实体绑定的协议才返回对应键。即使详情按 `credential_id` 筛选，版本仍覆盖整个模型。新增路由的 `POST` 和编辑路由的 `PATCH` 可提交 `expected_binding_revisions`，直接传回详情中的版本对象，无绑定时发送 `{}`。省略字段时服务器在准备写入前读取版本。保存时核对受影响的协议，发现更新后返回 `409 INVALID_STATE_TRANSITION`，刷新模型详情后重试。
+
+通用供应商的 `POST /api/v1/teacher/providers/{provider_id}/reset-catalog` 按 Key 应用成功的完整目录。显式空数组表示目录已清空。失败或错误响应保留上次目录。成功的扫描将消失的绑定停用，只有缺少其他可用线路时才停用模型。仍在目录内的型号进入待配置，清空原倍率和常用标记。模型、授权、倍率审计及用量保留原标识，项目模型分项和学生账本继续查询历史调用。
+
+`context_window`、`max_input_tokens` 和 `max_output_tokens` 在 PATCH 中支持三态：省略保持不变、`null` 清空、正整数更新；它们只表示模型容量，不参与计费。`model_id` 创建后只读。能力只允许 `reasoning`、`vision`、`tool_calling`、`structured_output`、`web_search`、`coding`、`embeddings`、`rerank`、`realtime`、`image_generation`、`video_generation`、`speech_to_text`、`text_to_speech`。激活模型或变更供应商、渠道 Key 和绑定时，相关模型在事务内锁定。若停用、移除或替换会让已发布模型失去最后一条可派发线路，接口回滚并返回 `409 MODEL_ROUTING_REQUIRED`。`details.model_ids` 只列出此次失去最后线路的模型。
 
 ```json
 {
+  "model_id": "school-model",
   "provider_id": "uuid",
   "upstream_model_name": "upstream-model",
   "adapter": "openai_compatible",
   "priority": 100,
-  "status": "active"
+  "status": "active",
+  "probed_adapters": ["openai_compatible", "openai_responses"],
+  "expected_binding_revisions": {}
 }
 ```
 
@@ -752,13 +826,15 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 | `cohere_rerank_v2` | `/v2/rerank` | Cohere Rerank v2 `/v2/rerank` |
 | `google_gemini_v1beta` | `/v1beta/models/{model}:...` | Google Gemini 原生 `v1beta` |
 
-同一模型需要支持多个协议时，应分别创建对应 adapter 的 Binding；网关不会在协议之间自动转换请求或响应。
+新增路由一次提交 `probed_adapters` 中探测通过的协议，服务端在同一数据库事务中保存各绑定及停用被替换的线路。任意一项写入失败会回滚整批。网关按调用协议选择对应绑定。
 
 老师负责配置平台模型和绑定。学生领取 Key 后可以给原 Key 添加已开放的模型。
 
 ## 8. 网关 API
 
 网关不使用控制面 envelope，成功和失败响应保持对应 OpenAI、Anthropic、Cohere 或 Google Gemini 协议原生格式。OpenAI 与 Anthropic 入口位于标准 `/v1`，Cohere Rerank 保持官方 `/v2`，Google Gemini 保持官方 `/v1beta` 原生路径。
+
+会记录调用的 HTTP 请求可带 `X-Agent-Turn-Id`。该值只用于网关本地的轮次关联，同一学生、项目及 API Key 内复用同一个值会续接同一轮次。换项目、学生或 Key 后会建立独立轮次。新轮次的详情 ID 由网关分配。旧 UUID 值可在对应归属续接原轮次，旧客户端省略该头时仍可按上游上一响应、会话和工具状态续轮。
 
 ### 8.1 路由
 
@@ -781,7 +857,7 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 | OpenAI | POST | `/v1/videos` | JSON 或 multipart/form-data；返回异步 Video resource |
 | OpenAI | GET | `/v1/videos/{video_id}` | JSON |
 | OpenAI | GET | `/v1/videos/{video_id}/content` | 视频二进制流 |
-| OpenAI | POST | `/v1/videos/{video_id}/remix` | JSON |
+| OpenAI | POST | `/v1/videos/{video_id}/remix` | JSON。使用原视频的线路，按视频创建受理和结算 |
 | OpenAI | POST | `/v1/moderations` | JSON |
 | Anthropic | POST | `/v1/messages` | JSON，支持 `stream=true` SSE |
 | Google Gemini | POST | `/v1beta/models/{model}:generateContent` | JSON |
@@ -810,12 +886,17 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 - OpenAI-compatible HTTP 使用 `Authorization: Bearer <nebula_api_key>`。
 - Anthropic Messages 同时接受协议原生 `x-api-key: <nebula_api_key>`；要求并透传合法 `anthropic-version`。
 - Google Gemini 原生路由接受 `x-goog-api-key: <nebula_api_key>` 或 `Authorization: Bearer <nebula_api_key>`；禁止使用 `?key=`，网关向上游覆盖为供应商凭据。
-- Realtime 使用 `Authorization` Header；浏览器无法设置 Header 时可使用标准 `Sec-WebSocket-Protocol` 承载凭据，不接受查询参数中的 API Key。
+- Realtime 和 Responses WebSocket 接受 `Authorization: Bearer <nebula_api_key>`。浏览器可在 `Sec-WebSocket-Protocol` 提交 `nebula-api-key.<nebula_api_key>`。查询参数中的 API Key 会被拒绝。网关要求上下游应用子协议一致。Realtime 先与上游完成协商，再在客户端握手返回同一协议；上游没有选择客户端提供的应用协议时，客户端握手返回 502 `subprotocol_mismatch`。Responses 的首帧才能确定线路，因此先接受客户端协商，再仅向上游提交该协议；上游未选择同一协议时，网关在转发首帧前返回 `subprotocol_mismatch` 并以 1002 关闭。用于鉴权的子协议、Cookie、转发身份和由 `Connection` 列出的逐跳头只在本跳处理。
+- WebSocket 在上游拨号前检查 GET、HTTP/1.1 Upgrade、版本 13、握手 Key 与 Origin。同源校验同时比较协议和主机，配置的公开前端 Origin 也可使用。Responses 握手后 15 秒内须发首个 `response.create`。每名学生在一个网关进程内最多同时打开 `NEBULA_STUDENT_CONCURRENCY_LIMIT` 条 WebSocket，打开连接和生成分别检查名额。连接使用 Ping/Pong，读端在 90 秒内未收到 Pong 时关闭。
 - Responses WebSocket 使用同一个 `/v1/responses`，在首个 `response.create` frame 中提取公开 model 并改写为上游 model；`OpenAI-Beta`、Codex metadata Header、`previous_response_id`、`prompt_cache_key`、加密 reasoning/compaction item 和未知字段均透明保留。
-- Key 必须为 `active`，所请求 `model` 必须位于 `api_key_models` 白名单，模型、binding 和 provider 均须为 `active`。
-- `/v1/models` 和 `/v1/codex/model_catalog` 请求时读取当前 Key 授权，并返回 `Cache-Control: no-store`。默认保留 `available` 和 `unverified`，加 `?include_unavailable=1` 可查询已授权的 `maintenance` 模型。`/v1/models` 包含已授权的 Claude 模型并返回完整协议与状态字段。Codex 目录沿用其客户端格式和模型族筛选。
+- Key 必须为 `active`，账号和学生身份必须启用。调用还要求有效的项目成员关系、项目和组织。项目资格失效时，`/v1/models` 和 Codex 目录返回空列表。所请求 `model` 必须位于 `api_key_models` 白名单，模型、binding 和 provider 均须为 `active`。
+- 已连接的 Responses 和 Realtime WebSocket 记录开连时的 Key 版本及模型授权。Responses 在 101 握手后立即启动后台巡检，即使客户端尚未发送首帧也检查 Key 版本、账号、学生身份和项目资格；收到首帧后再扩展到模型授权。WebSocket 连接本身不创建生成预留，也不占用生成并发；只有客户端 `response.create` 或已授权 VAD 的上游 `response.created` 才执行准入。普通数据帧读取最近校验结果，后台每秒重查一次。停用、重置、移除模型授权或项目和身份失效后，连接通常在一秒内关闭，普通帧权限最长约两秒失效。查询不可用时连接关闭，客户端可重连。
+- 异步视频查询、内容下载和 remix 仅接受创建该资源的同一把校内 Key，并检查实时模型授权。资源不存在或不属于该 Key 时返回 `404 resource_not_found`；账本或模型资料读取故障返回 `503 dependency_unavailable`。
+- `/v1/models` 和 `/v1/codex/model_catalog` 请求时读取当前 Key 授权，并返回 `Cache-Control: no-store`。默认保留可用、短暂降级和可尝试的待探活模型；Key 项目资格失效时返回空目录。加 `?include_unavailable=1` 可查询当前不可用的历史授权。`/v1/models` 返回完整协议与状态字段。Codex 目录沿用其客户端格式和模型族筛选。
 
-网关按模型倍率执行月度 credit 额度检查与调用记录；目录查询、视频状态查询和内容下载不计费。
+网关仅受理已发布且倍率符合 `0.01` 至 `1000000000`、最多两位小数规则的模型，并按计费规则执行月度积分准入及调用记录。停止使用旧零倍率或旧非法倍率模型后，账本仍显示原记录。目录查询、视频状态查询和内容下载不计费。
+
+网关依赖不可用时返回 503。失效或无法匹配的 API Key 返回 401，已撤销的模型授权返回 403。Gemini 的空正文、畸形 JSON 和尾随数据在额度预留前返回 400。网关先拒绝查询参数中的凭据，再验证 Key。含正文的 POST 在通过鉴权后才检查正文大小，真正超限时返回 413。
 
 受理时按首选路由检查，派发前再按实际路由检查。默认仅北辰路由检查待核金额，同学生跨 Key、跨项目共用额度。待核积分合计加本笔默认预留达到上限时返回 HTTP 429，响应头 `X-Nebula-Error-Code` 为 `unresolved_exposure_limit`。所有路由都检查并发，已达并发限制时优先返回 429 `student_concurrency_exceeded`。
 
@@ -825,7 +906,7 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 | `NEBULA_STUDENT_PENDING_REVIEW_LIMIT` | 20 | 整体回退模式的待核笔数上限 |
 | `NEBULA_STUDENT_UNRESOLVED_CREDIT_LIMIT` | 1000 | 每学生待核预留上限，整积分 |
 | `NEBULA_STUDENT_PENDING_RESERVE_CREDITS` | 10 | 每笔新待核调用预留的整积分，折合 0.1 元 |
-| `NEBULA_STUDENT_CONCURRENCY_LIMIT` | 5 | 同一学生的所有 Key 和项目共用。直接运行和本地 Compose 可用环境变量覆盖；生产 Compose 显式指定 5，优先于服务器 `.env` |
+| `NEBULA_STUDENT_CONCURRENCY_LIMIT` | 5 | 同一学生的所有 Key 和项目共用。直接运行、本地 Compose 和生产 Compose 都可用环境变量覆盖，未设置时使用 5 |
 
 笔数、额度和并发数接受正整数，缺省或无效时使用默认值。按默认值，已有 98 笔各 10 积分时，第 99 笔可发出。已有 99 笔各 10 积分时，下一笔北辰请求正好触顶，须等部分记录完成核账后再试。
 
@@ -862,16 +943,21 @@ Gemini 原生 `generateContent` 和 `streamGenerateContent` 的纯文本调用�
 
 - 保持协议原生 request/response、状态码、SSE 事件、multipart 文件和 WebSocket frame，不使用控制面 envelope。每类协议只选择同协议 adapter，不做跨协议 DTO 转换。
 - `/v1/responses/compact` 是独立无状态 compact：网关不得裁剪返回 `output`，也不得解析或替换 opaque `encrypted_content`；Codex CLI 使用的 tools、reasoning、text、prompt cache 与 service tier 字段仅改写顶层 model。
-- Responses WebSocket 的每个 `response.create` 单独记账。北辰按对应响应的终止用量结算，同一连接同时只接受一个正在生成的请求。北辰 Realtime 以连接为单位记录待核账，服务端触发的多次生成不按纯文本单价扣积分。其他供应商的 Realtime 仍按 `response.create` 计费。
-- Videos 创建成功后，Redis 保存 `video_id -> binding_id`；查询、内容下载和 remix 必须回到创建该资源的上游，不能按 priority 重新选择供应商。
+- Responses WebSocket 的每个 `response.create` 单独受理。网关关联响应 ID，在对应终帧或断开后结算。北辰 Responses 同一连接只接受一笔在途生成。关联错误会结束这笔生成，客户端可以发下一轮。
+- Realtime 的显式发起和服务器语音检测（VAD）发起都需要生成预留。空连接和仅收发 session、音频输入、转写等控制事件不创建预留。显式 `response.create` 在转发前准入；VAD 或空闲检测生成在上游 `response.created` 到达时准入，准入成功后才把该事件和随后的生成帧转给客户端。没有 VAD 活动或不存在可关联预留的 `response.*` 业务帧返回 `untracked_response` 并以 1011 关闭，不写账、不透传计费。北辰 Realtime 逐笔保留用量供查账。活动调用每 5 分钟续租。
+- Videos 创建或 remix 成功后，账本保存新 ID、创建 Key、binding 和凭据。Redis 同步缓存归属。查询、内容下载和再次 remix 都回到该资源的原线路。视频状态与内容 GET 可省略请求正文和 Content-Type。
 - OpenAI 和 Cohere 请求体中的公共 `model` 会替换为 Binding 的上游模型名；Gemini 的路径模型会替换为上游模型名，`batchEmbedContents.requests[*].model` 同步改写为 `models/{upstream_model_name}`。
 - 候选 binding 按 `priority ASC, id ASC` 排序。
-- 仅在连接错误、连接/响应超时、HTTP `429` 或 `5xx` 时尝试下一 binding。
-- `4xx` 参数或鉴权错误除 `429` 外不得跨供应商重试。
-- 流式响应在任何字节已发给客户端后不得切换供应商，以免拼接两个上游响应。
+- 按候选次序推进，最多尝试三次。确定未连接且未派发时可切换同协议备用线路。普通供应商明确返回 HTTP `429` 时允许安全重试，优先下一线路，单线路保留限流重试。遵守 `Retry-After`；超过 5 秒或客户端剩余时限时保留上游限流响应。
+- 可能已派发、北辰已返回响应、鉴权/参数错误或上游 `5xx` 时结束本次尝试，避免重复生成和重复扣账。
+- 网关直接连接经解析检查的公网 IP，使用原供应商主机名校验 TLS。上游重定向会返回 502 `upstream_redirect`。响应正文连续 2 分钟读不到数据时中断。
+- SSE 逐块转发并刷新。收到终帧或断流后才结算和释放并发，已观察到的普通线路可计费用量在客户端断开后仍写账。上游明确报错时，客户端收到原协议错误事件。已发送字节且缺终帧时，网关中断 HTTP 传输。开始发送前发现正文读取失败时返回 502。流式传输已经发出的字节始终来自同一线路。终态事务写入失败时，网关重试写入持久重放队列；队列写入成功后，客户端响应和流不因首次计费写入失败而改变，分钟维护继续结算。终态事务和队列都不可用时才返回 `billing_unavailable`。
+- WebSocket 转发上游发送的合法关闭码和原因，传输异常使用 1011。上游明确以 401、403 或 429 拒绝派发时，该尝试保存原状态，调用记为 `upstream_failed`。
 - 所有候选失败时，以目标协议的原生错误结构返回最后一个可解释错误，并附服务端 `request_id` 响应 Header；不得泄露供应商凭据或内部 URL。
 
 ### 8.4 协议错误
+
+HTTPS 和请求体失败沿用网关协议错误形状。OpenAI 兼容接口返回 426 `https_required`、408 `request_body_timeout` 或 413 `request_body_too_large`。Anthropic 使用 `invalid_request_error` 和对应的原因，Gemini 依次使用 `FAILED_PRECONDITION`、`DEADLINE_EXCEEDED` 和 `RESOURCE_EXHAUSTED`，Cohere 使用 HTTP 状态与 `message`。临时上传目录不可写或空间不足时返回 503，OpenAI 兼容错误码为 `request_spool_unavailable`。在可用传输上，Gemini 查询参数 Key 仍会在鉴权前拒绝，网关先验证 Header Key 再读取需要处理的正文。
 
 OpenAI-compatible 示例：
 
@@ -912,7 +998,7 @@ Anthropic-compatible 示例：
 | 两处模型数组项 | `id: string`、`name: string`、`credits: string`、`calls?: number` | 模型 ID 为公开模型标识，名称保留调用时记录的名称。保留原有 `calls` 口径和零值省略行为。 |
 | `totals` | `credits: string`、`calls: number` | 所有可见 Key 的模型账本积分和次数汇总，范围与 `data.models` 一致。空数组返回 `[]`。 |
 
-`calls` 来自月账本，包含已结算的正额与零额调用。金额先在服务端按十进制精确求和，返回字符串并至少保留三位小数，例如 `"0.00040000000000001"`。跨项目或跨 Key 显示同一模型时，可直接使用 `data.models` 中的汇总值。最近调用 `GET /api/v1/student/usage/recent` 是按创建时间查询的分页明细，包含处于不同结算状态的请求。对比月度金额和次数时使用同一账月的 `totals` 与 `models`。
+`calls` 来自月账本，包含已结算的正额与零额调用。金额先在服务端按十进制精确求和，返回字符串并至少保留三位小数，例如 `"0.00040000000000001"`。跨项目或跨 Key 显示同一模型时，可直接使用 `data.models` 中的汇总值。最近调用 `GET /api/v1/student/usage/recent?range=today|month|all` 是分页明细，包含不同结算状态。首屏返回 `range_start`、`range_end`；今天和本月分别固定首屏时的北京时间左闭右开区间，`next_cursor` 携带该区间，跨零点翻页仍查原范围。旧游标按其中的 `created_at` 重建首屏范围。明细 `credits` 仅在调用成功且结算完成时返回积分字符串；失败或未结算为 `null`，Token 证据仍独立返回。`tokens.input` 是普通净输入，缓存读写单列，不能拿原始 `input_tokens` 与净输入相加。缺项为 `null`，页面显示「未回报」。对比月度金额和次数时使用同一账月的 `totals` 与 `models`。
 
 展示选定 Key 的有效可用积分时读取 `available_effective`。项目个人额度和项目总额度分别扣除已用与在途占用后，取较小值并以零为下限。`project_member_available` 等于所属项目条目的 `available`。字段描述有费用请求的积分条件。实际调用还要满足 Key 与模型状态、授权及并发等条件。全部项目的在途占用取各项目的 `in_flight_credits`，待核笔数与预留取 `totals` 的待核字段。
 
@@ -926,6 +1012,7 @@ Anthropic-compatible 示例：
 | `cache_hit_rate` | 0 到 1 的数字或 `null` | 在净输入和缓存读均有证据、且两项之和大于零的同一批样本中，以总缓存读除以总净输入加总缓存读。无样本时为 `null`。 |
 | `cache_hit_coverage` | 对象，`sample_calls` 为整数，`cache_read_tokens`、`input_with_cache_read_tokens` 为整数十进制字符串或 `null` | 命中率的样本数、分子及分母。可与 `token_coverage.calls` 对比覆盖情况。无样本时分子和分母为 `null`。 |
 | `pending_review_calls`、`pending_review_credits` | 整数、十进制字符串 | 本账月北辰 `pending_review` 的调用笔数及预留积分合计。预留金额会随核账进度更新，核账完成后退出待核统计。 |
+| `legacy_aggregate_gap`、`legacy_aggregate_gap_note` | 十进制字符串、说明或 `null` | 成员桶已用总额减去可归属逐笔（月账本）金额的只读差额。历史迁移删除了明细而桶保留金额时为正，说明为「历史汇总缺明细」；逐笔明细高于桶时为负并提示核对。零差额省略说明。该字段只读，不参与扣款、额度或待核判断。 |
 
 项目和 Key 的 `in_flight_credits` 与旧字段 `pending` 等值，均为受理时在月桶里的在途占用。`available` 沿用额度扣除已用和在途占用的口径。Key 的 `pending_calls` 是 `pending_review_calls` 的兼容别名。项目与 Key 的旧布尔字段 `pending_review` 在有待核调用时为 `true`，无待核调用时省略。待核积分可能为零，此时仍以笔数判断是否有待核调用。
 
@@ -937,8 +1024,11 @@ Anthropic-compatible 示例：
 | --- | --- |
 | `GET /api/v1/teacher/usage/students` | `month=YYYY-MM`，`project_id`，`search`（128 字以内，按姓名或邮箱做大小写无关的文字包含匹配），`page`（默认 1），`page_size`（默认 20，最大 100），`sort=credits\|calls\|tokens`（默认 `credits`），`order=asc\|desc`（默认 `desc`）。 |
 | `GET /api/v1/teacher/usage/students/{user_id}` | `month=YYYY-MM`，`project_id`。 |
+| `GET /api/v1/teacher/usage/students/{user_id}/calls` | `month=YYYY-MM`，`project_id`，必填 `key_id`、`model_id`，`limit`（默认 20，最大 100），`cursor`。按学生、Key、模型和同一账月只读分页逐笔调用。 |
 
 省略账月时取北京时间本月，省略项目时取所有项目。调用受理时存下的 `user_id` 和账月决定历史归属。停用学生、移出项目或历史 Key 缺少当前资料时，仍按保存的归属统计。项目数和 Key 数只计所选范围内有已结算、零额、待核或可汇总 Token 的项目和 Key。列表先筛选并按原始数值排序，同值按 `user_id` 排序，Token 未知的行排在最后。`total` 是筛选后的总人数，超过末页返回空 `items` 并保留该人数。
+
+教师学生行的 `legacy_aggregate_gap` 与学生项目口径相同，按该学生所选月份全部项目汇总；`legacy_aggregate_gap_note` 给出「历史汇总缺明细」或逐笔高于桶的提示。它是只读差额，不改变已扣积分、次数、排序或待核统计。
 
 列表成功响应示例
 
@@ -981,11 +1071,15 @@ Anthropic-compatible 示例：
 
 明细返回 `data.user_id`、`data.user_name`、`data.user_email`、`month`、`totals`、`projects[].keys[].models[]`、`models[]`，各层提供 `zero_cost_calls`。 `projects[].used` 和 `keys[].used` 取同一范围的月账本合计。额度、在途占用及 `available` 按历史账月的额度桶读取。缺少当前 Key 资料时，使用快照名称及 `status: "unknown"`。接口返回 Key 标识、名称和状态等报表字段。
 
+明细还返回 `historical_turns[]`。教师可以按学生和项目读取超过调用保留期的历史轮次；该归档不随账月筛选，每行以 `started_at` 显示原轮次时间，最多 500 行。每行包含 `root_prompt`、`credits`、`prompt_tokens`、`completion_tokens`、`total_tokens`、`project_id`、`user_id`、`api_key_id`、`history_read_only: true`、`history_scope_unknown: true`、历史 `call_count` 和当前 `linked_call_count`。这些行与所选账月的账单汇总、现存 Key/模型和逐笔调用并列展示，不伪造已清理的调用。读取这类提示词同样先提交 `prompt_access_audits`，审计类型为 `teacher_history`。教师访问导师专用轮次接口仍返回 `403`；教师通过 `/teacher/usage/students/{user_id}` 的详情读取同一历史内容。
+
+教师逐笔接口按 `created_at` 和调用 ID 倒序返回 `items`、`next_cursor`。每项返回结算积分 `charged_credits`、待核预留 `pending_credits`、`tokens` 净输入/输出/缓存读/缓存写/已知总量，以及回执中的 `base_credits`、`school_multiplier`、`actual_cost`、`amount_source` 和补记标记。失败或未结算调用的 `charged_credits` 为 `null`；缺少 Token 或金额依据也为 `null`。读取有服务端超时且不影响学生列表；教师接口均使用 `Cache-Control: private, no-store`。
+
 无登录凭证时返回 `401 AUTHENTICATION_REQUIRED`，非教师和停用账户返回 403。无效月份、UUID、分页值或枚举返回 `400 VALIDATION_ERROR`。明细范围内无用量返回 `404 RESOURCE_NOT_FOUND`，读库异常返回 `503 DEPENDENCY_UNAVAILABLE`。
 
 ### 学生单笔回执
 
-学生使用 `GET /api/v1/student/usage/calls/{request_id}` 查自己的一笔北辰消费。请求编号取自学校网关响应头 `X-Request-ID`。金额以十进制字符串返回，缺失值为 `null`。
+学生使用 `GET /api/v1/student/usage/calls/{request_id}` 查自己的一笔北辰消费。请求编号取自学校网关响应头 `X-Request-ID`。编号为 1 至 128 个 ASCII 字母、数字或 `- _ . : ~`；不接受 `/`、反斜杠、NUL、空白、单独 `.`/`..` 或重复请求头。网关收到不安全或重复的请求头时生成新的可查询编号，并只回写一个平台编号；上游同名响应头不会覆盖或追加。金额以十进制字符串返回，缺失值为 `null`。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -1001,15 +1095,23 @@ Anthropic-compatible 示例：
 
 ### 项目用量与监控
 
-教师使用 `PATCH /api/v1/teacher/projects/{project_id}/members/{user_id}/monthly-credit-quota` 调整学生的项目月额度。请求必填积分字符串 `monthly_credits`，可选 `quota_change_reason` 记录原因，成功返回 HTTP 204。学生用完当月个人额度后，新网关请求返回 `member_quota_exceeded`。已发出的请求按实际用量结算。
+教师使用 `PATCH /api/v1/teacher/projects/{project_id}/members/{user_id}/monthly-credit-quota`，导师使用 `PATCH /api/v1/mentor/api-keys/{api_key_id}/monthly-credit-quota` 调整负责项目内学生的项目月额度。两者要求 `month`、`expected_monthly_credits` 和 `monthly_credits`，支持 `quota_change_reason` 和 `increase_only`，成功返回 204。账月或原额度已变化返回 `409 INVALID_STATE_TRANSITION`。原额度冲突会附带 `error.details.current_monthly_credits`。学生用完当月个人额度后，新网关请求返回 `member_quota_exceeded`。已发出的请求按实际用量结算。
 
-项目用量的 `members[].pending` 返回月桶中仍预留、尚未结算的积分十进制字符串（`pending_milli × 0.001`），与 `pending_review` 布尔状态区分；教师调整额度时可连同已用金额计算可下调的下限。
+项目及成员报表的 `in_flight_credits` 取月桶在途预留，`pending_review_credits` 汇总正式待核调用的预留，`pending` 为两者之和。`pending_review_calls` 只计 `beichen_state=pending_review`，`pending_review` 表示其笔数大于零。待核调用的总 Token 都有记录时，`pending_review_tokens` 返回整数十进制字符串，缺少记录或无待核时为 `null`。`beichen_unmatched_calls` 单独描述回执匹配状态。
 
-导师使用 `GET /api/v1/mentor/projects/{project_id}/usage` 查看项目额度分配、成员 Key 进度与实际开销；`GET /api/v1/mentor/call-logs` 和 `GET /api/v1/mentor/input-monitor` 使用游标分页与项目范围授权。完整输入仅在详情读取时返回并写访问审计。
+项目 `spendable` 为额度扣减已扣（含小数余数）、在途和待核预留后的余额，最低为零。`available` 表示尚可分配的额度，成员 `available` 表示个人使用余额与项目 `spendable` 的较小值。成员的 `student_status` 为 `active`、`disabled` 或 `historical`，`is_student` 标记目前可调额的学生资格。停用学生仍占用已分配额度。历史月读取该月的月桶和加入时间，保留确有当月账务证据的成员。
 
-导师可通过 `PATCH /api/v1/mentor/api-keys/{api_key_id}/monthly-credit-quota` 调整负责项目内 Key 的月额度，请求包含 `monthly_credits` 与必填 `reason`。
+导师使用 `GET /api/v1/mentor/projects/{project_id}/usage` 查看项目额度分配、成员 Key 进度与实际开销。`GET /api/v1/mentor/call-logs`、`GET /api/v1/mentor/call-turns` 和 `GET /api/v1/mentor/input-monitor` 使用游标分页与项目范围授权。
 
-老师使用 `GET /api/v1/teacher/project-spend` 查看按模型聚合的项目花费和 0 倍率模型调用次数。额度拒绝返回 429 以及 `api_key_quota_exceeded` 或 `project_quota_exceeded`。
+三个列表显式传入 `project_id` 时必须先验证当前导师的项目指派。未负责该项目返回 `403 FORBIDDEN`，不会用 `200` 空列表代替，也不会写入零结果提示词审计。未传 `project_id` 时仍只返回当前导师负责项目的数据。
+
+调用轮次详情 `GET /api/v1/mentor/call-turns/{turn_id}` 只返回与该轮次学生、项目和 Key 一致的调用。逐笔输入详情 `GET /api/v1/mentor/input-monitor/{call_id}` 使用调用记录的归属核对输入记录。导师缺少负责项目的权限或在该范围内找不到详情时返回 `404`。逐笔输入列表返回预览，详情返回全文。轮次列表和详情保留原有的 `root_prompt` 字段。
+
+超出调用保留期后仍有轮次快照的历史记录继续进入导师列表和详情，响应带 `history_read_only: true`、`history_scope_unknown: true`。`root_prompt`、`credits` 和 Token 来自原轮次快照，`call_count` 为历史总数，`linked_call_count` 为当前仍能关联的调用数。此类记录不伪造调用明细；教师按项目、学生、Key、时间筛选时仍可读取。没有当前调用且没有历史快照的轮次详情返回 `404`。轮次列表、轮次详情和逐笔输入详情读取提示词时仍先提交 `prompt_access_audits`；拒绝的列表筛选不写空审计。
+
+轮次和逐笔输入的列表、详情均先提交持久访问审计，再返回提示词。审计写入失败时返回 `500 INTERNAL_ERROR`。这些响应使用 `Cache-Control: no-store`。
+
+教师报表 `project-spend` 与 `project-budgets` 支持 `month`、`organization_id` 和 `q`。成功行仍在 `data` 中。个别项目无法读取时返回 HTTP 200，`meta.partial=true`，`meta.errors` 逐项给出 `project_id`、`project_name`、`code`、`message`。所选月结束后才创建且没有当月账目的项目不纳入该月，已有项目缺账在列表中显式标记，单项目查询返回 404。网关拒绝额度时返回 429。
 
 ## 10. 明确排除项
 
@@ -1023,13 +1125,13 @@ Anthropic-compatible 示例：
 仓库内 `frontend/` 是上述契约的官方 Vue 客户端。Vercel 项目的 Root Directory 为 `frontend`，生产页面使用 `https://www.lyn91r.cn`，并通过 `VITE_API_BASE_URL=https://api.lyn91r.cn` 调用 API；`frontend/vercel.json` 将 Vue Router history 路由统一回退到 `/index.html`，因此 `/login`、`/teacher/...` 等前端路由支持直接访问和刷新。本地 Vite 仍使用 `/api` 与 `/v1` 代理。生产 API 由 Cloudflare Tunnel 暴露为 `https://api.lyn91r.cn`，Tunnel Service 指向内部 `http://backend:8080`；cloudflared 通过生产 `edge` 网络直接访问 backend 并连接 Cloudflare edge，不改变公开路由或 HTTP 契约。控制面 CORS 只允许正式前端 Origin，并允许 credentials、Authorization、Content-Type 和 Last-Event-ID；Realtime WebSocket 同样校验正式前端 Origin。
 
 - access token 只保存在 Pinia 内存中，不写入 localStorage、sessionStorage 或 URL。
-- refresh token 由 HttpOnly Cookie 管理，所有请求使用 `credentials: include`；并发 `401` 共享一次 refresh 请求，失败后返回登录页。
-- 页面启动时路由守卫与应用壳共享同一个 bootstrap refresh 请求；不会因重复调用轮换同一个 refresh token。刷新成功后重新建立内存 access token 和当前用户，刷新失败才进入登录态失效流程。
+- refresh token 由 HttpOnly Cookie 管理。工作区请求共享一次 refresh，多标签页在浏览器支持时也会串行更新会话 Cookie。遇到 `409` 或暂时依赖故障时，当前请求显示失败，已打开的工作区保留。
+- 公开登录、注册、找回和教师激活页面直接显示。工作区进入时可从 Cookie 恢复登录。自动刷新会同步用户和身份，发现账号或身份变更时终止旧请求并重新进入工作区。
 - 当前用户与角色以 `/api/v1/me`/session 响应为准，路由守卫不能替代服务端权限校验。
 - 工作区路由使用全局唯一的技术名称，中文页面标题存放在独立的路由元数据中；导师与老师均可使用“项目管理”标题，但 `/mentor/projects` 与 `/teacher/projects` 必须同时保留独立路由记录。
 - 官方 API client 对控制面 GET 与写请求维护仅存在于内存的活动计数：GET 活动只驱动全局不占布局的顶部进度条，学生、导师、老师页面及候选弹窗通过局部 `LoadingRegion` 在自身内容区域显示骨架；刷新保留已渲染数据，写请求显示提交状态并由具体操作按钮阻止重复提交。计数必须在成功、结构化错误、网络错误和 `401` refresh 重试后清零；该 UI 状态不改变请求、响应 envelope、鉴权或错误处理契约。
 - 页面切换、弹层、状态和加载反馈遵循 `prefers-reduced-motion`；关闭位移、缩放、旋转和 shimmer 后仍必须保留文字、禁用态与 `aria-busy` 等可访问状态。
 - 老师模型卡片将 `status=pending_configuration` 且 `route_ready=true` 的模型展示为“已就绪”；`route_ready` 只作为权威派生条件，不再重复渲染为卡片小泡泡。该展示映射不修改 API 返回的模型状态，启用/停用仍遵循模型状态契约。
 - `/api/v1/events` 使用带 `Authorization` Header 的 fetch streaming，不使用原生 EventSource；收到状态事件后重新获取 REST 权威数据。
-- 一次性 API Key 仅在领取弹窗中显示和复制，关闭后不写入浏览器持久存储，也不支持再次展示。
+- API Key 明文只在本人查看、领取或重置时显示和复制，关闭后不写入浏览器持久存储。
 - 老师控制台不提供项目成员和 ACTIVE Key 浏览入口，前端不得扩大服务端可见范围。

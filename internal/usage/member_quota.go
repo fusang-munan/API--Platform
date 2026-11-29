@@ -8,10 +8,17 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/access"
 	"github.com/starprince1234/Nebula-api/internal/domain"
 )
 
-const memberAllocatedSQL = `SELECT COALESCE(sum(monthly_credit_quota_milli),0) FROM project_members WHERE project_id=$1`
+type MemberQuotaChange struct {
+	Month        time.Time
+	Expected     int64
+	Quota        int64
+	Reason       string
+	IncreaseOnly bool
+}
 
 func (s *Store) MemberQuotaMilli(ctx context.Context, projectID, userID uuid.UUID) (int64, error) {
 	var quota int64
@@ -51,23 +58,20 @@ ON CONFLICT(project_id,month) DO NOTHING`, projectID, month, now)
 	return err
 }
 
-func (s *Store) UpdateMemberQuota(ctx context.Context, mentorID, projectID, userID uuid.UUID, quota int64, reason string) error {
-	return s.updateMemberQuota(ctx, mentorID, projectID, userID, quota, reason, false, false)
+func (s *Store) UpdateMemberQuota(ctx context.Context, mentorID, projectID, userID uuid.UUID, change MemberQuotaChange) error {
+	return s.updateMemberQuota(ctx, mentorID, projectID, userID, change, false)
 }
 
-func (s *Store) UpdateStudentQuotaAsTeacher(ctx context.Context, teacherID, projectID, userID uuid.UUID, quota int64, reason string) error {
-	return s.updateMemberQuota(ctx, teacherID, projectID, userID, quota, reason, true, false)
+func (s *Store) UpdateStudentQuotaAsTeacher(ctx context.Context, teacherID, projectID, userID uuid.UUID, change MemberQuotaChange) error {
+	return s.updateMemberQuota(ctx, teacherID, projectID, userID, change, true)
 }
 
-func (s *Store) IncreaseStudentQuotaAsTeacher(ctx context.Context, teacherID, projectID, userID uuid.UUID, quota int64, reason string) error {
-	return s.updateMemberQuota(ctx, teacherID, projectID, userID, quota, reason, true, true)
-}
-
-func (s *Store) updateMemberQuota(ctx context.Context, actorID, projectID, userID uuid.UUID, quota int64, reason string, asTeacher, increaseOnly bool) error {
-	if quota < 0 || quota > domain.MaxCreditMilli {
+func (s *Store) updateMemberQuota(ctx context.Context, actorID, projectID, userID uuid.UUID, change MemberQuotaChange, asTeacher bool) error {
+	quota, month := change.Quota, change.Month
+	if quota < 0 || quota > domain.MaxCreditMilli || change.Expected < 0 || change.Expected > domain.MaxCreditMilli || month.IsZero() {
 		return domain.NewError(domain.CodeValidation, "monthly credits are out of range")
 	}
-	reason = strings.TrimSpace(reason)
+	reason := strings.TrimSpace(change.Reason)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -79,16 +83,24 @@ func (s *Store) updateMemberQuota(ctx context.Context, actorID, projectID, userI
 			JOIN users actor ON actor.id=$2 AND actor.role='teacher' AND actor.status='active'
 			JOIN users student ON student.id=$3 AND student.role='student' AND student.status='active'
 			JOIN student_profiles sp ON sp.user_id=student.id AND sp.status='active'
-			WHERE p.id=$1 AND p.status='active' FOR UPDATE OF p FOR SHARE OF actor,student,sp`, projectID, actorID, userID).Scan(&allowed)
+			WHERE p.id=$1 AND p.status='active' FOR NO KEY UPDATE OF p FOR SHARE OF actor,student,sp`, projectID, actorID, userID).Scan(&allowed)
 	} else {
-		err = tx.QueryRowContext(ctx, `SELECT true FROM projects p
-			JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=$2
-			WHERE p.id=$1 FOR UPDATE OF p FOR SHARE OF pm`, projectID, actorID).Scan(&allowed)
+		err = tx.QueryRowContext(ctx, `SELECT true FROM projects p JOIN organizations o ON o.id=p.organization_id
+			WHERE p.id=$1 AND p.status='active' AND o.status='active' FOR NO KEY UPDATE OF p FOR SHARE OF o`, projectID).Scan(&allowed)
+		if err == nil {
+			allowed, err = access.LockProjectMentor(ctx, tx, projectID, actorID)
+		}
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.NewError(domain.CodeNotFound, "project member not found")
 	}
 	if err != nil {
+		return err
+	}
+	if !allowed {
+		return domain.NewError(domain.CodeNotFound, "project member not found")
+	}
+	if err := lockProjectQuotaMonth(ctx, tx, projectID, month); err != nil {
 		return err
 	}
 	var oldQuota int64
@@ -98,35 +110,38 @@ func (s *Store) updateMemberQuota(ctx context.Context, actorID, projectID, userI
 	} else if err != nil {
 		return err
 	}
-	if increaseOnly && quota < oldQuota {
+	if oldQuota != change.Expected {
+		conflict := domain.NewError(domain.CodeInvalidTransition, "成员额度已变化，请核对最新额度后重试")
+		conflict.Details = map[string]any{"current_monthly_credits": domain.FormatCredits(oldQuota)}
+		return conflict
+	}
+	if change.IncreaseOnly && quota < oldQuota {
 		return domain.NewError(domain.CodeInvalidTransition, "member quota is already higher")
 	}
-	month, now := Month(time.Now()), time.Now().UTC()
-	if err = insertProjectMonthBucketTx(ctx, tx, projectID, month, now); err != nil {
-		return err
-	}
-	var projectQuota int64
-	if err = tx.QueryRowContext(ctx, `SELECT quota_milli FROM project_month_credit_buckets WHERE project_id=$1 AND month=$2 FOR UPDATE`, projectID, month).Scan(&projectQuota); err != nil {
-		return err
-	}
+	now := time.Now().UTC()
 	if err = ensureMemberMonthBucketTx(ctx, tx, projectID, userID, month, now); err != nil {
 		return err
 	}
-	var coversUsage bool
-	if err = tx.QueryRowContext(ctx, `SELECT $4::numeric >= charged_milli+charged_milli_remainder+pending_milli FROM project_member_month_credit_buckets WHERE project_id=$1 AND user_id=$2 AND month=$3 FOR UPDATE`, projectID, userID, month, quota).Scan(&coversUsage); err != nil {
+	if err := requireCurrentQuotaMonth(ctx, tx, month); err != nil {
+		return err
+	}
+	var coversUsage, withinBudget bool
+	err = tx.QueryRowContext(ctx, projectMonthMembersSQL+`
+		SELECT COALESCE(bool_and($6::numeric>=charged+inflight+review) FILTER(WHERE user_id=$5),false),
+		       (SELECT quota_milli FROM project_month_credit_buckets WHERE project_id=$1 AND month=$2)
+		         >= COALESCE(sum(GREATEST(CASE WHEN user_id=$5 THEN $6::numeric ELSE quota END,charged+inflight+review)),0)
+		FROM members`, projectID, month, true, MonthEnd(month), userID, quota).Scan(&coversUsage, &withinBudget)
+	if err != nil {
 		return err
 	}
 	if !coversUsage {
 		return domain.NewError(domain.CodeValidation, "member quota cannot be lower than charged plus pending credits")
 	}
-	var allocated int64
-	if err = tx.QueryRowContext(ctx, memberAllocatedSQL, projectID).Scan(&allocated); err != nil {
-		return err
-	}
-	if allocated-oldQuota+quota > projectQuota {
+	if !withinBudget {
 		return domain.NewError(domain.CodeProjectQuotaAllocation, "project quota allocation exceeded")
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE project_members SET monthly_credit_quota_milli=$1,teacher_quota_assigned=(teacher_quota_assigned OR $4) WHERE project_id=$2 AND user_id=$3`, quota, projectID, userID, asTeacher); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE project_members SET monthly_credit_quota_milli=$1,teacher_quota_assigned=(teacher_quota_assigned OR $4)
+		WHERE project_id=$2 AND user_id=$3 AND monthly_credit_quota_milli=$5`, quota, projectID, userID, asTeacher, change.Expected); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE project_member_month_credit_buckets SET quota_milli=$1,updated_at=$2 WHERE project_id=$3 AND user_id=$4 AND month=$5`, quota, now, projectID, userID, month); err != nil {

@@ -11,6 +11,8 @@ import (
 	"log/slog"
 	"math"
 	"math/big"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -226,6 +228,40 @@ func readBacklogRow(ctx context.Context, tx *sql.Tx, providerID, id uuid.UUID, l
 		return row, d, nil
 	}
 	metrics = metrics.ClassifyBeichenUsage(row.Protocol)
+	// The shared quote decides the amount first. When it can price the stored
+	// evidence, the row is exact and the fixed-rate estimator must not replace
+	// it with a different range.
+	if unresolvedExposureEnabled() {
+		exact, student, quoteReason, ok, err := exactPendingQuote(ctx, tx, id, metrics)
+		if err != nil {
+			return row, d, err
+		}
+		if ok {
+			row.Class, row.Note = exact.result.Class, exact.result.Note
+			row.Min, row.Max, row.Recommended = exact.result.MinYuan, exact.result.MaxYuan, exact.result.RecommendedYuan
+			d = exact
+			if !terminal {
+				row.Class, row.Note, row.StudentCredits = pendingaudit.ClassUnknown, "调用终态不满足自动结算条件，保留待核", ""
+				d.result.CanAutoSettle = false
+				return row, d, nil
+			}
+			row.StudentCredits = student
+			row.Auto = d.result.CanAutoSettle
+			return row, d, nil
+		}
+		// The quote could not price the stored split. Only a plain fixed quote
+		// may use the token-uncertainty estimator; conditional or manual quotes
+		// would otherwise show a range computed from different rates.
+		mode, conditional, err := pendingQuoteShape(ctx, tx, id)
+		if err != nil {
+			return row, d, err
+		}
+		if mode == "manual" || conditional {
+			row.Class, row.Note = pendingaudit.ClassUnknown,
+				"派发报价为条件价或手动价，当前证据无法精确补记："+quoteReason
+			return row, d, nil
+		}
+	}
 	// Historical rows may already have complete terminal counters. Recheck the
 	// stored quote and the student's bound before admitting those rows too.
 	complete := metrics.State == UsageReported && unresolvedExposureEnabled()
@@ -257,7 +293,7 @@ func readBacklogRow(ctx context.Context, tx *sql.Tx, providerID, id uuid.UUID, l
 		return row, d, nil
 	}
 	err = tx.QueryRowContext(ctx, beichenChargeAmountSQL+` SELECT trim_scale(student)::text FROM amount WHERE `+auditBoundPredicate,
-		id, charge.base, charge.quoteMultiplier, d.booking.maxCredits).Scan(&row.StudentCredits)
+		id, charge.base, d.booking.maxCredits).Scan(&row.StudentCredits)
 	if errors.Is(err, sql.ErrNoRows) {
 		row.Note = "实际学生扣款超过待核金额上界，保留待核"
 		return row, d, nil
@@ -320,4 +356,60 @@ func applyBacklogRow(ctx context.Context, db *sql.DB, providerID uuid.UUID, conf
 		return "", nil, fmt.Errorf("invalid student debit for call %s", row.ID)
 	}
 	return "charged", amount, tx.Commit()
+}
+
+// exactPendingQuote books the row only when the shared quote can price the
+// stored counters outright. The exact student debit becomes the audit bound.
+func exactPendingQuote(ctx context.Context, tx *sql.Tx, id uuid.UUID, metrics CallMetrics) (pendingDecision, string, string, bool, error) {
+	var d pendingDecision
+	charge, reason, _, err := quoteBeichenReport(ctx, tx, id, metrics)
+	if err != nil {
+		return d, "", reason, false, err
+	}
+	if charge.base == "" {
+		return d, "", reason, false, nil
+	}
+	var student string
+	err = tx.QueryRowContext(ctx, beichenChargeAmountSQL+` SELECT trim_scale(student)::text FROM amount`,
+		id, charge.base, nil).Scan(&student)
+	if errors.Is(err, sql.ErrNoRows) {
+		return d, "", reason, false, nil
+	}
+	if err != nil {
+		return d, "", reason, false, err
+	}
+	base, ok := new(big.Rat).SetString(charge.base)
+	if !ok {
+		return d, "", reason, false, nil
+	}
+	yuan, _ := new(big.Rat).Quo(base, big.NewRat(100, 1)).Float64()
+	d.result = pendingaudit.Result{Class: pendingaudit.ClassExact, Note: "按派发报价可确定精确金额",
+		MinYuan: yuan, MaxYuan: yuan, RecommendedYuan: yuan, CanAutoSettle: true}
+	if strings.TrimSpace(os.Getenv("NEBULA_PENDING_AUTO_SETTLE")) == "0" {
+		d.result.CanAutoSettle = false
+		d.result.Note = "自动结算已关闭"
+	}
+	d.booking.maxCredits = student
+	d.booking.detail, _ = json.Marshal(map[string]any{
+		"auto_settled": true, "policy_version": "pending-audit-v2",
+		"exact_quote": true, "base_credits": charge.base, "student_credits": student,
+	})
+	d.adjusted = metrics
+	return d, student, "", true, nil
+}
+
+// pendingQuoteShape reports whether the dispatch quote is a plain fixed price.
+func pendingQuoteShape(ctx context.Context, tx *sql.Tx, id uuid.UUID) (string, bool, error) {
+	var mode string
+	var terms []byte
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(p.mode,''),p.terms
+		FROM gateway_calls c`+beichenDispatchQuoteJoin+`
+		WHERE c.id=$1`, id).Scan(&mode, &terms)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return mode, isBeichenConditional(json.RawMessage(terms)), nil
 }

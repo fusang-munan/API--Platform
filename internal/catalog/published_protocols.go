@@ -5,19 +5,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	entsql "entgo.io/ent/dialect/sql"
 	"github.com/google/uuid"
 	security "github.com/starprince1234/Nebula-api/internal/infrastructure/crypto"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
-	entmodel "github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/model"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
+	"github.com/starprince1234/Nebula-api/internal/usage"
 )
 
-const currentProbeRevisionSQL = `r.checked_at >= c.updated_at AND k.last_seen_at >= c.updated_at`
-
 const probeEvidenceSQL = `jsonb_build_object('checked_at',r.checked_at,
- 'last_passed_at',CASE WHEN r.last_passed_at >= c.updated_at THEN r.last_passed_at END,
+ 'last_passed_at',CASE WHEN ` + beichenCurrentLastPassSQL + ` THEN r.last_passed_at END,
  'status_code',r.status_code,'error_code',r.error_code)`
 
 const publishedBeichenProviderSQL = `lower(btrim(p.base_url)) IN
@@ -27,27 +26,109 @@ const publishedBeichenProviderSQL = `lower(btrim(p.base_url)) IN
 // FindActiveCatalogCredential. With an explicit binding only that Key can match.
 const publishedProtocolRouteSQL = `(
  SELECT jsonb_build_object('credential_id',c.id,'ciphertext',encode(c.credential_ciphertext,'base64'),
-  'upstream_model',k.model_id::text,'probe',CASE WHEN r.protocol IS NOT NULL THEN ` + probeEvidenceSQL + ` END)
+  'upstream_model',k.model_id::text,'beichen',e.credential_id IS NOT NULL,
+  'auth_failed',COALESCE(NOT (` + BeichenCatalogAuthReadySQL + `),false),
+  'group_blocked',COALESCE(` + BeichenGroupUnavailableSQL + `,false),
+  'catalog_pending',COALESCE(NOT (` + BeichenGroupAllowsRouteSQL + `) OR
+     NOT (` + BeichenKeyListsModelSQL + `),false),
+  'website_only',e.credential_id IS NOT NULL AND k.catalog_source='website',
+  'catalog_blocked',COALESCE((k.catalog_source<>'website' AND k.last_seen_at<e.evidence_since) OR e.group_status='pending',false),
+  'probe_blocked',COALESCE(` + BeichenProbeBlocksRouteSQL + `,false),
+  'probe',CASE WHEN r.protocol IS NOT NULL THEN ` + probeEvidenceSQL + ` END,
+  'fixed_price',COALESCE(` + BeichenFixedPriceSQL + `,false),'price_terms',` + BeichenRoutePriceTermsSQL + `)
  FROM provider_model_catalog k
  JOIN provider_credentials c ON c.id=k.credential_id AND c.provider_id=k.provider_id AND c.status='active'
  JOIN providers p ON p.id=c.provider_id AND p.status='active'
- LEFT JOIN upstream_probes r ON r.provider_id=p.id AND r.credential_id=c.id
-  AND r.model=k.model_id::text AND r.protocol=%[3]s AND ` + currentProbeRevisionSQL + `
-  AND k.catalog_source IN ` + BeichenKeyCatalogSourcesSQL + ` AND ` + publishedBeichenProviderSQL + `
+ LEFT JOIN LATERAL (` + BeichenKeyEvidenceSQL + ` WHERE c.id=k.credential_id AND ` + publishedBeichenProviderSQL + `) e ON true
+ LEFT JOIN LATERAL (
+   SELECT r.* FROM upstream_probes r
+   WHERE ` + BeichenCurrentCatalogProbeSQL + ` AND r.protocol=%[3]s
+   ORDER BY r.checked_at DESC,r.model LIMIT 1
+ ) r ON true
+ ` + BeichenRoutePriceJoinsSQL + `
  WHERE k.provider_id=%[1]s AND (%[2]s IS NULL OR c.id=%[2]s) AND k.status='active'
-  AND (NOT (` + publishedBeichenProviderSQL + `) OR k.last_seen_at>=c.updated_at)
-  AND lower(k.model_id::text)=lower(btrim(%[4]s))
+  AND lower(btrim(k.model_id::text))=lower(btrim(%[4]s))
  ORDER BY c.id LIMIT 1
 ) AS route_evidence`
 
-// LoadPublishedProtocols reads stored evidence for the supplied school model IDs.
-// Only routes with credentials that the gateway can decrypt are included.
-func LoadPublishedProtocols(ctx context.Context, client *ent.Client, modelIDs []uuid.UUID, manager *security.Manager) (map[uuid.UUID][]ProtocolCapability, error) {
-	result := make(map[uuid.UUID][]ProtocolCapability)
+type bindingRouteEvidence struct {
+	CredentialID   uuid.UUID       `json:"credential_id"`
+	Ciphertext     []byte          `json:"ciphertext"`
+	UpstreamModel  string          `json:"upstream_model"`
+	Beichen        bool            `json:"beichen"`
+	AuthFailed     bool            `json:"auth_failed"`
+	GroupBlocked   bool            `json:"group_blocked"`
+	CatalogPending bool            `json:"catalog_pending"`
+	WebsiteOnly    bool            `json:"website_only"`
+	CatalogBlocked bool            `json:"catalog_blocked"`
+	ProbeBlocked   bool            `json:"probe_blocked"`
+	Probe          *ProbeEvidence  `json:"probe"`
+	FixedPrice     bool            `json:"fixed_price"`
+	PriceTerms     json.RawMessage `json:"price_terms"`
+}
+
+// ModelRoute is the stored qualification for a single binding.
+type ModelRoute struct {
+	ModelID      uuid.UUID
+	CredentialID uuid.UUID
+	PriceModel   string
+	credential   string
+	option       ProtocolCapability
+}
+
+func (r ModelRoute) DispatchCredential() string {
+	if !r.option.canDispatch() {
+		return ""
+	}
+	return r.credential
+}
+
+func (r ModelRoute) MatchesBinding(binding *ent.ModelBinding) bool {
+	return r.option.Protocol == string(binding.Adapter) &&
+		strings.EqualFold(r.option.upstream, strings.TrimSpace(binding.UpstreamModelName)) &&
+		(binding.CredentialID == nil || r.CredentialID == *binding.CredentialID)
+}
+
+func (e bindingRouteEvidence) access(modelID uuid.UUID, adapter, credential string) ModelRoute {
+	option := protocolCapability(adapter, e.UpstreamModel, credential != "", e.Probe)
+	option.catalogPending = e.CatalogPending
+	option.websiteOnly = e.WebsiteOnly
+	option.credentialID = e.CredentialID
+	switch {
+	case e.GroupBlocked:
+		option.blockState, option.blockReason = "channel_unavailable", "渠道目录未列出该模型，或渠道分组权限已失效。"
+	case e.AuthFailed:
+		option.blockState, option.blockReason = "probe_failed", "渠道 Key 未通过上游认证。"
+	case e.ProbeBlocked:
+		option.blockState = "probe_failed"
+		_, option.blockReason = availabilityProbeFailure(*e.Probe)
+	case credential == "":
+		option.blockState, option.blockReason = AvailabilityMaintenance, "学校服务无法读取渠道 Key。"
+	case e.CatalogBlocked:
+		option.blockState, option.blockReason = AvailabilityUnverified, catalogPendingReason
+	case option.ProbeState == probeFailed && !recentlyProvenAvailable([]ProtocolCapability{option}, time.Now()):
+		// Keep the probe diagnostic when a failing route also lacks a price.
+	case e.Beichen && !e.FixedPrice:
+		if _, reason := usage.BeichenPanelQuoteBlocker(e.PriceTerms); reason != "" {
+			option.blockState, option.blockReason = "price_missing", reason
+		}
+	}
+	priceModel := ""
+	if e.Beichen {
+		priceModel = e.UpstreamModel
+	}
+	return ModelRoute{modelID, e.CredentialID, priceModel, credential, option}
+}
+
+// LoadModelRoutes reads the same evidence for the student catalog, grant
+// transaction, teacher guard and actual gateway dispatch.
+func LoadModelRoutes(ctx context.Context, client *ent.Client, modelIDs []uuid.UUID, manager *security.Manager) (map[uuid.UUID]ModelRoute, error) {
+	result := make(map[uuid.UUID]ModelRoute)
 	if len(modelIDs) == 0 {
 		return result, nil
 	}
 	var rows []struct {
+		BindingID     uuid.UUID `sql:"id"`
 		ModelID       uuid.UUID `sql:"model_id"`
 		Adapter       string
 		RouteEvidence []byte `sql:"route_evidence"`
@@ -55,8 +136,7 @@ func LoadPublishedProtocols(ctx context.Context, client *ent.Client, modelIDs []
 	err := client.ModelBinding.Query().Where(
 		modelbinding.ModelIDIn(modelIDs...),
 		modelbinding.StatusEQ(modelbinding.StatusActive),
-		modelbinding.HasModelWith(entmodel.StatusEQ(entmodel.StatusActive)),
-	).Select(modelbinding.FieldModelID, modelbinding.FieldAdapter).
+	).Select(modelbinding.FieldID, modelbinding.FieldModelID, modelbinding.FieldAdapter).
 		Aggregate(func(s *entsql.Selector) string {
 			return fmt.Sprintf(publishedProtocolRouteSQL, s.C(modelbinding.FieldProviderID), s.C(modelbinding.FieldCredentialID),
 				s.C(modelbinding.FieldAdapter), s.C(modelbinding.FieldUpstreamModelName))
@@ -64,31 +144,38 @@ func LoadPublishedProtocols(ctx context.Context, client *ent.Client, modelIDs []
 	if err != nil {
 		return nil, err
 	}
-	usable := make(map[uuid.UUID]bool)
+	credentials := make(map[uuid.UUID]string)
 	for _, row := range rows {
 		if len(row.RouteEvidence) == 0 {
 			continue
 		}
-		var route struct {
-			CredentialID  uuid.UUID      `json:"credential_id"`
-			Ciphertext    []byte         `json:"ciphertext"`
-			UpstreamModel string         `json:"upstream_model"`
-			Probe         *ProbeEvidence `json:"probe"`
-		}
+		var route bindingRouteEvidence
 		if err := json.Unmarshal(row.RouteEvidence, &route); err != nil {
 			return nil, err
 		}
-		valid, checked := usable[route.CredentialID]
+		credential, checked := credentials[route.CredentialID]
 		if !checked {
-			clear, err := manager.DecryptCredential(route.Ciphertext)
-			valid = err == nil && strings.TrimSpace(clear) != ""
-			usable[route.CredentialID] = valid
+			if manager != nil {
+				clear, decryptErr := manager.DecryptCredential(route.Ciphertext)
+				if decryptErr == nil && strings.TrimSpace(clear) != "" {
+					credential = clear
+				}
+			}
+			credentials[route.CredentialID] = credential
 		}
-		if valid {
-			option := protocolCapability(row.Adapter, route.UpstreamModel, true, route.Probe)
-			option.credentialID = route.CredentialID
-			result[row.ModelID] = append(result[row.ModelID], option)
-		}
+		result[row.BindingID] = route.access(row.ModelID, row.Adapter, credential)
+	}
+	return result, nil
+}
+
+func LoadPublishedProtocols(ctx context.Context, client *ent.Client, modelIDs []uuid.UUID, manager *security.Manager) (map[uuid.UUID][]ProtocolCapability, error) {
+	routes, err := LoadModelRoutes(ctx, client, modelIDs, manager)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[uuid.UUID][]ProtocolCapability)
+	for _, route := range routes {
+		result[route.ModelID] = append(result[route.ModelID], route.option)
 	}
 	return result, nil
 }

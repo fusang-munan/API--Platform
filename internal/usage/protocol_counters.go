@@ -45,15 +45,21 @@ func (metrics *CallMetrics) MergeProtocolUsage(adapter modelbinding.Adapter, raw
 		mergeCount(&metrics.cacheWrite5m, math.MaxInt64, cache["ephemeral_5m_input_tokens"])
 		mergeCount(&metrics.cacheWrite1h, math.MaxInt64, cache["ephemeral_1h_input_tokens"])
 		mergeCount(&metrics.ReasoningTokens, math.MaxInt64, jsonObject(values["output_tokens_details"])["thinking_tokens"])
-	case modelbinding.AdapterOpenaiResponses:
+	case modelbinding.AdapterOpenaiResponses, modelbinding.AdapterOpenaiRealtime,
+		modelbinding.AdapterOpenaiImages, modelbinding.AdapterOpenaiAudio:
 		input := jsonObject(values["input_tokens_details"])
 		output := jsonObject(values["output_tokens_details"])
-		mergeCount(&metrics.PromptTokens, math.MaxInt32, values["input_tokens"])
-		mergeCount(&metrics.CompletionTokens, math.MaxInt32, values["output_tokens"])
-		mergeCount(&metrics.CacheHitTokens, math.MaxInt64, input["cached_tokens"], values["prompt_cache_hit_tokens"])
+		realtimeInput := jsonObject(values["input_token_details"])
+		mergeCount(&metrics.PromptTokens, math.MaxInt32, values["input_tokens"], values["prompt_tokens"])
+		mergeCount(&metrics.CompletionTokens, math.MaxInt32, values["output_tokens"], values["completion_tokens"])
+		mergeCount(&metrics.CacheHitTokens, math.MaxInt64, input["cached_tokens"], realtimeInput["cached_tokens"], values["prompt_cache_hit_tokens"])
 		mergeCount(&metrics.CacheMissTokens, math.MaxInt64, values["prompt_cache_miss_tokens"])
 		mergeCount(&metrics.CacheWriteTokens, math.MaxInt64, input["cache_write_tokens"], values["prompt_cache_write_tokens"])
 		mergeCount(&metrics.ReasoningTokens, math.MaxInt64, output["reasoning_tokens"])
+	case modelbinding.AdapterCohereRerankV2:
+		mergeCount(&metrics.PromptTokens, math.MaxInt32, values["input_tokens"], values["prompt_tokens"])
+		mergeCount(&metrics.CompletionTokens, math.MaxInt32, values["output_tokens"], values["completion_tokens"])
+		mergeCount(&metrics.BilledSearchUnits, math.MaxInt64, values["search_units"])
 	default:
 		input := jsonObject(values["prompt_tokens_details"])
 		output := jsonObject(values["completion_tokens_details"])

@@ -51,11 +51,16 @@ type TeacherStudentUsageProject struct {
 
 type TeacherStudentUsageDetail struct {
 	TeacherStudentIdentity
-	Month    string                       `json:"month"`
-	Projects []TeacherStudentUsageProject `json:"projects"`
-	Totals   TeacherStudentUsageTotals    `json:"totals"`
-	Models   []TeacherStudentUsageModel   `json:"models"`
+	Month           string                       `json:"month"`
+	Projects        []TeacherStudentUsageProject `json:"projects"`
+	Totals          TeacherStudentUsageTotals    `json:"totals"`
+	Models          []TeacherStudentUsageModel   `json:"models"`
+	HistoricalTurns []CallTurn                   `json:"historical_turns"`
 }
+
+const teacherStudentMemberQuotaSQL = `COALESCE(mb.quota_milli,CASE
+ WHEN date_trunc('month',pm.created_at AT TIME ZONE 'Asia/Shanghai') <= date_trunc('month',$1 AT TIME ZONE 'Asia/Shanghai')
+ THEN pm.monthly_credit_quota_milli ELSE 0 END)`
 
 var teacherStudentUsageDetailSQL = teacherStudentUsageFactsSQL(" AND c.user_id=$3") + `,
 rollups AS (
@@ -68,9 +73,9 @@ rollups AS (
 SELECT r.project_id,r.api_key_id,r.model_id,COALESCE(u.name,r.user_name,''),u.email::text,
    COALESCE(p.name::text,r.project_name,''),COALESCE(k.name,r.api_key_name,''),COALESCE(k.status,'unknown'),
    COALESCE(m.model_id,r.model_id::text,''),COALESCE(r.model_name,m.display_name,'') AS model_name,
-   COALESCE(mb.quota_milli,pm.monthly_credit_quota_milli,0),COALESCE(mb.pending_milli,kb.pending_milli,0),
+   ` + teacherStudentMemberQuotaSQL + `,COALESCE(mb.pending_milli,kb.pending_milli,0),
    CASE WHEN r.project_id IS NOT NULL AND r.api_key_id IS NULL THEN
-     trim_scale(GREATEST(0,COALESCE(mb.quota_milli,pm.monthly_credit_quota_milli,0)::numeric
+     trim_scale(GREATEST(0,` + teacherStudentMemberQuotaSQL + `::numeric
        -COALESCE(mb.charged_milli,0)-COALESCE(mb.charged_milli_remainder,0)-COALESCE(mb.pending_milli,0))*0.001)::text
      WHEN kb.id IS NOT NULL THEN trim_scale(GREATEST(0,kb.quota_milli::numeric
        -kb.charged_milli-kb.charged_milli_remainder-kb.pending_milli)*0.001)::text END,
@@ -88,7 +93,19 @@ ORDER BY r.project_id NULLS FIRST,r.api_key_id NULLS FIRST,r.model_id IS NOT NUL
 // TeacherStudentUsage reads historical facts in a single snapshot. Live
 // project, member and key rows only supply labels, statuses and balances.
 func (s *Store) TeacherStudentUsage(ctx context.Context, userID uuid.UUID, scope TeacherStudentUsageScope) (TeacherStudentUsageDetail, error) {
+	return s.teacherStudentUsage(ctx, uuid.Nil, userID, scope)
+}
+
+// TeacherStudentUsageForActor includes the actor on the read-only historical
+// prompt access audit. The mentor-specific detail path remains separate.
+func (s *Store) TeacherStudentUsageForActor(ctx context.Context, actorID, userID uuid.UUID, scope TeacherStudentUsageScope) (TeacherStudentUsageDetail, error) {
+	return s.teacherStudentUsage(ctx, actorID, userID, scope)
+}
+
+func (s *Store) teacherStudentUsage(ctx context.Context, actorID, userID uuid.UUID, scope TeacherStudentUsageScope) (TeacherStudentUsageDetail, error) {
 	month := Month(scope.Month)
+	ctx, cancel := context.WithTimeout(ctx, teacherUsageQueryTimeout)
+	defer cancel()
 	rows, err := s.db.QueryContext(ctx, teacherStudentUsageDetailSQL, month, scope.ProjectID, userID)
 	if err != nil {
 		return TeacherStudentUsageDetail{}, err
@@ -160,7 +177,16 @@ func (s *Store) TeacherStudentUsage(ctx context.Context, userID uuid.UUID, scope
 	if err := rows.Err(); err != nil {
 		return TeacherStudentUsageDetail{}, err
 	}
-	if len(detail.Projects) == 0 {
+	rows.Close()
+	historical, err := s.teacherStudentHistoricalTurns(ctx, actorID, userID, month, scope.ProjectID)
+	if err != nil {
+		return TeacherStudentUsageDetail{}, err
+	}
+	detail.HistoricalTurns = historical
+	if detail.UserName == "" && len(historical) > 0 {
+		detail.UserName = historical[0].UserName
+	}
+	if len(detail.Projects) == 0 && len(historical) == 0 {
 		return TeacherStudentUsageDetail{}, domain.NewError(domain.CodeNotFound, "该学生在所选范围内没有用量记录")
 	}
 	return detail, nil

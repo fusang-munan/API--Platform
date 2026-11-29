@@ -21,6 +21,7 @@ var (
 	ErrSessionMissing      = errors.New("session missing")
 	ErrSessionReused       = errors.New("session reused")
 	ErrSessionRevoked      = errors.New("session revoked")
+	ErrRefreshInProgress   = errors.New("refresh rotation in progress")
 	ErrInvitationMissing   = errors.New("invitation missing")
 )
 
@@ -36,18 +37,22 @@ type verificationState struct {
 }
 
 type Session struct {
-	UserID   string `json:"user_id"`
-	FamilyID string `json:"family_id"`
-	Identity string `json:"identity,omitempty"`
+	UserID      string `json:"user_id"`
+	FamilyID    string `json:"family_id"`
+	Identity    string `json:"identity,omitempty"`
+	AuthVersion int64  `json:"auth_version,omitempty"`
 }
 
 type LoginChallenge struct {
-	UserID string `json:"user_id"`
+	UserID      string `json:"user_id"`
+	AuthVersion *int64 `json:"auth_version"`
 }
 
 type Invitation struct {
-	Email     string `json:"email"`
-	InviterID string `json:"inviter_id"`
+	Email       string `json:"email"`
+	InviterID   string `json:"inviter_id"`
+	AccountID   string `json:"account_id"`
+	AuthVersion int64  `json:"auth_version"`
 }
 
 type Event struct {
@@ -61,6 +66,7 @@ func New(redisURL string, streamMaxLength int64) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse REDIS_URL: %w", err)
 	}
+	options.ContextTimeoutEnabled = true
 	return &Store{client: redis.NewClient(options), streamMaxLength: streamMaxLength}, nil
 }
 
@@ -106,12 +112,13 @@ func (s *Store) DeleteVerification(ctx context.Context, email, purpose string) e
 	return s.client.Del(ctx, verificationKey(email, purpose), verificationCooldownKey(email, purpose)).Err()
 }
 
-func (s *Store) ConsumeVerification(
+func (s *Store) VerifyCode(
 	ctx context.Context,
 	email, purpose string,
 	hash []byte,
 	maxAttempts int,
 	lockout time.Duration,
+	consume bool,
 ) error {
 	key := verificationKey(email, purpose)
 	expected := base64.RawURLEncoding.EncodeToString(hash)
@@ -133,6 +140,9 @@ func (s *Store) ConsumeVerification(
 				return ErrVerificationLocked
 			}
 			if subtle.ConstantTimeCompare([]byte(state.Hash), []byte(expected)) == 1 {
+				if !consume {
+					return nil
+				}
 				_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 					pipe.Del(ctx, key)
 					return nil
@@ -141,7 +151,10 @@ func (s *Store) ConsumeVerification(
 			}
 			state.Attempts++
 			ttl, err := tx.TTL(ctx, key).Result()
-			if err != nil || ttl <= 0 {
+			if err != nil {
+				return err
+			}
+			if ttl <= 0 {
 				return ErrVerificationMissing
 			}
 			if state.Attempts >= maxAttempts {
@@ -179,13 +192,7 @@ func (s *Store) CreateSession(ctx context.Context, tokenHash string, session Ses
 	if err != nil {
 		return fmt.Errorf("encode refresh session: %w", err)
 	}
-	_, err = s.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-		pipe.Set(ctx, refreshKey(tokenHash), payload, ttl)
-		pipe.SAdd(ctx, userFamiliesKey(session.UserID), session.FamilyID)
-		pipe.Expire(ctx, userFamiliesKey(session.UserID), ttl)
-		return nil
-	})
-	return err
+	return s.client.Set(ctx, refreshKey(tokenHash), payload, ttl).Err()
 }
 
 func (s *Store) CreateLoginChallenge(ctx context.Context, tokenHash string, challenge LoginChallenge, ttl time.Duration) error {
@@ -198,7 +205,7 @@ func (s *Store) CreateLoginChallenge(ctx context.Context, tokenHash string, chal
 
 func (s *Store) ConsumeLoginChallenge(ctx context.Context, tokenHash string) (LoginChallenge, error) {
 	key := loginChallengeKey(tokenHash)
-	raw, err := s.client.Get(ctx, key).Bytes()
+	raw, err := s.client.GetDel(ctx, key).Bytes()
 	if errors.Is(err, redis.Nil) {
 		return LoginChallenge{}, ErrSessionMissing
 	}
@@ -209,107 +216,123 @@ func (s *Store) ConsumeLoginChallenge(ctx context.Context, tokenHash string) (Lo
 	if err := json.Unmarshal(raw, &challenge); err != nil {
 		return LoginChallenge{}, fmt.Errorf("decode login challenge: %w", err)
 	}
-	if err := s.client.Del(ctx, key).Err(); err != nil {
-		return LoginChallenge{}, err
-	}
 	return challenge, nil
 }
 
-func (s *Store) RotateSession(
-	ctx context.Context,
-	oldHash, newHash string,
-	newSession Session,
-	ttl time.Duration,
-) error {
-	oldKey := refreshKey(oldHash)
-	for attempt := 0; attempt < 5; attempt++ {
-		err := s.client.Watch(ctx, func(tx *redis.Tx) error {
-			raw, err := tx.Get(ctx, oldKey).Bytes()
-			if errors.Is(err, redis.Nil) {
-				usedRaw, usedErr := tx.Get(ctx, usedRefreshKey(oldHash)).Bytes()
-				if usedErr == nil {
-					var used Session
-					if json.Unmarshal(usedRaw, &used) == nil {
-						_ = s.client.Set(ctx, revokedFamilyKey(used.FamilyID), "1", ttl).Err()
-					}
-					return ErrSessionReused
-				}
-				return ErrSessionMissing
-			}
-			if err != nil {
-				return err
-			}
-			var current Session
-			if err := json.Unmarshal(raw, &current); err != nil {
-				return fmt.Errorf("decode refresh session: %w", err)
-			}
-			if current.UserID != newSession.UserID || current.FamilyID != newSession.FamilyID {
-				return ErrSessionMissing
-			}
-			if exists, err := tx.Exists(ctx, revokedFamilyKey(current.FamilyID)).Result(); err != nil {
-				return err
-			} else if exists > 0 {
-				return ErrSessionRevoked
-			}
-			newPayload, err := json.Marshal(newSession)
-			if err != nil {
-				return err
-			}
-			_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-				pipe.Del(ctx, oldKey)
-				pipe.Set(ctx, usedRefreshKey(oldHash), raw, ttl)
-				pipe.Set(ctx, refreshKey(newHash), newPayload, ttl)
-				pipe.SAdd(ctx, userFamiliesKey(newSession.UserID), newSession.FamilyID)
-				pipe.Expire(ctx, userFamiliesKey(newSession.UserID), ttl)
-				return nil
-			})
-			return err
-		}, oldKey)
-		if errors.Is(err, redis.TxFailedErr) {
-			continue
-		}
-		return err
+const refreshInFlightTTL = 15 * time.Second
+
+// Make completion and removal of the in-progress marker atomic. The HTTP
+// handler completes the rotation before exposing the successor credentials.
+var refreshTransition = redis.NewScript(`
+local raw = redis.call('GET', KEYS[1])
+local used = not raw
+if used then
+    raw = redis.call('GET', KEYS[2])
+    if not raw then return {'missing', ''} end
+end
+local session = cjson.decode(raw)
+local family = ARGV[1] .. session.family_id
+if ARGV[2] == 'logout' then
+    redis.call('SET', family, '1', 'PX', ARGV[3])
+    redis.call('DEL', KEYS[1])
+    return {'ok', ''}
+end
+if redis.call('EXISTS', family) == 1 then return {'revoked', ''} end
+if ARGV[2] == 'complete' then
+    if not used then return {'notrotated', ''} end
+    redis.call('SET', KEYS[4], '1', 'PX', ARGV[3])
+    redis.call('DEL', KEYS[3])
+    return {'ok', ''}
+end
+if used then
+    if redis.call('EXISTS', KEYS[4]) == 0 and redis.call('EXISTS', KEYS[3]) == 1 then
+        return {'overlap', ''}
+    end
+    redis.call('SET', family, '1', 'PX', ARGV[3])
+    return {'reused', ''}
+end
+if ARGV[2] == 'rotate' then
+    redis.call('SET', KEYS[2], raw, 'PX', ARGV[3])
+    redis.call('SET', KEYS[3], '1', 'PX', ARGV[4])
+    redis.call('SET', KEYS[5], raw, 'PX', ARGV[5])
+    redis.call('DEL', KEYS[1])
+end
+return {'ok', raw}
+`)
+
+func (s *Store) refreshTransition(ctx context.Context, action, tokenHash, nextHash string, ttl, retention time.Duration) (string, error) {
+	keys := []string{
+		refreshKey(tokenHash),
+		usedRefreshKey(tokenHash),
+		usedRefreshKey(tokenHash) + ":overlap",
+		usedRefreshKey(tokenHash) + ":completed",
 	}
-	return fmt.Errorf("refresh session changed concurrently")
+	if action == "rotate" {
+		keys = append(keys, refreshKey(nextHash))
+	}
+	result, err := refreshTransition.Run(ctx, s.client, keys, revokedFamilyKey(""), action,
+		retention.Milliseconds(), refreshInFlightTTL.Milliseconds(), ttl.Milliseconds()).StringSlice()
+	if err != nil {
+		return "", err
+	}
+	if len(result) != 2 {
+		return "", fmt.Errorf("invalid refresh transition result")
+	}
+	switch result[0] {
+	case "ok":
+		return result[1], nil
+	case "missing":
+		return "", ErrSessionMissing
+	case "revoked":
+		return "", ErrSessionRevoked
+	case "reused":
+		return "", ErrSessionReused
+	case "overlap":
+		return "", ErrRefreshInProgress
+	case "notrotated":
+		return "", ErrSessionMissing
+	default:
+		return "", fmt.Errorf("unknown refresh transition result")
+	}
 }
 
-func (s *Store) GetSession(ctx context.Context, tokenHash string) (Session, error) {
-	raw, err := s.client.Get(ctx, refreshKey(tokenHash)).Bytes()
-	if errors.Is(err, redis.Nil) {
-		return Session{}, ErrSessionMissing
-	}
+func (s *Store) GetSession(ctx context.Context, tokenHash string, retention time.Duration) (Session, error) {
+	raw, err := s.refreshTransition(ctx, "read", tokenHash, "", 0, retention)
 	if err != nil {
 		return Session{}, err
 	}
 	var session Session
-	if err := json.Unmarshal(raw, &session); err != nil {
+	if err := json.Unmarshal([]byte(raw), &session); err != nil {
 		return Session{}, fmt.Errorf("decode refresh session: %w", err)
-	}
-	if exists, err := s.client.Exists(ctx, revokedFamilyKey(session.FamilyID)).Result(); err != nil {
-		return Session{}, err
-	} else if exists > 0 {
-		return Session{}, ErrSessionRevoked
 	}
 	return session, nil
 }
 
-func (s *Store) DeleteSession(ctx context.Context, tokenHash string) error {
-	return s.client.Del(ctx, refreshKey(tokenHash)).Err()
+func (s *Store) RotateSession(ctx context.Context, oldHash, newHash string, ttl, retention time.Duration) error {
+	_, err := s.refreshTransition(ctx, "rotate", oldHash, newHash, ttl, retention)
+	return err
 }
 
-func (s *Store) RevokeUserSessions(ctx context.Context, userID string, ttl time.Duration) error {
-	families, err := s.client.SMembers(ctx, userFamiliesKey(userID)).Result()
-	if err != nil && !errors.Is(err, redis.Nil) {
-		return err
-	}
-	_, err = s.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-		for _, family := range families {
-			pipe.Set(ctx, revokedFamilyKey(family), "1", ttl)
-		}
-		pipe.Del(ctx, userFamiliesKey(userID))
-		return nil
-	})
+func (s *Store) CompleteRefresh(ctx context.Context, tokenHash string, retention time.Duration) error {
+	_, err := s.refreshTransition(ctx, "complete", tokenHash, "", 0, retention)
 	return err
+}
+
+func (s *Store) LogoutSession(ctx context.Context, tokenHash string, retention time.Duration) error {
+	_, err := s.refreshTransition(ctx, "logout", tokenHash, "", 0, retention)
+	if errors.Is(err, ErrSessionMissing) {
+		return nil
+	}
+	return err
+}
+
+func (s *Store) SessionRevoked(ctx context.Context, familyID string) (bool, error) {
+	exists, err := s.client.Exists(ctx, revokedFamilyKey(familyID)).Result()
+	return exists > 0, err
+}
+
+func (s *Store) RevokeSessionFamily(ctx context.Context, familyID string, retention time.Duration) error {
+	return s.client.Set(ctx, revokedFamilyKey(familyID), "1", retention).Err()
 }
 
 func (s *Store) PutInvitation(ctx context.Context, tokenHash string, invitation Invitation, ttl time.Duration) error {
@@ -439,10 +462,6 @@ func usedRefreshKey(hash string) string {
 
 func revokedFamilyKey(familyID string) string {
 	return "auth:refresh:family:revoked:" + familyID
-}
-
-func userFamiliesKey(userID string) string {
-	return "auth:refresh:user:" + userID + ":families"
 }
 
 func invitationKey(hash string) string {

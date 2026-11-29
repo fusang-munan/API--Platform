@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/starprince1234/Nebula-api/internal/catalog"
 )
 
 const webAuthURL = "https://beichenapi.com/api/v1/auth/"
@@ -183,7 +185,7 @@ func (s *Service) requestWebAuth(ctx context.Context, method, path, bearer strin
 		return nil, nil, nil
 	}
 	if response.StatusCode != http.StatusOK {
-		return nil, nil, upstreamHTTPStatus(response.StatusCode)
+		return nil, nil, catalog.BeichenStatusError(response.StatusCode, response.Header.Get("Retry-After"))
 	}
 	body, err := readWebAuthBody(response)
 	if err != nil {

@@ -66,7 +66,7 @@ func (s *Service) crawlDirectoryAndKeys(ctx context.Context, provider uuid.UUID,
 				modelKeys = make(map[int64]string)
 			}
 			keys, err := s.readAccountKeys(ctx, auth.bearer, modelKeys)
-			observation := websiteKeyObservation{keys: keys, tokenVersion: auth.tokenVersion}
+			observation := websiteKeyObservation{keys: keys}
 			if err == nil {
 				if missing := websiteKeysMissingGroups(keys); len(missing) != 0 {
 					err = supplementWebsiteKeyGroups(keys, missing, crawl.rawResponse)

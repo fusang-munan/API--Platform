@@ -3,6 +3,8 @@ package controlplane
 import (
 	"context"
 	cryptorand "crypto/rand"
+	"database/sql"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
@@ -21,6 +23,7 @@ const (
 	PurposeStudentRegistration = "student_registration"
 	PurposeMentorRegistration  = "mentor_registration"
 	PurposePasswordReset       = "password_reset"
+	authRequestTimeout         = 3 * time.Second
 )
 
 var dummyPasswordHash = func() string {
@@ -50,7 +53,12 @@ func (s *Service) SendRegistrationCode(ctx context.Context, email, purpose strin
 	if err != nil {
 		return "", err
 	}
-	exists, err := s.db.User.Query().Where(user.EmailEQ(normalized)).Exist(ctx)
+	var exists bool
+	err = s.sqlDB.QueryRowContext(ctx, `
+		SELECT EXISTS (SELECT 1 FROM users WHERE email=$1 AND NOT (
+			role='teacher' AND status='pending_invite'
+			AND (teacher_invite_expires_at IS NULL OR teacher_invite_expires_at<=clock_timestamp())
+		))`, normalized).Scan(&exists)
 	if err != nil {
 		return "", domain.WrapError(domain.CodeDependencyUnavailable, "query user", err)
 	}
@@ -122,28 +130,37 @@ func (s *Service) Register(ctx context.Context, role, name, email, password, cod
 		return UserView{}, domain.NewError(domain.CodeValidation, err.Error())
 	}
 	hash := s.security.HashAuthState(email + "|" + purpose + "|" + strings.TrimSpace(code))
-	if err := s.consumeVerification(ctx, email, purpose, hash); err != nil {
+	// The email unique constraint makes a successful registration one-time.
+	// Keep the code valid until its TTL so a rolled-back write is retryable.
+	if err := s.verifyCode(ctx, email, purpose, hash, false); err != nil {
 		return UserView{}, err
 	}
-	tx, err := s.db.Tx(ctx)
+	tx, err := s.sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return UserView{}, domain.WrapError(domain.CodeDependencyUnavailable, "start registration transaction", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	created, err := tx.User.Create().
-		SetName(name).
-		SetEmail(email).
-		SetPasswordHash(passwordHash).
-		SetRole(user.RoleStudent).
-		SetStatus(user.StatusActive).
-		Save(ctx)
-	if ent.IsConstraintError(err) {
+	now := s.now().UTC()
+	created := &ent.User{Name: name, Email: email, Role: user.RoleStudent, Status: user.StatusActive}
+	err = tx.QueryRowContext(ctx, `
+		INSERT INTO users(id,name,email,password_hash,role,status,created_at,updated_at)
+		VALUES ($1,$2,$3,$4,'student','active',$5,$5)
+		ON CONFLICT (email) DO UPDATE SET
+			name=EXCLUDED.name,password_hash=EXCLUDED.password_hash,role='student',status='active',
+			teacher_invite_expires_at=NULL,auth_version=users.auth_version+1,
+			updated_at=EXCLUDED.updated_at
+		WHERE users.role='teacher' AND users.status='pending_invite'
+		  AND (users.teacher_invite_expires_at IS NULL OR users.teacher_invite_expires_at<=clock_timestamp())
+		RETURNING id,created_at`, uuid.Must(uuid.NewV7()), name, email, passwordHash, now).Scan(&created.ID, &created.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
 		return UserView{}, domain.NewError(domain.CodeEmailRegistered, "email is already registered")
 	}
 	if err != nil {
 		return UserView{}, domain.WrapError(domain.CodeDependencyUnavailable, "create user", err)
 	}
-	if _, err := tx.StudentProfile.Create().SetUserID(created.ID).Save(ctx); err != nil {
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO student_profiles(id,user_id,created_at,updated_at) VALUES ($1,$2,$3,$3)
+	`, uuid.Must(uuid.NewV7()), created.ID, now); err != nil {
 		return UserView{}, domain.WrapError(domain.CodeDependencyUnavailable, "create student profile", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -155,27 +172,55 @@ func (s *Service) Register(ctx context.Context, role, name, email, password, cod
 func (s *Service) Login(ctx context.Context, email, password string) (LoginChallengeView, string, error) {
 	normalized, err := NormalizeEmail(email)
 	if err != nil {
+		if auditErr := s.recordAuthAudit(ctx, authAudit{
+			Event: "login", Outcome: "failed", FailureCode: domain.CodeInvalidCredentials,
+		}); auditErr != nil {
+			return LoginChallengeView{}, "", auditErr
+		}
 		return LoginChallengeView{}, "", domain.NewError(domain.CodeInvalidCredentials, "invalid email or password")
 	}
 	account, err := s.db.User.Query().Where(user.EmailEQ(normalized)).Only(ctx)
 	if ent.IsNotFound(err) {
 		_ = security.VerifyPassword(dummyPasswordHash, password)
+		if auditErr := s.recordAuthAudit(ctx, authAudit{
+			Event: "login", Outcome: "failed", Email: normalized, FailureCode: domain.CodeInvalidCredentials,
+		}); auditErr != nil {
+			return LoginChallengeView{}, "", auditErr
+		}
 		return LoginChallengeView{}, "", domain.NewError(domain.CodeInvalidCredentials, "invalid email or password")
 	}
 	if err != nil {
 		return LoginChallengeView{}, "", domain.WrapError(domain.CodeDependencyUnavailable, "query user", err)
 	}
 	if !security.VerifyPassword(account.PasswordHash, password) {
+		if auditErr := s.recordAuthAudit(ctx, authAudit{
+			Event: "login", Outcome: "failed", UserID: account.ID, Email: normalized,
+			FailureCode: domain.CodeInvalidCredentials,
+		}); auditErr != nil {
+			return LoginChallengeView{}, "", auditErr
+		}
 		return LoginChallengeView{}, "", domain.NewError(domain.CodeInvalidCredentials, "invalid email or password")
 	}
 	if account.Status != user.StatusActive {
+		if auditErr := s.recordAuthAudit(ctx, authAudit{
+			Event: "login", Outcome: "failed", UserID: account.ID, Email: normalized,
+			FailureCode: domain.CodeAccountDisabled,
+		}); auditErr != nil {
+			return LoginChallengeView{}, "", auditErr
+		}
 		return LoginChallengeView{}, "", domain.NewError(domain.CodeAccountDisabled, "account is not active")
 	}
-	identities, err := s.listIdentities(ctx, account)
+	identities, err := listIdentities(ctx, s.db, account)
 	if err != nil {
 		return LoginChallengeView{}, "", err
 	}
 	if len(identities) == 0 {
+		if auditErr := s.recordAuthAudit(ctx, authAudit{
+			Event: "login", Outcome: "failed", UserID: account.ID, Email: normalized,
+			FailureCode: domain.CodeAccountDisabled,
+		}); auditErr != nil {
+			return LoginChallengeView{}, "", auditErr
+		}
 		return LoginChallengeView{}, "", domain.NewError(domain.CodeAccountDisabled, "account is not active")
 	}
 	challengeToken, err := s.security.NewOpaqueToken("neb_lc_", 32)
@@ -183,8 +228,17 @@ func (s *Service) Login(ctx context.Context, email, password string) (LoginChall
 		return LoginChallengeView{}, "", domain.WrapError("INTERNAL_ERROR", "generate login challenge", err)
 	}
 	hash := cache.HashKey(s.security.HashAuthState(challengeToken))
-	if err := s.cache.CreateLoginChallenge(ctx, hash, cache.LoginChallenge{UserID: account.ID.String()}, 5*time.Minute); err != nil {
+	cacheCtx, cancel := context.WithTimeout(ctx, authRequestTimeout)
+	defer cancel()
+	if err := s.cache.CreateLoginChallenge(cacheCtx, hash, cache.LoginChallenge{
+		UserID: account.ID.String(), AuthVersion: &account.AuthVersion,
+	}, 5*time.Minute); err != nil {
 		return LoginChallengeView{}, "", domain.WrapError(domain.CodeDependencyUnavailable, "store login challenge", err)
+	}
+	if err := s.recordAuthAudit(ctx, authAudit{
+		Event: "login", Outcome: "succeeded", UserID: account.ID, Email: normalized,
+	}); err != nil {
+		return LoginChallengeView{}, "", err
 	}
 	view := userView(account)
 	view.Role = ""
@@ -199,85 +253,126 @@ func (s *Service) CreateSession(ctx context.Context, rawChallengeToken, identity
 	if rawChallengeToken == "" {
 		return SessionView{}, domain.NewError(domain.CodeAuthenticationRequired, "login challenge is required")
 	}
+	ctx, cancel := context.WithTimeout(ctx, authRequestTimeout)
+	defer cancel()
 	hash := cache.HashKey(s.security.HashAuthState(rawChallengeToken))
 	challenge, err := s.cache.ConsumeLoginChallenge(ctx, hash)
-	if err != nil {
+	if errors.Is(err, cache.ErrSessionMissing) {
 		return SessionView{}, domain.NewError(domain.CodeAuthenticationRequired, "login challenge is invalid or expired")
+	}
+	if err != nil {
+		return SessionView{}, domain.WrapError(domain.CodeDependencyUnavailable, "read login challenge", err)
 	}
 	userID, err := uuid.Parse(challenge.UserID)
 	if err != nil {
 		return SessionView{}, domain.NewError(domain.CodeAuthenticationRequired, "login challenge is invalid or expired")
 	}
-	account, err := s.db.User.Query().Where(user.IDEQ(userID)).Only(ctx)
+	tx, account, err := s.lockSessionAccount(ctx, userID)
 	if ent.IsNotFound(err) {
 		return SessionView{}, domain.NewError(domain.CodeAuthenticationRequired, "login challenge is invalid or expired")
 	}
 	if err != nil {
 		return SessionView{}, domain.WrapError(domain.CodeDependencyUnavailable, "query user", err)
 	}
-	if err := s.validateSessionIdentity(ctx, account, identity); err != nil {
-		return SessionView{}, err
+	defer tx.Rollback()
+	if challenge.AuthVersion == nil || *challenge.AuthVersion != account.AuthVersion {
+		return SessionView{}, domain.NewError(domain.CodeAuthenticationRequired, "login challenge is invalid or expired")
 	}
-	return s.issueSession(ctx, account, "", identity)
+	return s.issueSession(ctx, tx.Client(), account, identity)
 }
 
 func (s *Service) Refresh(ctx context.Context, rawRefreshToken string) (SessionView, error) {
 	if rawRefreshToken == "" {
 		return SessionView{}, domain.NewError(domain.CodeAuthenticationRequired, "refresh token is required")
 	}
+	ctx, cancel := context.WithTimeout(ctx, authRequestTimeout)
+	defer cancel()
 	oldHash := cache.HashKey(s.security.HashAuthState(rawRefreshToken))
-	session, err := s.cache.GetSession(ctx, oldHash)
+	session, err := s.cache.GetSession(ctx, oldHash, s.refreshRetention())
 	if err != nil {
-		return SessionView{}, domain.NewError(domain.CodeAuthenticationRequired, "invalid refresh token")
+		return SessionView{}, refreshError(err)
 	}
 	userID, err := uuid.Parse(session.UserID)
 	if err != nil {
 		return SessionView{}, domain.NewError(domain.CodeAuthenticationRequired, "invalid refresh token")
 	}
-	account, err := s.db.User.Query().Where(user.IDEQ(userID)).Only(ctx)
+	tx, account, err := s.lockSessionAccount(ctx, userID)
 	if ent.IsNotFound(err) {
 		return SessionView{}, domain.NewError(domain.CodeAuthenticationRequired, "invalid refresh token")
 	}
 	if err != nil {
 		return SessionView{}, domain.WrapError(domain.CodeDependencyUnavailable, "query user", err)
 	}
-	if account.Status != user.StatusActive {
-		return SessionView{}, domain.NewError(domain.CodeAccountDisabled, "account is not active")
-	}
-	newSession := cache.Session{UserID: account.ID.String(), FamilyID: session.FamilyID, Identity: session.Identity}
-	if newSession.Identity == "" {
+	defer tx.Rollback()
+	if account.AuthVersion != session.AuthVersion || session.Identity == "" || session.FamilyID == "" {
 		return SessionView{}, domain.NewError(domain.CodeAuthenticationRequired, "invalid refresh token")
 	}
-	newRaw, err := s.security.NewOpaqueToken("neb_rt_", 32)
+	view, err := s.prepareSession(ctx, tx.Client(), account, session.FamilyID, session.Identity)
 	if err != nil {
-		return SessionView{}, domain.WrapError("INTERNAL_ERROR", "generate refresh token", err)
-	}
-	newHash := cache.HashKey(s.security.HashAuthState(newRaw))
-	if err := s.validateSessionIdentity(ctx, account, newSession.Identity); err != nil {
 		return SessionView{}, err
 	}
-	if err := s.cache.RotateSession(ctx, oldHash, newHash, newSession, s.config.RefreshTTL); err != nil {
-		return SessionView{}, domain.NewError(domain.CodeAuthenticationRequired, "invalid refresh token")
+	newHash := cache.HashKey(s.security.HashAuthState(view.RefreshToken))
+	if err := s.cache.RotateSession(ctx, oldHash, newHash, s.config.RefreshTTL, s.refreshRetention()); err != nil {
+		return SessionView{}, refreshError(err)
 	}
-	access, expiresAt, err := s.security.IssueAccessToken(account.ID, newSession.Identity)
-	if err != nil {
-		return SessionView{}, domain.WrapError("INTERNAL_ERROR", "issue access token", err)
-	}
-	return SessionView{
-		AccessToken: access, TokenType: "Bearer",
-		ExpiresIn:    int64(time.Until(expiresAt).Seconds()),
-		RefreshToken: newRaw, Identity: newSession.Identity,
-		User: userViewWithIdentity(account, newSession.Identity),
-	}, nil
+	return view, nil
 }
 
-func (s *Service) Logout(ctx context.Context, rawRefreshToken string) error {
-	if rawRefreshToken == "" {
+// Keep the password version fixed until the Redis write completes. The
+// transaction only reads account state and is rolled back to release its lock.
+func (s *Service) lockSessionAccount(ctx context.Context, userID uuid.UUID) (*ent.Tx, *ent.User, error) {
+	tx, err := s.db.Tx(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	account, err := tx.User.Query().Where(user.IDEQ(userID)).ForShare().Only(ctx)
+	if err != nil {
+		_ = tx.Rollback()
+		return nil, nil, err
+	}
+	return tx, account, nil
+}
+
+func refreshError(err error) error {
+	switch {
+	case errors.Is(err, cache.ErrRefreshInProgress):
+		return domain.NewError(domain.CodeRefreshInProgress, "refresh rotation is still in progress")
+	case errors.Is(err, cache.ErrSessionMissing), errors.Is(err, cache.ErrSessionReused), errors.Is(err, cache.ErrSessionRevoked):
+		return domain.NewError(domain.CodeAuthenticationRequired, "invalid refresh token")
+	default:
+		return domain.WrapError(domain.CodeDependencyUnavailable, "refresh session temporarily unavailable", err)
+	}
+}
+
+func (s *Service) refreshRetention() time.Duration {
+	return max(s.config.RefreshTTL, s.config.AccessTTL)
+}
+
+func (s *Service) CompleteRefresh(ctx context.Context, rawRefreshToken string) error {
+	ctx, cancel := context.WithTimeout(ctx, authRequestTimeout)
+	defer cancel()
+	hash := cache.HashKey(s.security.HashAuthState(rawRefreshToken))
+	if err := s.cache.CompleteRefresh(ctx, hash, s.refreshRetention()); err != nil {
+		return refreshError(err)
+	}
+	return nil
+}
+
+func (s *Service) Logout(ctx context.Context, rawRefreshToken, accessFamily string) error {
+	if rawRefreshToken == "" && accessFamily == "" {
 		return nil
 	}
-	hash := cache.HashKey(s.security.HashAuthState(rawRefreshToken))
-	if err := s.cache.DeleteSession(ctx, hash); err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "delete refresh session", err)
+	ctx, cancel := context.WithTimeout(ctx, authRequestTimeout)
+	defer cancel()
+	var err error
+	if rawRefreshToken != "" {
+		hash := cache.HashKey(s.security.HashAuthState(rawRefreshToken))
+		err = s.cache.LogoutSession(ctx, hash, s.refreshRetention())
+	} else {
+		err = s.cache.RevokeSessionFamily(ctx, accessFamily, s.refreshRetention())
+	}
+	if err != nil {
+		return domain.WrapError(domain.CodeDependencyUnavailable, "logout temporarily unavailable", err)
 	}
 	return nil
 }
@@ -292,9 +387,6 @@ func (s *Service) ResetPassword(ctx context.Context, email, code, newPassword st
 		return domain.NewError(domain.CodeValidation, err.Error())
 	}
 	hash := s.security.HashAuthState(normalized + "|" + PurposePasswordReset + "|" + strings.TrimSpace(code))
-	if err := s.consumeVerification(ctx, normalized, PurposePasswordReset, hash); err != nil {
-		return err
-	}
 	account, err := s.db.User.Query().Where(user.EmailEQ(normalized)).Only(ctx)
 	if ent.IsNotFound(err) {
 		return domain.NewError(domain.CodeVerificationInvalid, "invalid or expired verification code")
@@ -302,96 +394,154 @@ func (s *Service) ResetPassword(ctx context.Context, email, code, newPassword st
 	if err != nil {
 		return domain.WrapError(domain.CodeDependencyUnavailable, "query user", err)
 	}
-	if _, err := account.Update().SetPasswordHash(passwordHash).Save(ctx); err != nil {
+	if err := s.verifyCode(ctx, normalized, PurposePasswordReset, hash, true); err != nil {
+		return err
+	}
+	// Password change and its audit commit together. Redis state loaded before
+	// the change is inert because every protected request checks auth_version.
+	tx, err := s.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.WrapError(domain.CodeDependencyUnavailable, "start password reset", err)
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx,
+		"UPDATE users SET password_hash=$1,auth_version=auth_version+1,updated_at=clock_timestamp() "+
+			"WHERE id=$2 AND auth_version=$3",
+		passwordHash, account.ID, account.AuthVersion)
+	if err != nil {
 		return domain.WrapError(domain.CodeDependencyUnavailable, "update password", err)
 	}
-	if err := s.cache.RevokeUserSessions(ctx, account.ID.String(), s.config.RefreshTTL); err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "revoke refresh sessions", err)
+	updated, err := result.RowsAffected()
+	if err != nil {
+		return domain.WrapError(domain.CodeDependencyUnavailable, "verify password reset", err)
+	}
+	if updated != 1 {
+		return domain.NewError(domain.CodeVerificationInvalid, "invalid or expired verification code")
+	}
+	if err := insertAuthAudit(ctx, tx, authAudit{
+		Event: "password_reset", Outcome: "succeeded", UserID: account.ID, Email: normalized,
+	}); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return domain.WrapError(domain.CodeDependencyUnavailable, "commit password reset", err)
 	}
 	return nil
 }
 
-func (s *Service) CurrentUser(ctx context.Context, identity Identity) (UserView, error) {
-	account, err := s.db.User.Query().Where(user.IDEQ(identity.UserID)).Only(ctx)
+func (s *Service) currentAccount(ctx context.Context, userID uuid.UUID) (*ent.User, error) {
+	account, err := s.db.User.Get(ctx, userID)
 	if ent.IsNotFound(err) {
-		return UserView{}, domain.NewError(domain.CodeAuthenticationRequired, "user no longer exists")
+		return nil, domain.NewError(domain.CodeAuthenticationRequired, "user no longer exists")
 	}
 	if err != nil {
-		return UserView{}, domain.WrapError(domain.CodeDependencyUnavailable, "query user", err)
+		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "query user", err)
 	}
-	if account.Status != user.StatusActive {
-		return UserView{}, domain.NewError(domain.CodeAccountDisabled, "account is not active")
-	}
-	if err := s.validateSessionIdentity(ctx, account, identity.Role); err != nil {
-		return UserView{}, err
-	}
-	return userViewWithIdentity(account, identity.Role), nil
+	return account, nil
 }
 
-func (s *Service) Me(ctx context.Context, identity Identity) (MeView, error) {
-	userView, err := s.CurrentUser(ctx, identity)
-	if err != nil {
-		return MeView{}, err
-	}
-	identities, err := s.accountIdentities(ctx, identity.UserID)
-	if err != nil {
-		return MeView{}, err
-	}
-	return MeView{User: userView, Identity: identity.Role, Identities: identities}, nil
-}
-
-func (s *Service) InviteTeacher(ctx context.Context, inviter Identity, email string) error {
-	normalized, err := NormalizeEmail(email)
+func (s *Service) ValidateAccess(ctx context.Context, identity Identity, authVersion int64, familyID string) error {
+	account, err := s.currentAccount(ctx, identity.UserID)
 	if err != nil {
 		return err
 	}
-	existing, err := s.db.User.Query().Where(user.EmailEQ(normalized)).Only(ctx)
-	if err == nil && existing.Status != user.StatusPendingInvite {
-		return domain.NewError(domain.CodeEmailRegistered, "email is already registered")
+	if account.AuthVersion != authVersion {
+		return domain.NewError(domain.CodeAuthenticationRequired, "access token is no longer valid")
 	}
-	if err != nil && !ent.IsNotFound(err) {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "query teacher invitation", err)
+	if err := s.validateSessionIdentity(ctx, account, identity.Role); err != nil {
+		return err
 	}
-	if ent.IsNotFound(err) {
-		unusablePassword, tokenErr := s.security.NewOpaqueToken("", 32)
-		if tokenErr != nil {
-			return domain.WrapError("INTERNAL_ERROR", "generate pending password", tokenErr)
-		}
-		passwordHash, hashErr := security.HashPassword(unusablePassword)
-		if hashErr != nil {
-			return domain.WrapError("INTERNAL_ERROR", "hash pending password", hashErr)
-		}
-		existing, err = s.db.User.Create().
-			SetName("Pending Teacher").
-			SetEmail(normalized).
-			SetPasswordHash(passwordHash).
-			SetRole(user.RoleTeacher).
-			SetStatus(user.StatusPendingInvite).
-			Save(ctx)
-		if ent.IsConstraintError(err) {
-			return domain.NewError(domain.CodeEmailRegistered, "email is already registered")
-		}
+	if familyID != "" {
+		cacheCtx, cancel := context.WithTimeout(ctx, authRequestTimeout)
+		defer cancel()
+		revoked, err := s.cache.SessionRevoked(cacheCtx, familyID)
 		if err != nil {
-			return domain.WrapError(domain.CodeDependencyUnavailable, "create pending teacher", err)
+			return domain.WrapError(domain.CodeDependencyUnavailable, "session verification temporarily unavailable", err)
 		}
+		if revoked {
+			return domain.NewError(domain.CodeAuthenticationRequired, "access token is no longer valid")
+		}
+	}
+	return nil
+}
+
+func (s *Service) Me(ctx context.Context, identity Identity) (MeView, error) {
+	account, err := s.currentAccount(ctx, identity.UserID)
+	if err != nil {
+		return MeView{}, err
+	}
+	identities, err := sessionIdentities(ctx, s.db, account, identity.Role)
+	if err != nil {
+		return MeView{}, err
+	}
+	return MeView{User: userViewWithIdentity(account, identity.Role), Identity: identity.Role, Identities: identities}, nil
+}
+
+func (s *Service) InviteTeacher(ctx context.Context, inviter Identity, email, appOrigin string) error {
+	normalized, err := NormalizeEmail(email)
+	if err != nil {
+		return err
 	}
 	token, err := s.security.NewOpaqueToken("neb_inv_", 32)
 	if err != nil {
 		return domain.WrapError("INTERNAL_ERROR", "generate teacher invitation", err)
 	}
+	pendingPassword, err := s.security.NewOpaqueToken("", 32)
+	if err != nil {
+		return domain.WrapError("INTERNAL_ERROR", "generate pending password", err)
+	}
+	passwordHash, err := security.HashPassword(pendingPassword)
+	if err != nil {
+		return domain.WrapError("INTERNAL_ERROR", "hash pending password", err)
+	}
+	var accountID uuid.UUID
+	var version int64
+	// The database generation changes before sending mail, so any older link
+	// already loaded from Redis fails the activation condition as well.
+	err = s.sqlDB.QueryRowContext(ctx, `
+		INSERT INTO users(id,name,email,password_hash,role,status,auth_version,created_at,updated_at,teacher_invite_expires_at)
+		VALUES ($1,'Pending Teacher',$2,$3,'teacher','pending_invite',1,clock_timestamp(),clock_timestamp(),
+		        clock_timestamp()+$4::bigint*interval '1 microsecond')
+		ON CONFLICT (email) DO UPDATE SET
+			auth_version=users.auth_version+1,updated_at=clock_timestamp(),
+			teacher_invite_expires_at=clock_timestamp()+$4::bigint*interval '1 microsecond'
+		WHERE users.role='teacher' AND users.status='pending_invite'
+		RETURNING id,auth_version
+	`, uuid.Must(uuid.NewV7()), normalized, passwordHash, s.config.InvitationTTL.Microseconds()).Scan(&accountID, &version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.NewError(domain.CodeEmailRegistered, "email is already registered")
+	}
+	if err != nil {
+		return domain.WrapError(domain.CodeDependencyUnavailable, "reserve teacher invitation", err)
+	}
 	hash := cache.HashKey(s.security.HashAuthState(token))
 	if err := s.cache.PutInvitation(ctx, hash, cache.Invitation{
-		Email: normalized, InviterID: inviter.UserID.String(),
+		Email: normalized, InviterID: inviter.UserID.String(), AccountID: accountID.String(), AuthVersion: version,
 	}, s.config.InvitationTTL); err != nil {
+		s.releaseTeacherInvitation(ctx, accountID, version, hash)
 		return domain.WrapError(domain.CodeDependencyUnavailable, "store teacher invitation", err)
 	}
-	link := strings.TrimRight(s.config.PublicAppURL, "/") + "/activate-teacher#token=" + token
+	if appOrigin == "" {
+		appOrigin = s.config.PublicAppURL
+	}
+	link := strings.TrimRight(appOrigin, "/") + "/activate-teacher#token=" + token
 	body := "You were invited as a Nebula teacher. Activate the account at: " + link
 	if err := s.mailer.Send(ctx, normalized, "Nebula teacher invitation", body); err != nil {
+		s.releaseTeacherInvitation(ctx, accountID, version, hash)
 		return domain.WrapError(domain.CodeDependencyUnavailable, "send teacher invitation", err)
 	}
-	_ = existing
 	return nil
+}
+
+func (s *Service) releaseTeacherInvitation(ctx context.Context, id uuid.UUID, version int64, hash string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), authRequestTimeout)
+	defer cancel()
+	// A failed earlier send must never release a newer invitation's lease.
+	_, _ = s.sqlDB.ExecContext(ctx, `
+		UPDATE users SET teacher_invite_expires_at=NULL
+		WHERE id=$1 AND role='teacher' AND status='pending_invite' AND auth_version=$2
+	`, id, version)
+	_ = s.cache.DeleteInvitation(ctx, hash)
 }
 
 func (s *Service) ActivateTeacher(ctx context.Context, token, name, password string) (UserView, error) {
@@ -400,34 +550,53 @@ func (s *Service) ActivateTeacher(ctx context.Context, token, name, password str
 		return UserView{}, err
 	}
 	hash := cache.HashKey(s.security.HashAuthState(strings.TrimSpace(token)))
-	invitation, err := s.cache.GetInvitation(ctx, hash)
+	cacheCtx, cancel := context.WithTimeout(ctx, authRequestTimeout)
+	invitation, err := s.cache.GetInvitation(cacheCtx, hash)
+	cancel()
+	if errors.Is(err, cache.ErrInvitationMissing) {
+		return UserView{}, domain.NewError(domain.CodeInvitationInvalid, "invalid or expired invitation")
+	}
 	if err != nil {
+		return UserView{}, domain.WrapError(domain.CodeDependencyUnavailable, "teacher invitation temporarily unavailable", err)
+	}
+	accountID, err := uuid.Parse(invitation.AccountID)
+	if err != nil || invitation.AuthVersion < 1 {
 		return UserView{}, domain.NewError(domain.CodeInvitationInvalid, "invalid or expired invitation")
 	}
 	passwordHash, err := security.HashPassword(password)
 	if err != nil {
 		return UserView{}, domain.NewError(domain.CodeValidation, err.Error())
 	}
-	account, err := s.db.User.Query().Where(
-		user.EmailEQ(invitation.Email),
-		user.RoleEQ(user.RoleTeacher),
-		user.StatusEQ(user.StatusPendingInvite),
-	).Only(ctx)
-	if ent.IsNotFound(err) {
+	account := &ent.User{ID: accountID, Name: name, Email: invitation.Email, Role: user.RoleTeacher, Status: user.StatusActive}
+	tx, err := s.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return UserView{}, domain.WrapError(domain.CodeDependencyUnavailable, "start teacher activation", err)
+	}
+	defer tx.Rollback()
+	err = tx.QueryRowContext(ctx,
+		"UPDATE users SET name=$3,password_hash=$4,status='active',auth_version=auth_version+1, "+
+			"teacher_invite_expires_at=NULL,updated_at=clock_timestamp() "+
+			"WHERE id=$1 AND email=$5 AND role='teacher' AND status='pending_invite' AND auth_version=$2 "+
+			"AND teacher_invite_expires_at>clock_timestamp() RETURNING created_at",
+		accountID, invitation.AuthVersion, name, passwordHash, invitation.Email).Scan(&account.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
 		return UserView{}, domain.NewError(domain.CodeInvitationInvalid, "invalid or expired invitation")
 	}
 	if err != nil {
-		return UserView{}, domain.WrapError(domain.CodeDependencyUnavailable, "query invited teacher", err)
-	}
-	account, err = account.Update().
-		SetName(name).
-		SetPasswordHash(passwordHash).
-		SetStatus(user.StatusActive).
-		Save(ctx)
-	if err != nil {
 		return UserView{}, domain.WrapError(domain.CodeDependencyUnavailable, "activate teacher", err)
 	}
-	_ = s.cache.DeleteInvitation(ctx, hash)
+	if err := insertAuthAudit(ctx, tx, authAudit{
+		Event: "teacher_activation", Outcome: "succeeded", UserID: accountID,
+		Email: invitation.Email, Identity: IdentityTeacher,
+	}); err != nil {
+		return UserView{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return UserView{}, domain.WrapError(domain.CodeDependencyUnavailable, "commit teacher activation", err)
+	}
+	cacheCtx, cancel = context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	_ = s.cache.DeleteInvitation(cacheCtx, hash)
 	return userView(account), nil
 }
 
@@ -569,27 +738,31 @@ func validateExistingBootstrapAccount(account *ent.User, withMentorProfile bool)
 	return nil
 }
 
-func (s *Service) issueSession(ctx context.Context, account *ent.User, familyID, identity string) (SessionView, error) {
-	if strings.TrimSpace(identity) == "" {
-		return SessionView{}, domain.NewError(domain.CodeValidation, "identity is required")
+func (s *Service) issueSession(ctx context.Context, db *ent.Client, account *ent.User, identity string) (SessionView, error) {
+	familyID := uuid.Must(uuid.NewV7()).String()
+	view, err := s.prepareSession(ctx, db, account, familyID, identity)
+	if err != nil {
+		return SessionView{}, err
 	}
-	if err := s.validateSessionIdentity(ctx, account, identity); err != nil {
+	hash := cache.HashKey(s.security.HashAuthState(view.RefreshToken))
+	if err := s.cache.CreateSession(ctx, hash, cache.Session{
+		UserID: account.ID.String(), FamilyID: familyID, Identity: identity, AuthVersion: account.AuthVersion,
+	}, s.config.RefreshTTL); err != nil {
+		return SessionView{}, domain.WrapError(domain.CodeDependencyUnavailable, "store refresh session", err)
+	}
+	return view, nil
+}
+
+func (s *Service) prepareSession(ctx context.Context, db *ent.Client, account *ent.User, familyID, identity string) (SessionView, error) {
+	identities, err := sessionIdentities(ctx, db, account, identity)
+	if err != nil {
 		return SessionView{}, err
 	}
 	refreshToken, err := s.security.NewOpaqueToken("neb_rt_", 32)
 	if err != nil {
 		return SessionView{}, domain.WrapError("INTERNAL_ERROR", "generate refresh token", err)
 	}
-	if familyID == "" {
-		familyID = uuid.Must(uuid.NewV7()).String()
-	}
-	hash := cache.HashKey(s.security.HashAuthState(refreshToken))
-	if err := s.cache.CreateSession(ctx, hash, cache.Session{
-		UserID: account.ID.String(), FamilyID: familyID, Identity: identity,
-	}, s.config.RefreshTTL); err != nil {
-		return SessionView{}, domain.WrapError(domain.CodeDependencyUnavailable, "store refresh session", err)
-	}
-	access, expiresAt, err := s.security.IssueAccessToken(account.ID, identity)
+	access, expiresAt, err := s.security.IssueSessionAccessToken(account.ID, identity, familyID, account.AuthVersion)
 	if err != nil {
 		return SessionView{}, domain.WrapError("INTERNAL_ERROR", "issue access token", err)
 	}
@@ -597,20 +770,22 @@ func (s *Service) issueSession(ctx context.Context, account *ent.User, familyID,
 		AccessToken: access, TokenType: "Bearer",
 		ExpiresIn:    int64(time.Until(expiresAt).Seconds()),
 		RefreshToken: refreshToken, Identity: identity,
-		User: userViewWithIdentity(account, identity),
+		User: userViewWithIdentity(account, identity), Identities: identities,
 	}, nil
 }
 
-func (s *Service) consumeVerification(ctx context.Context, email, purpose string, hash []byte) error {
-	err := s.cache.ConsumeVerification(ctx, email, purpose, hash, s.config.MaxAttempts, s.config.Lockout)
-	switch err {
-	case nil:
+func (s *Service) verifyCode(ctx context.Context, email, purpose string, hash []byte, consume bool) error {
+	ctx, cancel := context.WithTimeout(ctx, authRequestTimeout)
+	defer cancel()
+	err := s.cache.VerifyCode(ctx, email, purpose, hash, s.config.MaxAttempts, s.config.Lockout, consume)
+	switch {
+	case err == nil:
 		return nil
-	case cache.ErrVerificationLocked:
+	case errors.Is(err, cache.ErrVerificationLocked):
 		return domain.NewError(domain.CodeVerificationLocked, "verification attempts are locked")
-	case cache.ErrVerificationMissing:
+	case errors.Is(err, cache.ErrVerificationMissing):
 		return domain.NewError(domain.CodeVerificationExpired, "verification code expired")
-	case cache.ErrVerificationInvalid:
+	case errors.Is(err, cache.ErrVerificationInvalid):
 		return domain.NewError(domain.CodeVerificationInvalid, "invalid verification code")
 	default:
 		return domain.WrapError(domain.CodeDependencyUnavailable, "verify code", err)

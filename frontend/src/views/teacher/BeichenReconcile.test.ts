@@ -78,6 +78,7 @@ function response(range: BeichenUsageRange = 'all'): ReconcileFixture {
         model: '同名模型', credential_id: 'channel-1', label: '测试渠道', match_status: 'matched', completeness: 'complete', local: side(2000, '110'), upstream: side(1800),
         student_yuan: '1.1', base_yuan: '1', actual_yuan: '1', margin_yuan: '0.1', margin_available: true,
         local_share: '0.666667', upstream_share: '0.9', school_absorbed_credits: '2.5',
+        trial_credits: '1.05', trial_unpriced_calls: 0,
       },
       {
         model: '同名模型', credential_id: 'channel-2', label: '备用渠道', match_status: 'local_only', completeness: 'partial', local: side(1000, '55'), upstream: absentSide(),
@@ -148,10 +149,18 @@ function deferred<T>() {
 
 it('用公开日账对账时保留 USD 金额、来源和模型覆盖率', async () => {
   const data = response()
-  const upstream = side(32598, '0', { requests: 13, unit: 'USD', actual_cost: '0.004670784', source: 'key_usage' })
+  const upstream = side(32598, '0', {
+    requests: 13, unit: 'USD', actual_cost: '0.004670784', source: 'key_usage', website_key_ids: [41, 42],
+  })
   data.totals.upstream = upstream
   Object.assign(data.totals.money, { actual_yuan: null, margin_yuan: null, margin_available: false })
-  data.keys[0].upstream = upstream
+  data.keys[0].upstream = {
+    ...upstream,
+    website_keys: [
+      { website_key_id: 41, requests: 12, amounts: [{ actual_cost: '0.0032', unit: 'USD' }] },
+      { website_key_id: 42, requests: 1, amounts: [{ actual_cost: '0.001470784', unit: 'USD' }] },
+    ],
+  }
   data.models[0].upstream = { ...upstream, actual_cost: '0.0032' }
   Object.assign(data.coverage, { key_usage_days: 2, key_usage_model_days: 1, stale_key_usage_days: 1 })
   mocks.reconciliation.mockResolvedValueOnce(data)
@@ -164,8 +173,33 @@ it('用公开日账对账时保留 USD 金额、来源和模型覆盖率', async
   expect(amount.attributes('data-source')).toBe('key_usage')
   expect(view.get('.model-details tbody').text()).toContain('0.0032 USD')
   expect(view.get('.key-details tbody').text()).toContain('0.004670784 USD')
+  expect(view.get('.key-details tbody').text()).toContain('官网 Key 41、42')
+  expect(view.get('.key-details details').text()).toContain('官网 Key 41 · 12 笔 · 0.0032 USD')
+  expect(view.get('.key-details details').text()).toContain('官网 Key 42 · 1 笔 · 0.001470784 USD')
   expect(view.get('[aria-label="日账覆盖"]').text()).toContain('1 / 2（50%）')
   expect(button(view, '金额对比').attributes('disabled')).toBeDefined()
+})
+
+it('USD 与北辰余额单位分项展示，不生成混合合计', async () => {
+  const data = response()
+  const mixed = side(0, '27.5', {
+    unit: null, mixed_units: true, actual_cost: null,
+    amounts_by_unit: [
+      { unit: 'USD', actual_cost: '3.5346' },
+      { unit: 'CNY', actual_cost: '0.25' },
+    ],
+  })
+  data.totals.upstream = mixed
+  Object.assign(data.totals.money, { actual_yuan: null, margin_yuan: null, margin_rate: null, margin_available: false })
+  data.models[0].upstream = mixed
+  mocks.reconciliation.mockResolvedValueOnce(data)
+  const view = mountView()
+  await flushPromises()
+  const amount = view.get('[data-kpi="actual-yuan"]')
+  expect(amount.text()).toContain('3.5346 USD')
+  expect(amount.text()).toContain('0.25 CNY')
+  expect(amount.text()).not.toContain('3.7846')
+  expect(view.text()).toContain('当前区间差额不可比')
 })
 
 beforeEach(() => {
@@ -206,6 +240,7 @@ describe('北辰区间对账', () => {
     expect(view.get('[data-kpi="margin-yuan"] strong').text()).toBe('+0.4')
     expect(view.get('[data-kpi="margin-yuan"] strong').classes()).toContain('positive')
     expect(view.get('.key-details tbody').text()).toContain('测试渠道')
+    expect(view.get('.model-details tbody').text()).toContain('1.05 积分')
     expect(view.text()).toContain('全部已记录数据')
     expect(view.text()).toContain('基础成本 1.5 元（北辰余额单位）')
     expect(view.get('[aria-label="日账覆盖"]').text()).toContain('差额率 24.2%')
@@ -548,6 +583,17 @@ describe('北辰区间对账', () => {
     expect(view.text()).toContain('当前范围无完整可比账日，差额不可比')
     expect(view.get('details').text()).toContain('2026-11-20 · 账日尚未结束、金额单位不可比')
     expect(view.find('[data-kpi="margin-yuan"]').exists()).toBe(false)
+  })
+
+  it('展示被隔离的坏行及稳定原因码，合法金额保持不受影响', async () => {
+    const result = response()
+    result.coverage.rejected_rows = 1
+    result.coverage.rejection_reasons = ['invalid_actual_cost']
+    mocks.reconciliation.mockResolvedValueOnce(result)
+    const view = mountView()
+    await flushPromises()
+    expect(view.text()).toContain('已隔离 1 条畸形官网流水')
+    expect(view.text()).toContain('invalid_actual_cost')
   })
 
   it('小于一积分的扣费正确换算为元，负差额使用红色', async () => {

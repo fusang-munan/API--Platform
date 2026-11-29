@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/catalog"
 	"github.com/starprince1234/Nebula-api/internal/domain"
+	"github.com/starprince1234/Nebula-api/internal/lifecycle"
 )
 
 const (
@@ -56,6 +57,7 @@ type fetchResult struct {
 	catalog              *keyCatalogScan
 	usagePages           keyUsageScanTrace
 	billingMissingFields []string
+	session              websiteSessionVersion
 }
 
 type keyCatalogScan struct {
@@ -72,7 +74,8 @@ func (s *Service) Run(ctx context.Context) {
 	}
 	ticker := time.NewTicker(sweepInterval)
 	defer ticker.Stop()
-	for ctx.Err() == nil {
+	draining := lifecycle.Draining(ctx)
+	for ctx.Err() == nil && draining.Err() == nil {
 		sweep, cancel := context.WithTimeout(ctx, sweepTimeout)
 		if err := s.syncWithWebsite(sweep, nil); err != nil && ctx.Err() == nil {
 			slog.Warn("北辰后台同步未完成", "code", domain.ErrorCode(err))
@@ -80,6 +83,8 @@ func (s *Service) Run(ctx context.Context) {
 		cancel()
 		select {
 		case <-ctx.Done():
+			return
+		case <-draining.Done():
 			return
 		case <-ticker.C:
 		}
@@ -125,14 +130,20 @@ func (s *Service) SyncCredential(ctx context.Context, providerID, credentialID u
 	discovery, finish := context.WithTimeout(ctx, receiptKeyTimeout)
 	discoveryErr := s.discoverChannelKeys(discovery, &credentialID)
 	finish()
+	inventory, finish := context.WithTimeout(ctx, jobTimeout)
+	report, inventoryErr := s.RefreshWebsiteKeys(inventory, providerID)
+	finish()
+	if inventoryErr == nil && report.Status != "current" {
+		inventoryErr = errors.New(report.LastError)
+	}
 	if err := s.executeSyncJobs(ctx, []syncJob{
 		{provider: providerID, credential: credentialID, kind: "key_usage"},
 		{provider: providerID, credential: credentialID, kind: "billing"},
 	}, true); err != nil {
 		return err
 	}
-	if discoveryErr != nil {
-		return unavailable("渠道已同步，但北辰官网的 Key 身份待确认", discoveryErr)
+	if err := errors.Join(discoveryErr, inventoryErr); err != nil {
+		return unavailable("渠道已同步，但北辰官网的 Key 身份或清单待确认", err)
 	}
 	return nil
 }
@@ -269,7 +280,9 @@ UPDATE beichen_key_observations SET models_error=$3,usage_error=$3 WHERE credent
 		return false, s.finishJob(ctx, job, lease, credential, result, manual)
 	}
 	deadline, cancel := context.WithTimeout(ctx, jobTimeout)
-	result := s.fetchJob(deadline, job, credential, key, manual)
+	var session websiteSessionVersion
+	result := s.fetchJob(context.WithValue(deadline, websiteSessionVersionKey{}, &session), job, credential, key, manual)
+	result.session = session
 	cancel()
 	return false, s.finishJob(ctx, job, lease, credential, result, manual)
 }
@@ -431,7 +444,7 @@ func saveBilling(ctx context.Context, tx *sql.Tx, credentialID uuid.UUID, info b
 		return recordDatasetError(ctx, tx, credentialID, "prices", err.Error())
 	}
 	for _, row := range prices {
-		if err := savePrice(ctx, tx, credentialID, row.Model, "upstream", basis, "billing", nil, row.Rates, effectiveAt); err != nil {
+		if _, err := savePrice(ctx, tx, credentialID, row.Model, "upstream", basis, "billing", nil, row.Rates, effectiveAt); err != nil {
 			return err
 		}
 	}
@@ -512,6 +525,23 @@ func (s *Service) finishJob(ctx context.Context, job syncJob, lease uuid.UUID, c
 		}
 		return errors.Join(err, errors.New("同步期间北辰凭据或供应商已变化"))
 	}
+	if result.session.fenced || len(result.session.token) != 0 {
+		current, unlock, err := s.lockWebsiteSessionVersion(ctx, tx, job.provider, result.session)
+		if err != nil {
+			return err
+		}
+		if unlock != nil {
+			defer unlock()
+		}
+		if !current {
+			_, err := tx.ExecContext(ctx, `UPDATE beichen_datasets SET lease_id=NULL, lease_until=NULL, next_attempt=clock_timestamp()
+WHERE credential_id=$1 AND kind=$2 AND lease_id=$3`, job.credential, job.leaseKind(), lease)
+			if err == nil {
+				err = tx.Commit()
+			}
+			return errors.Join(err, errWebsiteKeySessionChanged)
+		}
+	}
 	if result.billing != nil {
 		err = result.billing.save(ctx, tx, job, credential.updatedAt, &result)
 	} else if result.save != nil {
@@ -577,10 +607,8 @@ func (s *Service) finishJob(ctx context.Context, job syncJob, lease uuid.UUID, c
 	}
 	var failures int
 	var retryAt *time.Time
-	if result.catalog != nil {
-		if at := catalog.BeichenRetryAt(result.catalog.err); !at.IsZero() {
-			retryAt = &at
-		}
+	if at := catalog.BeichenRetryAt(errors.Join(result.err, result.partialErr)); !at.IsZero() {
+		retryAt = &at
 	}
 	err = tx.QueryRowContext(ctx, `
 WITH completed AS (SELECT clock_timestamp() AS at)

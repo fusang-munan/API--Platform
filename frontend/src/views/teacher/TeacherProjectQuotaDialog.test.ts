@@ -1,28 +1,30 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { APIError, patch } from '../../api/client'
+import { APIError } from '../../api/client'
 import { teacherAPI } from '../../api/teacher'
-import type { Project, ProjectUsage } from '../../api/types'
+import type { Organization, Project, ProjectUsage } from '../../api/types'
 import AppDialog from '../../components/AppDialog.vue'
 import { calculateCredits } from '../../utils/format'
 import TeacherProjects from './TeacherProjects.vue'
+import TeacherOrganizations from './TeacherOrganizations.vue'
 import TeacherProjectQuotaDialog from './TeacherProjectQuotaDialog.vue'
 
-vi.mock('../../api/client', async original => ({
-  ...await original<typeof import('../../api/client')>(),
-  patch: vi.fn(),
-}))
 vi.mock('../../api/teacher', () => ({ teacherAPI: {
   projectUsage: vi.fn(), updateMemberQuota: vi.fn(), organizations: vi.fn(), projects: vi.fn(),
-  mentorApplications: vi.fn(), projectBudgets: vi.fn(),
+  mentorApplications: vi.fn(), projectBudgets: vi.fn(), updateProject: vi.fn(), updateProjectBudget: vi.fn(),
+  updateOrganization: vi.fn(), projectMentorCandidates: vi.fn(),
 } }))
 vi.mock('../../composables/useToast', () => ({ useToast: () => ({ success: vi.fn() }) }))
 
 const currentMonth = '2026-11'
+const noPending = { pending: '0', in_flight_credits: '0', pending_review_credits: '0', pending_review_calls: 0, pending_review_tokens: null }
+const reserved = { ...noPending, pending: '10', in_flight_credits: '4', pending_review_credits: '6', pending_review_calls: 1, pending_review: true }
+const quotaWrite = (monthly_credits: string, expected_monthly_credits: string) => ({ monthly_credits, expected_monthly_credits, month: currentMonth })
 const project: Project = {
   id: 'project-1', name: '教学实验', organization_id: 'org-1', status: 'active',
-  has_mentor: true, monthly_credit_quota: '1000', mentors: [],
+  has_mentor: true, monthly_credit_quota: '1000', mentors: [], updated_at: '2026-11-20T08:00:00.000001Z',
 }
+const organization: Organization = { id: 'org-1', name: '教学组织', status: 'active', updated_at: project.updated_at }
 const stubs = {
   AppDialog: {
     props: ['open', 'title', 'size'], emits: ['update:open'],
@@ -37,11 +39,11 @@ const wrappers: VueWrapper[] = []
 function fixture(): ProjectUsage {
   return {
     project_id: project.id, project_name: project.name, month: currentMonth,
-    quota: '1000', allocated: '100', available: '900', charged: '25', pending: '10', pending_review: true,
+    quota: '1000', allocated: '100', available: '900', charged: '25', spendable: '965', ...reserved,
     members: [
-      { user_id: 'student-1', user_name: '学生甲', is_student: true, quota: '100', credits: '25', pending: '10',
-        available: '65', pending_review: true, keys: [], free_models: [] },
-      { user_id: 'mentor-1', user_name: '导师乙', is_student: false, quota: '0', credits: '0', pending: '0',
+      { user_id: 'student-1', user_name: '学生甲', is_student: true, student_status: 'active', quota: '100', credits: '25',
+        available: '65', ...reserved, keys: [], free_models: [] },
+      { user_id: 'mentor-1', user_name: '导师乙', is_student: false, student_status: 'historical', quota: '0', credits: '0', ...noPending,
         available: '0', keys: [], free_models: [] },
     ], models: [], free_models: [],
   }
@@ -49,7 +51,8 @@ function fixture(): ProjectUsage {
 
 function addStudent(quota = '0') {
   snapshot.members.push({
-    user_id: 'student-2', user_name: '学生乙', is_student: true, quota, available: quota, credits: '0', keys: [], free_models: [],
+    user_id: 'student-2', user_name: '学生乙', is_student: true, student_status: 'active', quota, available: quota, credits: '0',
+    ...noPending, keys: [], free_models: [],
   })
   snapshot.allocated = calculateCredits(snapshot.allocated, quota, 'add')
   snapshot.available = calculateCredits(snapshot.quota, snapshot.allocated, 'subtract')
@@ -71,12 +74,11 @@ beforeEach(() => {
   vi.setSystemTime(new Date('2026-11-20T08:00:00Z'))
   snapshot = fixture()
   vi.mocked(teacherAPI.projectUsage).mockImplementation(async (_id, month) => ({ ...structuredClone(snapshot), month: month ?? currentMonth }))
-  vi.mocked(teacherAPI.updateMemberQuota).mockImplementation(async (_projectID, id, quota) => saveFixtureQuota(id, quota))
-  vi.mocked(patch).mockResolvedValue(undefined)
+  vi.mocked(teacherAPI.updateMemberQuota).mockImplementation(async (_projectID, id, body) => saveFixtureQuota(id, body.monthly_credits))
   vi.mocked(teacherAPI.organizations).mockResolvedValue([])
   vi.mocked(teacherAPI.projects).mockResolvedValue([project])
   vi.mocked(teacherAPI.mentorApplications).mockResolvedValue([])
-  vi.mocked(teacherAPI.projectBudgets).mockResolvedValue([])
+  vi.mocked(teacherAPI.projectBudgets).mockResolvedValue({ data: [], meta: { partial: false, errors: [] } })
 })
 
 afterEach(() => {
@@ -117,14 +119,14 @@ describe('学生额度弹窗', () => {
     const scroll = wrapper.get('.quota-dialog > .quota-scroll[tabindex="0"]')
     const overview = scroll.get('.quota-layout > .quota-overview')
     expect(overview.get('.quota-summary').findAll('dt').map(term => term.text()))
-      .toEqual(['项目月额度', '已分配', '可再分配', '本月已消耗', '待核'])
+      .toEqual(['项目月额度', '已分配', '可再分配', '本月已消耗', '在途与待核'])
     const table = scroll.get('.quota-layout > .quota-members > table.quota-table')
     expect(table.findAll('thead th[scope="col"]').map(cell => cell.text()))
-      .toEqual(['成员', '已分配', '已用', '待核', '剩余', '本月新额度'])
+      .toEqual(['成员', '已分配', '已用', '在途与待核', '剩余', '本月新额度'])
     const row = memberRow(wrapper)
     expect(row.get('th[scope="row"]').text()).toContain('学生甲')
     expect(row.findAll('.quota-cell-label').map(label => label.text()))
-      .toEqual(['已分配', '已用', '待核', '剩余', '本月新额度'])
+      .toEqual(['已分配', '已用', '在途与待核', '剩余', '本月新额度'])
     expect(row.get('.quota-entry > .quota-row-form').find('input[inputmode="decimal"]').exists()).toBe(true)
     expect(wrapper.get('.quota-dialog > .quota-footer').find('.quota-save-batch').exists()).toBe(true)
     expect(scroll.find('.quota-footer').exists()).toBe(false)
@@ -143,7 +145,7 @@ describe('学生额度弹窗', () => {
     await row.get('input').setValue('150.125')
     await row.get('form').trigger('submit')
     await flushPromises()
-    expect(teacherAPI.updateMemberQuota).toHaveBeenCalledExactlyOnceWith(project.id, 'student-1', '150.125')
+    expect(teacherAPI.updateMemberQuota).toHaveBeenCalledExactlyOnceWith(project.id, 'student-1', quotaWrite('150.125', '100'))
     expect(wrapper.emitted('saved')).toHaveLength(1)
     expect(teacherAPI.projectUsage).toHaveBeenCalledTimes(2)
     expect(row.text()).toContain('115.125')
@@ -161,7 +163,7 @@ describe('学生额度弹窗', () => {
     await row.get('input').setValue('35')
     await row.get('form').trigger('submit')
     await flushPromises()
-    expect(teacherAPI.updateMemberQuota).toHaveBeenCalledExactlyOnceWith(project.id, 'student-1', '35')
+    expect(teacherAPI.updateMemberQuota).toHaveBeenCalledExactlyOnceWith(project.id, 'student-1', quotaWrite('35', '100'))
   })
 
   it.each(['-1', '10.1234', '1e3', '', 'NaN'])('行内提示非法额度 %s', async value => {
@@ -195,31 +197,28 @@ describe('学生额度弹窗', () => {
     expect(row.get('.quota-preview').text()).toContain('无需补足')
     expect(row.get('.quota-save-row').attributes('disabled')).toBeDefined()
     await row.get('form').trigger('submit')
-    expect(patch).not.toHaveBeenCalled()
     expect(teacherAPI.updateMemberQuota).not.toHaveBeenCalled()
   })
 
   it('补足已用覆盖待核并向上取足三位小数，预览后才提交只升不降的写入', async () => {
     snapshot.members[0].credits = '95.000000000001'
-    vi.mocked(patch).mockImplementationOnce(async () => saveFixtureQuota('student-1', '105.001'))
+    vi.mocked(teacherAPI.updateMemberQuota).mockImplementationOnce(async () => saveFixtureQuota('student-1', '105.001'))
     const row = memberRow(await render())
     await row.get('.quota-top-up').trigger('click')
     expect(row.get('input').element.value).toBe('105.001')
     expect(row.get('.quota-preview').text()).toContain('100 → 105.001 积分')
-    expect(patch).not.toHaveBeenCalled()
+    expect(teacherAPI.updateMemberQuota).not.toHaveBeenCalled()
     await row.get('form').trigger('submit')
     await flushPromises()
-    expect(patch).toHaveBeenCalledExactlyOnceWith(
-      '/api/v1/teacher/projects/project-1/members/student-1/monthly-credit-quota',
-      { monthly_credits: '105.001', increase_only: true },
+    expect(teacherAPI.updateMemberQuota).toHaveBeenCalledExactlyOnceWith(
+      project.id, 'student-1', { ...quotaWrite('105.001', '100'), increase_only: true },
     )
-    expect(teacherAPI.updateMemberQuota).not.toHaveBeenCalled()
     expect(row.get('[role="status"]').text()).toBe('已保存')
   })
 
   it('补足与服务端更新冲突后保留原输入，重读已提高的额度并要求重新预览', async () => {
     snapshot.members[0].credits = '95'
-    vi.mocked(patch).mockImplementationOnce(async () => {
+    vi.mocked(teacherAPI.updateMemberQuota).mockImplementationOnce(async () => {
       saveFixtureQuota('student-1', '120')
       throw new APIError('member quota is already higher', 409, 'INVALID_STATE_TRANSITION')
     })
@@ -240,30 +239,32 @@ describe('学生额度弹窗', () => {
 
   it('待核列分别显示积分和 Token，并区分确认的零值、未知和有调用待核', async () => {
     addStudent()
-    Object.assign(snapshot, { tokens_missing: 1250 })
-    Object.assign(snapshot.members[0], { pending: '0.000', tokens_missing: 1210 })
-    Object.assign(snapshot.members[1], { tokens_missing: 0 })
+    Object.assign(snapshot, { pending_review_calls: 2, pending_review_tokens: '1250' })
+    Object.assign(snapshot.members[0], { pending_review_credits: '0', pending_review_tokens: '1210' })
+    Object.assign(snapshot.members[1], { pending_review_calls: 1, pending_review_tokens: '0', pending_review: true })
+    Object.assign(snapshot.members[2], { pending_review_calls: 1, pending_review_tokens: null, pending_review: true })
     const wrapper = await render()
-    expect(wrapper.get('.quota-summary .quota-pending').text()).toContain('积分 10')
+    expect(wrapper.get('.quota-summary .quota-pending').text()).toContain('在途 4 积分')
+    expect(wrapper.get('.quota-summary .quota-pending').text()).toContain('待核预留 6 积分')
     expect(wrapper.get('.quota-summary .quota-pending').text()).toContain('Token 1,250')
     const unpriced = memberRow(wrapper).get('.quota-pending')
-    expect(unpriced.text()).toContain('积分 —')
+    expect(unpriced.text()).toContain('待核预留 0 积分')
     expect(unpriced.text()).toContain('Token 1,210')
-    expect(unpriced.text()).toContain('有调用待核')
-    expect(memberRow(wrapper, 'mentor-1').get('.quota-pending').text()).toContain('积分 0')
+    expect(unpriced.text()).toContain('待核 1 笔')
+    expect(memberRow(wrapper, 'mentor-1').get('.quota-pending').text()).toContain('待核预留 0 积分')
     expect(memberRow(wrapper, 'mentor-1').get('.quota-pending').text()).toContain('Token 0')
     const missing = memberRow(wrapper, 'student-2').get('.quota-pending')
-    expect(missing.text()).toContain('积分 —')
-    expect(missing.text()).toContain('Token —')
+    expect(missing.text()).toContain('待核预留 0 积分')
+    expect(missing.text()).toContain('Token 未知')
   })
 
   it('批量填入只写学生输入，逐行报告保存状态，失败行可用原输入重试', async () => {
     addStudent()
     let finishFirst!: () => void
     vi.mocked(teacherAPI.updateMemberQuota)
-      .mockImplementationOnce(async (_projectID, id, quota) => {
+      .mockImplementationOnce(async (_projectID, id, body) => {
         await new Promise<void>(resolve => { finishFirst = resolve })
-        saveFixtureQuota(id, quota)
+        saveFixtureQuota(id, body.monthly_credits)
       })
       .mockRejectedValueOnce(new Error('模拟保存失败'))
     const wrapper = await render()
@@ -289,8 +290,8 @@ describe('学生额度弹窗', () => {
 
     await second.get('form').trigger('submit')
     await flushPromises()
-    expect(teacherAPI.updateMemberQuota).toHaveBeenNthCalledWith(2, project.id, 'student-2', '180.125')
-    expect(teacherAPI.updateMemberQuota).toHaveBeenNthCalledWith(3, project.id, 'student-2', '180.125')
+    expect(teacherAPI.updateMemberQuota).toHaveBeenNthCalledWith(2, project.id, 'student-2', quotaWrite('180.125', '0'))
+    expect(teacherAPI.updateMemberQuota).toHaveBeenNthCalledWith(3, project.id, 'student-2', quotaWrite('180.125', '0'))
     expect(second.get('[role="status"]').text()).toBe('已保存')
     expect(wrapper.emitted('saved')).toHaveLength(2)
   })
@@ -303,7 +304,7 @@ describe('学生额度弹窗', () => {
     expect(memberRow(wrapper, 'student-2').find('[role="alert"]').exists()).toBe(false)
     await wrapper.get('.quota-save-batch').trigger('click')
     await flushPromises()
-    expect(teacherAPI.updateMemberQuota).toHaveBeenCalledExactlyOnceWith(project.id, 'student-1', '140')
+    expect(teacherAPI.updateMemberQuota).toHaveBeenCalledExactlyOnceWith(project.id, 'student-1', quotaWrite('140', '100'))
     const second = memberRow(wrapper, 'student-2')
     expect(second.get('[role="alert"]').text()).toContain('超过项目可再分配的 110 积分')
     expect(second.get('input').element.value).toBe('140')
@@ -317,8 +318,8 @@ describe('学生额度弹窗', () => {
     expect(memberRow(wrapper).get('[role="alert"]').text()).toContain('50 积分')
     await wrapper.get('.quota-save-batch').trigger('click')
     await flushPromises()
-    expect(teacherAPI.updateMemberQuota).toHaveBeenNthCalledWith(1, project.id, 'student-2', '200')
-    expect(teacherAPI.updateMemberQuota).toHaveBeenNthCalledWith(2, project.id, 'student-1', '200')
+    expect(teacherAPI.updateMemberQuota).toHaveBeenNthCalledWith(1, project.id, 'student-2', quotaWrite('200', '250'))
+    expect(teacherAPI.updateMemberQuota).toHaveBeenNthCalledWith(2, project.id, 'student-1', quotaWrite('200', '100'))
     expect(memberRow(wrapper).get('[role="status"]').text()).toBe('已保存')
   })
 
@@ -329,9 +330,11 @@ describe('学生额度弹窗', () => {
     const inactive = await render({ project: { ...project, status: 'inactive' } })
     expect(inactive.text()).toContain('项目已停用')
     expect(memberRow(inactive).find('input').exists()).toBe(false)
-    snapshot.members[0].is_student = undefined
+    snapshot.members[0].is_student = false
+    snapshot.members[0].student_status = 'historical'
     const current = await render()
-    expect(memberRow(current, 'mentor-1').text()).toContain('导师只读')
+    expect(memberRow(current, 'mentor-1').text()).toContain('历史成员')
+    expect(memberRow(current, 'mentor-1').text()).toContain('只读')
     expect(memberRow(current, 'mentor-1').find('input').exists()).toBe(false)
     expect(memberRow(current).find('input').exists()).toBe(false)
     expect(current.find('.quota-batch').exists()).toBe(false)
@@ -384,10 +387,135 @@ describe('学生额度弹窗', () => {
     vi.mocked(teacherAPI.projectUsage).mockRejectedValueOnce(new Error('模拟读取失败'))
     const wrapper = await render()
     expect(wrapper.get('[role="alert"]').text()).toContain('读取学生额度失败')
+    expect(wrapper.text()).not.toContain('暂无成员用量')
+    expect(wrapper.text()).not.toContain('尚未分配')
     await button(wrapper, '重新加载').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('尚未分配')
     expect(wrapper.find('[data-donut]').exists()).toBe(false)
+  })
+
+  it('分配图计入停用学生，禁止在新账月沿用旧弹窗的调额草稿', async () => {
+    addStudent('40')
+    Object.assign(snapshot.members[2], { is_student: false, student_status: 'disabled', user_name: '停用学生' })
+    const wrapper = await render()
+    expect(wrapper.get('.quota-summary').text()).toContain('已分配140')
+    expect(wrapper.findComponent(stubs.CreditDonut).props('segments')).toContainEqual({
+      name: '停用学生（停用）', value: 40000, displayValue: '40',
+    })
+    expect(memberRow(wrapper, 'student-2').text()).toContain('学生已停用')
+    expect(memberRow(wrapper, 'student-2').find('input').exists()).toBe(false)
+    const row = memberRow(wrapper)
+    await row.get('input').setValue('110')
+    vi.setSystemTime(new Date('2026-11-30T16:00:00Z'))
+    await row.get('form').trigger('submit')
+    expect(teacherAPI.updateMemberQuota).not.toHaveBeenCalled()
+    expect(wrapper.get('[role="alert"]').text()).toContain('账月已变化')
+    expect(row.get('input').element.value).toBe('110')
+  })
+})
+
+it('项目原入口用一次 PATCH 保存名称和月额度，失败后保留内容可重试', async () => {
+  vi.mocked(teacherAPI.organizations).mockResolvedValue([organization])
+  vi.mocked(teacherAPI.updateProject)
+    .mockRejectedValueOnce(new APIError('budget conflict', 409, 'PROJECT_QUOTA_ALLOCATION_EXCEEDED'))
+    .mockResolvedValueOnce({ ...project, name: '修改后的项目', monthly_credit_quota: '75' })
+  const page = mount(TeacherProjects, { global: { stubs } })
+  wrappers.push(page)
+  await flushPromises()
+  await button(page, '编辑').trigger('click')
+  const dialog = page.get('[role="dialog"]')
+  const name = dialog.get<HTMLInputElement>('input:not([inputmode])')
+  const quota = dialog.get<HTMLInputElement>('input[inputmode="decimal"]')
+  await name.setValue('修改后的项目')
+  await quota.setValue('70')
+  await dialog.get('form').trigger('submit')
+  await flushPromises()
+  expect(dialog.get('[role="alert"]').text()).toContain('项目月额度')
+  expect(name.element.value).toBe('修改后的项目')
+  expect(quota.element.value).toBe('70')
+  expect(teacherAPI.projects).toHaveBeenCalledTimes(1)
+  expect(teacherAPI.updateProject).toHaveBeenCalledExactlyOnceWith(project.id, {
+    name: '修改后的项目', monthly_credit_quota: '70', month: currentMonth, expected_updated_at: project.updated_at,
+  })
+  await quota.setValue('75')
+  await dialog.get('form').trigger('submit')
+  await flushPromises()
+  expect(teacherAPI.updateProject).toHaveBeenLastCalledWith(project.id, {
+    name: '修改后的项目', monthly_credit_quota: '75', month: currentMonth, expected_updated_at: project.updated_at,
+  })
+  expect(teacherAPI.updateProjectBudget).not.toHaveBeenCalled()
+  expect(teacherAPI.projects).toHaveBeenCalledTimes(2)
+  expect(page.find('[role="dialog"]').exists()).toBe(false)
+})
+
+it('项目页慢账月和旧项目的导师候选都无法覆盖已选范围', async () => {
+  const secondProject = { ...project, id: 'project-2', name: '另一项目' }
+  vi.mocked(teacherAPI.projects).mockResolvedValue([project, secondProject])
+  const budget = {
+    ...fixture(), id: project.id, organization_id: project.organization_id, name: project.name,
+    status: project.status, updated_at: project.updated_at!,
+  }
+  let oldBudgets!: (value: Awaited<ReturnType<typeof teacherAPI.projectBudgets>>) => void
+  vi.mocked(teacherAPI.projectBudgets)
+    .mockImplementationOnce(() => new Promise(resolve => { oldBudgets = resolve }))
+    .mockResolvedValueOnce({ data: [{ ...budget, quota: '233', month: '2026-10' }], meta: {} })
+  let oldCandidates!: (value: Awaited<ReturnType<typeof teacherAPI.projectMentorCandidates>>) => void
+  vi.mocked(teacherAPI.projectMentorCandidates)
+    .mockImplementationOnce(() => new Promise(resolve => { oldCandidates = resolve }))
+    .mockResolvedValueOnce({ data: [{ id: 'm2', name: '当前候选', email: 'm2@example.test', is_member: false }], meta: {} })
+  const page = mount(TeacherProjects, { global: { stubs } })
+  wrappers.push(page)
+  await flushPromises()
+  await page.get('input[type="month"]').setValue('2026-10')
+  await flushPromises()
+  expect(page.text()).toContain('月额度 233')
+  oldBudgets({ data: [{ ...budget, quota: '999' }], meta: {} })
+  await flushPromises()
+  expect(page.text()).toContain('月额度 233')
+  expect(page.text()).not.toContain('月额度 999')
+  const buttons = page.findAll('button').filter(item => item.text() === '导师管理')
+  await buttons[0].trigger('click')
+  await button(page, '添加导师').trigger('click')
+  await page.get('[role="dialog"] button[aria-label="关闭"]').trigger('click')
+  await buttons[1].trigger('click')
+  await button(page, '添加导师').trigger('click')
+  await flushPromises()
+  oldCandidates({ data: [{ id: 'm1', name: '旧项目候选', email: 'm1@example.test', is_member: false }], meta: {} })
+  await flushPromises()
+  const dialog = page.get('[role="dialog"]')
+  expect(dialog.text()).toContain('另一项目')
+  expect(dialog.text()).toContain('当前候选')
+  expect(dialog.text()).not.toContain('旧项目候选')
+})
+
+it('组织改名重试沿用停用后的版本，只发明确修改的字段', async () => {
+  const stopped = { ...organization, status: 'inactive' as const, updated_at: '2026-11-20T08:00:00.000002Z' }
+  vi.mocked(teacherAPI.organizations).mockResolvedValueOnce([organization]).mockResolvedValue([stopped])
+  vi.mocked(teacherAPI.updateOrganization)
+    .mockRejectedValueOnce(new APIError('资料已被其他操作修改', 409, 'INVALID_STATE_TRANSITION'))
+    .mockResolvedValueOnce({ ...stopped, name: '新的组织名' })
+  const page = mount(TeacherOrganizations, { global: { stubs } })
+  wrappers.push(page)
+  await flushPromises()
+  await button(page, '编辑').trigger('click')
+  const dialog = page.get('[role="dialog"]')
+  const name = dialog.get<HTMLInputElement>('input')
+  await name.setValue('新的组织名')
+  await dialog.get('form').trigger('submit')
+  await flushPromises()
+  expect(name.element.value).toBe('新的组织名')
+  expect(teacherAPI.updateOrganization).toHaveBeenCalledExactlyOnceWith(organization.id, {
+    name: '新的组织名', expected_updated_at: organization.updated_at,
+  })
+  await button(page, '读取最新资料').trigger('click')
+  await flushPromises()
+  expect(dialog.get('[role="alert"]').text()).toContain('组织当前为停用')
+  expect(name.element.value).toBe('新的组织名')
+  await dialog.get('form').trigger('submit')
+  await flushPromises()
+  expect(teacherAPI.updateOrganization).toHaveBeenLastCalledWith(organization.id, {
+    name: '新的组织名', expected_updated_at: stopped.updated_at,
   })
 })
 

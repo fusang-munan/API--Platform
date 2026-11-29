@@ -28,8 +28,14 @@ func main() {
 		os.Exit(1)
 	}
 	defer client.Close()
-	dummyKey := []byte("01234567890123456789012345678901")
-	security, err := crypto.NewManager(dummyKey, dummyKey, dummyKey, cfg.ProviderEncryptionKey, time.Minute)
+	for _, warning := range cfg.SecurityWarnings {
+		slog.Warn("security configuration", "reason", warning)
+	}
+	security, err := crypto.NewRuntimeManager(nil, nil, nil, cfg.ProviderEncryptionKey, time.Minute,
+		crypto.KeyRotation{
+			NextEncryptionKey:  cfg.NextProviderEncryptionKey,
+			WriteNextEncrypted: cfg.WriteNextProviderEncryptionKey,
+		})
 	if err != nil {
 		slog.Error("create credential decryptor", "error", err)
 		os.Exit(1)
@@ -39,16 +45,26 @@ func main() {
 		Ent:     client,
 		Decrypt: security.DecryptCredential,
 	}
-	run := func() {
-		synced, err := runner.SyncActiveProviders(ctx)
+	run := func(daily bool) {
+		var synced int
+		var err error
+		if daily {
+			synced, err = runner.SyncActiveProviders(ctx)
+		} else {
+			synced, err = runner.RetryFailedProviders(ctx)
+		}
 		if err != nil {
-			slog.Error("provider catalog sync failed", "error", err)
+			slog.Error("provider catalog sync incomplete", "synced_keys", synced, "error", err)
 			return
 		}
-		slog.Info("provider catalog sync completed", "providers", synced)
+		if daily || synced > 0 {
+			slog.Info("provider catalog sync completed", "synced_keys", synced)
+		}
 	}
-	run()
-	location, _ := time.LoadLocation("Asia/Shanghai")
+	run(true)
+	location := time.FixedZone("UTC+8", 8*60*60)
+	retry := time.NewTicker(time.Minute)
+	defer retry.Stop()
 	for {
 		now := time.Now().In(location)
 		next := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, location)
@@ -57,8 +73,11 @@ func main() {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-retry.C:
+			timer.Stop()
+			run(!time.Now().Before(next))
 		case <-timer.C:
-			run()
+			run(true)
 		}
 	}
 }

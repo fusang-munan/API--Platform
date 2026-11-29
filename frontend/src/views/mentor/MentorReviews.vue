@@ -10,6 +10,7 @@ import LoadingRegion from '../../components/LoadingRegion.vue'
 import StatusBadge from '../../components/StatusBadge.vue'
 import { useLoadState } from '../../composables/useLoadState'
 import { useToast } from '../../composables/useToast'
+import { schoolMonth } from '../../utils/format'
 
 type Tab = 'pending' | 'reviewed'
 
@@ -17,6 +18,7 @@ const tab = ref<Tab>('pending')
 const rows = ref<ApiKey[]>([])
 const reviewTarget = ref<ApiKey | null>(null)
 const quotaTarget = ref<ApiKey | null>(null)
+const quotaMonth = ref('')
 const comment = ref('')
 const monthlyCredits = ref('')
 const quota = ref('')
@@ -148,6 +150,7 @@ function usageLabel(key: ApiKey) {
 
 function openQuota(row: ApiKey) {
   quotaTarget.value = row
+  quotaMonth.value = schoolMonth()
   quota.value = row.member_monthly_credits ?? ''
   error.value = ''
 }
@@ -158,9 +161,12 @@ function closeQuotaDialog() {
 }
 
 async function adjustQuota() {
-  if (!quotaTarget.value) return
+  const target = quotaTarget.value
+  if (!target || target.member_monthly_credits == null) return
   try {
-    await mentorAPI.updateQuota(quotaTarget.value.id, quota.value.trim())
+    await mentorAPI.updateQuota(target.id, {
+      monthly_credits: quota.value.trim(), expected_monthly_credits: target.member_monthly_credits, month: quotaMonth.value,
+    })
     toast.success('学生月额度已调整')
     closeQuotaDialog()
     await load()
@@ -339,7 +345,7 @@ onBeforeUnmount(() => window.removeEventListener('nebula:refresh', refresh))
     >
       <template v-if="quotaTarget">
         <p><strong>{{ quotaTarget.name }}</strong></p>
-        <p class="muted">{{ quotaTarget.project.name }} · 当前已用 {{ quotaTarget.member_used_credits ?? '0.000' }}</p>
+        <p class="muted">{{ quotaTarget.project.name }} · {{ quotaMonth }} · 当前已用 {{ quotaTarget.member_used_credits ?? '0.000' }}</p>
         <label>新月额度（credits）<input v-model="quota" inputmode="decimal"></label>
         <button type="button" class="button primary" @click="adjustQuota">确认调额</button>
       </template>

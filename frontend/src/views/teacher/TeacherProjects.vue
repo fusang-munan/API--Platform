@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ArrowLeftRight } from 'lucide-vue-next'
 import { teacherAPI } from '../../api/teacher'
-import type { Application, MentorCandidate, MentorSummary, Organization, Project, ProjectBudget } from '../../api/types'
+import type { Application, MentorCandidate, MentorSummary, Organization, Project, ProjectBudget, ProjectReadError, ProjectUpdate } from '../../api/types'
 import { APIError } from '../../api/client'
 import StatusBadge from '../../components/StatusBadge.vue'
 import AppDialog from '../../components/AppDialog.vue'
@@ -16,27 +16,36 @@ import { schoolMonth } from '../../utils/format'
 const orgs = ref<Organization[]>([])
 const projects = ref<Project[]>([])
 const budgets = ref<ProjectBudget[]>([])
+const budgetErrors = ref<ProjectReadError[]>([])
 const apps = ref<Application[]>([])
 const month = ref(schoolMonth())
 const organization = ref('')
 const query = ref('')
 const drawer = ref(false)
 const editing = ref<Project | null>(null)
+const editMonth = ref('')
+const saving = ref(false)
+const editError = ref('')
+const editConflict = ref(false)
 const manageProject = ref<Project | null>(null)
 const mentorPicker = ref<'add' | 'replace' | null>(null)
 const replacingMentor = ref<MentorSummary | null>(null)
 const candidates = ref<MentorCandidate[]>([])
 const candidateQuery = ref('')
 const candidateCursor = ref<string | null>(null)
+const candidateLoading = ref(false)
+const candidateError = ref('')
 const reviewing = ref<Application | null>(null)
 const approve = ref(false)
 const comment = ref('')
 const error = ref('')
 const toast = useToast()
 const loadState = useLoadState()
-const candidateLoadState = useLoadState()
 const detailProject = ref<Project | null>(null)
 const form = reactive({ organization_id: '', name: '', description: '', status: 'active' as 'active' | 'inactive', monthly_credit_quota: '' })
+let listRequest = 0
+let candidateRequest = 0
+let budgetScope = ''
 
 type Tab = 'projects' | 'pending'
 const tab = ref<Tab>('projects')
@@ -57,24 +66,40 @@ function toggleTab() {
 }
 
 async function load() {
+  const request = ++listRequest
+  const params = new URLSearchParams({ month: month.value, ...(organization.value ? { organization_id: organization.value } : {}) }).toString()
+  if (params !== budgetScope) {
+    budgets.value = []
+    budgetErrors.value = []
+  }
   await loadState.run(async () => {
     try {
-      const params = new URLSearchParams({ month: month.value, ...(organization.value ? { organization_id: organization.value } : {}) })
-      ;[orgs.value, projects.value, apps.value, budgets.value] = await Promise.all([
+      const [organizations, nextProjects, applications, nextBudgets] = await Promise.all([
         teacherAPI.organizations(),
         teacherAPI.projects(),
         teacherAPI.mentorApplications(),
-        teacherAPI.projectBudgets(params.toString()),
+        teacherAPI.projectBudgets(params),
       ])
+      if (request !== listRequest) return
+      budgetScope = params
+      orgs.value = organizations
+      projects.value = nextProjects
+      apps.value = applications
+      budgets.value = nextBudgets.data
+      budgetErrors.value = nextBudgets.meta.errors ?? []
       error.value = ''
     } catch (e) {
-      error.value = msg(e)
+      if (request === listRequest) error.value = msg(e)
     }
   })
 }
 
 function open(project?: Project) {
+  if (saving.value) return
   editing.value = project ?? null
+  editMonth.value = schoolMonth()
+  editError.value = ''
+  editConflict.value = false
   Object.assign(form, {
     organization_id: project?.organization_id ?? '',
     name: project?.name ?? '',
@@ -86,42 +111,74 @@ function open(project?: Project) {
 }
 
 async function save() {
+  if (saving.value || editConflict.value) return
+  const project = editing.value
+  const newQuota = form.monthly_credit_quota.trim()
+  const changesQuota = quotaChanged.value
+  if (!newQuota) {
+    editError.value = '请填写月额度'
+    return
+  }
+  saving.value = true
+  editError.value = ''
   try {
-    if (editing.value) {
-      if (!form.monthly_credit_quota.trim()) {
-        error.value = '请填写月额度'
-        return
+    if (project) {
+      const body: ProjectUpdate = {
+        expected_updated_at: project.updated_at ?? '',
+        ...(form.name !== project.name ? { name: form.name } : {}),
+        ...(form.description !== (project.description ?? '') ? { description: form.description } : {}),
+        ...(form.status !== project.status ? { status: form.status } : {}),
+        ...(changesQuota ? { monthly_credit_quota: newQuota, month: editMonth.value } : {}),
       }
-      await teacherAPI.updateProject(editing.value.id, { name: form.name, description: form.description, status: form.status })
-      if (quotaChanged.value) {
-        await teacherAPI.updateProjectBudget(editing.value.id, {
-          monthly_credit_quota: form.monthly_credit_quota.trim(),
-        })
-      }
+      if (Object.keys(body).length > 1) await teacherAPI.updateProject(project.id, body)
     } else {
-      if (!form.monthly_credit_quota.trim()) {
-        error.value = '请填写月额度'
-        return
-      }
       await teacherAPI.createProject({
         organization_id: form.organization_id,
         name: form.name,
         description: form.description,
         status: form.status,
-        monthly_credit_quota: form.monthly_credit_quota.trim(),
+        monthly_credit_quota: newQuota,
       })
     }
-    toast.success(editing.value ? (quotaChanged.value ? '项目与额度已更新' : '项目已更新') : '项目已创建')
+    toast.success(project ? (changesQuota ? '项目与额度已更新' : '项目已更新') : '项目已创建')
     drawer.value = false
     await load()
   } catch (e) {
-    error.value = msg(e)
+    editError.value = msg(e)
+    editConflict.value = e instanceof APIError && e.code === 'INVALID_STATE_TRANSITION'
+  } finally {
+    saving.value = false
+  }
+}
+
+async function refreshEditVersion() {
+  const original = editing.value
+  if (!original || saving.value) return
+  saving.value = true
+  try {
+    const latest = (await teacherAPI.projects()).find(project => project.id === original.id)
+    if (!latest) {
+      editError.value = '未能读取该项目的最新资料，请重试。'
+      return
+    }
+    if (form.name === original.name) form.name = latest.name
+    if (form.description === (original.description ?? '')) form.description = latest.description ?? ''
+    if (form.status === original.status) form.status = latest.status
+    if (!quotaChanged.value) form.monthly_credit_quota = latest.monthly_credit_quota ?? ''
+    editing.value = latest
+    editMonth.value = schoolMonth()
+    editConflict.value = false
+    editError.value = `已读取最新资料，当前月额度为 ${latest.monthly_credit_quota}。请核对草稿后再次保存。`
+  } catch (e) {
+    editError.value = msg(e)
+  } finally {
+    saving.value = false
   }
 }
 
 async function toggle(project: Project) {
   try {
-    await teacherAPI.updateProject(project.id, { status: project.status === 'active' ? 'inactive' : 'active' })
+    await teacherAPI.updateProject(project.id, { expected_updated_at: project.updated_at ?? '', status: project.status === 'active' ? 'inactive' : 'active' })
     await load()
   } catch (e) {
     error.value = msg(e)
@@ -142,8 +199,15 @@ function closeMentorPicker() {
   mentorPicker.value = null
   replacingMentor.value = null
   candidateQuery.value = ''
+  invalidateCandidates()
+}
+
+function invalidateCandidates() {
+  candidateRequest += 1
   candidateCursor.value = null
   candidates.value = []
+  candidateLoading.value = false
+  candidateError.value = ''
 }
 
 function openAddPicker() {
@@ -165,27 +229,28 @@ function openReplacePicker(mentor: MentorSummary) {
 async function refreshManageProject() {
   const projectID = manageProject.value?.id
   await load()
-  if (projectID) {
+  if (projectID && manageProject.value?.id === projectID) {
     manageProject.value = projects.value.find(project => project.id === projectID) ?? manageProject.value
   }
 }
 
 async function searchCandidates(reset = true) {
-  if (!manageProject.value) return
-  await candidateLoadState.run(async () => {
-    try {
-      const page = await teacherAPI.projectMentorCandidates(
-        manageProject.value!.id,
-        candidateQuery.value,
-        reset ? '' : candidateCursor.value ?? '',
-        20,
-      )
-      candidates.value = reset ? page.data : [...candidates.value, ...page.data]
-      candidateCursor.value = page.meta.next_cursor ?? null
-    } catch (e) {
-      error.value = msg(e)
-    }
-  })
+  const projectID = manageProject.value?.id
+  if (!projectID || !mentorPicker.value || (!reset && (candidateLoading.value || !candidateCursor.value))) return
+  if (reset) invalidateCandidates()
+  const request = ++candidateRequest
+  candidateLoading.value = true
+  candidateError.value = ''
+  try {
+    const page = await teacherAPI.projectMentorCandidates(projectID, candidateQuery.value, reset ? '' : candidateCursor.value ?? '', 20)
+    if (request !== candidateRequest) return
+    candidates.value = reset ? page.data : [...candidates.value, ...page.data]
+    candidateCursor.value = page.meta.next_cursor ?? null
+  } catch (e) {
+    if (request === candidateRequest) candidateError.value = msg(e)
+  } finally {
+    if (request === candidateRequest) candidateLoading.value = false
+  }
 }
 
 async function addMentor(candidate: MentorCandidate) {
@@ -254,16 +319,23 @@ function orgName(id: string) {
 
 function statsLine(project: Project) {
   const stats = budgetStats(project)
-  const quota = stats?.quota ?? project.monthly_credit_quota
-  if (!stats) return `月额度 ${quota}`
+  if (budgetErrors.value.some(error => error.project_id === project.id)) return '所选账月的额度读取失败'
+  if (!stats) return month.value === schoolMonth() ? `月额度 ${project.monthly_credit_quota}` : '所选账月暂无额度报表'
   return `月额度 ${stats.quota} · 已发给学生 ${stats.allocated} · 可再分配 ${stats.available} · 已消耗 ${stats.charged}`
 }
 
 function msg(e: unknown) {
-  return e instanceof APIError ? e.message : '请求失败'
+  if (!(e instanceof APIError)) return '请求失败，请重试。'
+  if (e.code === 'INVALID_STATE_TRANSITION') return e.serverMessage
+  if (e.code === 'PROJECT_QUOTA_ALLOCATION_EXCEEDED' && e.details && 'minimum' in e.details && typeof e.details.minimum === 'string') {
+    return `项目额度至少需 ${e.details.minimum} 积分。请修改后重试。`
+  }
+  return e.message
 }
 
+watch(candidateQuery, invalidateCandidates, { flush: 'sync' })
 onMounted(load)
+onBeforeUnmount(() => { listRequest += 1; candidateRequest += 1 })
 </script>
 
 <template>
@@ -293,6 +365,7 @@ onMounted(load)
       </div>
     </div>
     <p v-if="error" class="error banner">{{ error }}</p>
+    <p v-if="budgetErrors.length" class="error banner" role="alert">部分项目额度读取失败。{{ budgetErrors.map(item => item.project_name).join('、') }}</p>
     <section class="panel">
       <template v-if="tab === 'projects'">
         <div class="filter-grid project-filters">
@@ -339,14 +412,17 @@ onMounted(load)
       </template>
     </section>
 
-    <AppDialog :open="drawer" :title="editing ? '编辑项目' : '创建项目'" @update:open="drawer = $event">
+    <AppDialog :open="drawer" :title="editing ? '编辑项目' : '创建项目'" @update:open="open => !saving && (drawer = open)">
       <form @submit.prevent="save">
-        <label>所属组织<select v-model="form.organization_id" :disabled="Boolean(editing)" required><option value="">请选择</option><option v-for="org in orgs" :key="org.id" :value="org.id">{{ org.name }}</option></select></label>
-        <label>名称<input v-model="form.name" required /></label>
-        <label>月额度（credits）<input v-model="form.monthly_credit_quota" inputmode="decimal" required /></label>
-        <label>说明<textarea v-model="form.description" rows="3" /></label>
-        <label>状态<select v-model="form.status"><option value="active">启用</option><option value="inactive">停用</option></select></label>
-        <button class="button primary">保存</button>
+        <label>所属组织<select v-model="form.organization_id" :disabled="Boolean(editing) || saving" required><option value="">请选择</option><option v-for="org in orgs" :key="org.id" :value="org.id">{{ org.name }}</option></select></label>
+        <label>名称<input v-model="form.name" :disabled="saving" required /></label>
+        <label>月额度（credits）<input v-model="form.monthly_credit_quota" inputmode="decimal" :disabled="saving" required /></label>
+        <p v-if="editing" class="muted">调整额度的账月为 {{ editMonth }}。</p>
+        <label>说明<textarea v-model="form.description" rows="3" :disabled="saving" /></label>
+        <label>状态<select v-model="form.status" :disabled="saving"><option value="active">启用</option><option value="inactive">停用</option></select></label>
+        <p v-if="editError" class="error" role="alert">{{ editError }}</p>
+        <button v-if="editConflict" type="button" class="button secondary" :disabled="saving" @click="refreshEditVersion">读取最新资料</button>
+        <button class="button primary" :disabled="saving || editConflict">{{ saving ? '处理中…' : '保存' }}</button>
       </form>
     </AppDialog>
 
@@ -358,8 +434,8 @@ onMounted(load)
 
       <LoadingRegion
         v-if="mentorPicker"
-        :initial-loading="candidateLoadState.initialLoading.value"
-        :refreshing="candidateLoadState.refreshing.value"
+        :initial-loading="false"
+        :refreshing="candidateLoading"
         variant="list"
         label="正在加载导师"
       >
@@ -378,8 +454,9 @@ onMounted(load)
             选择
           </button>
         </article>
-        <p v-if="!pickerCandidates.length && !candidateLoadState.initialLoading.value" class="muted">没有可选择的导师</p>
-        <button v-if="candidateCursor" type="button" class="button ghost wide" @click="searchCandidates(false)">加载更多</button>
+        <p v-if="candidateError" class="error" role="alert">{{ candidateError }}</p>
+        <p v-else-if="!pickerCandidates.length && !candidateLoading" class="muted">没有可选择的导师</p>
+        <button v-if="candidateCursor" type="button" class="button ghost wide" :disabled="candidateLoading" @click="searchCandidates(false)">加载更多</button>
       </LoadingRegion>
 
       <article v-for="mentor in manageProject?.mentors ?? []" :key="mentor.id" class="list-row mentor-row">

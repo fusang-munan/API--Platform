@@ -87,6 +87,9 @@ func TestBeichenBillingDiagnosticsPostgres(t *testing.T) {
 	daily(keys[0], "pending", day, 10000)
 	call(keys[0], "receipt-only", day, "3", "receipt_actual_cost")
 	daily(keys[0], "receipt-only", day, 30000)
+	call(keys[0], "usd-export", day, "125", "gateway_usage_price")
+	exec(`INSERT INTO beichen_daily_usage(provider_id,credential_id,day,model,requests,billed_upstream_micros,source,actor_id)
+VALUES($1,$2,$3::text::date,'usd-export',1,1250000,'export',$4)`, provider, keys[0], label, actor)
 	daily(keys[1], "upstream-only", day, 25000)
 	call(keys[2], "empty-day", day, "4", "gateway_usage_price")
 	// The verified empty day is evidence of zero, while an older public empty day is not.
@@ -106,6 +109,7 @@ func TestBeichenBillingDiagnosticsPostgres(t *testing.T) {
 		wantCheck{keys[0], "missing-cost", "missing", "2", "", ""},
 		wantCheck{keys[0], "pending", "missing", "", "1", ""},
 		wantCheck{keys[0], "receipt-only", "missing", "", "3", ""},
+		wantCheck{keys[0], "usd-export", "missing", "125", "", ""},
 		wantCheck{keys[1], "upstream-only", "anomaly", "0", "2.5", "-2.5"},
 		wantCheck{keys[2], "empty-day", "anomaly", "4", "0", "4"},
 		wantCheck{keys[3], "verified-website", "ok", "2", "2", "0"},
@@ -136,7 +140,7 @@ func TestBeichenBillingDiagnosticsPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report.LocalCalls != 11 || report.UpstreamRows != 3 || report.StartDay != label || report.EndDay != label ||
+	if report.LocalCalls != 12 || report.UpstreamRows != 3 || report.StartDay != label || report.EndDay != label ||
 		report.Timezone != "Asia/Shanghai" || len(report.SuspectedBypassWindows) != 1 {
 		t.Fatalf("wrong diagnostic totals/windows: %+v", report)
 	}
@@ -159,6 +163,9 @@ func TestBeichenBillingDiagnosticsPostgres(t *testing.T) {
 		expected[check.model] = check
 	}
 	for _, check := range report.DailyChecks {
+		if check.Model == "usd-export" && (cost(check.UpstreamCurrency) != "USD" || cost(check.UpstreamActualCost) != "1.25") {
+			t.Errorf("diagnostic lost unconverted export cost: %+v", check)
+		}
 		got := wantCheck{check.CredentialID, check.Model, check.Status, cost(check.LocalCredits), cost(check.UpstreamCredits), cost(check.DiffCredits)}
 		if got != expected[check.Model] || check.Day != label {
 			t.Errorf("check %+v, want %+v for %s", got, expected[check.Model], label)

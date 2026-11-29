@@ -53,7 +53,10 @@ it('shows the Key group read from the website and retains it after a session exp
     }],
   }
   api.beichenWebsiteKeys.mockResolvedValue(data)
-  api.refreshBeichenWebsiteKeys.mockResolvedValue({ ...data, status: 'session_expired' })
+  api.refreshBeichenWebsiteKeys.mockResolvedValue({
+    ...data, status: 'session_expired', last_error: '读取第 2 页失败，沿用上次清单',
+    failed_page: 2, match_issues: { insufficient_key_evidence: 1 },
+  })
   const wrapper = mount(BeichenWebsiteKeys, { props: { provider } })
   const details = wrapper.get('details')
   details.element.open = true
@@ -68,6 +71,9 @@ it('shows the Key group read from the website and retains it after a session exp
   await flushPromises()
   expect(api.refreshBeichenWebsiteKeys).toHaveBeenCalledWith('beichen')
   expect(wrapper.get('[role="status"]').text()).toContain('会话已过期')
+  expect(wrapper.text()).toContain('失败页码：第 2 页')
+  expect(wrapper.text()).toContain('读取第 2 页失败，沿用上次清单')
+  expect(wrapper.get('[aria-label="官网 Key 匹配问题"]').text()).toContain('凭据证据不足 · 1 项')
   expect(wrapper.get('tbody').text()).toContain('0.6x')
   wrapper.unmount()
 })

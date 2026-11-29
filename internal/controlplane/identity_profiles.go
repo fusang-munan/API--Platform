@@ -17,7 +17,7 @@ const (
 	IdentityTeacher = "teacher"
 )
 
-func (s *Service) listIdentities(ctx context.Context, account *ent.User) ([]string, error) {
+func listIdentities(ctx context.Context, db *ent.Client, account *ent.User) ([]string, error) {
 	if account.Status != user.StatusActive {
 		return nil, nil
 	}
@@ -25,7 +25,7 @@ func (s *Service) listIdentities(ctx context.Context, account *ent.User) ([]stri
 		return []string{IdentityTeacher}, nil
 	}
 	identities := make([]string, 0, 2)
-	hasStudent, err := s.db.StudentProfile.Query().
+	hasStudent, err := db.StudentProfile.Query().
 		Where(
 			studentprofile.UserIDEQ(account.ID),
 			studentprofile.StatusEQ(studentprofile.StatusActive),
@@ -37,7 +37,7 @@ func (s *Service) listIdentities(ctx context.Context, account *ent.User) ([]stri
 	if hasStudent {
 		identities = append(identities, IdentityStudent)
 	}
-	hasMentor, err := s.db.MentorProfile.Query().
+	hasMentor, err := db.MentorProfile.Query().
 		Where(
 			mentorprofile.UserIDEQ(account.ID),
 			mentorprofile.StatusEQ(mentorprofile.StatusActive),
@@ -53,30 +53,24 @@ func (s *Service) listIdentities(ctx context.Context, account *ent.User) ([]stri
 }
 
 func (s *Service) validateSessionIdentity(ctx context.Context, account *ent.User, identity string) error {
+	_, err := sessionIdentities(ctx, s.db, account, identity)
+	return err
+}
+
+func sessionIdentities(ctx context.Context, db *ent.Client, account *ent.User, identity string) ([]string, error) {
 	if account.Status != user.StatusActive {
-		return domain.NewError(domain.CodeAccountDisabled, "account is not active")
+		return nil, domain.NewError(domain.CodeAccountDisabled, "account is not active")
 	}
-	identities, err := s.listIdentities(ctx, account)
+	identities, err := listIdentities(ctx, db, account)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, item := range identities {
 		if item == identity {
-			return nil
+			return identities, nil
 		}
 	}
-	return domain.NewError(domain.CodeForbidden, "identity is not available")
-}
-
-func (s *Service) accountIdentities(ctx context.Context, userID uuid.UUID) ([]string, error) {
-	account, err := s.db.User.Query().Where(user.IDEQ(userID)).Only(ctx)
-	if ent.IsNotFound(err) {
-		return nil, domain.NewError(domain.CodeAuthenticationRequired, "user no longer exists")
-	}
-	if err != nil {
-		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "query user", err)
-	}
-	return s.listIdentities(ctx, account)
+	return nil, domain.NewError(domain.CodeForbidden, "identity is not available")
 }
 
 func (s *Service) EnsureActiveMentorProfile(ctx context.Context, userID uuid.UUID) error {

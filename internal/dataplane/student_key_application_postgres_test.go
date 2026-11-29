@@ -52,13 +52,16 @@ func TestStudentKeyApplicationWithoutModelsPostgres(t *testing.T) {
 		($1,$3,'Course',10000,now(),now()),($2,$3,'Legacy course',10000,now(),now())`, project, legacyProject, org)
 	exec(`INSERT INTO project_members(id,project_id,user_id,created_at)
 		VALUES(gen_random_uuid(),$1,$3,now()),(gen_random_uuid(),$2,$3,now())`, project, legacyProject, mentor)
+	exec(`INSERT INTO organization_members(id,organization_id,user_id,created_at)
+		VALUES(gen_random_uuid(),$1,$2,now())`, org, mentor)
+	exec(`INSERT INTO project_mentor_assignments(project_id,user_id) VALUES($1,$3),($2,$3)`, project, legacyProject, mentor)
 	serve := func(method, path, body string, userID uuid.UUID, role string, want int) []byte {
 		t.Helper()
 		token, _, err := manager.IssueAccessToken(userID, role)
 		if err != nil {
 			t.Fatal(err)
 		}
-		req := httptest.NewRequest(method, path, strings.NewReader(body)).WithContext(ctx)
+		req := httptest.NewRequest(method, "https://school.example"+path, strings.NewReader(body)).WithContext(ctx)
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
 		res := httptest.NewRecorder()
@@ -123,7 +126,7 @@ func TestStudentKeyApplicationWithoutModelsPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	var modelList struct{ Data []json.RawMessage }
-	req := httptest.NewRequest("GET", "/v1/models", nil).WithContext(ctx)
+	req := httptest.NewRequest("GET", "https://school.example/v1/models", nil).WithContext(ctx)
 	req.Header.Set("Authorization", "Bearer "+claim.Data.APIKey)
 	res := httptest.NewRecorder()
 	handler.ServeHTTP(res, req)

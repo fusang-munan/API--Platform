@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/catalog"
@@ -46,8 +47,8 @@ func (r *CrawlKeyModelComparison) compare(crawl directoryCrawl, entries []catalo
 		r.Error = "渠道页型号资料不完整"
 		return directoryGroup{}
 	}
-	group, err := selectWebsiteKeyCatalog(crawl.platforms, groupID)
-	if err != nil && !errors.Is(err, errPanelGroupNotFound) {
+	group, err := selectWebsiteGroupCatalog(crawl.platforms, groupID, false)
+	if err != nil {
 		r.Error = "渠道页分组资料不完整或有歧义"
 		return directoryGroup{}
 	}
@@ -107,14 +108,15 @@ type crawlKeyRate struct {
 	info         *billingInfo
 	groupDefault *json.Number
 	conflict     error
+	retryAt      time.Time
 }
 
 // The website inventory establishes which provisioned credentials belong to
 // this provider's web account. Each comparison rechecks its current group.
-func (s *Service) crawlKeyModels(ctx context.Context, provider uuid.UUID, crawl *directoryCrawl, panelToken string) ([]CrawlKeyModelComparison, string) {
+func (s *Service) crawlKeyModels(ctx context.Context, provider uuid.UUID, crawl *directoryCrawl, panelToken string) ([]CrawlKeyModelComparison, error) {
 	results := []CrawlKeyModelComparison{}
 	if s.db == nil || s.crypto == nil {
-		return results, ""
+		return results, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
 SELECT c.id, c.credential_ciphertext, p.channel, COALESCE(w.match_status='matched' AND inv.status='current'
@@ -125,7 +127,7 @@ LEFT JOIN beichen_website_keys w ON w.provider_id=c.provider_id AND w.credential
 LEFT JOIN beichen_website_key_sync inv ON inv.provider_id=w.provider_id
 WHERE c.provider_id=$1 AND c.status='active'
 ORDER BY p.channel`, provider)
-	const readFailed = "读取已配置北辰渠道失败"
+	readFailed := errors.New("读取已配置北辰渠道失败")
 	if err != nil {
 		return results, readFailed
 	}
@@ -148,7 +150,7 @@ ORDER BY p.channel`, provider)
 		for i := range results {
 			results[i].Error = "等待官网 Key 清单核对该渠道"
 		}
-		return results, ""
+		return results, crawlModelComparisonError(results)
 	}
 	var rates map[int64]json.Number
 	var rateErr error
@@ -160,7 +162,11 @@ ORDER BY p.channel`, provider)
 		return keys, err
 	})
 	if err != nil {
-		return results, "读取当前官网 Key 分组失败"
+		return results, catalog.WithRetryDeadline(errors.New("读取当前官网 Key 分组失败"), catalog.BeichenRetryAt(err))
+	}
+	retryAt := catalog.BeichenRetryAt(rateErr)
+	if retryAt.After(time.Now()) {
+		return results, catalog.WithRetryDeadline(errors.New("北辰官网账户倍率读取已退避"), retryAt)
 	}
 	keysPerGroup := make(map[int64]int)
 	for _, key := range keys {
@@ -184,7 +190,21 @@ ORDER BY p.channel`, provider)
 	round.Wait()
 	fallbackRates := mergeCrawlKeyRates(checkedRates)
 	crawl.applyAccountRates(rates, fallbackRates, rateErr)
-	return results, ""
+	for _, evidence := range checkedRates {
+		if evidence.retryAt.After(retryAt) {
+			retryAt = evidence.retryAt
+		}
+	}
+	return results, catalog.WithRetryDeadline(crawlModelComparisonError(results), retryAt)
+}
+
+func crawlModelComparisonError(results []CrawlKeyModelComparison) error {
+	for _, result := range results {
+		if result.State != "checked" {
+			return errors.New("部分北辰渠道的型号未完成核对")
+		}
+	}
+	return nil
 }
 
 // Any conflicting Key makes its whole group inconclusive. A later verified
@@ -304,24 +324,37 @@ func (s *Service) checkCrawlKeyModels(ctx context.Context, result *CrawlKeyModel
 		result.Error = "当前 Key 分组无法唯一确认"
 		return crawlKeyRate{}
 	}
-	entries, err := s.fetchKeyCatalog(ctx, key)
+	snapshot, err := catalog.FetchBeichenModelSnapshot(ctx, key, s.client)
 	if err != nil {
 		result.GroupID, result.State, result.Error = &identity.GroupID, "unavailable", err.Error()
-		return crawlKeyRate{}
+		if errors.Is(err, errKeyGroupNotAllowed) {
+			result.Error = errAccountRateConflict.Error() + "：" + result.Error
+			return crawlKeyRate{groupID: identity.GroupID, conflict: errAccountRateConflict}
+		}
+		return crawlKeyRate{retryAt: catalog.BeichenRetryAt(err)}
 	}
-	group := result.compare(crawl, entries, identity.GroupID)
+	group := result.compare(crawl, snapshot.Entries, identity.GroupID)
+	if !snapshot.Complete {
+		*result = newCrawlKeyModelComparison(result.Channel)
+		result.GroupID, result.Error = &identity.GroupID, "Key 型号清单缺少完整分页证据"
+	}
 	if _, listed := rates[group.ID]; listed || group.ID == 0 {
 		return crawlKeyRate{}
 	}
 	checked := crawlKeyRate{groupID: group.ID}
 	info, _, err := s.fetchVerifiedKeyAccountRate(ctx, target.credential, key, identity, group)
 	if errors.Is(err, errKeyGroupNotAllowed) {
-		result.State, result.Error = "unavailable", err.Error()
-		return crawlKeyRate{}
+		result.State, result.Error = "unavailable", errAccountRateConflict.Error()+"："+err.Error()
+		return crawlKeyRate{groupID: group.ID, conflict: errAccountRateConflict}
 	}
 	if errors.Is(err, errAccountRateConflict) {
 		result.Error = err.Error()
 		return crawlKeyRate{groupID: group.ID, conflict: err}
+	}
+	if retryAt := catalog.BeichenRetryAt(err); retryAt.After(time.Now()) {
+		result.State, result.Error = "unavailable", "北辰要求稍后核对渠道倍率"
+		checked.retryAt = retryAt
+		return checked
 	}
 	// A shared directory rate must not be attributed to multiple Keys.
 	if err == nil && keysPerGroup[group.ID] == 1 {

@@ -23,12 +23,12 @@ func TestResolveTurnUsesPreviousResponseChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	parentTurn := uuid.MustParse("018f5a2a-0000-7000-8000-000000000099")
-	keyID := uuid.New()
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT turn_id,call_index FROM gateway_calls WHERE upstream_response_id=$1 AND api_key_id=$2 AND turn_id IS NOT NULL ORDER BY created_at DESC LIMIT 1`)).
-		WithArgs("resp_prev", keyID).
+	scope := turnScope{keyID: uuid.New(), projectID: uuid.New(), userID: uuid.New()}
+	mock.ExpectQuery(regexp.QuoteMeta(`WHERE t.api_key_id=$1 AND t.project_id=$2 AND t.user_id=$3 AND c.upstream_response_id=$4`)).
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "resp_prev").
 		WillReturnRows(sqlmock.NewRows([]string{"turn_id", "call_index"}).AddRow(parentTurn, 2))
 
-	turnID, callIndex, createTurn, err := resolveTurn(context.Background(), tx, keyID, CallCorrelation{PreviousResponseID: "resp_prev"}, "")
+	turnID, callIndex, createTurn, err := resolveTurn(context.Background(), tx, scope, CallCorrelation{PreviousResponseID: "resp_prev"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,15 +50,15 @@ func TestResolveTurnUsesPreviousResponseSibling(t *testing.T) {
 		t.Fatal(err)
 	}
 	parentTurn := uuid.MustParse("018f5a2a-0000-7000-8000-000000000099")
-	keyID := uuid.New()
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT turn_id,call_index FROM gateway_calls WHERE upstream_response_id=$1 AND api_key_id=$2 AND turn_id IS NOT NULL ORDER BY created_at DESC LIMIT 1`)).
-		WithArgs("resp_prev", keyID).
+	scope := turnScope{keyID: uuid.New(), projectID: uuid.New(), userID: uuid.New()}
+	mock.ExpectQuery(regexp.QuoteMeta(`WHERE t.api_key_id=$1 AND t.project_id=$2 AND t.user_id=$3 AND c.upstream_response_id=$4`)).
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "resp_prev").
 		WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery(`SELECT c\.turn_id, MAX\(c\.call_index\)`).
-		WithArgs(keyID, "resp_prev").
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "resp_prev").
 		WillReturnRows(sqlmock.NewRows([]string{"turn_id", "max"}).AddRow(parentTurn, 4))
 
-	turnID, callIndex, createTurn, err := resolveTurn(context.Background(), tx, keyID, CallCorrelation{PreviousResponseID: "resp_prev"}, "")
+	turnID, callIndex, createTurn, err := resolveTurn(context.Background(), tx, scope, CallCorrelation{PreviousResponseID: "resp_prev"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,15 +79,15 @@ func TestResolveTurnCreatesNewTurnWithoutParent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	keyID := uuid.New()
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT turn_id,call_index FROM gateway_calls WHERE upstream_response_id=$1 AND api_key_id=$2 AND turn_id IS NOT NULL ORDER BY created_at DESC LIMIT 1`)).
-		WithArgs("resp_missing", keyID).
+	scope := turnScope{keyID: uuid.New(), projectID: uuid.New(), userID: uuid.New()}
+	mock.ExpectQuery(regexp.QuoteMeta(`WHERE t.api_key_id=$1 AND t.project_id=$2 AND t.user_id=$3 AND c.upstream_response_id=$4`)).
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "resp_missing").
 		WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery(`SELECT c\.turn_id, MAX\(c\.call_index\)`).
-		WithArgs(keyID, "resp_missing").
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "resp_missing").
 		WillReturnError(sql.ErrNoRows)
 
-	turnID, callIndex, createTurn, err := resolveTurn(context.Background(), tx, keyID, CallCorrelation{PreviousResponseID: "resp_missing"}, "")
+	turnID, callIndex, createTurn, err := resolveTurn(context.Background(), tx, scope, CallCorrelation{PreviousResponseID: "resp_missing"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,28 +109,28 @@ func TestResolveTurnBreaksPreviousChainOnNewUserPrompt(t *testing.T) {
 		t.Fatal(err)
 	}
 	parentTurn := uuid.MustParse("018f5a2a-0000-7000-8000-000000000099")
-	keyID := uuid.New()
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT turn_id,call_index FROM gateway_calls WHERE upstream_response_id=$1 AND api_key_id=$2 AND turn_id IS NOT NULL ORDER BY created_at DESC LIMIT 1`)).
-		WithArgs("resp_prev", keyID).
+	scope := turnScope{keyID: uuid.New(), projectID: uuid.New(), userID: uuid.New()}
+	mock.ExpectQuery(regexp.QuoteMeta(`WHERE t.api_key_id=$1 AND t.project_id=$2 AND t.user_id=$3 AND c.upstream_response_id=$4`)).
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "resp_prev").
 		WillReturnRows(sqlmock.NewRows([]string{"turn_id", "call_index"}).AddRow(parentTurn, 2))
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT root_prompt FROM gateway_call_turns WHERE id=$1`)).
 		WithArgs(parentTurn).
 		WillReturnRows(sqlmock.NewRows([]string{"root_prompt"}).AddRow("first user task"))
 	mock.ExpectQuery(`SELECT c\.turn_id, MAX\(c\.call_index\)`).
-		WithArgs(keyID, "resp_prev").
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "resp_prev").
 		WillReturnError(sql.ErrNoRows)
 	modelID := uuid.New()
 	mock.ExpectQuery(`SELECT t\.id, COALESCE\(MAX\(c\.call_index\), 0\)`).
-		WithArgs(keyID, "task-key-round-two", modelID).
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "task-key-round-two", modelID).
 		WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery(`SELECT t\.id, COALESCE\(MAX\(c\.call_index\), 0\)`).
-		WithArgs(keyID, "task-key-round-two", modelID).
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "task-key-round-two", modelID).
 		WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery(`SELECT t\.id, COALESCE\(MAX\(c\.call_index\), 0\)`).
-		WithArgs(keyID, "task-key-round-two").
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "task-key-round-two").
 		WillReturnError(sql.ErrNoRows)
 
-	turnID, callIndex, createTurn, err := resolveTurn(context.Background(), tx, keyID, CallCorrelation{
+	turnID, callIndex, createTurn, err := resolveTurn(context.Background(), tx, scope, CallCorrelation{
 		PreviousResponseID: "resp_prev",
 		TaskKey:            "task-key-round-two",
 		ModelID:            modelID,
@@ -156,19 +156,19 @@ func TestResolveTurnBySessionPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 	parentTurn := uuid.MustParse("018f5a2a-0000-7000-8000-000000000099")
-	keyID := uuid.New()
+	scope := turnScope{keyID: uuid.New(), projectID: uuid.New(), userID: uuid.New()}
 	modelID := uuid.New()
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT t.id, COALESCE(MAX(c.call_index), 0)
 FROM gateway_call_turns t
-LEFT JOIN gateway_calls c ON c.turn_id = t.id
-WHERE t.api_key_id=$1 AND t.task_key=$2`)).
-		WithArgs(keyID, "cc:session-1", modelID).
+LEFT JOIN gateway_calls c ON (c.turn_id,c.project_id,c.user_id,c.api_key_id)=(t.id,t.project_id,t.user_id,t.api_key_id)
+WHERE t.api_key_id=$1 AND t.project_id=$2 AND t.user_id=$3 AND t.task_key=$4`)).
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "cc:session-1", modelID).
 		WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery(`SELECT t\.id, COALESCE\(MAX\(c\.call_index\), 0\)`).
-		WithArgs(keyID, "cc:session-1", modelID).
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "cc:session-1", modelID).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "max"}).AddRow(parentTurn, 2))
 
-	turnID, callIndex, ok, err := resolveTurnByTaskKey(context.Background(), tx, keyID, modelID, "cc:session-1", "", "")
+	turnID, callIndex, ok, err := resolveTurnByTaskKey(context.Background(), tx, scope, modelID, "cc:session-1", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,16 +190,16 @@ func TestCodexThreadReplayJoinsWithoutHumanText(t *testing.T) {
 		t.Fatal(err)
 	}
 	parentTurn := uuid.MustParse("018f5a2a-0000-7000-8000-000000000099")
-	keyID := uuid.New()
+	scope := turnScope{keyID: uuid.New(), projectID: uuid.New(), userID: uuid.New()}
 	modelID := uuid.New()
 	mock.ExpectQuery(`SELECT t\.id, COALESCE\(MAX\(c\.call_index\), 0\)`).
-		WithArgs(keyID, "codex-thread:0123456789abcdef", modelID).
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "codex-thread:0123456789abcdef", modelID).
 		WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery(`SELECT t\.id, COALESCE\(MAX\(c\.call_index\), 0\)`).
-		WithArgs(keyID, "codex-thread", modelID).
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "codex-thread", modelID).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "max"}).AddRow(parentTurn, 4))
 
-	turnID, callIndex, ok, err := resolveTurnByTaskKey(context.Background(), tx, keyID, modelID, "codex-thread:0123456789abcdef", "", "")
+	turnID, callIndex, ok, err := resolveTurnByTaskKey(context.Background(), tx, scope, modelID, "codex-thread:0123456789abcdef", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,16 +221,16 @@ func TestSameThreadKeepsLaterTextOnTheExistingRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	parentTurn := uuid.MustParse("018f5a2a-0000-7000-8000-000000000099")
-	keyID := uuid.New()
+	scope := turnScope{keyID: uuid.New(), projectID: uuid.New(), userID: uuid.New()}
 	modelID := uuid.New()
 	mock.ExpectQuery(`SELECT t\.id, COALESCE\(MAX\(c\.call_index\), 0\)`).
-		WithArgs(keyID, "cc:session-1:abc123", modelID).
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "cc:session-1:abc123", modelID).
 		WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery(`SELECT t\.id, COALESCE\(MAX\(c\.call_index\), 0\)`).
-		WithArgs(keyID, "cc:session-1", modelID).
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "cc:session-1", modelID).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "max"}).AddRow(parentTurn, 4))
 
-	turnID, callIndex, ok, err := resolveTurnByTaskKey(context.Background(), tx, keyID, modelID, "cc:session-1:abc123", "另一句新问题", QuestionContinue)
+	turnID, callIndex, ok, err := resolveTurnByTaskKey(context.Background(), tx, scope, modelID, "cc:session-1:abc123", "另一句新问题", QuestionContinue)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,13 +252,13 @@ func TestResolveTurnGroupsByTaskKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	parentTurn := uuid.MustParse("018f5a2a-0000-7000-8000-000000000099")
-	keyID := uuid.New()
+	scope := turnScope{keyID: uuid.New(), projectID: uuid.New(), userID: uuid.New()}
 	modelID := uuid.New()
 	mock.ExpectQuery(`SELECT t\.id, COALESCE\(MAX\(c\.call_index\), 0\)`).
-		WithArgs(keyID, "codex-session-abc", modelID).
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "codex-session-abc", modelID).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "max"}).AddRow(parentTurn, 2))
 
-	turnID, callIndex, createTurn, err := resolveTurn(context.Background(), tx, keyID, CallCorrelation{TaskKey: "codex-session-abc", ModelID: modelID}, "")
+	turnID, callIndex, createTurn, err := resolveTurn(context.Background(), tx, scope, CallCorrelation{TaskKey: "codex-session-abc", ModelID: modelID}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,20 +279,20 @@ func TestModelSwitchWithoutNewPromptJoinsThePromptRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	parentTurn := uuid.MustParse("018f5a2a-0000-7000-8000-000000000099")
-	keyID := uuid.New()
+	scope := turnScope{keyID: uuid.New(), projectID: uuid.New(), userID: uuid.New()}
 	proModel := uuid.New()
 	taskKey := "cc:session-1"
 	mock.ExpectQuery(`SELECT t\.id, COALESCE\(MAX\(c\.call_index\), 0\)`).
-		WithArgs(keyID, taskKey, proModel).
+		WithArgs(scope.keyID, scope.projectID, scope.userID, taskKey, proModel).
 		WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery(`SELECT t\.id, COALESCE\(MAX\(c\.call_index\), 0\)`).
-		WithArgs(keyID, taskKey, proModel).
+		WithArgs(scope.keyID, scope.projectID, scope.userID, taskKey, proModel).
 		WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery(`SELECT t\.id, COALESCE\(MAX\(c\.call_index\), 0\)`).
-		WithArgs(keyID, taskKey).
+		WithArgs(scope.keyID, scope.projectID, scope.userID, taskKey).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "max"}).AddRow(parentTurn, 6))
 
-	turnID, callIndex, ok, err := resolveTurnByTaskKey(context.Background(), tx, keyID, proModel, taskKey, "", QuestionContinue)
+	turnID, callIndex, ok, err := resolveTurnByTaskKey(context.Background(), tx, scope, proModel, taskKey, "", QuestionContinue)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,16 +316,16 @@ func TestModelSwitchWithNewQuestionOpensARow(t *testing.T) {
 		t.Fatal(err)
 	}
 	parentTurn := uuid.MustParse("018f5a2a-0000-7000-8000-000000000099")
-	keyID := uuid.New()
+	scope := turnScope{keyID: uuid.New(), projectID: uuid.New(), userID: uuid.New()}
 	proModel := uuid.New()
 	mock.ExpectQuery(`reply_closed`).
-		WithArgs(keyID, "cc:session-1", proModel).
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "cc:session-1", proModel).
 		WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery(`reply_closed`).
-		WithArgs(keyID, "cc:session-1").
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "cc:session-1").
 		WillReturnRows(sqlmock.NewRows([]string{"id", "max", "root", "reply_closed", "idle"}).AddRow(parentTurn, 4, "上一问", true, false))
 
-	_, _, ok, err := resolveTurnByTaskKey(context.Background(), tx, keyID, proModel, "cc:session-1:abcdef0123456789", "下一问", QuestionNew)
+	_, _, ok, err := resolveTurnByTaskKey(context.Background(), tx, scope, proModel, "cc:session-1:abcdef0123456789", "下一问", QuestionNew)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -400,13 +400,13 @@ func TestFinishedReplyOpensTheNextQuestion(t *testing.T) {
 		t.Fatal(err)
 	}
 	parentTurn := uuid.MustParse("018f5a2a-0000-7000-8000-000000000099")
-	keyID := uuid.New()
+	scope := turnScope{keyID: uuid.New(), projectID: uuid.New(), userID: uuid.New()}
 	modelID := uuid.New()
 	mock.ExpectQuery(`reply_closed`).
-		WithArgs(keyID, "cc:session-1", modelID).
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "cc:session-1", modelID).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "max", "root", "reply_closed", "idle"}).AddRow(parentTurn, 4, "找论文", nil, false))
 
-	_, _, ok, err := resolveTurnByTaskKey(context.Background(), tx, keyID, modelID, "cc:session-1:abcdef0123456789", "下一问", QuestionNew)
+	_, _, ok, err := resolveTurnByTaskKey(context.Background(), tx, scope, modelID, "cc:session-1:abcdef0123456789", "下一问", QuestionNew)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -427,17 +427,17 @@ func TestOpenToolFlagKeepsTheQuestionAcrossALongWait(t *testing.T) {
 		t.Fatal(err)
 	}
 	parentTurn := uuid.MustParse("018f5a2a-0000-7000-8000-000000000099")
-	keyID := uuid.New()
+	scope := turnScope{keyID: uuid.New(), projectID: uuid.New(), userID: uuid.New()}
 	modelID := uuid.New()
 	taskKey := "cc:session-1:abcdef0123456789"
 	mock.ExpectQuery(`SELECT t\.id, COALESCE\(MAX\(c\.call_index\), 0\)`).
-		WithArgs(keyID, taskKey, modelID).
+		WithArgs(scope.keyID, scope.projectID, scope.userID, taskKey, modelID).
 		WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery(`reply_closed`).
-		WithArgs(keyID, "cc:session-1", modelID).
+		WithArgs(scope.keyID, scope.projectID, scope.userID, "cc:session-1", modelID).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "max", "root", "reply_closed", "idle"}).AddRow(parentTurn, 6, "等四张卡", false, true))
 
-	turnID, callIndex, ok, err := resolveTurnByTaskKey(context.Background(), tx, keyID, modelID, taskKey, "等四张卡的后续说明", QuestionUnknown)
+	turnID, callIndex, ok, err := resolveTurnByTaskKey(context.Background(), tx, scope, modelID, taskKey, "等四张卡的后续说明", QuestionUnknown)
 	if err != nil {
 		t.Fatal(err)
 	}

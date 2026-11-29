@@ -90,7 +90,7 @@ VALUES($1,$2,'line A',$3,now()-interval '1 hour',now()-interval '1 hour')`, key,
 	teacherToken, studentToken := jwt(teacher, "teacher"), jwt(student, "student")
 	request := func(method, path, token, body string, expected int) string {
 		t.Helper()
-		req := httptest.NewRequest(method, path, strings.NewReader(body)).WithContext(ctx)
+		req := httptest.NewRequest(method, "https://school.example"+path, strings.NewReader(body)).WithContext(ctx)
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()

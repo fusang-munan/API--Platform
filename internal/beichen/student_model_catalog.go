@@ -37,7 +37,7 @@ SELECT b.model_id, b.base_url, b.credential_id, b.upstream_model,
 FROM student_model_channels b
 JOIN beichen_key_evidence e ON e.credential_id=b.credential_id
 LEFT JOIN provider_model_catalog k ON k.credential_id=b.credential_id AND k.provider_id=b.provider_id
-  AND k.model_id=b.upstream_model::citext AND k.status='active'
+  AND lower(btrim(k.model_id::text))=lower(b.upstream_model) AND k.status='active'
 CROSS JOIN LATERAL (SELECT COALESCE(`+catalog.BeichenKeyListsModelSQL+`,false) AS listed) observed`, models)
 	if err != nil {
 		return nil, err

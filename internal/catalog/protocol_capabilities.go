@@ -26,12 +26,15 @@ type ProbeEvidence struct {
 }
 
 type ProtocolCapability struct {
-	Protocol     string         `json:"protocol"`
-	BindingReady bool           `json:"binding_ready"`
-	ProbeState   string         `json:"probe_state"`
-	Probe        *ProbeEvidence `json:"probe,omitempty"`
-	upstream     string
-	credentialID uuid.UUID
+	Protocol                string         `json:"protocol"`
+	BindingReady            bool           `json:"binding_ready"`
+	ProbeState              string         `json:"probe_state"`
+	Probe                   *ProbeEvidence `json:"probe,omitempty"`
+	upstream                string
+	credentialID            uuid.UUID
+	catalogPending          bool
+	websiteOnly             bool
+	blockState, blockReason string
 }
 
 func protocolCapability(protocol, upstream string, bound bool, probe *ProbeEvidence) ProtocolCapability {
@@ -48,6 +51,7 @@ func protocolCapability(protocol, upstream string, bound bool, probe *ProbeEvide
 type ProtocolSummary struct {
 	Protocols           []string `json:"protocols"`
 	AvailableProtocols  []string `json:"available_protocols"`
+	CallableProtocols   []string `json:"callable_protocols"`
 	RecommendedProtocol *string  `json:"recommended_protocol"`
 	ProbeState          string   `json:"probe_state"`
 }
@@ -57,7 +61,7 @@ type ProtocolSummary struct {
 // on another eligible Key or by passing its next probe.
 func SummarizeProtocols(model string, options []ProtocolCapability) ProtocolSummary {
 	result := ProtocolSummary{
-		Protocols: []string{}, AvailableProtocols: []string{}, ProbeState: "not_applicable",
+		Protocols: []string{}, AvailableProtocols: []string{}, CallableProtocols: []string{}, ProbeState: "not_applicable",
 	}
 	type choice struct {
 		evidence int
@@ -65,13 +69,25 @@ func SummarizeProtocols(model string, options []ProtocolCapability) ProtocolSumm
 	}
 	best := choice{}
 	evidence := make(map[string]int)
+	callable := make(map[string]bool)
+	probeFailure := false
 	for _, option := range options {
 		rank := 0
-		switch option.ProbeState {
-		case probePassed:
-			rank = 2
-		case probeUnprobed:
-			rank = 1
+		if option.blockState == "" {
+			switch option.ProbeState {
+			case probePassed:
+				rank = 2
+				if option.catalogPending {
+					rank = 1
+				}
+			case probeUnprobed:
+				rank = 1
+			case probeFailed:
+				probeFailure = true
+			}
+			if option.canDispatch() {
+				callable[option.Protocol] = true
+			}
 		}
 		evidence[option.Protocol] = max(evidence[option.Protocol], rank)
 		family := protocolFamilyRank(option.upstream, option.Protocol)
@@ -90,15 +106,19 @@ func SummarizeProtocols(model string, options []ProtocolCapability) ProtocolSumm
 		if rank == 2 {
 			result.AvailableProtocols = append(result.AvailableProtocols, protocol)
 		}
+		if callable[protocol] {
+			result.CallableProtocols = append(result.CallableProtocols, protocol)
+		}
 	}
 	slices.Sort(result.Protocols)
 	slices.Sort(result.AvailableProtocols)
+	slices.Sort(result.CallableProtocols)
 	switch {
 	case best.evidence == 2:
 		result.ProbeState = probePassed
 	case best.evidence == 1:
 		result.ProbeState = probeUnprobed
-	case len(result.Protocols) > 0:
+	case probeFailure:
 		result.ProbeState = probeFailed
 	}
 	return result

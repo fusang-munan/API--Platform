@@ -1,6 +1,8 @@
 package usage
 
 import (
+	"crypto/sha256"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,9 +21,23 @@ const (
 type CallCorrelation struct {
 	TaskKey            string
 	PreviousResponseID string
-	ExplicitTurnID     uuid.UUID
+	ClientTurnRef      string
+	PinnedTurnID       uuid.UUID // Set by the gateway for an already open WebSocket turn.
 	ModelID            uuid.UUID
 	QuestionState      string
+}
+
+func clientTurnRefHash(ref string) []byte {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return nil
+	}
+	// Keep the UUID spellings accepted by older clients equivalent.
+	if id, err := uuid.Parse(ref); err == nil {
+		ref = id.String()
+	}
+	digest := sha256.Sum256([]byte(ref))
+	return digest[:]
 }
 
 type CallMetrics struct {
@@ -41,6 +57,7 @@ type CallMetrics struct {
 	ToolPromptTokens   *int64
 	// UpstreamCreditMicros is the explicit upstream credit in millionths.
 	UpstreamCreditMicros *int64
+	BilledSearchUnits    *int64
 	State                UsageState
 	UsageReason          string
 	// CacheTTL is a billing duration directly observed in the response. It
@@ -70,7 +87,7 @@ func (m CallMetrics) CacheWriteEvidence() map[string]int64 {
 }
 
 func (m CallMetrics) HasUsage() bool {
-	return m.HasTokenUsage() || m.UpstreamCreditMicros != nil
+	return m.HasTokenUsage() || m.UpstreamCreditMicros != nil || m.BilledSearchUnits != nil
 }
 
 func (m CallMetrics) HasTokenUsage() bool {
@@ -98,6 +115,8 @@ type CallRoute struct {
 	CredentialID      uuid.UUID
 	BindingID         uuid.UUID
 	UpstreamModelName string
+	// PriceModel holds the catalog spelling for Beichen settlement and receipts.
+	PriceModel string
 	// UpstreamStatus is the final HTTP status returned by the upstream, when known.
 	// A deterministic 4xx means the request was rejected before any billable work.
 	UpstreamStatus int
@@ -108,4 +127,11 @@ type CallRoute struct {
 	CacheTTL string
 	// SentAt is the observed upstream write time of this HTTP attempt.
 	SentAt time.Time
+}
+
+func (route CallRoute) priceModel() string {
+	if route.PriceModel != "" {
+		return route.PriceModel
+	}
+	return route.UpstreamModelName
 }

@@ -25,10 +25,16 @@ services:
   backend:
     ports: !override
       - "127.0.0.1:25556:8080"
+    networks:
+      # Backend starts first. Give it a different address from the trusted frontend.
+      edge:
+        ipv4_address: 172.30.10.3
+      data: {}
     depends_on:
       proxy-relay:
         condition: service_started
     environment:
+      HTTP_TRUSTED_PROXY_CIDRS: "172.30.10.2/32"
       LAB_MAINTENANCE_TLS_ADDR: ":8443"
       LAB_MAINTENANCE_TLS_DIR: /app/maintenance-tls
       LAB_BEICHEN_SEAL_DIR: /app/maintenance-tls/beichen-delivery
@@ -49,11 +55,20 @@ services:
       NO_PROXY: ${NO_PROXY:-127.0.0.1,localhost,postgres,redis,172.30.10.1}
     volumes:
       - maintenance-tls:/app/maintenance-tls
+    healthcheck:
+      test: ["CMD", "/app/nebula-server", "maintenance-healthcheck"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 30s
   frontend:
     ports: !override
       - "127.0.0.1:25555:8080"
     entrypoint: ["/bin/sh", "/etc/nginx/lab-maintenance/start.sh"]
     command: ["nginx", "-c", "/etc/nginx/lab-maintenance/nginx.conf", "-g", "daemon off;"]
+    networks:
+      edge:
+        ipv4_address: 172.30.10.2
     healthcheck:
       test: ["CMD", "wget", "-q", "-T", "2", "-O", "/dev/null", "http://127.0.0.1:8080/"]
       interval: 15s

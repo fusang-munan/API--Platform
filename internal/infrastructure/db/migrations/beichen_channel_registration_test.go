@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -98,7 +99,7 @@ VALUES ($1,'渠道测试教师','teacher@example.test','!','teacher','active',no
 		t.Fatal(err)
 	}
 	f.handler = httpapi.NewServer(service, manager, nil, nil, httpapi.HealthDependencies{},
-		httpapi.Config{AllowedOrigin: "https://school.example"}).Handler()
+		httpapi.Config{AllowedOrigin: "https://school.example", TrustedHTTPSProxies: []netip.Prefix{netip.MustParsePrefix("172.30.10.4/32")}}).Handler()
 	return f
 }
 
@@ -161,7 +162,7 @@ func TestBeichenIndependentChannelRegistration(t *testing.T) {
 		body := map[string]any{"label": "学校 " + channel, "credential": key, "channel": channel}
 		if channel == "Gemini" {
 			for _, transport := range []string{"plain", "spoofed"} {
-				f.request(t, http.MethodPost, "/credentials", transport, body, http.StatusBadRequest, "可信 HTTPS")
+				f.request(t, http.MethodPost, "/credentials", transport, body, http.StatusUpgradeRequired, "HTTPS_REQUIRED")
 			}
 		}
 		view := f.request(t, http.MethodPost, "/credentials", "forwarded", body, http.StatusCreated, "")
@@ -198,7 +199,7 @@ JOIN beichen_panel_access a ON a.credential_id=c.id WHERE c.id=$1`, id, channel,
 	}
 
 	f.request(t, http.MethodPatch, "", "tls",
-		map[string]any{"base_url": "https://different.example"}, http.StatusConflict, "不能修改接口地址")
+		map[string]any{"base_url": "https://different.example"}, http.StatusConflict, "INVALID_STATE_TRANSITION")
 	f.request(t, http.MethodPatch, "", "tls",
 		map[string]any{"name": "更新名称", "base_url": "https://api.beichenapi.com/v1/"}, http.StatusOK, "")
 
@@ -326,7 +327,7 @@ WHERE c.id=$1 AND c.status='active' AND c.retired_at IS NULL`, legacy, f.provide
 	f.request(t, http.MethodPatch, patch, "tls", map[string]any{"status": "inactive"}, http.StatusOK, "")
 	const finalKey = "sk-local-patched-gemini"
 	body := map[string]any{"status": "active", "credential": finalKey}
-	f.request(t, http.MethodPatch, patch, "plain", body, http.StatusBadRequest, "可信 HTTPS")
+	f.request(t, http.MethodPatch, patch, "plain", body, http.StatusUpgradeRequired, "HTTPS_REQUIRED")
 	if view := f.request(t, http.MethodPatch, patch, "tls", body, http.StatusOK, ""); view.ID != legacy.String() {
 		t.Fatal("PATCH 更换了旧凭据编号")
 	}
@@ -745,7 +746,7 @@ FROM provider_credentials WHERE id=$1`, ordinary)
 	body["confirm_retired_channel"] = "G3"
 	f.request(t, http.MethodPatch, path, "tls", body, http.StatusBadRequest, "设为 Gemini")
 	body["confirm_retired_channel"] = "Gemini"
-	f.request(t, http.MethodPatch, path, "plain", body, http.StatusBadRequest, "可信 HTTPS")
+	f.request(t, http.MethodPatch, path, "plain", body, http.StatusUpgradeRequired, "HTTPS_REQUIRED")
 	if view := f.request(t, http.MethodPatch, path, "tls", body, http.StatusOK, ""); view.ID != legacy.String() {
 		t.Fatal("教师确认的旧 Gemini 未复用原编号")
 	}

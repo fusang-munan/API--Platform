@@ -63,6 +63,7 @@ func newBeichenGatewayFixture(t *testing.T, ctx context.Context) beichenGatewayF
 		{"users", `(id,name,email,password_hash,role,created_at,updated_at) VALUES
 			($1,'Student','student@example.test','fixture','student',now(),now()),
 			($2,'Teacher','teacher@example.test','fixture','teacher',now(),now())`, []any{student, teacher}},
+		{"student_profiles", "(id,user_id,created_at,updated_at) VALUES(gen_random_uuid(),$1,now(),now())", []any{student}},
 		{"organizations", "(id,name,created_at,updated_at) VALUES($1,'Fixture org',now(),now())", []any{org}},
 		{"projects", "(id,organization_id,name,monthly_credit_quota_milli,created_at,updated_at) VALUES($1,$2,'Fixture project',10000,now(),now())", []any{project, org}},
 		{"project_members", "(id,project_id,user_id,monthly_credit_quota_milli,created_at) VALUES(gen_random_uuid(),$1,$2,10000,now())", []any{project, student}},
@@ -197,7 +198,7 @@ VALUES(gen_random_uuid(),$1,$2,$3,now(),now(),now(),now())`, provider, credentia
 			r.Header.Set("Authorization", "Bearer "+studentKey)
 			r.Header.Set(beichenReceiptHeader, forgedReceipt)
 			w := httptest.NewRecorder()
-			gateway.ServeHTTP(w, r)
+			serveGatewayFixture(t, gateway, w, r, tc.id == "stream-interrupted")
 			if tc.send && (w.Code != http.StatusOK || w.Body.String() != tc.body || (tc.contentType == "text/event-stream" && !w.Flushed)) {
 				t.Fatalf("fixture response: status=%d body=%q", w.Code, w.Body.String())
 			}
@@ -410,7 +411,7 @@ func testBeichenRealtimeConnection(t *testing.T, ctx context.Context, db *sql.DB
 		const requestID = "realtime-connection"
 		const appendAudio = `{"type":"input_audio_buffer.append","audio":"AA=="}`
 		events := []string{
-			`{"type":"response.done","response":{"id":"resp_realtime_a","usage":{"input_tokens":10,"output_tokens":2}}}`,
+			`{"type":"response.done","response":{"id":"resp_realtime_a","usage":{"input_tokens":10,"output_tokens":2,"input_token_details":{"cached_tokens":3}}}}`,
 			`{"type":"response.done","response":{"id":"resp_realtime_b","usage":{"input_tokens":8,"output_tokens":3}}}`,
 		}
 		upstreamErr := make(chan error, 1)
@@ -429,37 +430,72 @@ func testBeichenRealtimeConnection(t *testing.T, ctx context.Context, db *sql.DB
 			}
 			defer conn.Close()
 			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-			_, data, err := conn.ReadMessage()
-			if err != nil || string(data) != appendAudio {
-				upstreamErr <- fmt.Errorf("audio frame was not proxied: %v", err)
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(
+				`{"type":"session.created","session":{"turn_detection":{"type":"server_vad","create_response":true}}}`)); err != nil {
+				upstreamErr <- err
 				return
 			}
 			for _, event := range events {
+				_, data, err := conn.ReadMessage()
+				if err != nil || string(data) != appendAudio {
+					upstreamErr <- fmt.Errorf("audio frame was not proxied: %v", err)
+					return
+				}
+				id := responsesEventID(jsonObject([]byte(event)))
+				if err = conn.WriteJSON(map[string]any{"type": "response.created", "response": map[string]string{"id": id}}); err != nil {
+					upstreamErr <- err
+					return
+				}
+				var pending int
+				for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+					err = db.QueryRowContext(ctx, `SELECT count(*) FROM gateway_calls c JOIN gateway_call_attempts a
+						ON a.call_id=c.id WHERE c.protocol='openai_realtime' AND c.billing_state='pending' AND a.status='connecting'`).Scan(&pending)
+					if err == nil && pending == 1 {
+						break
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+				if err != nil || pending != 1 {
+					upstreamErr <- fmt.Errorf("automatic generation was not admitted after response.created: %d %v", pending, err)
+					return
+				}
 				if err = conn.WriteMessage(websocket.TextMessage, []byte(event)); err != nil {
-					break
+					upstreamErr <- err
+					return
 				}
 			}
-			upstreamErr <- err
+			upstreamErr <- nil
 		}))
 		defer upstream.Close()
-		useBeichenWebSocketFixture(gateway, upstream)
+		UseGatewayWebSocketFixture(gateway, upstream)
 		finished := make(chan struct{})
 		front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			defer close(finished)
 			gateway.ServeHTTP(w, r.WithContext(usage.WithRequestID(r.Context(), requestID)))
 		}))
 		defer front.Close()
-		conn, _, err := websocket.DefaultDialer.DialContext(ctx, "ws"+strings.TrimPrefix(front.URL, "http")+
+		conn, response, err := websocket.DefaultDialer.DialContext(ctx, "ws"+strings.TrimPrefix(front.URL, "http")+
 			"/v1/realtime?model="+url.QueryEscape(publicModel), http.Header{"Authorization": {"Bearer " + studentKey}})
 		if err != nil {
-			t.Fatal(err)
+			detail := ""
+			if response != nil {
+				body, _ := io.ReadAll(response.Body)
+				detail = fmt.Sprintf(" status=%d body=%s", response.StatusCode, body)
+			}
+			t.Fatalf("Realtime handshake failed: %v%s", err, detail)
 		}
 		defer conn.Close()
 		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		if err := conn.WriteMessage(websocket.TextMessage, []byte(appendAudio)); err != nil {
-			t.Fatal(err)
+		if _, data, err := conn.ReadMessage(); err != nil || rawString(jsonObject(data)["type"]) != "session.created" {
+			t.Fatalf("Realtime session was not established: %q %v", data, err)
 		}
 		for _, want := range events {
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(appendAudio)); err != nil {
+				t.Fatal(err)
+			}
+			if _, data, err := conn.ReadMessage(); err != nil || rawString(jsonObject(data)["type"]) != "response.created" {
+				t.Fatalf("Realtime created event was not proxied: %q %v", data, err)
+			}
 			_, data, err := conn.ReadMessage()
 			if err != nil || string(data) != want {
 				t.Fatalf("Realtime terminal event was not proxied: %v", err)
@@ -475,25 +511,46 @@ func testBeichenRealtimeConnection(t *testing.T, ctx context.Context, db *sql.DB
 		}
 		var count int
 		var ok bool
-		err = db.QueryRowContext(ctx, `SELECT count(*), COALESCE(bool_and(request_id=$1 AND beichen_state='pending_review'
+		err = db.QueryRowContext(ctx, `SELECT count(*), COALESCE(bool_and(beichen_state='pending_review'
 			AND sent_at IS NOT NULL AND provider_credential_id=$2 AND upstream_model_name=$3
-			AND beichen_price_at IS NULL AND beichen_credit_exact IS NULL AND beichen_receipt_response_id IS NULL
-			AND prompt_tokens=18 AND completion_tokens=5),false)
+			AND beichen_price_at IS NULL AND beichen_credit_exact IS NULL AND beichen_receipt_response_id IS NULL),false)
+			AND count(*) FILTER (WHERE request_id=$1 AND upstream_response_id='resp_realtime_a'
+				AND prompt_tokens=10 AND completion_tokens=2 AND cache_hit_tokens=3)=1
+			AND count(*) FILTER (WHERE upstream_response_id='resp_realtime_b' AND prompt_tokens=8 AND completion_tokens=3)=1
 			FROM gateway_calls WHERE protocol='openai_realtime'`, requestID, credential, upstreamModel).Scan(&count, &ok)
-		if err != nil || count != 1 || !ok {
-			t.Fatalf("expected one attributed, uncharged Realtime connection: count=%d valid=%t error=%v", count, ok, err)
+		if err != nil || count != 2 || !ok {
+			t.Fatalf("expected two attributed, uncharged Realtime responses: count=%d valid=%t error=%v", count, ok, err)
 		}
 		assertBeichenGatewayMonth(t, ctx, db, requestID, "0.016624", 3)
 	})
 }
 
-func useBeichenWebSocketFixture(gateway *Gateway, upstream *httptest.Server) {
+func serveGatewayFixture(t *testing.T, gateway *Gateway, w http.ResponseWriter, r *http.Request, wantAbort bool) {
+	t.Helper()
+	defer func() {
+		value := recover()
+		if value == http.ErrAbortHandler && wantAbort || value == nil && !wantAbort {
+			return
+		}
+		t.Fatalf("gateway abort: got %v, expected transport abort=%t", value, wantAbort)
+	}()
+	gateway.ServeHTTP(w, r)
+}
+
+// UseGatewayWebSocketFixture replaces only the test instance's upstream dial.
+func UseGatewayWebSocketFixture(gateway *Gateway, upstream *httptest.Server) {
 	gateway.dialer.Proxy = nil
-	gateway.dialer.TLSClientConfig = upstream.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
-	gateway.dialer.TLSClientConfig.ServerName = "127.0.0.1"
+	if upstream.TLS != nil {
+		gateway.dialer.TLSClientConfig = upstream.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+		gateway.dialer.TLSClientConfig.ServerName = "127.0.0.1"
+	}
 	gateway.dialer.NetDialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, upstream.Listener.Addr().String())
 	}
+}
+
+func SetGatewayFixtureHTTP(gateway *Gateway, upstream *httptest.Server) {
+	gateway.client.Transport = upstream.Client().Transport
 }
 
 func testBeichenResponsesSocket(t *testing.T, ctx context.Context, db *sql.DB, gateway *Gateway, publicModel, upstreamModel, studentKey, upstreamKey string, credential uuid.UUID) {
@@ -533,7 +590,6 @@ func testBeichenResponsesSocket(t *testing.T, ctx context.Context, db *sql.DB, g
 				if terminal {
 					for _, event := range []string{
 						`{"type":"response.created","response":{"id":"resp_ws"}}`,
-						`{"type":"response.completed","response":{"id":"resp_other","status":"completed","usage":{"input_tokens":100,"output_tokens":100,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0}}}}`,
 						tc.terminal,
 					} {
 						if err = conn.WriteMessage(websocket.TextMessage, []byte(event)); err != nil {
@@ -544,7 +600,7 @@ func testBeichenResponsesSocket(t *testing.T, ctx context.Context, db *sql.DB, g
 				upstreamErr <- err
 			}))
 			defer upstream.Close()
-			useBeichenWebSocketFixture(gateway, upstream)
+			UseGatewayWebSocketFixture(gateway, upstream)
 			finished := make(chan struct{})
 			front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				defer close(finished)
@@ -561,7 +617,7 @@ func testBeichenResponsesSocket(t *testing.T, ctx context.Context, db *sql.DB, g
 			}
 			if terminal {
 				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-				for range 3 {
+				for range 2 {
 					if _, _, err = conn.ReadMessage(); err != nil {
 						t.Fatal(err)
 					}
@@ -641,7 +697,7 @@ func NewBeichenActivationFixture(t *testing.T, ctx context.Context, manager *sec
 	t.Helper()
 	db := openBeichenGatewayTestSchema(t, ctx)
 	client := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.Postgres, db)))
-	gateway := NewGateway(client, usage.NewStore(db), nil, manager, Config{MaxRequestBytes: 4096})
+	gateway := NewGateway(client, usage.NewStore(db), nil, manager, Config{MaxRequestBytes: 4096, ResourceRouteTTL: time.Hour})
 	gateway.client.Transport = beichenGatewayTestTransport(transport)
 	return db, client, gateway
 }
@@ -684,6 +740,16 @@ func openBeichenGatewayTestSchema(t *testing.T, ctx context.Context) *sql.DB {
 		}
 	})
 
+	// This fixture applies raw SQL and provides the history table that the
+	// real migration runner creates before executing any migration file.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE schema_migrations (
+		version varchar(128) PRIMARY KEY,
+		applied_at timestamptz NOT NULL DEFAULT now(),
+		checksum_sha256 text
+	)`); err != nil {
+		t.Fatalf("create migration history for isolated schema: %v", err)
+	}
+
 	// Use the migration DDL without registering database-wide extensions.
 	// The fixture uses exact lowercase lookups and does not search prompt text.
 	localDDL := strings.NewReplacer(
@@ -692,7 +758,7 @@ func openBeichenGatewayTestSchema(t *testing.T, ctx context.Context) *sql.DB {
 		"CREATE EXTENSION IF NOT EXISTS pg_trgm;", "",
 		"CREATE INDEX monitored_inputs_content_trgm ON monitored_inputs USING gin(content gin_trgm_ops) WHERE visible;", "",
 	)
-	files, err := filepath.Glob("../infrastructure/db/migrations/*.sql")
+	files, err := testutil.LegacySchemaMigrationPaths("../infrastructure/db/migrations/*.sql")
 	if err != nil || len(files) == 0 {
 		t.Fatal("could not find PostgreSQL migrations for the isolated schema")
 	}

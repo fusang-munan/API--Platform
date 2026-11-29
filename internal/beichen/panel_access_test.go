@@ -59,6 +59,8 @@ CREATE TABLE gateway_calls (provider_id uuid, provider_credential_id uuid, upstr
 		}
 		exec(string(data))
 	}
+	exec(`ALTER TABLE beichen_panel_accounts ADD COLUMN session_generation uuid NOT NULL DEFAULT gen_random_uuid(),
+  ADD COLUMN next_attempt timestamptz`)
 	key := bytes.Repeat([]byte{7}, 32)
 	manager, err := security.NewManager(key, key, key, key, time.Minute)
 	if err != nil {

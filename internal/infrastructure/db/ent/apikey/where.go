@@ -86,6 +86,21 @@ func KeyHash(v []byte) predicate.APIKey {
 	return predicate.APIKey(sql.FieldEQ(FieldKeyHash, v))
 }
 
+// KeyCiphertext applies equality check predicate on the "key_ciphertext" field. It's identical to KeyCiphertextEQ.
+func KeyCiphertext(v []byte) predicate.APIKey {
+	return predicate.APIKey(sql.FieldEQ(FieldKeyCiphertext, v))
+}
+
+// KeyVersion applies equality check predicate on the "key_version" field. It's identical to KeyVersionEQ.
+func KeyVersion(v int64) predicate.APIKey {
+	return predicate.APIKey(sql.FieldEQ(FieldKeyVersion, v))
+}
+
+// LegacyNameDuplicate applies equality check predicate on the "legacy_name_duplicate" field. It's identical to LegacyNameDuplicateEQ.
+func LegacyNameDuplicate(v bool) predicate.APIKey {
+	return predicate.APIKey(sql.FieldEQ(FieldLegacyNameDuplicate, v))
+}
+
 // KeyPrefix applies equality check predicate on the "key_prefix" field. It's identical to KeyPrefixEQ.
 func KeyPrefix(v string) predicate.APIKey {
 	return predicate.APIKey(sql.FieldEQ(FieldKeyPrefix, v))
@@ -369,6 +384,106 @@ func KeyHashIsNil() predicate.APIKey {
 // KeyHashNotNil applies the NotNil predicate on the "key_hash" field.
 func KeyHashNotNil() predicate.APIKey {
 	return predicate.APIKey(sql.FieldNotNull(FieldKeyHash))
+}
+
+// KeyCiphertextEQ applies the EQ predicate on the "key_ciphertext" field.
+func KeyCiphertextEQ(v []byte) predicate.APIKey {
+	return predicate.APIKey(sql.FieldEQ(FieldKeyCiphertext, v))
+}
+
+// KeyCiphertextNEQ applies the NEQ predicate on the "key_ciphertext" field.
+func KeyCiphertextNEQ(v []byte) predicate.APIKey {
+	return predicate.APIKey(sql.FieldNEQ(FieldKeyCiphertext, v))
+}
+
+// KeyCiphertextIn applies the In predicate on the "key_ciphertext" field.
+func KeyCiphertextIn(vs ...[]byte) predicate.APIKey {
+	return predicate.APIKey(sql.FieldIn(FieldKeyCiphertext, vs...))
+}
+
+// KeyCiphertextNotIn applies the NotIn predicate on the "key_ciphertext" field.
+func KeyCiphertextNotIn(vs ...[]byte) predicate.APIKey {
+	return predicate.APIKey(sql.FieldNotIn(FieldKeyCiphertext, vs...))
+}
+
+// KeyCiphertextGT applies the GT predicate on the "key_ciphertext" field.
+func KeyCiphertextGT(v []byte) predicate.APIKey {
+	return predicate.APIKey(sql.FieldGT(FieldKeyCiphertext, v))
+}
+
+// KeyCiphertextGTE applies the GTE predicate on the "key_ciphertext" field.
+func KeyCiphertextGTE(v []byte) predicate.APIKey {
+	return predicate.APIKey(sql.FieldGTE(FieldKeyCiphertext, v))
+}
+
+// KeyCiphertextLT applies the LT predicate on the "key_ciphertext" field.
+func KeyCiphertextLT(v []byte) predicate.APIKey {
+	return predicate.APIKey(sql.FieldLT(FieldKeyCiphertext, v))
+}
+
+// KeyCiphertextLTE applies the LTE predicate on the "key_ciphertext" field.
+func KeyCiphertextLTE(v []byte) predicate.APIKey {
+	return predicate.APIKey(sql.FieldLTE(FieldKeyCiphertext, v))
+}
+
+// KeyCiphertextIsNil applies the IsNil predicate on the "key_ciphertext" field.
+func KeyCiphertextIsNil() predicate.APIKey {
+	return predicate.APIKey(sql.FieldIsNull(FieldKeyCiphertext))
+}
+
+// KeyCiphertextNotNil applies the NotNil predicate on the "key_ciphertext" field.
+func KeyCiphertextNotNil() predicate.APIKey {
+	return predicate.APIKey(sql.FieldNotNull(FieldKeyCiphertext))
+}
+
+// KeyVersionEQ applies the EQ predicate on the "key_version" field.
+func KeyVersionEQ(v int64) predicate.APIKey {
+	return predicate.APIKey(sql.FieldEQ(FieldKeyVersion, v))
+}
+
+// KeyVersionNEQ applies the NEQ predicate on the "key_version" field.
+func KeyVersionNEQ(v int64) predicate.APIKey {
+	return predicate.APIKey(sql.FieldNEQ(FieldKeyVersion, v))
+}
+
+// KeyVersionIn applies the In predicate on the "key_version" field.
+func KeyVersionIn(vs ...int64) predicate.APIKey {
+	return predicate.APIKey(sql.FieldIn(FieldKeyVersion, vs...))
+}
+
+// KeyVersionNotIn applies the NotIn predicate on the "key_version" field.
+func KeyVersionNotIn(vs ...int64) predicate.APIKey {
+	return predicate.APIKey(sql.FieldNotIn(FieldKeyVersion, vs...))
+}
+
+// KeyVersionGT applies the GT predicate on the "key_version" field.
+func KeyVersionGT(v int64) predicate.APIKey {
+	return predicate.APIKey(sql.FieldGT(FieldKeyVersion, v))
+}
+
+// KeyVersionGTE applies the GTE predicate on the "key_version" field.
+func KeyVersionGTE(v int64) predicate.APIKey {
+	return predicate.APIKey(sql.FieldGTE(FieldKeyVersion, v))
+}
+
+// KeyVersionLT applies the LT predicate on the "key_version" field.
+func KeyVersionLT(v int64) predicate.APIKey {
+	return predicate.APIKey(sql.FieldLT(FieldKeyVersion, v))
+}
+
+// KeyVersionLTE applies the LTE predicate on the "key_version" field.
+func KeyVersionLTE(v int64) predicate.APIKey {
+	return predicate.APIKey(sql.FieldLTE(FieldKeyVersion, v))
+}
+
+// LegacyNameDuplicateEQ applies the EQ predicate on the "legacy_name_duplicate" field.
+func LegacyNameDuplicateEQ(v bool) predicate.APIKey {
+	return predicate.APIKey(sql.FieldEQ(FieldLegacyNameDuplicate, v))
+}
+
+// LegacyNameDuplicateNEQ applies the NEQ predicate on the "legacy_name_duplicate" field.
+func LegacyNameDuplicateNEQ(v bool) predicate.APIKey {
+	return predicate.APIKey(sql.FieldNEQ(FieldLegacyNameDuplicate, v))
 }
 
 // KeyPrefixEQ applies the EQ predicate on the "key_prefix" field.

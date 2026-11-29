@@ -285,3 +285,262 @@ func TestDashboardReportExpiredIsReadOnly(t *testing.T) {
 		})
 	}
 }
+
+func dashboardTestCount(value int64) *int64 {
+	return &value
+}
+
+func dashboardTestNumber(value string) *json.Number {
+	n := json.Number(value)
+	return &n
+}
+
+func dashboardTestWebsiteRecord(id, keyID int64, unit, actual string) dashboardUsageRecord {
+	return dashboardUsageRecord{
+		ID: id, KeyID: keyID, UserID: 42, Model: "fixture-model", Currency: unit,
+		CreatedAt: time.Date(2026, 11, 21, 2, 0, 0, 0, beijing),
+		Input:     dashboardTestCount(2), Output: dashboardTestCount(1),
+		Read: dashboardTestCount(1), Write: dashboardTestCount(1),
+		Standard: dashboardTestNumber("0.02"), Actual: dashboardTestNumber(actual),
+	}
+}
+
+func dashboardTestLocalRow(studentCNY string, studentCalls int64) dashboardLocalUsage {
+	return dashboardLocalUsage{
+		dashboardMetrics: dashboardMetrics{
+			Requests: 1, Tokens: dashboardTestCount(5), Input: dashboardTestCount(2), Output: dashboardTestCount(1),
+			CacheRead: dashboardTestCount(1), CacheWrite: dashboardTestCount(1),
+			Standard: dashboardTestNumber("0.02"), Actual: dashboardTestNumber("0.01"),
+		},
+		StudentCredits: dashboardTestNumber("1.1"), StudentCNY: dashboardTestNumber(studentCNY),
+		StudentCalls: studentCalls, ReceiptCalls: 1,
+	}
+}
+
+func dashboardTestLineReport(t *testing.T, records []dashboardUsageRecord, local map[dashboardLineKey]dashboardLocalUsage) *dashboardLocalReport {
+	t.Helper()
+	var reference dashboardSum
+	for _, record := range records {
+		if err := reference.add(record.metrics()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report := DashboardReport{
+		dashboardWindow: dashboardWindow{Range: "7d", Granularity: "day", StartDate: "2026-11-15", EndDate: "2026-11-21", Timezone: "Asia/Shanghai"},
+		Totals:          reference.metrics(),
+		Keys:            []dashboardKey{{ID: 11, Name: "fixture-first"}, {ID: 12, Name: "fixture-claude"}},
+	}
+	got, err := (dashboardSession{}).compareLocalRows(report, records, local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func dashboardTestHasReason(line dashboardLocalLine, reason string) bool {
+	for _, got := range line.MissingReasons {
+		if got == reason {
+			return true
+		}
+	}
+	return false
+}
+
+func dashboardTestLines(report *dashboardLocalReport) map[int64]dashboardLocalLine {
+	lines := make(map[int64]dashboardLocalLine, len(report.Lines))
+	for _, line := range report.Lines {
+		lines[line.KeyID] = line
+	}
+	return lines
+}
+
+func TestDashboardLedgerCurrency(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		records []dashboardUsageRecord
+		want    string
+	}{
+		{"empty", nil, "CNY"},
+		{"legacy_missing", []dashboardUsageRecord{{}}, "CNY"},
+		{"cny", []dashboardUsageRecord{{Currency: "CNY"}, {Currency: "CNY"}}, "CNY"},
+		{"usd", []dashboardUsageRecord{{Currency: "USD"}}, "USD"},
+		{"normalized", []dashboardUsageRecord{{Currency: " usd "}}, "USD"},
+		{"mixed", []dashboardUsageRecord{{Currency: "CNY"}, {Currency: "USD"}}, "mixed"},
+		{"other_unit_is_not_treated_as_cny", []dashboardUsageRecord{{Currency: "EUR"}}, "mixed"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := dashboardLedgerCurrency(tt.records); got != tt.want {
+				t.Fatalf("currency = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDashboardLocalCurrencyReconciliation(t *testing.T) {
+	matchedKey := dashboardLineKey{"2026-11-21", "fixture-model", 11}
+	websiteOnlyKey := dashboardLineKey{"2026-11-21", "fixture-model", 12}
+	localOnlyKey := dashboardLineKey{"2026-11-21", "fixture-local", 0}
+
+	t.Run("legacy_cny_keeps_delta", func(t *testing.T) {
+		records := []dashboardUsageRecord{
+			dashboardTestWebsiteRecord(101, 12, "", "0.01"),
+			dashboardTestWebsiteRecord(102, 11, "", "0.01"),
+		}
+		got := dashboardTestLineReport(t, records, map[dashboardLineKey]dashboardLocalUsage{
+			matchedKey: dashboardTestLocalRow("0.011", 1),
+			localOnlyKey: {
+				dashboardMetrics: dashboardMetrics{Requests: 1, Standard: dashboardTestNumber("0"), Actual: dashboardTestNumber("0")},
+			},
+		})
+		if got.Currency != "CNY" {
+			t.Fatalf("report currency = %q", got.Currency)
+		}
+		lines := dashboardTestLines(got)
+		matched := lines[11]
+		if matched.Currency != "CNY" || matched.StudentDelta == nil || *matched.StudentDelta != "0.001" ||
+			dashboardTestHasReason(matched, dashboardCurrencyMismatch) {
+			t.Fatalf("legacy CNY line lost its delta: %+v", matched)
+		}
+		websiteOnly := lines[12]
+		if websiteOnly.Currency != "CNY" || websiteOnly.StudentDelta != nil ||
+			dashboardTestHasReason(websiteOnly, dashboardCurrencyMismatch) {
+			t.Fatalf("CNY website-only line changed: %+v", websiteOnly)
+		}
+		localOnly := lines[0]
+		if localOnly.Currency != "" || localOnly.StudentDelta != nil ||
+			dashboardTestHasReason(localOnly, dashboardCurrencyMismatch) {
+			t.Fatalf("local-only line invented a website currency: %+v", localOnly)
+		}
+	})
+
+	t.Run("usd_keeps_amount_and_skips_delta", func(t *testing.T) {
+		records := []dashboardUsageRecord{
+			dashboardTestWebsiteRecord(101, 12, "USD", "1.25"),
+			dashboardTestWebsiteRecord(102, 11, "USD", "2.5"),
+		}
+		got := dashboardTestLineReport(t, records, map[dashboardLineKey]dashboardLocalUsage{
+			websiteOnlyKey: dashboardTestLocalRow("1", 1),
+		})
+		if got.Currency != "USD" {
+			t.Fatalf("report currency = %q", got.Currency)
+		}
+		lines := dashboardTestLines(got)
+		line := lines[12]
+		if line.Currency != "USD" || line.StudentDelta != nil ||
+			!dashboardTestHasReason(line, dashboardCurrencyMismatch) {
+			t.Fatalf("USD line was subtracted as CNY: %+v", line)
+		}
+		if line.Website == nil || line.Website.Actual == nil || *line.Website.Actual != "1.25" {
+			t.Fatalf("USD raw amount was lost: %+v", line.Website)
+		}
+		websiteOnly := lines[11]
+		if websiteOnly.Status != "website_only" || websiteOnly.Currency != "USD" ||
+			websiteOnly.StudentDelta != nil || !dashboardTestHasReason(websiteOnly, dashboardCurrencyMismatch) {
+			t.Fatalf("USD website-only line was not marked: %+v", websiteOnly)
+		}
+	})
+
+	t.Run("mixed_only_cny_line_gets_delta", func(t *testing.T) {
+		records := []dashboardUsageRecord{
+			dashboardTestWebsiteRecord(101, 12, "USD", "1.25"),
+			dashboardTestWebsiteRecord(102, 11, "CNY", "0.01"),
+		}
+		got := dashboardTestLineReport(t, records, map[dashboardLineKey]dashboardLocalUsage{
+			matchedKey:     dashboardTestLocalRow("0.011", 1),
+			websiteOnlyKey: dashboardTestLocalRow("1", 1),
+		})
+		if got.Currency != "mixed" {
+			t.Fatalf("report currency = %q", got.Currency)
+		}
+		lines := dashboardTestLines(got)
+		cny := lines[11]
+		if cny.Currency != "CNY" || cny.StudentDelta == nil || *cny.StudentDelta != "0.001" {
+			t.Fatalf("CNY line lost its delta in a mixed report: %+v", cny)
+		}
+		usd := lines[12]
+		if usd.Currency != "USD" || usd.StudentDelta != nil ||
+			!dashboardTestHasReason(usd, dashboardCurrencyMismatch) {
+			t.Fatalf("USD line was subtracted in a mixed report: %+v", usd)
+		}
+		if usd.Website == nil || usd.Website.Actual == nil || *usd.Website.Actual != "1.25" {
+			t.Fatalf("USD raw amount was lost in a mixed report: %+v", usd.Website)
+		}
+	})
+}
+
+func TestDashboardReportCurrencyFromLedger(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		units []string
+		want  string
+	}{
+		{"all_cny", []string{"CNY", "CNY"}, "CNY"},
+		{"all_usd", []string{"USD", "USD"}, "USD"},
+		{"mixed", []string{"CNY", "USD"}, "mixed"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := dashboardFixture(t)
+			records := make([]any, 0, len(tt.units))
+			for i, unit := range tt.units {
+				actual := 0.01
+				if unit == "USD" {
+					actual = 1.25
+				}
+				records = append(records, map[string]any{
+					"id": i + 1, "api_key_id": 11 + i, "user_id": 42, "model": "fixture-model",
+					"created_at":   "2026-11-21T02:00:00+08:00",
+					"input_tokens": 2, "output_tokens": 1, "cache_read_tokens": 1, "cache_creation_tokens": 1,
+					"total_cost": 0.02, "actual_cost": actual, "currency": unit,
+					"group": map[string]any{"platform": "openai"},
+				})
+			}
+			total := int64(len(records))
+			s, _ := dashboardTestService(t, func(r *http.Request) *http.Response {
+				path := strings.TrimPrefix(r.URL.Path, "/api/v1")
+				n := total
+				switch r.URL.Query().Get("api_key_id") {
+				case "11", "12":
+					n = 1
+				case "":
+				default:
+					t.Fatal("wrong Key filter")
+				}
+				var payload any
+				switch path {
+				case "/auth/me":
+					payload = f.Account
+				case dashboardStats:
+					payload = f.Dashboard
+				case "/keys":
+					payload = map[string]any{"items": f.Keys, "total": len(f.Keys), "page": 1, "page_size": 100, "pages": 1}
+				case "/usage/stats":
+					payload = fixtureDashboardStats(int(n), "total_")
+				case "/usage/dashboard/models":
+					rows := []any{}
+					if n > 0 {
+						row := fixtureDashboardStats(int(n), "")
+						row["model"] = "fixture-model"
+						rows = append(rows, row)
+					}
+					payload = map[string]any{"models": rows}
+				case "/usage/dashboard/trend":
+					payload = map[string]any{"trend": []any{}}
+				case "/usage":
+					page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+					size, _ := strconv.Atoi(r.URL.Query().Get("page_size"))
+					payload = map[string]any{"items": records, "total": total, "page": page, "page_size": size, "pages": 1}
+				default:
+					t.Fatalf("unexpected web path %s", path)
+				}
+				return dashboardTestResponse(t, http.StatusOK, map[string]any{"code": 0, "data": payload})
+			})
+			got, err := s.ReadDashboard(context.Background(), DashboardOptions{Range: "7d", Granularity: "day"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Currency != tt.want {
+				t.Fatalf("report currency = %q, want %q", got.Currency, tt.want)
+			}
+		})
+	}
+}

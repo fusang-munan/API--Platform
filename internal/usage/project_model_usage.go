@@ -25,13 +25,15 @@ type ProjectModelUsage struct {
 // Key indexes are local to the owning member's Keys slice.
 type memberKey struct{ userID, keyID uuid.UUID }
 
-func (v *ProjectUsage) loadProjectKeys(ctx context.Context, tx *sql.Tx, projectID uuid.UUID, month time.Time, members map[uuid.UUID]int) (map[memberKey]int, error) {
+func (v *ProjectUsage) loadProjectKeys(ctx context.Context, tx *sql.Tx, projectID uuid.UUID, month time.Time, current bool, members map[uuid.UUID]int) (map[memberKey]int, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT k.owner_user_id,k.id,k.name,k.status,
-		trim_scale((b.charged_milli+b.charged_milli_remainder)*0.001)::text,
+		trim_scale(COALESCE(b.charged_milli+b.charged_milli_remainder,0)*0.001)::text,
 		EXISTS(SELECT 1 FROM gateway_calls review WHERE review.beichen_state='pending_review'
-		       AND review.month=b.month AND review.api_key_id=k.id)
-		FROM api_keys k JOIN api_key_month_credit_buckets b ON b.api_key_id=k.id AND b.month=$2
-		WHERE k.project_id=$1 AND k.status IN ('approved','active','inactive') ORDER BY k.name,k.id`, projectID, month)
+		       AND review.month=$2 AND review.api_key_id=k.id)
+		FROM api_keys k LEFT JOIN api_key_month_credit_buckets b ON b.api_key_id=k.id AND b.month=$2
+		WHERE k.project_id=$1 AND (b.api_key_id IS NOT NULL OR ($3 AND k.status IN ('approved','active','inactive'))
+		  OR EXISTS(SELECT 1 FROM monthly_usage_cube c WHERE c.project_id=$1 AND c.month=$2 AND c.api_key_id=k.id))
+		ORDER BY k.name,k.id`, projectID, month, current)
 	if err != nil {
 		return nil, err
 	}

@@ -119,7 +119,7 @@ func TestCertificateNoticeDisablesLogSender(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer database.Close()
-	service := &Service{sqlDB: database, mailer: inframail.NewLogSender()}
+	service := &Service{sqlDB: database, mailer: inframail.NewLogSender(false)}
 	err = service.sendCertificateNotice(context.Background(), make([]byte, sha256.Size), "1.2.3",
 		"https://school.example.invalid", strings.Repeat("ab", 32),
 		func(context.Context, []byte) (bool, error) {

@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
 	"github.com/starprince1234/Nebula-api/internal/usage"
 )
@@ -310,14 +309,17 @@ func TestBeichenUsageProtocolMatrix(t *testing.T) {
 				observer.observe([]byte(tc.payload))
 				metrics = observer.metrics.finished(!observer.terminal || observer.incomplete || observer.failed)
 			case "ws":
-				id := uuid.New()
-				observation := legacyResponsesObservation{callID: id, seen: map[string]struct{}{}}
-				observation.observe([]byte(`{"type":"response.created","response":{"id":"ws-1"}}`))
-				found, observed := observation.observe([]byte(tc.payload))
-				if found != id {
+				call := &socketCall{}
+				relay := socketRelay{adapter: tc.adapter, pending: []*socketCall{call}, active: map[string]*socketCall{}, seen: map[string]struct{}{}}
+				if _, err := relay.claimResponse("response.created", "ws-1", ""); err != nil {
+					t.Fatal(err)
+				}
+				terminal := jsonObject([]byte(tc.payload))
+				if relay.active[responsesEventID(terminal)] != call {
 					t.Fatal("terminal usage wasn't linked to response.created")
 				}
-				metrics = observed
+				call.metrics.applyUsageSnapshot(tc.adapter, terminal)
+				metrics = call.metrics.finished(false)
 			}
 			metrics = metrics.ClassifyBeichenUsage(string(tc.adapter))
 			if metrics.State != tc.state || metrics.UsageReason != tc.reason {

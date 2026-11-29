@@ -90,7 +90,7 @@ SELECT credential_id,$2,'upstream','base','panel',1000000,1000000,0,0,effective_
 	if err != nil {
 		t.Fatal(err)
 	}
-	expected := map[string]string{fixed: studentPriceNormal, higher: studentPriceHigher, manual: studentPriceManual,
+	expected := map[string]string{fixed: studentPriceNoBase, higher: studentPriceHigher, manual: studentPriceManual,
 		unverified: studentPriceRatePending, noRoute: studentPriceNoRoute, missing: studentPriceNoBase,
 		candidateMissing: studentPriceNoRoute, publishedMissing: studentPriceNoRoute, publishedManual: studentPriceNoRoute}
 	for _, row := range view.ModelCatalog {
@@ -109,7 +109,7 @@ SELECT credential_id,$2,'upstream','base','panel',1000000,1000000,0,0,effective_
 				t.Errorf("expected primary missing price and priced backup, got %+v", row.BoundRoutes)
 			}
 			if !row.PriceCovered || row.ModelAvailability.Availability == catalog.AvailabilityUnavailable {
-				t.Errorf("the priced backup must cover the model: %+v", row)
+				t.Errorf("the priced Responses route must remain available for Responses: %+v", row)
 			}
 		}
 		switch row.Model {
@@ -665,7 +665,7 @@ func TestBeichenPerKeyCatalogOverviewPostgres(t *testing.T) {
 	defer tx.Rollback()
 	schema := pgx.Identifier{"beichen_catalog_" + uuid.NewString()}.Sanitize()
 	execTestSQL(t, ctx, tx, "CREATE SCHEMA "+schema+"; SET LOCAL search_path TO "+schema+", public")
-	paths, err := filepath.Glob("../infrastructure/db/migrations/*.sql")
+	paths, err := testutil.LegacySchemaMigrationPaths("../infrastructure/db/migrations/*.sql")
 	if err != nil || len(paths) == 0 {
 		t.Fatal("locate migrations")
 	}
@@ -822,7 +822,7 @@ func TestBeichenPerKeyCatalogOverviewPostgres(t *testing.T) {
 		if err := readModels(ctx, tx, provider, &view); err != nil {
 			t.Fatal(err)
 		}
-		if err := readPreferredRoutes(ctx, tx, provider, &view); err != nil {
+		if err := s.readPreferredRoutes(ctx, tx, provider, &view); err != nil {
 			t.Fatal(err)
 		}
 		if len(view.ModelCatalog) != 3 {

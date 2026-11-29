@@ -162,6 +162,7 @@ func (s *Server) studentAPIKeys(c *gin.Context) {
 }
 
 func (s *Server) studentAPIKey(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	keyID, ok := pathID(c, "api_key_id")
 	if !ok {
 		return
@@ -181,11 +182,12 @@ func (s *Server) addStudentAPIKeyModels(c *gin.Context) {
 	}
 	var input struct {
 		ModelIDs []string `json:"model_ids"`
+		Protocol string   `json:"protocol,omitempty"`
 	}
 	if !bindJSON(c, &input) {
 		return
 	}
-	view, err := s.service.AddStudentAPIKeyModels(c.Request.Context(), identity(c).UserID, keyID, input.ModelIDs)
+	view, err := s.service.AddStudentAPIKeyModels(c.Request.Context(), identity(c).UserID, keyID, input.ModelIDs, input.Protocol)
 	if err != nil {
 		writeError(c, err)
 		return
@@ -199,12 +201,17 @@ func (s *Server) removeStudentAPIKeyModels(c *gin.Context) {
 		return
 	}
 	var input struct {
-		ModelIDs []string `json:"model_ids"`
+		ModelIDs       []string `json:"model_ids"`
+		OnlyHistorical bool     `json:"only_historical,omitempty"`
 	}
 	if !bindJSON(c, &input) {
 		return
 	}
-	view, err := s.service.RemoveStudentAPIKeyModels(c.Request.Context(), identity(c).UserID, keyID, input.ModelIDs)
+	if input.OnlyHistorical && len(input.ModelIDs) != 1 {
+		writeError(c, domain.NewError(domain.CodeValidation, "每次清理一条历史授权"))
+		return
+	}
+	view, err := s.service.RemoveStudentAPIKeyModels(c.Request.Context(), identity(c).UserID, keyID, input.ModelIDs, input.OnlyHistorical)
 	if err != nil {
 		writeError(c, err)
 		return
@@ -213,6 +220,7 @@ func (s *Server) removeStudentAPIKeyModels(c *gin.Context) {
 }
 
 func (s *Server) claimAPIKey(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	keyID, ok := pathID(c, "api_key_id")
 	if !ok {
 		return
@@ -230,7 +238,13 @@ func (s *Server) withdrawAPIKey(c *gin.Context) {
 	if !ok {
 		return
 	}
-	err := s.service.WithdrawAPIKey(c.Request.Context(), identity(c).UserID, keyID)
+	var input struct {
+		Reason string `json:"reason"`
+	}
+	if !bindJSON(c, &input) {
+		return
+	}
+	err := s.service.WithdrawAPIKey(c.Request.Context(), identity(c).UserID, keyID, input.Reason)
 	if err != nil {
 		writeError(c, err)
 		return
@@ -239,6 +253,7 @@ func (s *Server) withdrawAPIKey(c *gin.Context) {
 }
 
 func (s *Server) regenerateAPIKey(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	keyID, ok := pathID(c, "api_key_id")
 	if !ok {
 		return

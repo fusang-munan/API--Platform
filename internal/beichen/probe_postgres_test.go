@@ -120,7 +120,7 @@ FROM provider_model_catalog WHERE provider_id=$1 AND credential_id=$2`, provider
 		}
 		s.runProbeJob(ctx, job)
 		view := previous()
-		if view.Run.State != "completed" {
+		if view.Run.State != "completed" && (view.Run.ErrorCode == nil || *view.Run.ErrorCode != "budget_exhausted") {
 			t.Fatalf("manual sweep did not complete: %+v", view.Run)
 		}
 		return view
@@ -156,7 +156,9 @@ FROM provider_model_catalog WHERE provider_id=$1 AND credential_id=$2`, provider
 		}
 	}
 	requestManual()
-	if final := checkManual(); !final.Run.Budget.Exhausted || final.Run.Budget.Used != 6 {
+	if final := checkManual(); final.Run.State != "failed" || final.Run.ErrorCode == nil ||
+		*final.Run.ErrorCode != "budget_exhausted" || final.Run.NextAttempt == nil ||
+		!final.Run.Budget.Exhausted || final.Run.Budget.Used != 6 {
 		t.Fatalf("forced sweep exceeded daily limit: %+v", final.Run.Budget)
 	}
 	day := time.Now().In(beijing).Format(dayLayout)
@@ -351,6 +353,8 @@ VALUES(gen_random_uuid(),$1,$2,'inactive-key-model',now(),now(),now(),now())`, p
 		if err := recordSuccess(ctx, tx, credential, "catalog"); err != nil {
 			t.Fatal(err)
 		}
+		execTestSQL(t, ctx, tx, `UPDATE beichen_datasets SET catalog_complete_at=last_success
+WHERE credential_id=$1 AND kind='catalog'`, credential)
 	}
 	var revision time.Time
 	if err := tx.QueryRowContext(ctx, "SELECT updated_at FROM provider_credentials WHERE id = $1", first).Scan(&revision); err != nil {
@@ -626,11 +630,18 @@ SELECT gen_random_uuid(),id,'fixture project',now(),now() FROM org RETURNING id`
 		t.Fatal(err)
 	}
 	const studentKey = "fixture-route-student-key"
+	student := uuid.New()
+	execCatalogTestSQL(t, ctx, db, `INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at)
+VALUES($1,'Fixture student','route-fixture@example.test','fixture','student',now(),now())`, student)
+	execCatalogTestSQL(t, ctx, db, "INSERT INTO student_profiles(id,user_id,created_at,updated_at) VALUES(gen_random_uuid(),$1,now(),now())", student)
+	execCatalogTestSQL(t, ctx, db, "INSERT INTO project_members(id,user_id,project_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())", student, project)
+	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_price_versions(credential_id,model,track,basis,source,actor_id,input_rate,output_rate)
+VALUES($1,$2,'school','manual','teacher',$3,1000000,1000000)`, key, upstream, actor)
 	execCatalogTestSQL(t, ctx, db, `
 WITH issued AS (INSERT INTO api_keys(id,owner_user_id,project_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at)
   VALUES(gen_random_uuid(),$1,$2,'fixture','active',$3,'fixture',now(),now(),now()) RETURNING id)
 INSERT INTO api_key_models(id,api_key_id,model_id,created_at) SELECT gen_random_uuid(),id,$4,now() FROM issued`,
-		actor, project, manager.HashAPIKey(studentKey), modelID)
+		student, project, manager.HashAPIKey(studentKey), modelID)
 	// Denied routes stop before reserving usage or opening an upstream connection.
 	gateway := dataplane.NewGateway(client, nil, nil, manager, dataplane.Config{MaxRequestBytes: 4096})
 	checkRequestBlocked := func() {

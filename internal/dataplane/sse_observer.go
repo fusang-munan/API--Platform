@@ -100,7 +100,9 @@ func (s *sseObserver) endLine() {
 	case bytes.Equal(field, []byte("event")):
 		s.eventName = ""
 		switch string(value) {
-		case "error", "response.failed", "response.completed", "response.done", "response.incomplete", "message_stop":
+		case "error", "response.failed", "response.completed", "response.done", "response.incomplete", "message_stop",
+			"image_generation.completed", "image_edit.completed", "transcript.text.done",
+			"image_generation.partial_image", "image_edit.partial_image", "transcript.text.delta":
 			s.eventName = string(value)
 		}
 	case bytes.Equal(field, []byte("data")) && !s.overflow:
@@ -133,6 +135,10 @@ func (s *sseObserver) endEvent() {
 			s.retryable = s.eventName == "error"
 		}
 		s.noteTerminal(s.eventName)
+		if s.adapter == modelbinding.AdapterOpenaiImages &&
+			(s.eventName == "image_generation.partial_image" || s.eventName == "image_edit.partial_image") {
+			s.outputSeen = true
+		}
 		return
 	}
 	data := bytes.TrimSpace(s.data)
@@ -147,6 +153,9 @@ func (s *sseObserver) endEvent() {
 	}
 	payload := jsonObject(data)
 	eventType := rawString(payload["type"])
+	if eventType == "" {
+		eventType = s.eventName
+	}
 	eventError := jsonObject(payload["error"])
 	if s.eventName == "error" || s.eventName == "response.failed" || eventType == "error" || eventType == "response.failed" || eventError != nil {
 		// The frame that ends a stream can be the first one to disclose the
@@ -196,9 +205,7 @@ func (s *sseObserver) endEvent() {
 	}
 	s.noteTerminal(eventType)
 	s.noteTerminal(s.eventName)
-	if !s.billable() {
-		s.outputSeen = sseHasOutput(s.adapter, eventType, payload)
-	}
+	s.outputSeen = s.outputSeen || sseHasOutput(s.adapter, eventType, payload)
 	if s.adapter == modelbinding.AdapterGoogleGeminiV1beta {
 		var candidates []struct {
 			FinishReason string `json:"finishReason"`
@@ -222,7 +229,9 @@ func (s *sseObserver) noteTerminal(eventType string) {
 		s.incomplete = true
 	}
 	if (s.adapter == modelbinding.AdapterAnthropic && eventType == "message_stop") ||
-		(s.adapter == modelbinding.AdapterOpenaiResponses && responsesTerminalEvent(eventType)) {
+		(s.adapter == modelbinding.AdapterOpenaiResponses && responsesTerminalEvent(eventType)) ||
+		(s.adapter == modelbinding.AdapterOpenaiImages && (eventType == "image_generation.completed" || eventType == "image_edit.completed")) ||
+		(s.adapter == modelbinding.AdapterOpenaiAudio && eventType == "transcript.text.done") {
 		s.terminal = true
 	}
 }

@@ -11,7 +11,7 @@ const sources: Record<string, string> = {
 <template>
   <span class="receipt-spend">
     <span>北辰实扣 {{ spend.beichen_actual_cost?.trim() ? spend.beichen_actual_cost + ' 余额单位' : '未知' }}</span>
-    <small class="muted">待核 {{ spend.beichen_unmatched_calls == null ? '未知' : spend.beichen_unmatched_calls + ' 笔' }}</small>
+    <small class="muted">未匹配回执 {{ spend.beichen_unmatched_calls == null ? '未知' : spend.beichen_unmatched_calls + ' 笔' }}</small>
     <details v-if="spend.beichen_base_credits != null || spend.beichen_charged_credits != null">
       <summary>学校记账明细</summary>
       <small>基础积分 {{ spend.beichen_base_credits ?? '未知' }} · 入账倍率 {{ spend.beichen_school_multiplier == null ? '未知或多种' : spend.beichen_school_multiplier + '×' }}</small>

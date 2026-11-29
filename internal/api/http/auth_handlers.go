@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"context"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -91,7 +93,13 @@ func (s *Server) refresh(c *gin.Context) {
 	token, _ := c.Cookie(refreshCookieName)
 	session, err := s.service.Refresh(c.Request.Context(), token)
 	if err != nil {
-		s.clearRefreshCookie(c)
+		writeError(c, err)
+		return
+	}
+	// Commit the rotation before the successor cookie or status can be sent.
+	completionContext, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 2*time.Second)
+	defer cancel()
+	if err := s.service.CompleteRefresh(completionContext, token); err != nil {
 		writeError(c, err)
 		return
 	}
@@ -101,7 +109,16 @@ func (s *Server) refresh(c *gin.Context) {
 
 func (s *Server) logout(c *gin.Context) {
 	token, _ := c.Cookie(refreshCookieName)
-	if err := s.service.Logout(c.Request.Context(), token); err != nil {
+	var family string
+	if token == "" {
+		header := strings.TrimSpace(c.GetHeader("Authorization"))
+		if len(header) > 7 && strings.EqualFold(header[:7], "Bearer ") {
+			if claims, err := s.security.ParseAccessToken(strings.TrimSpace(header[7:])); err == nil {
+				family = claims.FamilyID
+			}
+		}
+	}
+	if err := s.service.Logout(c.Request.Context(), token, family); err != nil {
 		writeError(c, err)
 		return
 	}
@@ -173,14 +190,14 @@ func (s *Server) setRefreshCookie(c *gin.Context, token string) {
 		int(s.config.RefreshTTL.Seconds()),
 		"/api/v1/auth",
 		"",
-		s.config.CookieSecure,
+		s.config.CookieSecure || requestUsesHTTPS(c.Request),
 		true,
 	)
 }
 
 func (s *Server) clearRefreshCookie(c *gin.Context) {
 	c.SetSameSite(http.SameSiteLaxMode)
-	c.SetCookie(refreshCookieName, "", -1, "/api/v1/auth", "", s.config.CookieSecure, true)
+	c.SetCookie(refreshCookieName, "", -1, "/api/v1/auth", "", s.config.CookieSecure || requestUsesHTTPS(c.Request), true)
 	c.Header("Expires", time.Unix(1, 0).UTC().Format(http.TimeFormat))
 }
 
@@ -192,12 +209,12 @@ func (s *Server) setLoginChallengeCookie(c *gin.Context, token string) {
 		300,
 		"/api/v1/auth",
 		"",
-		s.config.CookieSecure,
+		s.config.CookieSecure || requestUsesHTTPS(c.Request),
 		true,
 	)
 }
 
 func (s *Server) clearLoginChallengeCookie(c *gin.Context) {
 	c.SetSameSite(http.SameSiteLaxMode)
-	c.SetCookie(loginChallengeCookieName, "", -1, "/api/v1/auth", "", s.config.CookieSecure, true)
+	c.SetCookie(loginChallengeCookieName, "", -1, "/api/v1/auth", "", s.config.CookieSecure || requestUsesHTTPS(c.Request), true)
 }

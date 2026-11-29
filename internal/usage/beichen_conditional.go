@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"regexp"
 	"sort"
@@ -256,6 +257,15 @@ func evaluateBeichenConditional(raw json.RawMessage, metrics CallMetrics, effort
 	if (protocol == "anthropic" && (tokens.Write == nil || *tokens.Write > 0)) ||
 		(protocol == "google_gemini_v1beta" && timedCache && tokens.Write != nil && *tokens.Write > 0) {
 		appliedTTL = beichenCacheTTL(ttl)
+		if appliedTTL == "mixed" {
+			// Both cache durations were observed with positive counts. Neither
+			// duration can price the other's writes, so charge each at its own
+			// published rate instead of writing the call off at zero.
+			if protocol != "anthropic" {
+				return beichenConditionalPrice{}, "unknown_cache_ttl"
+			}
+			return evaluateMixedCacheWrites(tokens, rates, tier, metrics, multiplier, zeroGroup)
+		}
 		switch appliedTTL {
 		case "5m":
 		case "1h":
@@ -304,6 +314,77 @@ func evaluateBeichenConditional(raw json.RawMessage, metrics CallMetrics, effort
 		return beichenConditionalPrice{}, "invalid_price_conditions"
 	}
 	return beichenConditionalPrice{beichenDecimalString(credits), tier, multiplierText, detail}, ""
+}
+
+// evaluateMixedCacheWrites prices an Anthropic response that proved both the
+// 5-minute and the 1-hour cache-write counts. Every other part keeps the normal
+// unique-price rules, and a missing duration rate is reported as an unknown
+// duration rather than falling back to a single tariff.
+func evaluateMixedCacheWrites(tokens beichenBillableTokens, rates beichenPanelRates, tier string, metrics CallMetrics,
+	multiplier *big.Rat, zeroGroup bool) (beichenConditionalPrice, string) {
+	five, one := metrics.cacheWrite5m, metrics.cacheWrite1h
+	if five == nil || one == nil || tokens.Write == nil || *five <= 0 || *one <= 0 ||
+		*five > math.MaxInt64-*one || *five+*one != *tokens.Write {
+		return beichenConditionalPrice{}, "unknown_cache_ttl"
+	}
+	if beichenPriceDecimal(rates.CacheWrite) == nil || beichenPriceDecimal(rates.CacheWrite1h) == nil {
+		return beichenConditionalPrice{}, "unknown_cache_ttl"
+	}
+	if zeroGroup && tokens.Unsplit > 0 {
+		multiplier = new(big.Rat)
+	}
+	credits := new(big.Rat)
+	prices := make(map[string]string, 5)
+	var shared *big.Rat
+	add := func(name string, count *int64, price *json.Number) string {
+		if price == nil && count != nil && *count == 0 && (name == "cache_read" || name == "cache_write") {
+			return ""
+		}
+		rate := beichenPriceDecimal(price)
+		if rate == nil {
+			return "missing_" + name + "_price"
+		}
+		prices[name] = beichenDecimalString(rate)
+		rate = new(big.Rat).Mul(rate, multiplier)
+		if count == nil {
+			if shared != nil && shared.Cmp(rate) != 0 {
+				return "incomplete_token_breakdown"
+			}
+			shared = rate
+			return ""
+		}
+		credits.Add(credits, new(big.Rat).Mul(rate, big.NewRat(*count, 1)))
+		return ""
+	}
+	for _, part := range []struct {
+		name  string
+		count *int64
+		price *json.Number
+	}{
+		{"input", tokens.Input, rates.Input}, {"output", &tokens.Output, rates.Output},
+		{"cache_read", tokens.Read, rates.CacheRead},
+		{"cache_write", five, rates.CacheWrite}, {"cache_write_1h", one, rates.CacheWrite1h},
+	} {
+		if reason := add(part.name, part.count, part.price); reason != "" {
+			return beichenConditionalPrice{}, reason
+		}
+	}
+	if shared != nil {
+		credits.Add(credits, new(big.Rat).Mul(shared, big.NewRat(tokens.Unsplit, 1)))
+	}
+	credits.Mul(credits, big.NewRat(100, 1))
+	detail, err := json.Marshal(struct {
+		beichenBillableTokens
+		CacheTTL      string            `json:"cache_ttl,omitempty"`
+		CacheWrite5m  int64             `json:"cache_write_5m_tokens"`
+		CacheWrite1h  int64             `json:"cache_write_1h_tokens"`
+		ReasoningMult string            `json:"reasoning_multiplier"`
+		Prices        map[string]string `json:"upstream_units_per_token"`
+	}{tokens, "mixed", *five, *one, beichenDecimalString(multiplier), prices})
+	if err != nil {
+		return beichenConditionalPrice{}, "invalid_price_conditions"
+	}
+	return beichenConditionalPrice{beichenDecimalString(credits), tier, beichenDecimalString(multiplier), detail}, ""
 }
 
 func (c beichenPriceConditions) ratesFor(total int64) (beichenPanelRates, string, bool, string) {
@@ -398,6 +479,8 @@ func beichenCacheTTL(value string) string {
 	switch value {
 	case "min":
 		return "min"
+	case "mixed":
+		return "mixed"
 	case "300":
 		return "5m"
 	case "3600":

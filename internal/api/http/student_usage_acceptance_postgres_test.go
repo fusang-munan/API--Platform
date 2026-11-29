@@ -23,6 +23,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/starprince1234/Nebula-api/internal/controlplane"
+	"github.com/starprince1234/Nebula-api/internal/dataplane"
 	security "github.com/starprince1234/Nebula-api/internal/infrastructure/crypto"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
 	"github.com/starprince1234/Nebula-api/internal/testutil"
@@ -56,10 +57,11 @@ type usageHTTPFixture struct {
 	db      *sql.DB
 	trace   *usageHTTPQueryTrace
 	manager *security.Manager
+	gateway *dataplane.Gateway
 	handler http.Handler
 }
 
-func newUsageHTTPFixture(t *testing.T) *usageHTTPFixture {
+func newUsageHTTPFixture(t *testing.T, seedBeforeMigration ...func(*usageHTTPFixture, string)) *usageHTTPFixture {
 	t.Helper()
 	dsn := os.Getenv("NEBULA_TEST_POSTGRES")
 	if dsn == "" {
@@ -94,14 +96,18 @@ func newUsageHTTPFixture(t *testing.T) *usageHTTPFixture {
 		t.Fatal(err)
 	}
 	client := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	gateway := dataplane.NewGateway(client, usage.NewStore(db), nil, manager, dataplane.Config{})
 	server := NewServer(controlplane.NewService(client, db, nil, manager, nil, controlplane.Config{}),
-		manager, nil, nil, HealthDependencies{}, Config{})
-	fixture := &usageHTTPFixture{ctx: ctx, db: db, trace: trace, manager: manager, handler: server.Handler()}
-	paths, err := filepath.Glob("../../infrastructure/db/migrations/*.sql")
+		manager, nil, gateway, HealthDependencies{}, Config{})
+	fixture := &usageHTTPFixture{ctx: ctx, db: db, trace: trace, manager: manager, gateway: gateway, handler: server.Handler()}
+	paths, err := testutil.LegacySchemaMigrationPaths("../../infrastructure/db/migrations/*.sql")
 	if err != nil || len(paths) == 0 {
 		t.Fatalf("locate PostgreSQL migrations: %v", err)
 	}
 	for _, path := range paths {
+		for _, seed := range seedBeforeMigration {
+			seed(fixture, filepath.Base(path))
+		}
 		script, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
@@ -137,7 +143,7 @@ func (f *usageHTTPFixture) account(t *testing.T, role string) (uuid.UUID, string
 }
 
 func (f *usageHTTPFixture) get(path, token string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodGet, path, nil).WithContext(f.ctx)
+	req := httptest.NewRequest(http.MethodGet, "https://school.example"+path, nil).WithContext(f.ctx)
 	req.Header.Set("Authorization", "Bearer "+token)
 	w := httptest.NewRecorder()
 	f.handler.ServeHTTP(w, req)
@@ -167,7 +173,7 @@ func TestStudentUsageEffectiveBalanceHTTPPostgres(t *testing.T) {
 	month := usage.Month(time.Now())
 	f.exec(t, `INSERT INTO organizations(id,name,created_at,updated_at) VALUES ($1,'Fixture',now(),now())`, org)
 	f.exec(t, `INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
-		VALUES ($1,'billed','Billed','active',1,now(),now())`, model)
+		VALUES ($1,'billed','Billed','active',10,now(),now())`, model)
 	store := usage.NewStore(f.db)
 	for i, key := range keys {
 		project := projects[i]
@@ -195,8 +201,8 @@ func TestStudentUsageEffectiveBalanceHTTPPostgres(t *testing.T) {
 		if len(view.Projects) != len(projects) {
 			t.Fatalf("expected both projects: %+v", view.Projects)
 		}
-		memberBalances := []string{"99.620", "75.000"}
-		effectiveBalances := []string{firstEffective, "75.000"}
+		memberBalances := []string{"99.611", "74.991"}
+		effectiveBalances := []string{firstEffective, "74.991"}
 		for i, project := range view.Projects {
 			if project.ProjectID != projects[i].String() || project.Available != memberBalances[i] || len(project.Keys) != 1 {
 				t.Fatalf("unexpected project balance: %+v", project)
@@ -208,11 +214,11 @@ func TestStudentUsageEffectiveBalanceHTTPPostgres(t *testing.T) {
 			}
 		}
 	}
-	check("99.620")
-	f.exec(t, `UPDATE project_month_credit_buckets SET charged_milli=199998,charged_milli_remainder=0.5
+	check("99.611")
+	f.exec(t, `UPDATE project_month_credit_buckets SET charged_milli=199989,charged_milli_remainder=0.5
 		WHERE project_id=$1 AND month=$2`, projects[0], month)
 	check("0.0005")
-	f.exec(t, `UPDATE project_month_credit_buckets SET charged_milli=199999 WHERE project_id=$1 AND month=$2`, projects[0], month)
+	f.exec(t, `UPDATE project_month_credit_buckets SET charged_milli=199990 WHERE project_id=$1 AND month=$2`, projects[0], month)
 	check("0.000")
 	_, err := store.Reserve(f.ctx, keys[0], model, "quota-exhausted", "openai_responses", "/v1/responses", "", "", usage.CallCorrelation{})
 	var quota *usage.QuotaError
@@ -289,6 +295,7 @@ func TestTeacherStudentUsageUnattributedReceiptHTTPPostgres(t *testing.T) {
 func TestStudentCatalogBatchHTTPPostgres(t *testing.T) {
 	f := newUsageHTTPFixture(t)
 	_, token := f.account(t, "student")
+	teacher, _ := f.account(t, "teacher")
 	first, second, firstCredential, secondCredential := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	ciphertext, err := f.manager.EncryptCredential("synthetic-credential")
 	if err != nil {
@@ -305,7 +312,7 @@ func TestStudentCatalogBatchHTTPPostgres(t *testing.T) {
 		FROM generate_series(1,24) n`)
 	f.exec(t, `INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at) VALUES
 		(gen_random_uuid(),'batch-inactive','Inactive','inactive',1000,now(),now()),
-		(gen_random_uuid(),'batch-zero','Free','active',0,now(),now())`)
+		(gen_random_uuid(),'batch-zero','Historical zero','inactive',0,now(),now())`)
 	retiredProvider, retiredCredential := uuid.New(), uuid.New()
 	f.exec(t, `INSERT INTO providers(id,name,base_url,created_at,updated_at)
 		VALUES($1,'Retired route','https://fixture.example.test',now(),now())`, retiredProvider)
@@ -325,6 +332,8 @@ func TestStudentCatalogBatchHTTPPostgres(t *testing.T) {
 	f.exec(t, `UPDATE provider_credentials SET status='inactive' WHERE id=$1`, retiredCredential)
 	f.exec(t, `INSERT INTO upstream_probes(provider_id,credential_id,model,protocol,status_code,duration_ms,checked_at)
 		VALUES ($1,$2,'batch-23','openai_responses',200,1,now())`, first, firstCredential)
+	f.exec(t, `INSERT INTO beichen_price_versions(credential_id,model,track,basis,source,actor_id,input_rate,output_rate)
+		VALUES ($1,'batch-23','school','manual','teacher',$2,1000000,2000000)`, firstCredential, teacher)
 
 	const route = "/api/v1/student/model-catalog"
 	f.trace.take()
@@ -366,7 +375,8 @@ func TestStudentCatalogBatchHTTPPostgres(t *testing.T) {
 	}
 	unverified := directory.Directory.Models[0]
 	if unverified.WithGrant != "unverified" || unverified.WithoutGrant != "addable" || !unverified.Addable ||
-		unverified.RawEntry["availability_reason"] == "" || unverified.RawEntry["addable"] != true {
+		unverified.RawEntry["availability_reason"] == "" || unverified.RawEntry["addable"] != true ||
+		!reflect.DeepEqual(unverified.RawEntry["callable_protocols"], []any{"anthropic"}) {
 		t.Fatalf("unverified model is missing its explanation: %+v", unverified)
 	}
 }

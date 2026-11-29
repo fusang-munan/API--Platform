@@ -62,7 +62,7 @@ func TestTeacherStudentUsageRoutes(t *testing.T) {
 	}
 	get := func(path, token string, status int, snippets ...string) {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req := httptest.NewRequest(http.MethodGet, "https://school.example"+path, nil)
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
@@ -105,9 +105,9 @@ func TestTeacherStudentUsageRoutes(t *testing.T) {
 	mock.ExpectQuery(`WITH ledger AS .*FROM matches r LIMIT`).
 		WithArgs(start, nil, "", 10001).
 		WillReturnRows(sqlmock.NewRows([]string{
-			"user_id", "name", "email", "projects", "keys", "credits", "calls", "zero",
+			"user_id", "name", "email", "projects", "keys", "credits", "legacy_gap", "calls", "zero",
 			"tokens", "coverage", "known", "complete", "review", "review_credits", "last_call_at", "lower_name", "lower_email",
-		}).AddRow(studentID, "Student", "student@example.test", 2, 3, "0.000000000000000001", 1, 0,
+		}).AddRow(studentID, "Student", "student@example.test", 2, 3, "0.000000000000000001", "0.000", 1, 0,
 			"9007199254740993", 1, 1, 0, 0, "0", start, "student", "student@example.test"))
 	mock.ExpectQuery(`FROM beichen_upstream_usage_rows`).WithArgs(start, sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"rows", "debit_rows", "debit"}).AddRow(2, 1, "0"))
@@ -119,6 +119,16 @@ func TestTeacherStudentUsageRoutes(t *testing.T) {
 	token = signIn("teacher", "active")
 	mock.ExpectQuery(`FROM rollups r`).WithArgs(end, nil, studentID).
 		WillReturnRows(sqlmock.NewRows([]string{"project_id"}))
+	mock.ExpectBegin()
+	mock.ExpectQuery(`FROM gateway_call_turn_legacy_views v`).
+		WithArgs(studentID, nil).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"id", "project_id", "project_name", "user_id", "user_name", "api_key_id", "api_key_name",
+			"model_id", "model_name", "task_key", "root_prompt", "root_prompt_bytes", "call_count",
+			"linked_call_count", "credits", "prompt_tokens", "completion_tokens", "total_tokens",
+			"outcome", "started_at", "finished_at",
+		}))
+	mock.ExpectCommit()
 	get(studentURL+"?month=2025-02", token, http.StatusNotFound, `"code":"RESOURCE_NOT_FOUND"`)
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)

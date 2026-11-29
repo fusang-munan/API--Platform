@@ -19,7 +19,7 @@ func (s *Server) beichenCapabilities(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
 	defer cancel()
 	database, _ := s.health.Database.(*sql.DB)
-	view, err := catalog.ReadBeichenCapabilities(ctx, database, providerID)
+	view, err := catalog.ReadBeichenCapabilities(ctx, database, providerID, s.security)
 	if err != nil {
 		writeError(c, err)
 		return

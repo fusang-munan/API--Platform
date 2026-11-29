@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/starprince1234/Nebula-api/internal/catalog"
 	"github.com/starprince1234/Nebula-api/internal/domain"
+	security "github.com/starprince1234/Nebula-api/internal/infrastructure/crypto"
 	postgres "github.com/starprince1234/Nebula-api/internal/infrastructure/db"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
 	"github.com/starprince1234/Nebula-api/internal/testutil"
@@ -109,6 +110,105 @@ FROM models WHERE model_id IN ('shared','missing','paused')`, provider, chosenKe
 	}
 }
 
+func TestOrdinaryCatalogRefreshKeepsTeacherDisabledAndPinnedBindingsPostgres(t *testing.T) {
+	ctx, service := newCatalogMaterializationService(t)
+	provider, first, second := uuid.New(), uuid.New(), uuid.New()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := service.sqlDB.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO providers(id,name,base_url,created_at,updated_at)
+VALUES($1,'Fixture','https://ordinary.test',now(),now())`, provider)
+	exec(`INSERT INTO provider_credentials(id,provider_id,label,credential_ciphertext,created_at,updated_at)
+VALUES($1,$3,'first','fixture',now(),now()),($2,$3,'second','fixture',now(),now())`, first, second, provider)
+	exec(`INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
+VALUES(gen_random_uuid(),'fixture-disabled','disabled','active',1000,now(),now()),
+      (gen_random_uuid(),'fixture-pinned','pinned','active',1000,now(),now())`)
+	exec(`INSERT INTO model_bindings(id,model_id,provider_id,credential_id,upstream_model_name,adapter,status,priority,created_at,updated_at)
+SELECT gen_random_uuid(),id,$1,$2,model_id::text,'openai_responses',
+ CASE WHEN model_id='fixture-disabled' THEN 'inactive' ELSE 'active' END,17,now(),now()
+FROM models WHERE model_id IN ('fixture-disabled','fixture-pinned')`, provider, first)
+	entries := []catalog.ProviderEntry{
+		{ID: "fixture-disabled", SupportedProtocols: []string{"openai_responses"}},
+		{ID: "fixture-pinned", SupportedProtocols: []string{"openai_responses"}},
+	}
+	store := catalog.ProviderCatalogSyncer{DB: service.sqlDB}
+	for _, key := range []uuid.UUID{first, second} {
+		if _, err := store.UpsertCredentialEntries(ctx, provider, key, entries, time.Now(), nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := catalog.MaterializeCredentialModels(ctx, service.db, provider, key, entries, false, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var preserved int
+	err := service.sqlDB.QueryRowContext(ctx, `SELECT count(*) FROM model_bindings b JOIN models m ON m.id=b.model_id
+WHERE b.provider_id=$1 AND b.credential_id=$2 AND b.priority=17
+  AND (m.model_id='fixture-disabled' AND b.status='inactive' OR m.model_id='fixture-pinned' AND b.status='active')`,
+		provider, first).Scan(&preserved)
+	if err != nil || preserved != 2 {
+		t.Fatalf("directory import changed governance or moved a pinned route: %d (%v)", preserved, err)
+	}
+}
+
+func TestTeacherModelReadKeepsPendingModelUnpublishedPostgres(t *testing.T) {
+	ctx, service := newCatalogMaterializationService(t)
+	manager, err := security.NewManager(nil, nil, []byte("fixture"), make([]byte, 32), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.security = manager
+	ciphertext, err := manager.EncryptCredential("fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, key := uuid.New(), uuid.New()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := service.sqlDB.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO providers(id,name,base_url,created_at,updated_at)
+VALUES($1,'Fixture','https://ordinary.test',now(),now())`, provider)
+	exec(`INSERT INTO provider_credentials(id,provider_id,label,credential_ciphertext,created_at,updated_at)
+VALUES($1,$2,'Fixture',$3,now(),now())`, key, provider, ciphertext)
+	exec(`INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
+VALUES(gen_random_uuid(),'pending-routed','Routed','pending_configuration',1000,now(),now()),
+      (gen_random_uuid(),'pending-standalone','Standalone','pending_configuration',1000,now(),now())`)
+	store := catalog.ProviderCatalogSyncer{DB: service.sqlDB}
+	if _, err := store.UpsertCredentialEntries(ctx, provider, key, []catalog.ProviderEntry{{
+		ID: "pending-routed", SupportedProtocols: []string{"openai_responses"},
+	}}, time.Now(), nil); err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO model_bindings(id,model_id,provider_id,credential_id,upstream_model_name,adapter,status,created_at,updated_at)
+SELECT gen_random_uuid(),id,$1,$2,model_id::text,'openai_responses','active',now(),now()
+FROM models WHERE model_id='pending-routed'`, provider, key)
+	for range 2 {
+		lines, err := service.TeacherModels(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		status := map[string]ModelView{}
+		for _, line := range lines {
+			status[line.ModelID] = line
+		}
+		if status["pending-routed"].Status != "pending_configuration" || !status["pending-routed"].RouteReady ||
+			status["pending-standalone"].Status != "pending_configuration" {
+			t.Fatalf("read should preserve both pending models and the healthy route: %+v", status)
+		}
+	}
+	var activated int
+	if err := service.sqlDB.QueryRowContext(ctx,
+		"SELECT count(*) FROM models WHERE model_id IN ('pending-routed','pending-standalone') AND status='active'").
+		Scan(&activated); err != nil || activated != 0 {
+		t.Fatalf("teacher GET wrote a publication: %d (%v)", activated, err)
+	}
+}
+
 func TestGeminiCatalogMaterializationPreservesChatAndResponsesPostgres(t *testing.T) {
 	ctx, service := newCatalogMaterializationService(t)
 	database := service.sqlDB
@@ -150,7 +250,7 @@ WHERE provider_id=$1 AND credential_id=$2 AND upstream_model_name=$3 AND status=
 		t.Fatal(err)
 	}
 	checkBindings(0)
-	if _, err := database.ExecContext(ctx, "UPDATE models SET status='active' WHERE model_id=$1", model); err != nil {
+	if _, err := database.ExecContext(ctx, "UPDATE models SET status='active',credit_multiplier_milli=1000 WHERE model_id=$1", model); err != nil {
 		t.Fatal(err)
 	}
 

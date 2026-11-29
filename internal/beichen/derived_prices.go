@@ -49,6 +49,10 @@ func (s *Service) fetchBillingCatalog(ctx context.Context, job syncJob, token, k
 		return directory, websiteErr
 	}
 	rates, rateErr := s.fetchWebsiteAccountRates(ctx, token)
+	if failure := accountRateRoundFailure(rateErr); failure != nil {
+		directory.accountRateErr = failure
+		return directory, failure
+	}
 	if rate, ok := rates[directory.group.ID]; ok {
 		directory.group.AccountRate = &rate
 	}
