@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/catalog"
 )
 
 const websiteKeysGroupsFixture = `{"code":0,"data":[{"platforms":[
@@ -116,9 +117,14 @@ VALUES ($1,'billing',$2,clock_timestamp()+interval '1 minute')`, claude, oldLeas
 	}
 	if gemini.CredentialID == nil || *gemini.CredentialID != credentials[0] || gemini.Rate == nil || *gemini.Rate != "0.3" ||
 		gm.GroupName == nil || *gm.GroupName != "GM1" || gm.CredentialID == nil || *gm.CredentialID != credentials[1] ||
-		gm.Rate != nil || gpt.GroupID != nil || gpt.Enabled == nil || *gpt.Enabled || gpt.CredentialID != nil ||
-		gpt.MatchStatus != "unmatched" {
+		gm.Rate != nil || gpt.GroupID != nil || gpt.Enabled == nil || *gpt.Enabled || gpt.CredentialID == nil ||
+		*gpt.CredentialID != credentials[2] || gpt.MatchStatus != "matched" {
 		t.Fatal("other Keys did not preserve their own group, status and missing facts")
+	}
+	var groupStatus string
+	if err := db.QueryRowContext(ctx, `SELECT e.group_status FROM (`+catalog.BeichenKeyEvidenceSQL+` WHERE c.id=$1) e`,
+		credentials[2]).Scan(&groupStatus); err != nil || groupStatus != "not_allowed" {
+		t.Fatalf("website-disabled Key remained dispatchable: %q %v", groupStatus, err)
 	}
 	encoded, err := json.Marshal(view)
 	if err != nil || strings.Contains(string(encoded), bearer) {

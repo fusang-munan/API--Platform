@@ -15,4 +15,10 @@ describe('API Key status events', () => {
     expect(changedApiKeyID([key], { api_key_id: 'key-2', status: 'approved' })).toBeNull()
     expect(changedApiKeyID([key], 'sse-restored')).toBeNull()
   })
+
+  it('refreshes the existing application when the withdrawal event arrives', () => {
+    const withdrawn = { ...key, status: 'rejected', progress: { current: 'withdrawn', completed_steps: ['submitted'] } } as ApiKey
+    expect(changedApiKeyID([key], { api_key_id: key.id, status: 'withdrawn' })).toBe(key.id)
+    expect(changedApiKeyID([withdrawn], { api_key_id: key.id, status: 'withdrawn' })).toBeNull()
+  })
 })

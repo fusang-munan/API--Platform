@@ -21,6 +21,7 @@ export const routes: RouteRecordRaw[] = [
   { path: '/login', component: Login, meta: { public: true } },
   { path: '/register', component: Register, meta: { public: true } },
   { path: '/recovery', component: Recovery, meta: { public: true } },
+  { path: '/activate-teacher', component: () => import('../views/auth/ActivateTeacher.vue'), meta: { public: true, allowAuthenticated: true } },
   { path: '/', component: AppLayout, children: [
     { path: '', component: { template: '<div />' } },
     { path: 'student/api-keys', name: 'student-api-keys', component: StudentKeys, meta: { role: 'student', title: '申请密钥' } },
@@ -46,8 +47,8 @@ const router = createRouter({ history: createWebHistory(), routes })
 
 router.beforeEach(async (to) => {
   const auth = useAuthStore()
+  if (to.meta.public) return !to.meta.allowAuthenticated && auth.isAuthenticated ? '/' : true
   await auth.bootstrap()
-  if (to.meta.public) return auth.isAuthenticated ? '/' : true
   if (!auth.isAuthenticated) return { path: '/login', query: { redirect: to.fullPath } }
   if (to.path === '/') {
     const role = auth.identity ?? auth.user?.role

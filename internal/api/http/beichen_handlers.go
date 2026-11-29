@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -282,13 +281,8 @@ func panelManagementHTTPS(req *http.Request, allowedOrigin string) bool {
 	if req.TLS != nil {
 		return true
 	}
-	// The frontend proxy overwrites this header. The backend is only published
-	// on loopback; only the private container network may forward HTTPS.
-	host, _, err := net.SplitHostPort(req.RemoteAddr)
-	peer := net.ParseIP(host)
-	proto := req.Header.Values("X-Forwarded-Proto")
-	return err == nil && peer.IsPrivate() && strings.HasPrefix(allowedOrigin, "https://") &&
-		len(proto) == 1 && proto[0] == "https" && req.Header.Get("Origin") == allowedOrigin
+	return requestUsesHTTPS(req) && strings.HasPrefix(allowedOrigin, "https://") &&
+		req.Header.Get("Origin") == allowedOrigin
 }
 
 func (s *Server) setBeichenPrice(c *gin.Context) {
@@ -345,7 +339,7 @@ func (s *Server) importBeichen(c *gin.Context) {
 }
 
 func bindBeichenJSON(c *gin.Context, destination any, allowEmpty bool) bool {
-	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20))
+	body, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		writeError(c, domain.NewError(domain.CodeValidation, "invalid request body"))
 		return false

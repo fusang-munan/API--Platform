@@ -37,19 +37,32 @@ type activeCredentialRow struct {
 	GroupHint            sql.NullString
 	CredentialCiphertext []byte
 	UpdatedAt            time.Time
+	ProviderUpdatedAt    time.Time
 }
 
 func (r *ProviderSyncRunner) SyncActiveProviders(ctx context.Context) (int, error) {
+	return r.syncActiveProviders(ctx, false)
+}
+
+func (r *ProviderSyncRunner) RetryFailedProviders(ctx context.Context) (int, error) {
+	return r.syncActiveProviders(ctx, true)
+}
+
+func (r *ProviderSyncRunner) syncActiveProviders(ctx context.Context, retryOnly bool) (int, error) {
 	if r.DB == nil || r.Ent == nil || r.Decrypt == nil {
 		return 0, nil
 	}
-	now := r.now().UTC()
 	rows, err := r.DB.QueryContext(ctx, `
-SELECT pc.id, pc.provider_id, p.base_url, pc.label, pc.group_hint, pc.credential_ciphertext, pc.updated_at
+SELECT pc.id, pc.provider_id, p.base_url, pc.label, pc.group_hint, pc.credential_ciphertext, pc.updated_at, p.updated_at
 FROM provider_credentials pc
 JOIN providers p ON p.id = pc.provider_id
+LEFT JOIN provider_catalog_retries retry ON retry.credential_id=pc.id
+LEFT JOIN beichen_datasets cat ON cat.credential_id=pc.id AND cat.kind='catalog'
 WHERE p.status='active' AND pc.status='active'
-ORDER BY lower(p.name), p.name, lower(pc.label), pc.label`)
+  AND (retry.next_attempt IS NULL OR retry.next_attempt<=clock_timestamp())
+  AND (NOT $1 OR retry.next_attempt IS NOT NULL OR
+    (cat.last_error IS NOT NULL AND cat.next_attempt<=clock_timestamp()))
+ORDER BY lower(p.name), p.name, lower(pc.label), pc.label`, retryOnly)
 	if err != nil {
 		return 0, err
 	}
@@ -57,7 +70,7 @@ ORDER BY lower(p.name), p.name, lower(pc.label), pc.label`)
 	var credentials []activeCredentialRow
 	for rows.Next() {
 		var row activeCredentialRow
-		if err := rows.Scan(&row.ID, &row.ProviderID, &row.BaseURL, &row.Label, &row.GroupHint, &row.CredentialCiphertext, &row.UpdatedAt); err != nil {
+		if err := rows.Scan(&row.ID, &row.ProviderID, &row.BaseURL, &row.Label, &row.GroupHint, &row.CredentialCiphertext, &row.UpdatedAt, &row.ProviderUpdatedAt); err != nil {
 			return 0, err
 		}
 		credentials = append(credentials, row)
@@ -71,6 +84,10 @@ ORDER BY lower(p.name), p.name, lower(pc.label), pc.label`)
 	var failures []error
 	syncer := &ProviderCatalogSyncer{DB: r.DB}
 	for _, row := range credentials {
+		if ctx.Err() != nil {
+			failures = append(failures, ctx.Err())
+			break
+		}
 		if IsBeichenBaseURL(row.BaseURL) {
 			written, err := r.syncBeichenCredential(ctx, row)
 			if err != nil {
@@ -81,13 +98,21 @@ ORDER BY lower(p.name), p.name, lower(pc.label), pc.label`)
 			}
 			continue
 		}
-		credential, err := r.Decrypt(row.CredentialCiphertext)
-		if err != nil {
+		started := r.now().UTC()
+		version := ProviderCatalogVersion{BaseURL: row.BaseURL, Provider: row.ProviderUpdatedAt, Credential: row.UpdatedAt}
+		if err := syncer.CheckProviderCatalogVersion(ctx, row.ProviderID, row.ID, version); err != nil {
+			failures = append(failures, fmt.Errorf("供应商 %s Key %s：%w", row.ProviderID, row.ID, err))
 			continue
 		}
-		entries, err := FetchProviderModels(ctx, row.BaseURL, credential, nil)
-		if err != nil {
-			continue
+		credential, fetchErr := r.Decrypt(row.CredentialCiphertext)
+		var entries []ProviderEntry
+		if fetchErr != nil {
+			fetchErr = errors.New("供应商凭据解密失败")
+		} else {
+			entries, fetchErr = FetchProviderModels(ctx, row.BaseURL, credential, nil)
+			if fetchErr != nil {
+				fetchErr = fmt.Errorf("读取供应商模型目录失败：%w", fetchErr)
+			}
 		}
 		var groupHint *string
 		if row.GroupHint.Valid {
@@ -95,8 +120,10 @@ ORDER BY lower(p.name), p.name, lower(pc.label), pc.label`)
 			groupHint = &hint
 		}
 		entries = FilterProviderEntriesByCredential(row.Label, groupHint, row.BaseURL, entries)
-		if _, err := syncer.UpsertCredentialEntries(ctx, row.ProviderID, row.ID, entries, now, nil); err != nil {
-			return synced, errors.Join(append(failures, err)...)
+		_, err := syncer.SaveOrdinaryCatalog(ctx, row.ProviderID, row.ID, version, entries, started, fetchErr)
+		if err := errors.Join(fetchErr, err); err != nil {
+			failures = append(failures, fmt.Errorf("供应商 %s Key %s：%w", row.ProviderID, row.ID, err))
+			continue
 		}
 		synced++
 	}
@@ -108,7 +135,8 @@ func (r *ProviderSyncRunner) syncBeichenCredential(ctx context.Context, row acti
 	// with scheduled billing jobs. A manual rescan remains an explicit override.
 	var nextAttempt sql.NullTime
 	err := r.DB.QueryRowContext(ctx, `
-SELECT next_attempt FROM beichen_datasets WHERE credential_id=$1 AND kind='catalog'`, row.ID).Scan(&nextAttempt)
+SELECT CASE WHEN isfinite(next_attempt) THEN next_attempt END
+FROM beichen_datasets WHERE credential_id=$1 AND kind='catalog'`, row.ID).Scan(&nextAttempt)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
@@ -273,32 +301,31 @@ WHERE k.provider_id=$1 AND k.credential_id=$2 AND k.status='active' AND k.catalo
 		provider, credential, revision, at); err != nil {
 		return nil, err
 	}
-	return nil, recordBeichenCatalogSuccess(ctx, tx, credential)
+	return nil, recordBeichenCatalogSuccess(ctx, tx, credential, snapshot.Complete)
 }
 
 func recordBeichenCatalogFailure(ctx context.Context, tx *sql.Tx, credential uuid.UUID, fetchErr error) error {
+	var retryAt *time.Time
+	if at := BeichenRetryAt(fetchErr); !at.IsZero() {
+		retryAt = &at
+	}
 	_, err := tx.ExecContext(ctx, `
-INSERT INTO beichen_datasets (credential_id,kind,last_error) VALUES ($1,'catalog',$2)
-ON CONFLICT (credential_id,kind) DO UPDATE SET last_error=EXCLUDED.last_error`, credential, fetchErr.Error())
-	if err != nil {
-		return err
-	}
-	retryAt := BeichenRetryAt(fetchErr)
-	if retryAt.IsZero() {
-		return nil
-	}
-	_, err = tx.ExecContext(ctx, `
-INSERT INTO beichen_datasets (credential_id,kind,next_attempt) VALUES ($1,'catalog',$2)
-ON CONFLICT (credential_id,kind) DO UPDATE SET next_attempt=GREATEST(
-  COALESCE(beichen_datasets.next_attempt,'-infinity'::timestamptz),EXCLUDED.next_attempt)`, credential, retryAt)
+INSERT INTO beichen_datasets (credential_id,kind,last_error,next_attempt,failure_count)
+VALUES ($1,'catalog',$2,GREATEST(clock_timestamp()+interval '1 minute',$3::timestamptz),1)
+ON CONFLICT (credential_id,kind) DO UPDATE SET last_error=EXCLUDED.last_error,
+  failure_count=LEAST(beichen_datasets.failure_count+1,6),
+  next_attempt=GREATEST(beichen_datasets.next_attempt,$3::timestamptz,
+    clock_timestamp()+power(2,beichen_datasets.failure_count)*interval '1 minute')`, credential, fetchErr.Error(), retryAt)
 	return err
 }
 
-func recordBeichenCatalogSuccess(ctx context.Context, tx *sql.Tx, credential uuid.UUID) error {
+func recordBeichenCatalogSuccess(ctx context.Context, tx *sql.Tx, credential uuid.UUID, complete bool) error {
 	_, err := tx.ExecContext(ctx, `
-INSERT INTO beichen_datasets (credential_id,kind,last_success,next_attempt) VALUES ($1,'catalog',clock_timestamp(),clock_timestamp())
-ON CONFLICT (credential_id,kind) DO UPDATE SET last_success=EXCLUDED.last_success,last_error=NULL,
-  next_attempt=LEAST(COALESCE(beichen_datasets.next_attempt,clock_timestamp()),clock_timestamp())`, credential)
+INSERT INTO beichen_datasets (credential_id,kind,last_success,next_attempt,catalog_complete_at)
+VALUES ($1,'catalog',statement_timestamp(),clock_timestamp(),CASE WHEN $2 THEN statement_timestamp() END)
+ON CONFLICT (credential_id,kind) DO UPDATE SET last_success=EXCLUDED.last_success,last_error=NULL,failure_count=0,
+  catalog_complete_at=EXCLUDED.catalog_complete_at,
+  next_attempt=LEAST(COALESCE(beichen_datasets.next_attempt,clock_timestamp()),clock_timestamp())`, credential, complete)
 	return err
 }
 
@@ -442,7 +469,8 @@ func confirmBeichenCatalogRemovals(ctx context.Context, tx *sql.Tx, provider, cr
 	var raw []byte
 	err = tx.QueryRowContext(ctx, `
 SELECT COALESCE(json_agg(lower(btrim(model_id::text))), '[]')
-FROM provider_model_catalog WHERE provider_id=$1 AND credential_id=$2 AND status='active'`,
+FROM provider_model_catalog WHERE provider_id=$1 AND credential_id=$2 AND status='active'
+  AND catalog_source IN `+BeichenKeyCatalogSourcesSQL,
 		provider, credential).Scan(&raw)
 	if err != nil {
 		return err

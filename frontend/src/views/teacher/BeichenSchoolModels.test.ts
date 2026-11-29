@@ -125,6 +125,16 @@ const noCandidateDiagnostics: BeichenActivationDiagnostics = {
   schools: 1, north_ready: false, ambiguous: false, catalog_blocked: true, foreign_active: false,
   multiplier_set: true, writes: 0, routes: 0,
 }
+const probeDiagnostics: BeichenActivationDiagnostics = {
+  rows: 1, available: 1, catalog_current: 1, alias_missing: 0, target_missing: 1,
+  key_listed: 1, group_allowed: 1, candidate_rows: 0, matching_school: 0, fallback_school: 0,
+  schools: 0, north_ready: false, ambiguous: false, catalog_blocked: false, foreign_active: false,
+  multiplier_set: false, writes: 0, routes: 0,
+  probe_failures: [{ protocol: 'openai_responses', probe_code: 'model_probe_404', status_code: 404,
+    error_code: 'endpoint_unsupported', failure_code: 'endpoint_unsupported',
+    checked_at: '2026-11-29T17:03:41Z' }],
+  probe_codes: ['model_probe_404'],
+}
 const conditionalChannels = {
   CC1: { group: 16, groupRate: '0.50', effective_multiplier: 0.5, effective_multiplier_text: '0.60', account_rate_source: 'key_billing' },
   G3: { group: 10, groupRate: '0.20', effective_multiplier: '0.20', account_rate_source: 'group_rate' },
@@ -274,12 +284,12 @@ describe('北辰模型管理', () => {
     ))
     const wrapper = view()
     await flushPromises()
-    expect(wrapper.get('.model-summary').text()).toContain('可探测模型03 把已启用 Key 的当前目录')
+    expect(wrapper.get('.model-summary').text()).toContain('Key 实际发现03 把启用 Key 的当前目录')
 
     api.beichenOverview.mockResolvedValueOnce({ ...empty, credentials: [credentials[3]] })
     await button(wrapper, '刷新模型').trigger('click')
     await flushPromises()
-    expect(wrapper.get('.model-summary').text()).toContain('0 把已启用 Key 的当前目录')
+    expect(wrapper.get('.model-summary').text()).toContain('0 把启用 Key 的当前目录')
   })
 
   it('已作废型号退出当前列表与批量，在历史页只读并可查看用量', async () => {
@@ -412,7 +422,8 @@ describe('北辰模型管理', () => {
       const row = wrapper.get(`[data-model="${model}"]`)
       const prices = row.findAll('[data-price-row="student"] td').map(cell => cell.text())
       expect(prices).toEqual(expected)
-      expect(row.get('[data-testid="selected-route-price"]').text()).toBe(`首选线路 ${channel} · 条件价`)
+      expect(row.get('[data-testid="selected-route-price"]').text()).toMatch(
+        new RegExp(`^首选线路 ${channel} · (Anthropic Messages|OpenAI Chat Completions|Chat Completions|OpenAI Responses) · 条件价$`))
       expect(row.find('[data-testid="price-missing"]').exists()).toBe(false)
       await button(row, '查看档位').trigger('click')
       const dialog = wrapper.get(`[aria-label="${model} · 计价档位"]`)
@@ -810,7 +821,7 @@ describe('北辰模型管理', () => {
     entry.covered_bound_key_count = 2
     entry.catalog_keys!.push({ credential_id: 'G3', group_id: 10, label: 'G3', state: 'listed', upstream_model: entry.model })
     entry.bound_routes!.unshift(boundRoute(entry.model, 'G3', conditionalChannels.G3.group, {
-      priority: 1, price_state: 'missing', price_covered: false,
+      priority: 1, price_state: 'missing', price_covered: false, protocol: 'anthropic',
     }))
     entry.website_locations!.unshift(pricedLocation(10, 'G3', '0.20', '0.00005', '0.00025'))
     api.beichenOverview.mockResolvedValue(data)
@@ -820,14 +831,36 @@ describe('北辰模型管理', () => {
     const row = wrapper.get(`[data-model="${entry.model}"]`)
     expect(wrapper.get('.model-summary').text()).toContain('报价覆盖1 / 1')
     expect(row.find('[data-testid="price-missing"]').exists()).toBe(false)
-    expect(row.get('[data-testid="selected-route-price"]').text()).toBe('首选线路 G3 · 缺报价')
-    expect(row.get('[data-testid="backup-route-price"]').text()).toBe('备用报价 CC1 · 条件价')
+    expect(row.get('[data-testid="selected-route-price"]').text()).toBe('首选线路 G3 · Anthropic Messages · 缺报价')
+    expect(row.get('[data-testid="backup-route-price"]').text()).toBe('备用报价 CC1 · Anthropic Messages · 条件价')
     expect(row.get('[aria-label="实际绑定线路"]').text()).toContain('条件价 · 报价已覆盖')
     expect(row.get('[data-price-row="student"] [data-price="input"]').text()).toBe('264')
     await button(row, '查看档位').trigger('click')
     const detail = wrapper.get('[role="dialog"] .condition-quote')
     expect(detail.get('h3').text()).toContain('CC1')
     expect(detail.get('[data-student-price="input"]').text()).toBe('264')
+  })
+
+  it('只把相同协议的报价用于主表，保留其他协议各自可用的报价', async () => {
+    const { data, inventory } = routedConditionalQuotes([conditionalQuoteCases[0]])
+    const entry = data.model_catalog![0]
+    entry.price_state = 'mixed'
+    entry.ready_count = 2
+    entry.bound_routes!.unshift(boundRoute(entry.model, 'G3', conditionalChannels.G3.group, {
+      priority: 1, price_state: 'missing', price_covered: false, protocol: 'openai_responses',
+    }))
+    entry.website_locations!.unshift(pricedLocation(10, 'G3', '0.20', '0.00005', '0.00025'))
+    api.beichenOverview.mockResolvedValue(data)
+    api.beichenWebsiteKeys.mockResolvedValue(inventory)
+    const wrapper = view()
+    await flushPromises()
+    const row = wrapper.get(`[data-model="${entry.model}"]`)
+    expect(wrapper.get('.model-summary').text()).toContain('报价覆盖0 / 1')
+    expect(wrapper.get('.model-summary').text()).toContain('当前可用1')
+    expect(row.get('[data-testid="selected-route-price"]').text()).toBe('首选线路 G3 · OpenAI Responses · 缺报价')
+    expect(row.find('[data-testid="backup-route-price"]').exists()).toBe(false)
+    expect(row.get('[aria-label="实际绑定线路"]').text()).toContain('条件价 · 报价已覆盖')
+    expect(row.get('[data-price-row="student"] [data-price="input"]').text()).toBe('—')
   })
 
   it('已发布线路已有固定费率时仍以后台费率为准', async () => {
@@ -1043,7 +1076,7 @@ describe('北辰模型管理', () => {
     expect(rows).toHaveLength(10)
     expect(rows.map(row => row.attributes('data-model'))).not.toContain('claude-fable-5')
     expect(wrapper.text()).not.toContain('claude-fable-5')
-    expect(wrapper.get('.model-summary').text()).toContain('可探测模型10')
+    expect(wrapper.get('.model-summary').text()).toContain('Key 实际发现10')
     expect(wrapper.get('.model-summary').text()).toContain('官网目录1')
     expect(wrapper.text()).not.toContain('[CC1]Claudecode-kiro-015 · 0.15×')
     for (const price of wrapper.findAll('.current-group-prices')) expect(price.text()).not.toContain('0.15×')
@@ -1216,7 +1249,7 @@ describe('北辰模型管理', () => {
     expect(web.text()).toContain('响应中能辨认出 20 个不同型号')
     expect(web.get('[aria-label="抓取失败项"]').text()).toContain('Claude 渠道 / anthropic · models 不是模型数组')
     expect(wrapper.find('[data-model="' + model + '"]').exists()).toBe(false)
-    expect(wrapper.get('.model-summary').text()).toContain('可探测模型1')
+    expect(wrapper.get('.model-summary').text()).toContain('Key 实际发现1')
     expect(wrapper.get('.model-summary').text()).toContain('官网目录1')
     expect(wrapper.get('.beichen-stat strong').text()).toBe('1')
     expect(wrapper.find('[aria-label="启用 ' + model + '"]').exists()).toBe(false)
@@ -1430,13 +1463,15 @@ describe('北辰模型管理', () => {
       price_conditions_exact: { input_price: '0.000004', output_price: '0.00002' },
     }]
     entry.website_locations = [{
-      name: 'lab/a-verified', channel: 'CC1', observed_at,
+      name: 'lab/a-verified', channel: 'CC1', platform: 'anthropic', observed_at,
       groups: [{ id: 2, name: '[CC1]Claudecode-kiro-015', rate_multiplier: '0.15' }],
       has_price: true, price_complete: true, price_scope: 'platform',
       price_conditions_exact: { input_price: '0.000004', output_price: '0.00002' },
     }]
     data.datasets = [{ kind: 'billing', credential_id: 'confirmed', group_id: 16, group_rate: '0.6',
       group_status: 'assigned', billing_state: 'current', effective_multiplier: '0.6', observed_at }]
+    data.website_directory = { state: 'fresh', last_success: observed_at, last_error: null,
+      groups: [{ group_id: 16, platform: 'anthropic' }] }
     api.beichenOverview.mockResolvedValue(data)
     api.beichenWebsiteKeys.mockResolvedValue(websiteKeys(
       { credential_id: 'confirmed', group_id: 16, group_name: '已匹配分组', rate: '0.6', observed_at },
@@ -1930,7 +1965,7 @@ describe('北辰模型管理', () => {
     expect(dialog.text()).toContain('将启用 2 个')
     await button(dialog, '确认启用 2 个').trigger('click')
     await flushPromises()
-    expect(api.enableBeichenModelsBatch).toHaveBeenCalledExactlyOnceWith('north', [first, second])
+    expect(api.enableBeichenModelsBatch).toHaveBeenCalledExactlyOnceWith('north', [first, second], { [first]: model, [second]: model })
     expect(dialog.get('[data-batch-status="enabled"]').text()).toContain('课程甲')
     expect(dialog.get('[data-batch-status="server-skipped"]').text()).toContain('课程乙')
     expect(dialog.get('[data-batch-status="server-skipped"]').text()).toContain('报价已失效')
@@ -2029,6 +2064,34 @@ describe('北辰模型管理', () => {
     await flushPromises()
     expect(api.enableBeichenModelsBatch).toHaveBeenLastCalledWith('north', ['lab/retry'])
     expect(dialog.text()).toContain('已启用 1 个 · 跳过 2 个 · 失败 0 个')
+  })
+
+  it('批量启用保留探活失败的具体协议、HTTP 状态和上游错误码', async () => {
+    const probeFailed = 'lab/probe-404', healthy = 'lab/healthy'
+    api.beichenOverview.mockResolvedValue(overview([{ model: healthy }, { model: probeFailed }]))
+    api.enableBeichenModelsBatch.mockResolvedValue({
+      enabled: [{ model: healthy, model_id: 'healthy-id' }],
+      skipped: [{
+        model: probeFailed, reason: 'route_not_ready', code: 'probe_failed',
+        message: '协议最近一次探活失败：OpenAI Responses（上游未提供该协议端点（HTTP 404））。请检查对应 Key 和协议线路后重新探活。',
+        details: probeDiagnostics,
+      }],
+    })
+    const wrapper = view()
+    await flushPromises()
+    await button(wrapper, '一键启用').trigger('click')
+    const dialog = wrapper.get('[role="dialog"]')
+    await button(dialog, '确认启用 2 个').trigger('click')
+    await flushPromises()
+
+    const skipped = dialog.get('[data-batch-status="server-skipped"]').text()
+    expect(skipped).toContain('探活失败')
+    expect(skipped).toContain('probe_failed')
+    expect(skipped).toContain('model_probe_404')
+    expect(skipped).toContain('HTTP 404')
+    expect(skipped).toContain('endpoint_unsupported')
+    expect(dialog.get('[data-batch-status="enabled"]').text()).toContain('已启用')
+    expect(dialog.text()).toContain('已启用 1 个 · 跳过 1 个 · 失败 0 个')
   })
 
   it('缺价徽章逐项写出缺失字段，不再只写缺价', async () => {
@@ -2680,13 +2743,15 @@ describe('北辰模型管理', () => {
       catalog_keys: [{ credential_id: credentialId, label: 'cc不满血', group_id: 2,
         state: 'listed', upstream_model: model, group_diagnosis: 'price_outside_key_group' }],
       website_locations: [
-        { name: model, observed_at: '2026-11-21T00:00:00Z', groups: [{ id: 2, name: cc1, rate_multiplier: '0.15' }],
+        { name: model, platform: 'anthropic', observed_at: '2026-11-21T00:00:00Z', groups: [{ id: 2, name: cc1, rate_multiplier: '0.15' }],
           has_price: true, price_complete: true, channel: 'CC1', price_scope: 'platform',
           price_conditions_exact: { input_price: '0.000004', output_price: '0.00002' } },
         { name: model, observed_at: '2026-11-21T00:00:00Z', groups: [{ id: 17, rate_multiplier: '0.5' }], has_price: false },
       ],
     } }])
     data.credentials = [{ credential_id: credentialId, label: 'cc不满血', status: 'active' }]
+    data.website_directory = { state: 'fresh', last_success: '2026-11-21T00:00:00Z', last_error: null,
+      groups: [{ group_id: 16, platform: 'anthropic' }] }
     data.datasets = [
       { kind: 'billing', credential_id: credentialId, group_id: billingGroupId, group_name: billingGroupId === 2 ? cc1 : cc2,
         group_rate: billingGroupId === 2 ? '0.15' : '0.60', effective_multiplier: billingGroupId === 2 ? '0.15' : '0.6',
@@ -2793,6 +2858,8 @@ describe('北辰模型管理', () => {
       group_status: 'assigned' as const, billing_state: 'current' as const, effective_multiplier: '0.6',
       observed_at: '2026-11-21T12:05:00Z',
     }))
+    data.website_directory = { state: 'fresh', last_success: '2026-11-21T12:05:00Z', last_error: null,
+      groups: [{ group_id: 16, platform: 'test' }] }
     for (const model of [groupOnly, platform]) {
       const record = data.models!.find(row => row.model === model)!
       record.school_rates = null

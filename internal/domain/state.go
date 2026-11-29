@@ -30,7 +30,7 @@ func ValidKeyTransition(from, to string) bool {
 
 func RequiresAuditReason(action string) bool {
 	switch action {
-	case "mentor_rejected", "teacher_rejected":
+	case "mentor_rejected", "teacher_rejected", "student_withdrawn":
 		return true
 	default:
 		return false

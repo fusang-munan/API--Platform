@@ -90,13 +90,21 @@ function reportedTokens(side: TokenSide) {
   return side.completeness === 'complete' || side.tokens > 0 ? side.tokens : null
 }
 
-function actualAmount(side: TokenSide, legacy: string | null, withUnit = true) {
+function displayCurrency(unit: string | null) {
+  return unit == null ? '北辰余额单位' : unit === 'unknown' ? '币种未知' : unit
+}
+
+function originalAmounts(amounts: NonNullable<TokenSide['amounts_by_unit']>) {
+  return amounts.map(row => (row.actual_cost ?? '—') + ' ' + displayCurrency(row.unit)).join(' / ')
+}
+
+function actualAmount(side: TokenSide, legacy: string | null) {
   if (side.mixed_units) {
-    return side.amounts_by_unit?.map(row => (row.actual_cost ?? '—') + ' ' + (row.unit ?? '历史单位')).join(' / ') || '多种单位'
+    return originalAmounts(side.amounts_by_unit ?? []) || '多种单位'
   }
   if (side.unit == null) return yuan(legacy)
   if (side.actual_cost == null) return '—'
-  return withUnit ? side.actual_cost + ' ' + side.unit : side.actual_cost
+  return side.actual_cost + ' ' + displayCurrency(side.unit)
 }
 
 function localLinkLabel(row: UnmatchedRow) {
@@ -118,6 +126,12 @@ function schoolAbsorbed(value: string | null | undefined) {
   if (value == null) return '未统计'
   const amount = shiftDecimal(value, -2)
   return amount === '0' ? '未触顶' : amount
+}
+
+function trialCredits(row: BeichenReconcileModel) {
+  if (row.trial_credits != null) return `${formatCredits(row.trial_credits)} 积分`
+  if (row.trial_unpriced_calls) return `无法定价 ${row.trial_unpriced_calls} 笔`
+  return '—'
 }
 
 function beijingDate(value: string, includeTime = false) {
@@ -281,8 +295,8 @@ onBeforeUnmount(() => { requestVersion++; unmatchedRequestVersion++ })
             <small v-else>已扣积分 ÷ 100</small>
           </div>
           <div class="beichen-stat" data-kpi="actual-yuan" :data-source="data.totals.upstream.source">
-            <span>北辰实扣</span><strong>{{ actualAmount(data.totals.upstream, data.totals.money.actual_yuan, false) }}</strong>
-            <small>{{ data.totals.upstream.unit ?? (data.totals.upstream.mixed_units ? '见渠道明细' : moneyUnit) }}</small>
+            <span>北辰实扣</span><strong>{{ actualAmount(data.totals.upstream, data.totals.money.actual_yuan) }}</strong>
+            <small v-if="data.totals.upstream.mixed_units">见渠道明细</small>
             <small v-if="data.totals.upstream.source?.includes('key_usage') || data.totals.upstream.source?.includes('website_receipts')">{{ sourceLabel(data.totals.upstream) }}</small>
           </div>
           <div class="beichen-stat" data-kpi="margin-yuan"><span>差额</span><strong :class="marginClass(data.totals.money)">{{ margin(data.totals.money) }}</strong><small>学生已扣折合金额 − 北辰实扣</small></div>
@@ -312,6 +326,10 @@ onBeforeUnmount(() => { requestVersion++; unmatchedRequestVersion++ })
           </p>
           <p v-if="data.coverage.missing_days.length" class="coverage-warning">待同步日期 {{ data.coverage.missing_days.join('、') }}。当前区间差额不可比。</p>
           <p v-if="currencyMismatch" class="coverage-warning">校内金额按元折算，北辰实扣保留原单位，当前区间差额不可比。</p>
+          <p v-if="data.coverage.rejected_rows" class="coverage-warning" role="status">
+            已隔离 {{ data.coverage.rejected_rows }} 条畸形官网流水（
+            {{ data.coverage.rejection_reasons?.join('、') || '原因未知' }}），合法流水已正常入账，下轮自动重查。
+          </p>
           <p v-else-if="data.coverage.coverage_kind === 'full' && !data.coverage.comparable" class="coverage-warning">缺少可核对的北辰实扣金额，差额不可比。</p>
           <p v-if="data.coverage.multiplier_mixed" class="coverage-warning">当前范围包含不同学校扣费倍率，不能统一按 1.10 倍推算差额。</p>
           <p class="beichen-note">
@@ -345,7 +363,11 @@ onBeforeUnmount(() => { requestVersion++; unmatchedRequestVersion++ })
               <tbody>
                 <tr v-for="row in unmatchedRows" :key="row.upstream_user_id + ':' + row.row_id">
                   <th scope="row">{{ row.occurred_at.slice(0, 19).replace('T', ' ') }}</th>
-                  <td data-label="模型">{{ row.model }}</td><td data-label="渠道">{{ channelLabel(row) }}</td>
+                  <td data-label="模型">{{ row.model }}</td>
+                  <td data-label="渠道">
+                    {{ channelLabel(row) }}
+                    <small v-if="row.website_key_id" class="beichen-note model-channel">官网 Key {{ row.website_key_id }}</small>
+                  </td>
                   <td data-label="普通输入">{{ formatTokens(row.input_tokens) }}</td><td data-label="输出">{{ formatTokens(row.output_tokens) }}</td>
                   <td data-label="缓存读">{{ formatTokens(row.cache_read_tokens) }}</td><td data-label="缓存写">{{ formatTokens(row.cache_write_tokens) }}</td>
                   <td data-label="本地关联">{{ localLinkLabel(row) }}</td>
@@ -408,6 +430,7 @@ onBeforeUnmount(() => { requestVersion++; unmatchedRequestVersion++ })
                   <th scope="col" class="numeric-cell">本地占比</th>
                   <th scope="col" class="numeric-cell">北辰占比</th>
                   <th scope="col" class="numeric-cell">学生已扣</th>
+                  <th scope="col" class="numeric-cell">历史试算</th>
                   <th scope="col" class="numeric-cell">北辰实扣</th>
                   <th scope="col" class="numeric-cell">学校承担</th>
                   <th scope="col" class="numeric-cell">差额</th>
@@ -415,12 +438,18 @@ onBeforeUnmount(() => { requestVersion++; unmatchedRequestVersion++ })
                 </tr></thead>
                 <tbody>
                   <tr v-for="row in models" :key="`${row.credential_id}:${row.model}`" :class="{ 'unmatched-row': row.match_status !== 'matched' }">
-                    <th scope="row">{{ row.model }}<small class="beichen-note model-channel">{{ channelLabel(row) }}</small></th>
+                    <th scope="row">
+                      {{ row.model }}<small class="beichen-note model-channel">{{ channelLabel(row) }}</small>
+                      <small v-if="row.upstream.website_key_ids?.length" class="beichen-note model-channel">
+                        官网 Key {{ row.upstream.website_key_ids.join('、') }}
+                      </small>
+                    </th>
                     <td class="numeric-cell" data-label="本地 Token">{{ formatTokens(reportedTokens(row.local)) }}</td>
                     <td class="numeric-cell" data-label="北辰 Token">{{ formatTokens(reportedTokens(row.upstream)) }}</td>
                     <td class="numeric-cell" data-label="本地占比">{{ formatPercent(reportedTokens(row.local) == null ? null : row.local_share) }}</td>
                     <td class="numeric-cell" data-label="北辰占比">{{ formatPercent(reportedTokens(row.upstream) == null ? null : row.upstream_share) }}</td>
                     <td class="numeric-cell" data-label="学生已扣">{{ yuan(row.student_yuan) }}</td>
+                    <td class="numeric-cell" data-label="历史试算">{{ trialCredits(row) }}</td>
                     <td class="numeric-cell" data-label="北辰实扣">{{ actualAmount(row.upstream, row.actual_yuan) }}</td>
                     <td class="numeric-cell" data-label="学校承担">{{ schoolAbsorbed(row.school_absorbed_credits) }}</td>
                     <td class="numeric-cell" :class="marginClass(row)" data-label="差额">{{ margin(row) }}</td>
@@ -428,7 +457,7 @@ onBeforeUnmount(() => { requestVersion++; unmatchedRequestVersion++ })
                       <div class="reconcile-row-status">
                         <span class="status-pill" :class="row.match_status === 'matched' ? 'confirmed' : row.match_status">{{ matchLabels[row.match_status] }}</span>
                         <small v-if="row.completeness" class="beichen-note">{{ completenessLabels[row.completeness] }}</small>
-                        <small v-if="row.upstream.unit" class="beichen-note">{{ sourceLabel(row.upstream) }}</small>
+                        <small v-if="row.upstream.source" class="beichen-note">{{ sourceLabel(row.upstream) }}</small>
                         <small v-if="row.local.charged_tokens_missing_calls" class="beichen-note">已扣款但 Token 不完整 {{ formatTokens(row.local.charged_tokens_missing_calls) }} 笔</small>
                       </div>
                     </td>
@@ -457,7 +486,18 @@ onBeforeUnmount(() => { requestVersion++; unmatchedRequestVersion++ })
               </tr></thead>
               <tbody>
                 <tr v-for="row in keys" :key="row.credential_id">
-                  <th scope="row">{{ channelLabel(row) }}</th>
+                  <th scope="row">
+                    {{ channelLabel(row) }}
+                    <small v-if="row.upstream.website_key_ids?.length" class="beichen-note model-channel">
+                      官网 Key {{ row.upstream.website_key_ids.join('、') }}
+                    </small>
+                    <details v-if="(row.upstream.website_keys?.length ?? 0) > 1" class="beichen-note">
+                      <summary>各官网 Key 的金额</summary>
+                      <div v-for="key in row.upstream.website_keys" :key="key.website_key_id">
+                        官网 Key {{ key.website_key_id }} · {{ formatTokens(key.requests) }} 笔 · {{ originalAmounts(key.amounts) || '—' }}
+                      </div>
+                    </details>
+                  </th>
                   <td class="numeric-cell" data-label="本地 Token">{{ formatTokens(reportedTokens(row.local)) }}</td>
                   <td class="numeric-cell" data-label="北辰 Token">{{ formatTokens(reportedTokens(row.upstream)) }}</td>
                   <td class="numeric-cell" data-label="学生已扣">{{ yuan(row.student_yuan) }}</td>

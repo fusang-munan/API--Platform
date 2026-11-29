@@ -1,5 +1,5 @@
 import { get, patch, post } from './client'
-import type { ApiKey, Application, CallTurn, Organization, Project, ProjectUsage } from './types'
+import type { ApiKey, Application, CallTurn, MemberQuotaUpdate, Organization, Project, ProjectUsage } from './types'
 export const mentorAPI = {
   organizations: () => get<Organization[]>('/api/v1/mentor/organizations'),
   projects: (org: string) => get<Project[]>(`/api/v1/mentor/organizations/${org}/projects`),
@@ -14,7 +14,7 @@ export const mentorAPI = {
   activeKeys: (project: string) => get<ApiKey[]>(`/api/v1/mentor/projects/${project}/api-keys`),
   deactivate: (id: string) => post<void>(`/api/v1/mentor/api-keys/${id}/deactivate`, {}),
   activate: (id: string) => post<void>(`/api/v1/mentor/api-keys/${id}/activate`, {}),
-  updateQuota: (id: string, monthly_credits: string) => patch<void>(`/api/v1/mentor/api-keys/${id}/monthly-credit-quota`, { monthly_credits }),
+  updateQuota: (id: string, body: MemberQuotaUpdate) => patch<void>(`/api/v1/mentor/api-keys/${id}/monthly-credit-quota`, body),
   usage: (id: string, month?: string) => get<ProjectUsage>(`/api/v1/mentor/projects/${id}/usage${month ? `?month=${month}` : ''}`),
   callTurns: (query = '') => get<{ items: CallTurn[]; next_cursor?: string }>(`/api/v1/mentor/call-turns${query ? `?${query}` : ''}`),
   callTurn: (id: string) => get<CallTurn>(`/api/v1/mentor/call-turns/${id}`),

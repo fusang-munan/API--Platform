@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"context"
+	"regexp"
 	"testing"
 	"time"
 
@@ -21,10 +22,10 @@ func TestBootstrapTestAccountsCreatesMissingUser(t *testing.T) {
 		WithArgs("student.one@example.com").
 		WillReturnRows(sqlmock.NewRows(user.Columns))
 	mock.ExpectBegin()
-	mock.ExpectExec(`INSERT INTO "users"`).
+	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO "users" ("created_at", "updated_at", "name", "email", "password_hash", "auth_version", "role", "status", "id")`)).
 		WithArgs(
 			sqlmock.AnyArg(), sqlmock.AnyArg(), "Student One", "student.one@example.com",
-			sqlmock.AnyArg(), user.RoleStudent, user.StatusActive, sqlmock.AnyArg(),
+			sqlmock.AnyArg(), int64(0), user.RoleStudent, user.StatusActive, sqlmock.AnyArg(),
 		).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectExec(`INSERT INTO "student_profiles"`).
@@ -50,7 +51,7 @@ func TestBootstrapTestAccountsLeavesMatchingExistingUserUnchanged(t *testing.T) 
 		WithArgs("mentor.one@example.com").
 		WillReturnRows(sqlmock.NewRows(user.Columns).AddRow(
 			uuid.Must(uuid.NewV7()), time.Now(), time.Now(), "Existing Mentor", "mentor.one@example.com",
-			"existing-password-hash", user.RoleMentor, user.StatusActive,
+			"existing-password-hash", int64(7), user.RoleMentor, user.StatusActive,
 		))
 
 	err := service.BootstrapTestAccounts(context.Background(), []BootstrapAccount{{

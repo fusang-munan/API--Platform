@@ -10,6 +10,8 @@ import (
 	"net/http/httptrace"
 	"strings"
 	"time"
+
+	"github.com/starprince1234/Nebula-api/internal/lifecycle"
 )
 
 const beichenDisconnectGrace = 15 * time.Second
@@ -76,8 +78,12 @@ func beichenHTTPAttempt(request *http.Request, grace time.Duration) (*http.Reque
 	}}
 	request = request.WithContext(httptrace.WithClientTrace(request.Context(), trace))
 	go func() {
+		forced := lifecycle.Forced(client)
 		select {
 		case <-attempt.Done():
+			return
+		case <-forced:
+			cancel()
 			return
 		case <-client.Done():
 		}
@@ -87,6 +93,7 @@ func beichenHTTPAttempt(request *http.Request, grace time.Duration) (*http.Reque
 			select {
 			case <-attempt.Done():
 				return
+			case <-forced:
 			case <-timer.C:
 			}
 		}

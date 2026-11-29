@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/beichen"
 	"github.com/starprince1234/Nebula-api/internal/controlplane"
 )
 
@@ -74,7 +76,7 @@ func TestBeichenChannelSwitchRequiresTeacherRouteAuthentication(t *testing.T) {
 	path := "/api/v1/teacher/providers/" + uuid.NewString() + "/beichen/channel-switch"
 	for _, method := range []string{http.MethodGet, http.MethodPost} {
 		w := httptest.NewRecorder()
-		router.ServeHTTP(w, httptest.NewRequest(method, path, nil))
+		router.ServeHTTP(w, httptest.NewRequest(method, "https://school.example"+path, nil))
 		if w.Code != http.StatusUnauthorized {
 			t.Errorf("%s: 匿名渠道操作状态为 %d", method, w.Code)
 		}
@@ -91,6 +93,8 @@ func TestBeichenCatalogMaintenanceAliasAndPreviewContracts(t *testing.T) {
 	service := controlplane.NewService(nil, db, nil, nil, nil, controlplane.Config{})
 	router := catalogHandlerRouter(&Server{service: service}, uuid.New())
 	prefix := "/providers/" + provider.String() + "/beichen"
+	bindingColumns := []string{"binding", "model", "school", "adapter", "key", "label", "upstream", "priority", "status"}
+	catalogColumns := []string{"upstream", "key", "label", "raw", "protocols", "current", "probes", "alias", "school", "name", "fixed_price", "price_terms"}
 
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT p.id FROM providers p").WithArgs(provider).
@@ -108,9 +112,9 @@ func TestBeichenCatalogMaintenanceAliasAndPreviewContracts(t *testing.T) {
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT p.id FROM providers p").WithArgs(provider).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(provider))
-	mock.ExpectQuery("SELECT b.id, b.model_id").WithArgs(provider, nil).WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	mock.ExpectQuery("SELECT b.id, b.model_id").WithArgs(provider, nil).WillReturnRows(sqlmock.NewRows(bindingColumns))
 	mock.ExpectQuery("SELECT model_id,adapter,max").WithArgs(provider).WillReturnRows(sqlmock.NewRows([]string{"model_id"}))
-	mock.ExpectQuery("SELECT a.model,k.credential_id").WithArgs(provider, nil).WillReturnRows(sqlmock.NewRows([]string{"model"}))
+	mock.ExpectQuery("SELECT a.model,k.credential_id").WithArgs(provider, nil).WillReturnRows(sqlmock.NewRows(catalogColumns))
 	evidence := `[{"credential_id":"` + credential.String() + `","credential_revision":"2026-11-27T07:00:00Z","group_id":10,
 		"catalog_observed_at":"2026-11-27T07:01:00Z","evidence_since":"2026-11-27T07:00:00Z"}]`
 	mock.ExpectQuery("SELECT p.status='active' AND .*COALESCE").WithArgs(provider, nil).
@@ -129,11 +133,11 @@ func TestBeichenCatalogMaintenanceAliasAndPreviewContracts(t *testing.T) {
 	mock.ExpectQuery("SELECT p.id FROM providers p").WithArgs(provider).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(provider))
 	mock.ExpectQuery("SELECT b.id, b.model_id").WithArgs(provider, school).
-		WillReturnRows(sqlmock.NewRows([]string{"binding", "model", "school", "adapter", "key", "label", "upstream", "priority", "status"}).
+		WillReturnRows(sqlmock.NewRows(bindingColumns).
 			AddRow(binding, school, "school", "openai_responses", uuid.New(), "old fixture", "one", 7, "inactive"))
 	mock.ExpectQuery("SELECT a.model,k.credential_id").WithArgs(provider, credential).
-		WillReturnRows(sqlmock.NewRows([]string{"upstream", "key", "label", "raw", "protocols", "current", "probes", "alias", "school", "name"}).
-			AddRow("one", credential, "new fixture", []byte("{}"), []byte(`["openai_responses"]`), true, []byte("{}"), false, nil, nil))
+		WillReturnRows(sqlmock.NewRows(catalogColumns).
+			AddRow("one", credential, "new fixture", []byte("{}"), []byte(`["openai_responses"]`), true, []byte("{}"), false, nil, nil, true, nil))
 	mock.ExpectQuery("SELECT p.status='active' AND .*COALESCE").WithArgs(provider, credential).
 		WillReturnRows(sqlmock.NewRows([]string{"ready", "versions"}).AddRow(true, []byte(evidence)))
 	mock.ExpectCommit()
@@ -143,7 +147,41 @@ func TestBeichenCatalogMaintenanceAliasAndPreviewContracts(t *testing.T) {
 		strings.NewReader(`{"preview":true,"preview_token":"`+selector+`"}`)))
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"action":"enable"`) ||
 		!strings.Contains(w.Body.String(), `"preview_token":"`+selector+"/") {
-		t.Fatalf("定向恢复预览响应契约错误: %d", w.Code)
+		t.Fatalf("定向恢复预览响应契约错误: %d %s", w.Code, w.Body.String())
+	}
+
+	unpricedSchool := uuid.New()
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT p.id FROM providers p").WithArgs(provider).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(provider))
+	mock.ExpectQuery("SELECT b.id, b.model_id").WithArgs(provider, nil).
+		WillReturnRows(sqlmock.NewRows(bindingColumns).
+			AddRow(binding, school, "school", "openai_chat", credential, "G3", "one", 7, "active").
+			AddRow(uuid.New(), unpricedSchool, "unpriced", "openai_chat", credential, "G3", "two", 7, "active"))
+	mock.ExpectQuery("SELECT model_id,adapter,max").WithArgs(provider).
+		WillReturnRows(sqlmock.NewRows([]string{"model_id", "adapter", "priority"}))
+	mock.ExpectQuery("SELECT a.model,k.credential_id").WithArgs(provider, nil).
+		WillReturnRows(sqlmock.NewRows(catalogColumns).
+			AddRow("one", credential, "G3", []byte("{}"), []byte(`["openai_responses"]`), true, []byte("{}"), false, nil, nil, true, nil).
+			AddRow("two", credential, "G3", []byte("{}"), []byte(`["openai_responses"]`), true, []byte("{}"), false, nil, nil, false, nil))
+	mock.ExpectQuery("SELECT p.status='active' AND .*COALESCE").WithArgs(provider, nil).
+		WillReturnRows(sqlmock.NewRows([]string{"ready", "versions"}).AddRow(true, []byte(evidence)))
+	mock.ExpectCommit()
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, prefix+"/rebind?preview=true", nil))
+	var response struct {
+		Data beichen.RebindPlan `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); w.Code != http.StatusOK || err != nil {
+		t.Fatalf("混合报价预览响应错误: %d %s (%v)", w.Code, w.Body.String(), err)
+	}
+	if changes := response.Data.Changes; len(changes) != 1 || changes[0].ModelID != school ||
+		changes[0].Action != "add" || changes[0].Adapter != "openai_responses" || changes[0].After.UpstreamModel != "one" {
+		t.Fatalf("仅应给有报价的模型新增线路: %+v", changes)
+	}
+	if skipped := response.Data.Skipped; len(skipped) != 1 || skipped[0].SchoolModel != "unpriced" ||
+		skipped[0].Adapter != "openai_responses" || skipped[0].Code != "missing_price" || skipped[0].Message == "" {
+		t.Fatalf("缺少单项报价阻断: %+v", skipped)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)

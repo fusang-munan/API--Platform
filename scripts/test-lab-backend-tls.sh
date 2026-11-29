@@ -198,6 +198,24 @@ check_anonymous_auth() {
     fi
 }
 
+check_https_required() {
+    local url="$1" path="$2" status
+    shift 2
+    status="$("${request[@]}" --output "$work/response.json" --write-out '%{http_code}' "$@" "$url$path")"
+    # The refusal keeps each protocol's own error shape: control and OpenAI use
+    # a https_required code, Gemini uses FAILED_PRECONDITION, Cohere only has a
+    # message. All of them must name HTTPS.
+    if [[ "$status" != 426 ]] ||
+        ! jq -e '
+            ((.error.code // "") | ascii_downcase == "https_required") or
+            ((.error.status // "") == "FAILED_PRECONDITION") or
+            (((.message // .error.message // "") | ascii_upcase | contains("HTTPS")))
+        ' "$work/response.json" >/dev/null; then
+        echo "Expected $url$path to return 426 HTTPS_REQUIRED, got status $status" >&2
+        return 1
+    fi
+}
+
 check_static_response() {
     local url="$1" mime="$2" expected="$3" response
     shift 3
@@ -221,7 +239,13 @@ check_public_console() {
     check_static_response "$url/assets/ci-console.css" 'text/css' "$work/console/assets/ci-console.css" "$@"
     check_static_response "$url/.well-known/nebula-release.txt" 'text/plain' "$work/expected-release" "$@"
     for path in /api/v1/teacher/providers /api/v1/student/api-keys; do
-        check_anonymous_auth "$url" "$path" "$@"
+        if [[ "$url" == https://* ]]; then
+            check_anonymous_auth "$url" "$path" "$@"
+        else
+            # Loopback plaintext is intentionally allowed for the local
+            # listener; only a public Host must be refused.
+            check_https_required "$url" "$path" --header 'Host: school.example'
+        fi
     done
 }
 
@@ -341,7 +365,7 @@ docker inspect --format '{{json .Mounts}}' "$first_backend" |
     jq -e --arg name "${project}_maintenance-tls" 'any(.[]; .Type == "volume" and
         .Name == $name and .Destination == "/app/maintenance-tls" and .RW)' >/dev/null
 read_cert > "$work/first.pem"
-check_anonymous_auth "http://$http_address" /api/v1/teacher/providers
+check_https_required "http://$http_address" /api/v1/teacher/providers --header 'Host: school.example'
 check_anonymous_auth "https://$https_address" /api/v1/teacher/providers --cacert "$work/first.pem"
 
 # Test the production-shaped frontend listener, where HTTP and HTTPS share a
@@ -354,6 +378,9 @@ printf '%s\n' "$NEBULA_VERSION" > "$work/expected-release"
 cmp "$work/expected-release" "$work/internal-release"
 check_public_console "https://$public_address" --cacert "$work/first.pem"
 check_public_console "http://$public_address"
+check_https_required "http://$public_address" /v1/models --header 'Host: school.example'
+check_https_required "http://$public_address" /v1beta/models/test --header 'Host: school.example'
+check_https_required "http://$public_address" /v2/rerank --header 'Host: school.example'
 check_https_teacher_auth "$public_address"
 
 recipient_path='/.well-known/nebula-beichen-recipient'
@@ -417,7 +444,7 @@ read_cert > "$work/second.pem"
 cmp "$work/first.pem" "$work/second.pem"
 read_recipient "$https_address" > "$work/second-recipient"
 cmp "$work/first-recipient" "$work/second-recipient"
-check_anonymous_auth "http://$http_address" /api/v1/teacher/providers
+check_https_required "http://$http_address" /api/v1/teacher/providers
 check_anonymous_auth "https://$https_address" /api/v1/teacher/providers --cacert "$work/first.pem"
 post_notice "https://$https_address" "$teacher_digest" "$request_nonce" 202 --cacert "$work/first.pem"
 check_notice_response

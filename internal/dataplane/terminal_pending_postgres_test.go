@@ -159,11 +159,15 @@ func TestTerminalPendingOpenAIKnownCountersPostgres(t *testing.T) {
 		if w := f.request(s.id); w.Code != 200 {
 			t.Fatalf("%s HTTP %d", s.id, w.Code)
 		}
+		// no-quote reproduces a call that carried no dispatch snapshot and no
+		// published rate for its model. Settlement must book zero instead of
+		// borrowing a price that only appeared later in the catalog.
 		f.exec(t, `UPDATE gateway_calls SET beichen_review_reason='missing_terminal_usage',
 			finalized_at=now()-interval '10 minutes',protocol='openai_responses',
 			usage_reason='response_interrupted',prompt_tokens=$2,completion_tokens=$3,total_tokens=$4,
 			cache_hit_tokens=$5,cache_miss_tokens=$6,cache_write_tokens=$7,
-			beichen_dispatch_model=CASE WHEN request_id='no-quote' THEN 'unknown-price' ELSE beichen_dispatch_model END
+			beichen_dispatch_model=CASE WHEN request_id='no-quote' THEN 'unknown-price' ELSE beichen_dispatch_model END,
+			beichen_dispatch_quote=CASE WHEN request_id='no-quote' THEN NULL ELSE beichen_dispatch_quote END
 			WHERE request_id=$1`, s.id, s.prompt, s.output, s.total, s.hit, s.miss, s.write)
 	}
 	f.exec(t, "UPDATE gateway_calls SET usage_reason='inconsistent_token_total' WHERE request_id='conflicting'")

@@ -30,6 +30,7 @@ const overviewLoading = ref(false)
 const overviewError = ref('')
 const saving = ref(false)
 const outcome = shallowRef<SaveOutcome>()
+const saveIssues = ref<string[]>([])
 const attempted = ref(false)
 const error = ref('')
 const decimalPattern = /^\d+(?:\.\d{1,6})?$/
@@ -235,7 +236,7 @@ async function save() {
   const version = openVersion
   const selected = affectedKeys.value
   const selection = scope.value === 'all'
-    ? { scope: 'all' as const }
+    ? { scope: 'all' as const, confirmed_credential_ids: selected.map(key => key.credential_id).sort() }
     : { scope: 'credentials' as const, credential_ids: selected.map(key => key.credential_id) }
   const body: BeichenModelPriceUpdate = mode.value === 'follow'
     ? { model: upstream.value, mode: 'follow', ...selection }
@@ -244,10 +245,14 @@ async function save() {
       cache_read: rates.cache_read.trim() || '0', cache_write: rates.cache_write.trim() || '0',
     } }
   saving.value = true
+  saveIssues.value = []
   try {
     const result = await teacherAPI.setBeichenModelPrice(props.providerId, body)
     if (version !== openVersion) return
-    if (!result.saved) throw new Error('未保存')
+    saveIssues.value = (result.failures ?? []).map(failure =>
+      `${selected.find(key => key.credential_id === failure.credential_id)?.label ?? failure.credential_id} · ${failure.message}`)
+    if (result.inheritance_error) saveIssues.value.push(result.inheritance_error)
+    if (!result.saved && !saveIssues.value.length) throw new Error('未保存')
     if (Array.isArray(result.applied_credential_ids)) {
       const actual = new Set(result.applied_credential_ids)
       const expected = new Set(selected.map(key => key.credential_id))
@@ -421,7 +426,7 @@ async function save() {
         </ul>
         <p v-else-if="scope === 'credentials'" class="beichen-note">请至少选择一个 Key。</p>
 
-        <p v-if="mode === 'manual' && scope === 'all'" class="beichen-note">新渠道同步后按此价生效。</p>
+        <p v-if="scope === 'all'" class="beichen-note">保存后新建的 Key，在目录发现该模型时自动采用本规则。</p>
       </section>
       <p class="beichen-note">只影响保存后发起的调用，历史扣费保持原记账金额。</p>
 
@@ -438,6 +443,9 @@ async function save() {
         <p>{{ outcome.selected.map(key => key.label).join('、') }}</p>
       </div>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
+      <ul v-if="saveIssues.length" class="error" role="alert">
+        <li v-for="issue in saveIssues" :key="issue">{{ issue }}</li>
+      </ul>
       <div class="price-footer">
         <button v-if="outcome" type="button" class="button primary" @click="close(false)">完成</button>
         <template v-else>

@@ -85,7 +85,8 @@ func readWebsiteKey[T any](ctx context.Context, s *Service, access priceAccess, 
 	if !s.WebSessionConfigured() {
 		return zero, errPanelAccountMissing
 	}
-	return readWithCapturedWebSession(ctx, s, verified)
+	auth.delivered = true
+	return readWithPanelAuthorization(ctx, s, access.providerID, auth, true, verified)
 }
 
 func readIdentifiedWebsiteKey[T any](ctx context.Context, s *Service, access priceAccess, key, token string,
@@ -225,9 +226,11 @@ func selectWebsiteGroupCatalog(platforms []directoryPlatform, groupID int64, che
 			channelID, channel = section.ChannelID, section.Channel
 			// Group observation timing is not a billing rule.
 			group.ObservedAt = nil
-			directory.group, directory.at = group, section.ObservedAt
+			directory.group = group
+			if directory.at.IsZero() || section.ObservedAt.Before(directory.at) {
+				directory.at = section.ObservedAt
+			}
 			seenPlatforms[platform] = true
-			seenHere := map[string]bool{}
 			for _, model := range section.Models {
 				if !namesGroup(directoryModelGroups(section, model), groupID) {
 					continue
@@ -236,16 +239,12 @@ func selectWebsiteGroupCatalog(platforms []directoryPlatform, groupID int64, che
 				if model.Platform != "" && model.Platform != section.Platform {
 					return websiteKeyCatalog{}, errPanelGroupUnverified
 				}
-				if prior, duplicate := entries[name]; duplicate {
-					// Repeated identical names on the same platform can be
-					// deduplicated for a membership-only comparison.
-					if !checkPrices && prior.ID == model.Name && seenHere[name] {
-						continue
-					}
+				if _, duplicate := entries[name]; duplicate {
+					// A repeated model name is ambiguous evidence, including for a
+					// membership-only comparison. Equal sets are not a substitute.
 					return websiteKeyCatalog{}, errPanelGroupUnverified
 				}
 				raw := map[string]any{"id": model.Name, "source": "beichen_website_group", "group_id": groupID}
-				seenHere[name] = true
 				protocols := model.Protocols
 				if protocols == nil {
 					protocols = []string{}

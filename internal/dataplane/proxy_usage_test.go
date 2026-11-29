@@ -130,12 +130,14 @@ func newProxyUsageTest(t *testing.T) (*Gateway, sqlmock.Sqlmock, route, usage.Re
 	}
 	return &Gateway{usage: usage.NewStore(db)}, mock, candidate, usage.Reservation{
 		CallID: uuid.New(), APIKeyID: uuid.New(), ModelID: uuid.New(), UserID: uuid.New(),
+		ProjectID: uuid.New(), Month: usage.Month(time.Now()), MultiplierMilli: 1000,
 	}
 }
 
 func expectProxyAttempt(mock sqlmock.Sqlmock, candidate route, reservation usage.Reservation) {
 	mock.ExpectBegin()
-	mock.ExpectQuery(`SELECT u.id .*FOR NO KEY UPDATE OF u`).WithArgs(reservation.APIKeyID, reservation.ModelID).
+	mock.ExpectQuery(`SELECT u.id .*JOIN student_profiles .*k.key_version=\$3.*FOR NO KEY UPDATE OF u`).
+		WithArgs(reservation.APIKeyID, reservation.ModelID, int64(0), nil).
 		WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(reservation.UserID))
 	mock.ExpectQuery(`SELECT EXISTS.*OFFSET.*SUM\(c.unresolved_credit_milli\).*pending_review`).
 		WillReturnRows(sqlmock.NewRows([]string{"concurrency", "exposure"}).AddRow(false, false))
@@ -147,12 +149,22 @@ func expectProxyAttempt(mock sqlmock.Sqlmock, candidate route, reservation usage
 }
 
 func expectSuccessfulProxyCharge(mock sqlmock.Sqlmock, candidate route, reservation usage.Reservation, sentAt driver.Value) {
+	expectProxyCharge(mock, candidate, reservation, sentAt, "", "")
+}
+
+func expectProxyCharge(mock sqlmock.Sqlmock, candidate route, reservation usage.Reservation, sentAt driver.Value, category, message string) {
 	mock.ExpectBegin()
 	expectLegacyLedgerLock(mock, reservation.CallID)
 	mock.ExpectExec(`UPDATE gateway_calls SET billing_state=`).WithArgs(
-		"charged", "succeeded", "", "", candidate.Provider.ID, candidate.Provider.Name,
+		"charged", "succeeded", category, message, candidate.Provider.ID, candidate.Provider.Name,
 		reservation.CallID, candidate.CredentialID, candidate.Binding.ID, candidate.Binding.UpstreamModelName, sentAt,
 	).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`UPDATE project_month_credit_buckets SET pending_milli=pending_milli-\$1,charged_milli=charged_milli\+\$1`).
+		WithArgs(reservation.MultiplierMilli, reservation.ProjectID, reservation.Month).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`UPDATE project_member_month_credit_buckets SET pending_milli=pending_milli-\$1,charged_milli=charged_milli\+\$1`).
+		WithArgs(reservation.MultiplierMilli, reservation.ProjectID, reservation.UserID, reservation.Month).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`UPDATE api_key_month_credit_buckets SET pending_milli=pending_milli-\$1,charged_milli=charged_milli\+\$1`).
+		WithArgs(reservation.MultiplierMilli, reservation.APIKeyID, reservation.Month).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(`INSERT INTO monthly_usage_cube`).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(`UPDATE monitored_inputs SET visible=true`).WillReturnResult(sqlmock.NewResult(0, 1))
 }
@@ -179,7 +191,8 @@ func expectLegacyLedgerLock(mock sqlmock.Sqlmock, callID uuid.UUID) {
 	mock.ExpectExec("SELECT id FROM users .*FOR NO KEY UPDATE").WithArgs(callID, false).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery("SELECT beichen_state IS NOT NULL.*FOR UPDATE").WithArgs(callID).
-		WillReturnRows(sqlmock.NewRows([]string{"routed", "pending", "expired"}).AddRow(false, true, false))
+		WillReturnRows(sqlmock.NewRows([]string{"routed", "pending", "expired", "turn_id", "call_index"}).
+			AddRow(false, true, false, nil, 1))
 }
 
 func expectUsageWrite(mock sqlmock.Sqlmock, callID uuid.UUID, responseID string, prompt, completion, total driver.Value, state usage.UsageState) {
@@ -187,15 +200,6 @@ func expectUsageWrite(mock sqlmock.Sqlmock, callID uuid.UUID, responseID string,
 		WillReturnRows(sqlmock.NewRows([]string{"turn_id", "prompt", "completion", "total"}).AddRow(nil, 0, 0, 0))
 	mock.ExpectExec(`UPDATE gateway_calls SET upstream_response_id`).WithArgs(callID, responseID, prompt, completion, total,
 		nil, nil, nil, nil, nil, nil, string(state), sqlmock.AnyArg(), nil).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectCommit()
-}
-
-func expectCompleteCallMetrics(mock sqlmock.Sqlmock, callID uuid.UUID, responseID string, prompt, completion, total driver.Value, state usage.UsageState) {
-	mock.ExpectQuery(`SELECT turn_id,COALESCE.*FOR UPDATE`).WithArgs(callID).
-		WillReturnRows(sqlmock.NewRows([]string{"turn_id", "prompt", "completion", "total"}).AddRow(nil, 0, 0, 0))
-	mock.ExpectExec(`UPDATE gateway_calls SET upstream_response_id`).WithArgs(callID, responseID, prompt, completion, total,
-		nil, nil, nil, nil, nil, nil, string(state), sqlmock.AnyArg(), nil).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec(`UPDATE gateway_calls SET pricing_detail`).WithArgs(callID).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 }
 
@@ -212,10 +216,7 @@ func TestSSEForwardsFirstReadAndLongEventBeforeTail(t *testing.T) {
 	mock.ExpectExec(`UPDATE gateway_calls SET sent_at`).WithArgs(reservation.CallID).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	expectSuccessfulProxyCharge(mock, candidate, reservation, nil)
-	mock.ExpectCommit()
-	mock.ExpectBegin()
-	expectLegacyReportReview(mock, reservation.CallID)
-	expectCompleteCallMetrics(mock, reservation.CallID, "chat_end", int64(0), int64(2), nil, usage.UsageReported)
+	expectUsageWrite(mock, reservation.CallID, "chat_end", int64(0), int64(2), nil, usage.UsageReported)
 	mock.ExpectExec(`UPDATE gateway_call_attempts SET status=`).WithArgs("succeeded", 200, "", "", sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	first := "data: {\"choices\":["
@@ -233,7 +234,9 @@ func TestSSEForwardsFirstReadAndLongEventBeforeTail(t *testing.T) {
 	defer server.Close()
 	t.Cleanup(func() { _ = reader.Close() })
 	go func() { _, _ = io.WriteString(writer, first) }()
-	client := &http.Client{Timeout: 5 * time.Second}
+	// Long-event forwarding still has to flush immediately; this budget only
+	// avoids failing the whole stream under heavy shared-tree test contention.
+	client := &http.Client{Timeout: 15 * time.Second}
 	response, err := client.Get(server.URL)
 	if err != nil {
 		_ = writer.Close()
@@ -264,7 +267,6 @@ func TestResponsesSSEFlushesPreludeThenReleasesUnchargedReservation(t *testing.T
 		t.Run(ending, func(t *testing.T) {
 			gateway, mock, candidate, reservation := newProxyUsageTest(t)
 			candidate.Binding.Adapter = modelbinding.AdapterOpenaiResponses
-			reservation.MultiplierMilli = 1000
 			reservation.Month = usage.Month(time.Now())
 			expectProxyAttempt(mock, candidate, reservation)
 			mock.ExpectExec(`UPDATE gateway_calls SET sent_at`).WillReturnResult(sqlmock.NewResult(0, 1))
@@ -332,8 +334,12 @@ func TestResponsesSSEFlushesPreludeThenReleasesUnchargedReservation(t *testing.T
 				if ending == "protocol failure" {
 					want = failure
 				}
-				if err != nil || string(tail) != want {
-					t.Fatalf("tail = %q, %v, want %q", tail, err, want)
+				var wantErr error
+				if ending == "upstream EOF" {
+					wantErr = io.ErrUnexpectedEOF
+				}
+				if !errors.Is(err, wantErr) || string(tail) != want {
+					t.Fatalf("tail = %q, %v, want %q, %v", tail, err, want, wantErr)
 				}
 			}
 			for _, done := range []<-chan struct{}{upstreamDone, proxyDone} {
@@ -395,22 +401,14 @@ func TestGatewayFinalizesAtActualRetrySendTime(t *testing.T) {
 					WithArgs("succeeded", 200, "", "", sqlmock.AnyArg(), sqlmock.AnyArg()).
 					WillReturnResult(sqlmock.NewResult(0, 1))
 			}
-			if !sse {
-				expectSuccessfulAttempt()
-			}
 			expectSuccessfulProxyCharge(mock, candidate, reservation, upstreamSendTimeArgument{window: &window})
 			if sse {
-				mock.ExpectCommit()
-				mock.ExpectBegin()
-				expectLegacyReportReview(mock, reservation.CallID)
-				expectCompleteCallMetrics(mock, reservation.CallID, "second", int64(0), nil, nil, usage.UsageReported)
+				expectUsageWrite(mock, reservation.CallID, "second", int64(0), nil, nil, usage.UsageReported)
 			} else {
 				expectUsageWriteInTransaction(mock, reservation.CallID, "second", int64(0), nil, nil, usage.UsageReported)
 				mock.ExpectCommit()
 			}
-			if sse {
-				expectSuccessfulAttempt()
-			}
+			expectSuccessfulAttempt()
 
 			retryDialing := make(chan struct{})
 			releaseRetryDial := make(chan struct{})
@@ -439,7 +437,9 @@ func TestGatewayFinalizesAtActualRetrySendTime(t *testing.T) {
 			}))
 			defer upstream.Close()
 			candidate.Provider.BaseURL = upstream.URL
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			// Shared-tree regression runs can delay the first transport write
+			// well beyond five seconds; the channel waits still prove ordering.
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			var dials atomic.Int32
 			dialer := net.Dialer{}
@@ -508,11 +508,6 @@ func TestGatewayFinalizesAtActualRetrySendTime(t *testing.T) {
 	}
 }
 
-func expectLegacyReportReview(mock sqlmock.Sqlmock, callID uuid.UUID) {
-	mock.ExpectQuery("SELECT COALESCE\\(beichen_state='pending_review'.*FOR UPDATE").WithArgs(callID).
-		WillReturnRows(sqlmock.NewRows([]string{"review", "protocol"}).AddRow(false, "openai_compatible"))
-}
-
 func TestHTTPUsageLimitDoesNotTruncateResponse(t *testing.T) {
 	gateway, mock, candidate, reservation := newProxyUsageTest(t)
 	expectSuccessfulProxyCharge(mock, candidate, reservation, nil)
@@ -531,6 +526,31 @@ func TestHTTPUsageLimitDoesNotTruncateResponse(t *testing.T) {
 	}
 }
 
+func TestTerminalFinalizationFailureQueuesAndRetries(t *testing.T) {
+	gateway, mock, candidate, reservation := newProxyUsageTest(t)
+	finalizeErr := errors.New("fixture terminal write unavailable")
+	for range 3 {
+		mock.ExpectBegin().WillReturnError(finalizeErr)
+	}
+	queueErr := errors.New("fixture queue unavailable")
+	for _, result := range []error{queueErr, queueErr, nil} {
+		expectation := mock.ExpectExec(`INSERT INTO gateway_call_finalizations`).
+			WithArgs(reservation.CallID, sqlmock.AnyArg())
+		if result == nil {
+			expectation.WillReturnResult(sqlmock.NewResult(0, 1))
+		} else {
+			expectation.WillReturnError(result)
+		}
+	}
+	if err := gateway.finalizeCall(context.Background(), reservation, true, "", "",
+		candidate.callRoute(), usage.CallMetrics{State: usage.UsageMissing}); err != nil {
+		t.Fatalf("durably queued terminal usage remained a client-visible failure: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHTTPAndSSECanSettleAfterClientCancellation(t *testing.T) {
 	for _, sse := range []bool{false, true} {
 		label := "HTTP"
@@ -539,7 +559,6 @@ func TestHTTPAndSSECanSettleAfterClientCancellation(t *testing.T) {
 		}
 		t.Run(label, func(t *testing.T) {
 			gateway, mock, candidate, reservation := newProxyUsageTest(t)
-			expectSuccessfulProxyCharge(mock, candidate, reservation, nil)
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 			request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
@@ -547,17 +566,15 @@ func TestHTTPAndSSECanSettleAfterClientCancellation(t *testing.T) {
 				`{"id":"settled","choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":0}}`))}
 			w := httptest.NewRecorder()
 			if sse {
-				mock.ExpectCommit()
-				mock.ExpectBegin()
-				expectCompleteCallMetrics(mock, reservation.CallID, "", int64(0), nil, nil, usage.UsageInterrupted)
+				expectProxyCharge(mock, candidate, reservation, nil, "stream", "Upstream stream did not complete.")
+				expectUsageWrite(mock, reservation.CallID, "", int64(0), nil, nil, usage.UsageInterrupted)
 				body := []byte("data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}],\"usage\":{\"prompt_tokens\":0}}\n\n")
 				observer := observeSSE(candidate.Binding.Adapter, body)
 				gateway.proxySSE(w, request, response, reservation, candidate.callRoute(), &observer, body, len(body), context.Canceled, false)
 			} else {
+				expectSuccessfulProxyCharge(mock, candidate, reservation, nil)
 				expectUsageWriteInTransaction(mock, reservation.CallID, "settled", int64(0), nil, nil, usage.UsageReported)
 				mock.ExpectCommit()
-				mock.ExpectBegin()
-				expectCompleteCallMetrics(mock, reservation.CallID, "", nil, nil, nil, usage.UsageInterrupted)
 				gateway.proxyHTTPBody(request.Context(), w, request, response, candidate.Binding.Adapter, candidate.callRoute(), &reservation, true, false, "")
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {

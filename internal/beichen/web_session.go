@@ -146,7 +146,7 @@ func readWithCapturedPanelSession[T any](ctx context.Context, s *Service, retry 
 			auth.tokenVersion = binary.BigEndian.AppendUint64(nil, generation)
 		}
 		value, err := read(auth)
-		if !panelAuthFailed(err) {
+		if !panelSessionExpired(err) {
 			return value, err
 		}
 		s.rejectCapturedWebSession(bearer, generation)

@@ -1,0 +1,355 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/controlplane"
+	"github.com/starprince1234/Nebula-api/internal/usage"
+)
+
+func projectResponse[T any](t *testing.T, w *httptest.ResponseRecorder, status int) T {
+	t.Helper()
+	expectAuthStatus(t, w, status)
+	var response struct{ Data T }
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	return response.Data
+}
+
+func expectMentorNotInOrganization(t *testing.T, w *httptest.ResponseRecorder, sensitive ...string) {
+	t.Helper()
+	expectAuthStatus(t, w, http.StatusConflict)
+	body := w.Body.String()
+	if !strings.Contains(body, `"code":"MENTOR_NOT_IN_ORGANIZATION"`) {
+		t.Fatalf("expected MENTOR_NOT_IN_ORGANIZATION: %s", body)
+	}
+	if strings.Contains(body, `"data"`) {
+		t.Fatalf("cross-organization rejection must not return data: %s", body)
+	}
+	for _, value := range sensitive {
+		if value != "" && strings.Contains(body, value) {
+			t.Fatalf("cross-organization rejection leaked %q: %s", value, body)
+		}
+	}
+}
+
+func projectWrite(f *usageHTTPFixture, method, path, token string, body any) *httptest.ResponseRecorder {
+	return authHTTP(f.handler, method, "/api/v1"+path, token, nil, body, nil)
+}
+
+func createProjectOrganization(t *testing.T, f *usageHTTPFixture, teacher, name string) controlplane.OrganizationView {
+	t.Helper()
+	return projectResponse[controlplane.OrganizationView](t,
+		projectWrite(f, http.MethodPost, "/teacher/organizations", teacher, map[string]string{"name": name}), 201)
+}
+
+func createQuotaProject(t *testing.T, f *usageHTTPFixture, teacher, organization, name string) controlplane.ProjectView {
+	t.Helper()
+	return projectResponse[controlplane.ProjectView](t, projectWrite(f, http.MethodPost, "/teacher/projects", teacher,
+		map[string]string{"organization_id": organization, "name": name, "monthly_credit_quota": "100"}), 201)
+}
+
+func beijingMonth(value time.Time) string {
+	return value.In(time.FixedZone("Asia/Shanghai", 8*60*60)).Format("2006-01")
+}
+
+func TestTeacherAtomicProjectAndBudgetHTTPPostgres(t *testing.T) {
+	f := newUsageHTTPFixture(t)
+	_, teacher := f.account(t, "teacher")
+	_, otherTeacher := f.account(t, "teacher")
+	first, _ := f.account(t, "student")
+	zero, _ := f.account(t, "student")
+	org := createProjectOrganization(t, f, teacher, "贷记组织")
+	project := createQuotaProject(t, f, teacher, org.ID, "原项目")
+	createQuotaProject(t, f, teacher, org.ID, "已占用名称")
+	month := usage.Month(time.Now())
+	f.exec(t, `INSERT INTO project_members(id,project_id,user_id,monthly_credit_quota_milli,created_at) VALUES
+		(gen_random_uuid(),$1,$2,5000,now()),(gen_random_uuid(),$1,$3,0,now())`, project.ID, first, zero)
+	f.exec(t, `INSERT INTO project_month_credit_buckets(id,project_id,month,quota_milli,allocated_milli,
+		charged_milli,charged_milli_remainder,pending_milli,created_at,updated_at)
+		VALUES(gen_random_uuid(),$1,$2,100000,5000,6000,0.75,100,now(),now())`, project.ID, month)
+	f.exec(t, `INSERT INTO project_member_month_credit_buckets(id,project_id,user_id,month,quota_milli,
+		charged_milli,charged_milli_remainder,pending_milli,created_at,updated_at) VALUES
+		(gen_random_uuid(),$1,$2,$4,5000,5000,0.4,100,now(),now()),
+		(gen_random_uuid(),$1,$3,$4,0,1000,0.35,0,now(),now())`, project.ID, first, zero, month)
+	f.exec(t, `INSERT INTO gateway_calls(id,request_id,month,organization_id,project_id,user_id,api_key_id,model_id,
+		organization_name,project_name,user_name,api_key_name,model_name,protocol,request_path,multiplier_milli,
+		credit_milli,billing_state,beichen_dispatch_kind,beichen_state,beichen_review_reason,unresolved_credit_milli,total_tokens,created_at)
+		VALUES(gen_random_uuid(),'review-fixture',$1,$2,$3,$4,$5,$6,'组织','项目','学生','Key','模型',
+		'openai_responses','/v1/responses',0,0,'failed','beichen','pending_review','fixture',500,1250,now())`,
+		month, org.ID, project.ID, zero, uuid.New(), uuid.New())
+
+	projectPath := "/teacher/projects/" + project.ID
+	patchProject := func(token string, revision time.Time, name, amount string) *httptest.ResponseRecorder {
+		return projectWrite(f, http.MethodPatch, projectPath, token, map[string]any{
+			"expected_updated_at": revision, "name": name, "monthly_credit_quota": amount, "month": beijingMonth(month),
+		})
+	}
+	check := func(name string, quota, audits int64) {
+		t.Helper()
+		var gotName string
+		var defaultQuota, bucketQuota, count int64
+		err := f.db.QueryRowContext(f.ctx, `SELECT p.name,p.monthly_credit_quota_milli,b.quota_milli,
+			(SELECT count(*) FROM quota_adjustment_audits a WHERE a.owner_type='project' AND a.owner_id=p.id)
+			FROM projects p JOIN project_month_credit_buckets b ON b.project_id=p.id AND b.month=$2
+			WHERE p.id=$1`, project.ID, month).Scan(&gotName, &defaultQuota, &bucketQuota, &count)
+		if err != nil || gotName != name || defaultQuota != quota || bucketQuota != quota || count != audits {
+			t.Fatalf("project transaction state: name=%q default=%d bucket=%d audits=%d err=%v", gotName, defaultQuota, bucketQuota, count, err)
+		}
+	}
+	below := patchProject(teacher, project.UpdatedAt, "额度失败时名称不变", "6.600")
+	expectAuthStatus(t, below, 409)
+	if !strings.Contains(below.Body.String(), `"minimum":"6.601"`) {
+		t.Fatalf("quota floor must include fractional debits, zero-quota debits and both reserves: %s", below.Body.String())
+	}
+	check("原项目", 100000, 0)
+	duplicate := patchProject(teacher, project.UpdatedAt, "已占用名称", "7")
+	expectAuthStatus(t, duplicate, 409)
+	if !strings.Contains(duplicate.Body.String(), `"code":"RESOURCE_NAME_CONFLICT"`) {
+		t.Fatalf("expected duplicate-name conflict: %s", duplicate.Body.String())
+	}
+	check("原项目", 100000, 0)
+	saved := projectResponse[controlplane.ProjectView](t, patchProject(teacher, project.UpdatedAt, "一起保存", "7"), 200)
+	if !saved.UpdatedAt.After(project.UpdatedAt) || saved.MonthlyCreditQuota != "7.000" {
+		t.Fatalf("saved project response: %+v", saved)
+	}
+	check("一起保存", 7000, 1)
+	expectAuthStatus(t, patchProject(otherTeacher, project.UpdatedAt, "旧版本覆盖", "8"), 409)
+	check("一起保存", 7000, 1)
+	view := projectResponse[usage.ProjectUsage](t, f.get("/api/v1"+projectPath+"/usage", teacher), 200)
+	if view.Spendable != "0.39925" || view.Pending != "0.600" || view.InFlightCredits != "0.100" ||
+		view.PendingReviewCredits != "0.500" || view.PendingReviewCalls != 1 ||
+		view.PendingReviewTokens == nil || *view.PendingReviewTokens != "1250" || len(view.Members) != 2 ||
+		view.Members[0].Available != "0.000" || view.Members[1].Available != "0.000" {
+		t.Fatalf("project reserves and spendable credits: %+v", view)
+	}
+	legacy := "/teacher/project-budgets/" + project.ID
+	expectAuthStatus(t, projectWrite(f, http.MethodPatch, legacy, teacher, map[string]any{
+		"expected_updated_at": saved.UpdatedAt, "month": beijingMonth(month.AddDate(0, -1, 0)), "monthly_credit_quota": "8",
+	}), 409)
+	check("一起保存", 7000, 1)
+	budget := projectResponse[controlplane.ProjectBudgetView](t, projectWrite(f, http.MethodPatch, legacy, teacher, map[string]any{
+		"expected_updated_at": saved.UpdatedAt, "month": beijingMonth(month), "monthly_credit_quota": "8",
+	}), 200)
+	if budget.Quota != "8.000" || budget.Month != beijingMonth(month) || !budget.UpdatedAt.After(saved.UpdatedAt) {
+		t.Fatalf("single-field budget write: %+v", budget)
+	}
+	check("一起保存", 8000, 2)
+}
+
+func TestTeacherHistoricalProjectReportsHTTPPostgres(t *testing.T) {
+	f := newUsageHTTPFixture(t)
+	_, teacher := f.account(t, "teacher")
+	stopped, _ := f.account(t, "student")
+	late, _ := f.account(t, "student")
+	oldMonth := usage.Month(time.Now().AddDate(0, -2, 0))
+	beforeMonth := oldMonth.Add(-time.Hour)
+	org := createProjectOrganization(t, f, teacher, "历史组织")
+	complete := createQuotaProject(t, f, teacher, org.ID, "完整项目")
+	missing := createQuotaProject(t, f, teacher, org.ID, "月桶缺失")
+	lateProject := createQuotaProject(t, f, teacher, org.ID, "后来创建")
+	f.exec(t, `UPDATE projects SET created_at=$1 WHERE id IN ($2,$3)`, beforeMonth, complete.ID, missing.ID)
+	f.exec(t, `UPDATE student_profiles SET status='disabled' WHERE user_id=$1`, stopped)
+	f.exec(t, `INSERT INTO project_members(id,project_id,user_id,monthly_credit_quota_milli,created_at) VALUES
+		(gen_random_uuid(),$1,$2,70000,$4),(gen_random_uuid(),$1,$3,10000,now())`, complete.ID, stopped, late, beforeMonth)
+	f.exec(t, `INSERT INTO project_month_credit_buckets(id,project_id,month,quota_milli,allocated_milli,charged_milli,created_at,updated_at)
+		VALUES(gen_random_uuid(),$1,$2,100000,40000,95000,now(),now())`, complete.ID, oldMonth)
+	f.exec(t, `INSERT INTO project_member_month_credit_buckets(id,project_id,user_id,month,quota_milli,charged_milli,created_at,updated_at)
+		VALUES(gen_random_uuid(),$1,$2,$3,40000,1000,now(),now()),
+		      (gen_random_uuid(),$1,$4,$3,10000,0,now(),now())`, complete.ID, stopped, oldMonth, late)
+
+	for _, endpoint := range []string{"project-spend", "project-budgets"} {
+		w := f.get("/api/v1/teacher/"+endpoint+"?month="+beijingMonth(oldMonth), teacher)
+		expectAuthStatus(t, w, 200)
+		var response struct {
+			Data []json.RawMessage
+			Meta struct {
+				Partial bool
+				Errors  []controlplane.ProjectReadError
+			}
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		if !response.Meta.Partial || len(response.Meta.Errors) != 1 || response.Meta.Errors[0].ProjectID != missing.ID ||
+			len(response.Data) != 1 || !strings.Contains(string(response.Data[0]), complete.ID) ||
+			strings.Contains(w.Body.String(), lateProject.ID) {
+			t.Fatalf("%s must keep healthy rows and disclose the failed one: %s", endpoint, w.Body.String())
+		}
+	}
+	path := "/api/v1/teacher/projects/"
+	view := projectResponse[usage.ProjectUsage](t, f.get(path+complete.ID+"/usage?month="+beijingMonth(oldMonth), teacher), 200)
+	if len(view.Members) != 1 || view.Members[0].UserID != stopped.String() ||
+		view.Members[0].Quota != "40.000" || view.Members[0].Available != "5.000" || view.Allocated != "40.000" ||
+		view.Members[0].StudentStatus != "disabled" || view.Members[0].IsStudent {
+		t.Fatalf("historical student allocations/status/cap: %+v", view)
+	}
+	expectAuthStatus(t, f.get(path+missing.ID+"/usage?month="+beijingMonth(oldMonth), teacher), 404)
+	current := projectResponse[usage.ProjectUsage](t, f.get(path+complete.ID+"/usage", teacher), 200)
+	if len(current.Members) != 2 || current.Allocated != "80.000" {
+		t.Fatalf("current allocations must include both members, including the disabled student: %+v", current)
+	}
+}
+
+func TestTeacherMemberQuotaAndMentorRemovalHTTPPostgres(t *testing.T) {
+	f := newUsageHTTPFixture(t)
+	_, firstTeacher := f.account(t, "teacher")
+	_, secondTeacher := f.account(t, "teacher")
+	student, _ := f.account(t, "student")
+	f.exec(t, `INSERT INTO mentor_profiles(id,user_id,created_at,updated_at)
+		VALUES(gen_random_uuid(),$1,now(),now())`, student)
+	org := createProjectOrganization(t, f, firstTeacher, "额度并发组织")
+	project := createQuotaProject(t, f, firstTeacher, org.ID, "额度并发项目")
+	f.exec(t, `INSERT INTO project_members(id,project_id,user_id,monthly_credit_quota_milli,created_at)
+		VALUES(gen_random_uuid(),$1,$2,40000,now())`, project.ID, student)
+	path := "/teacher/projects/" + project.ID
+	assignment := path + "/mentors/" + student.String()
+	expectAuthStatus(t, projectWrite(f, http.MethodPost, assignment, firstTeacher, nil), 204)
+	change := func(teacher, month, before, after string) *httptest.ResponseRecorder {
+		return projectWrite(f, http.MethodPatch, path+"/members/"+student.String()+"/monthly-credit-quota", teacher, map[string]string{
+			"expected_monthly_credits": before, "monthly_credits": after, "month": month,
+		})
+	}
+	now := time.Now()
+	thisMonth := beijingMonth(now)
+	expectAuthStatus(t, change(firstTeacher, beijingMonth(now.AddDate(0, -1, 0)), "40", "60"), 409)
+	expectAuthStatus(t, projectWrite(f, http.MethodPatch, path+"/members/"+student.String()+"/monthly-credit-quota",
+		firstTeacher, map[string]string{"monthly_credits": "60"}), 400)
+
+	tx, err := f.db.BeginTx(f.ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(f.ctx, `SELECT id FROM projects WHERE id=$1 FOR NO KEY UPDATE`, project.ID); err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan *httptest.ResponseRecorder, 2)
+	go func() { results <- change(secondTeacher, thisMonth, "40", "60") }()
+	go func() { results <- projectWrite(f, http.MethodDelete, assignment, firstTeacher, nil) }()
+	select {
+	case early := <-results:
+		t.Fatalf("both writes must wait for the project lock, got %d", early.Code)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	receive := func() *httptest.ResponseRecorder {
+		t.Helper()
+		select {
+		case w := <-results:
+			return w
+		case <-time.After(3 * time.Second):
+			t.Fatal("concurrent project writes did not complete")
+			return nil
+		}
+	}
+	expectAuthStatus(t, receive(), 204)
+	expectAuthStatus(t, receive(), 204)
+
+	go func() { results <- change(firstTeacher, thisMonth, "60", "70") }()
+	go func() { results <- change(secondTeacher, thisMonth, "60", "80") }()
+	first, second := receive(), receive()
+	if first.Code == 409 {
+		first, second = second, first
+	}
+	expectAuthStatus(t, first, 204)
+	expectAuthStatus(t, second, 409)
+	if !strings.Contains(second.Body.String(), "current_monthly_credits") {
+		t.Fatalf("old member value conflict must identify the current balance: %s", second.Body.String())
+	}
+	var template, monthly, allocated, audits, assignments int64
+	err = f.db.QueryRowContext(f.ctx, `SELECT pm.monthly_credit_quota_milli,mb.quota_milli,pb.allocated_milli,
+		(SELECT count(*) FROM quota_adjustment_audits a WHERE a.project_id=pm.project_id AND a.owner_id=pm.user_id),
+		(SELECT count(*) FROM project_mentor_assignments a WHERE a.project_id=pm.project_id AND a.user_id=pm.user_id)
+		FROM project_members pm JOIN project_member_month_credit_buckets mb USING(project_id,user_id)
+		JOIN project_month_credit_buckets pb ON pb.project_id=pm.project_id AND pb.month=mb.month
+		WHERE pm.project_id=$1 AND pm.user_id=$2 AND mb.month=$3`,
+		project.ID, student, usage.Month(now)).Scan(&template, &monthly, &allocated, &audits, &assignments)
+	if err != nil || (template != 70000 && template != 80000) || template != monthly || template != allocated || audits != 2 || assignments != 0 {
+		t.Fatalf("member quota after competing writes: template=%d month=%d allocation=%d audits=%d assignments=%d err=%v",
+			template, monthly, allocated, audits, assignments, err)
+	}
+}
+
+func TestTeacherOrganizationAndMentorApplicationScopeHTTPPostgres(t *testing.T) {
+	f := newUsageHTTPFixture(t)
+	_, teacher := f.account(t, "teacher")
+	_, secondTeacher := f.account(t, "teacher")
+	mentorID, _ := f.account(t, "student")
+	f.exec(t, `INSERT INTO mentor_profiles(id,user_id,created_at,updated_at)
+		VALUES(gen_random_uuid(),$1,now(),now())`, mentorID)
+	mentor, _, err := f.manager.IssueAccessToken(mentorID, "mentor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed := createProjectOrganization(t, f, teacher, "已有导师指派")
+	hidden := createProjectOrganization(t, f, teacher, "仅有学生成员")
+	anchor := createQuotaProject(t, f, teacher, allowed.ID, "已指派项目")
+	target := createQuotaProject(t, f, teacher, allowed.ID, "待申请项目")
+	foreign := createQuotaProject(t, f, teacher, hidden.ID, "范围外项目")
+	anchorAssignment := "/teacher/projects/" + anchor.ID + "/mentors/" + mentorID.String()
+	expectAuthStatus(t, projectWrite(f, http.MethodPost, anchorAssignment, teacher, nil), 204)
+	f.exec(t, `INSERT INTO organization_members(id,organization_id,user_id,created_at)
+		VALUES(gen_random_uuid(),$1,$2,now())`, hidden.ID, mentorID)
+
+	orgs := projectResponse[[]controlplane.OrganizationView](t, f.get("/api/v1/mentor/organizations", mentor), 200)
+	if len(orgs) != 1 || orgs[0].ID != allowed.ID {
+		t.Fatalf("mentor organization scope: %+v", orgs)
+	}
+	mentorProjects := "/api/v1/mentor/organizations/"
+	expectMentorNotInOrganization(t, f.get(mentorProjects+hidden.ID+"/projects", mentor), hidden.ID, hidden.Name, foreign.ID, foreign.Name)
+	expectAuthStatus(t, f.get("/api/v1/mentor/projects/"+target.ID+"/usage", mentor), http.StatusNotFound)
+	projects := projectResponse[[]controlplane.ProjectView](t, f.get(mentorProjects+allowed.ID+"/projects", mentor), 200)
+	if len(projects) != 2 {
+		t.Fatalf("available project metadata: %+v", projects)
+	}
+	for _, entry := range projects {
+		if (entry.ID == target.ID && (entry.IsResponsible || entry.MonthlyCreditQuota != "")) ||
+			(entry.ID == anchor.ID && (!entry.IsResponsible || entry.MonthlyCreditQuota != "100.000")) {
+			t.Fatalf("project quota scope: %+v", projects)
+		}
+	}
+	applicationPath := "/mentor/project-applications"
+	expectMentorNotInOrganization(t, projectWrite(f, http.MethodPost, applicationPath, mentor,
+		map[string]string{"project_id": foreign.ID}), foreign.ID, foreign.Name)
+	expectMentorNotInOrganization(t, f.get("/api/v1/mentor/projects/"+foreign.ID+"/usage", mentor),
+		foreign.ID, foreign.Name)
+	app := projectResponse[controlplane.MentorProjectApplicationView](t,
+		projectWrite(f, http.MethodPost, applicationPath, mentor, map[string]string{"project_id": target.ID}), 201)
+	approve := "/teacher/mentor-project-applications/" + app.ID + "/approve"
+	orgPath := "/teacher/organizations/" + allowed.ID
+	off := projectResponse[controlplane.OrganizationView](t, projectWrite(f, http.MethodPatch, orgPath, secondTeacher, map[string]any{
+		"status": "inactive", "expected_updated_at": allowed.UpdatedAt,
+	}), 200)
+	expectAuthStatus(t, projectWrite(f, http.MethodPatch, orgPath, teacher, map[string]any{
+		"name": "教师草稿", "status": "active", "expected_updated_at": allowed.UpdatedAt,
+	}), 409)
+	renamed := projectResponse[controlplane.OrganizationView](t, projectWrite(f, http.MethodPatch, orgPath, teacher, map[string]any{
+		"name": "教师草稿", "expected_updated_at": off.UpdatedAt,
+	}), 200)
+	if renamed.Status != "inactive" || renamed.Name != "教师草稿" {
+		t.Fatalf("saving explicit fields must keep the current stopped state: %+v", renamed)
+	}
+	expectAuthStatus(t, projectWrite(f, http.MethodPost, approve, teacher, nil), 409)
+	f.exec(t, `UPDATE organizations SET status='active' WHERE id=$1`, allowed.ID)
+	f.exec(t, `UPDATE projects SET status='inactive' WHERE id=$1`, target.ID)
+	expectAuthStatus(t, projectWrite(f, http.MethodPost, approve, teacher, nil), 409)
+	f.exec(t, `UPDATE projects SET status='active' WHERE id=$1`, target.ID)
+	f.exec(t, `UPDATE mentor_profiles SET status='disabled' WHERE user_id=$1`, mentorID)
+	expectAuthStatus(t, projectWrite(f, http.MethodPost, approve, teacher, nil), 409)
+	f.exec(t, `UPDATE mentor_profiles SET status='active' WHERE user_id=$1`, mentorID)
+	expectAuthStatus(t, projectWrite(f, http.MethodDelete, anchorAssignment, teacher, nil), 204)
+	expectAuthStatus(t, projectWrite(f, http.MethodPost, approve, teacher, nil), 409)
+	expectAuthStatus(t, projectWrite(f, http.MethodPost, anchorAssignment, teacher, nil), 204)
+	expectAuthStatus(t, projectWrite(f, http.MethodPost, approve, teacher, nil), 204)
+	expectAuthStatus(t, f.get("/api/v1/mentor/projects/"+target.ID+"/usage", mentor), 200)
+}

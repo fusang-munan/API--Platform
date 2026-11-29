@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/starprince1234/Nebula-api/internal/catalog"
 	"github.com/starprince1234/Nebula-api/internal/domain"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
 )
@@ -43,6 +44,7 @@ func (s *Service) SaveCredential(ctx context.Context, providerID, credentialID u
 	values := []any{&row.ID, &row.Label, &row.GroupHint, &row.Status, &row.CreatedAt, &row.UpdatedAt, &row.CredentialCiphertext}
 	creating := credentialID == uuid.Nil
 	var previousStatus string
+	var protected []*ent.Model
 	channel := edit.Channel
 	if channel != "" && (!creating || edit.Replaces != nil || !IsSchoolChannel(channel)) {
 		return nil, invalid("请选择一个有效的新学校渠道：CC1、G3、GM1 或 Gemini")
@@ -97,6 +99,12 @@ WHERE c.id=$1 AND c.provider_id=$2 FOR NO KEY UPDATE OF c`,
 					return nil, err
 				}
 			}
+			if edit.Status != nil && *edit.Status == "inactive" && previousStatus == "active" {
+				protected, err = s.lockProviderDispatchableModels(ctx, tx, providerID)
+				if err != nil {
+					return nil, err
+				}
+			}
 			// The timestamp also versions the Key's price and receipt authorization.
 			// Changing a display label or hint does not change the Key.
 			err = tx.QueryRowContext(ctx, `
@@ -138,12 +146,35 @@ VALUES ($1,$2,$3)`, row.ID, ProvisionActorID, row.UpdatedAt); err != nil {
 		err = RetireCredentialCatalogTx(ctx, tx, row.ID)
 	}
 	if err == nil {
+		err = s.requireCredentialModelRoutes(ctx, tx, protected)
+	}
+	if err == nil {
 		err = tx.Commit()
 	}
 	if err != nil {
+		var appErr *domain.Error
+		if errors.As(err, &appErr) {
+			return nil, err
+		}
 		return nil, unavailable("保存北辰渠道切换状态失败", err)
 	}
 	return row, nil
+}
+
+func (s *Service) lockProviderDispatchableModels(ctx context.Context, tx *sql.Tx, providerID uuid.UUID) ([]*ent.Model, error) {
+	models, err := catalog.LockProviderDispatchableModels(ctx, ent.ClientForSQLTx(tx), providerID, s.crypto)
+	if err != nil {
+		return nil, unavailable("锁定北辰模型线路失败", err)
+	}
+	return models, nil
+}
+
+func (s *Service) requireCredentialModelRoutes(ctx context.Context, tx *sql.Tx, before []*ent.Model) error {
+	err := catalog.RequireRemainingModelRoutes(ctx, ent.ClientForSQLTx(tx), before, s.crypto)
+	if err != nil && domain.ErrorCode(err) != domain.CodeModelRoutingRequired {
+		return unavailable("复核北辰模型线路失败", err)
+	}
+	return err
 }
 
 func credentialSaveError(err error) error {

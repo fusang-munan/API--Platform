@@ -301,6 +301,7 @@ type dashboardUsageRecord struct {
 	UserID    int64        `json:"user_id"`
 	Model     string       `json:"model"`
 	CreatedAt time.Time    `json:"created_at"`
+	Currency  string       `json:"currency"`
 	Input     *int64       `json:"input_tokens"`
 	Output    *int64       `json:"output_tokens"`
 	Read      *int64       `json:"cache_read_tokens"`
@@ -310,6 +311,17 @@ type dashboardUsageRecord struct {
 	Group     struct {
 		Platform string `json:"platform"`
 	} `json:"group"`
+}
+
+// dashboardRecordCurrency reads the unit of the website amount on one usage
+// record. Records created before the website exposed currency were always
+// reported in CNY, so an empty value keeps that established interpretation.
+func dashboardRecordCurrency(record dashboardUsageRecord) string {
+	unit := strings.ToUpper(strings.TrimSpace(record.Currency))
+	if unit == "" {
+		return dashboardUnit
+	}
+	return unit
 }
 
 func (r dashboardUsageRecord) metrics() dashboardMetrics {

@@ -12,23 +12,32 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/catalog"
+	"github.com/starprince1234/Nebula-api/internal/lifecycle"
 )
 
 // Account discovery and the independent upstream ledger have their own time
 // budget. A slow website cannot delay serving requests or matching local calls.
 func (s *Service) runUpstreamUsage(ctx context.Context) {
-	for ctx.Err() == nil {
+	draining := lifecycle.Draining(ctx)
+	for ctx.Err() == nil && draining.Err() == nil {
 		discovery, cancel := context.WithTimeout(ctx, receiptSweepTimeout)
 		err := s.discoverChannels(discovery)
 		cancel()
 		if err != nil && ctx.Err() == nil {
 			slog.Warn("北辰渠道身份待确认")
 		}
+		if draining.Err() != nil || ctx.Err() != nil {
+			return
+		}
 		keySync, cancel := context.WithTimeout(ctx, receiptSweepTimeout)
 		err = s.syncWebsiteKeyInventories(keySync)
 		cancel()
 		if err != nil && ctx.Err() == nil {
 			slog.Warn("北辰官网 Key 清单同步未完成")
+		}
+		if draining.Err() != nil || ctx.Err() != nil {
+			return
 		}
 		sweep, cancel := context.WithTimeout(ctx, receiptSweepTimeout)
 		err = s.archiveUsage(sweep)
@@ -50,19 +59,14 @@ type usageCheckpoint struct {
 	revision             time.Time
 	page                 int
 	restart              bool
+	lease                uuid.UUID
 }
 
 func (s *Service) archiveUsage(ctx context.Context) error {
 	// New or rotated mappings start at page one. Refreshing a web session does
 	// not rotate a database revision. A daily complete pass also catches repairs
 	// or late insertions behind a previously acknowledged page boundary.
-	rows, err := s.db.QueryContext(ctx, `SELECT b.credential_id,j.channel,b.upstream_key_id,
- COALESCE(j.upstream_user_id,cp.upstream_user_id,0),b.updated_at,
- COALESCE(cp.page,1),COALESCE(cp.previous_last_id,0),COALESCE(cp.generation,0),
- COALESCE(cp.caught_up AND cp.scan_started_at < clock_timestamp()-interval '1 day',false)
-FROM beichen_receipt_active_bindings b JOIN beichen_provision_channels j ON j.credential_id=b.credential_id
-LEFT JOIN beichen_usage_checkpoints cp ON cp.credential_id=b.credential_id AND cp.revision=b.updated_at AND cp.upstream_key_id=b.upstream_key_id
-ORDER BY cp.last_success NULLS FIRST,b.credential_id`)
+	rows, err := s.db.QueryContext(ctx, archiveJobsSQL)
 	if err != nil {
 		return err
 	}
@@ -82,6 +86,9 @@ ORDER BY cp.last_success NULLS FIRST,b.credential_id`)
 	}
 	var failed error
 	for _, j := range jobs {
+		if ctx.Err() != nil {
+			break
+		}
 		jobCtx, cancel := context.WithTimeout(ctx, receiptKeyTimeout)
 		err := s.archiveChannelUsage(jobCtx, j)
 		cancel()
@@ -92,24 +99,64 @@ ORDER BY cp.last_success NULLS FIRST,b.credential_id`)
 	return failed
 }
 
+// Healthy channels come first; a channel that failed within the last two
+// minutes waits behind them. Never-scanned channels still start at the front.
+const archiveJobsSQL = `SELECT b.credential_id,j.channel,b.upstream_key_id,
+ COALESCE(j.upstream_user_id,cp.upstream_user_id,0),b.updated_at,
+ COALESCE(cp.page,1),COALESCE(cp.previous_last_id,0),COALESCE(cp.generation,0),
+ COALESCE(cp.caught_up AND cp.scan_started_at < clock_timestamp()-interval '1 day',false)
+FROM beichen_receipt_active_bindings b JOIN beichen_provision_channels j ON j.credential_id=b.credential_id
+LEFT JOIN beichen_usage_checkpoints cp ON cp.credential_id=b.credential_id AND cp.revision=b.updated_at AND cp.upstream_key_id=b.upstream_key_id
+WHERE (cp.retry_at IS NULL OR cp.retry_at<=clock_timestamp())
+  AND (cp.lease_until IS NULL OR cp.lease_until<=clock_timestamp())
+ORDER BY (cp.failed_at IS NOT NULL AND cp.failed_at > clock_timestamp()-interval '2 minutes'),
+ cp.last_success NULLS FIRST,b.credential_id`
+
 func (s *Service) archiveChannelUsage(ctx context.Context, j usageCheckpoint) (err error) {
-	defer func() {
-		if err != nil {
-			status, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-			defer cancel()
-			_, _ = s.db.ExecContext(status, `UPDATE beichen_usage_checkpoints SET last_error='北辰账单读取未完成',caught_up=false
-			 WHERE credential_id=$1 AND revision=$2 AND generation=$3`, j.credential, j.revision, j.generation)
-		}
-	}()
 	_, err = s.db.ExecContext(ctx, `INSERT INTO beichen_usage_checkpoints(credential_id,upstream_key_id,revision)
 SELECT credential_id,upstream_key_id,updated_at FROM beichen_receipt_active_bindings WHERE credential_id=$1 AND updated_at=$2
-ON CONFLICT(credential_id) DO UPDATE SET upstream_key_id=excluded.upstream_key_id,revision=excluded.revision,
- upstream_user_id=NULL,page=1,previous_last_id=0,generation=0,last_success=NULL,last_error=NULL,caught_up=false,scan_started_at=clock_timestamp()
-WHERE beichen_usage_checkpoints.revision < excluded.revision`, j.credential, j.revision)
+ON CONFLICT(credential_id,upstream_key_id,revision) DO NOTHING`, j.credential, j.revision)
 	if err != nil {
 		return err
 	}
-	binding, err := s.panelUsageAccess(ctx, j.credential)
+	j.lease = uuid.New()
+	var claimed uuid.UUID
+	err = s.db.QueryRowContext(ctx, `
+UPDATE beichen_usage_checkpoints cp
+SET lease_id=$7,lease_until=clock_timestamp()+interval '45 seconds'
+WHERE cp.credential_id=$1 AND cp.revision=$2 AND cp.upstream_key_id=$3
+  AND cp.page=$4 AND cp.previous_last_id=$5 AND cp.generation=$6
+  AND (cp.retry_at IS NULL OR cp.retry_at<=clock_timestamp())
+  AND (cp.lease_until IS NULL OR cp.lease_until<=clock_timestamp())
+  AND EXISTS (SELECT 1 FROM beichen_receipt_active_bindings b
+    WHERE b.credential_id=cp.credential_id AND b.upstream_key_id=cp.upstream_key_id AND b.updated_at=cp.revision)
+RETURNING cp.credential_id`, j.credential, j.revision, j.key, j.page, j.previous, j.generation, j.lease).Scan(&claimed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() {
+		status, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		failed := err != nil && !errors.Is(err, context.Canceled)
+		var retryAt *time.Time
+		if at := catalog.BeichenRetryAt(err); !at.IsZero() {
+			retryAt = &at
+		}
+		_, finishErr := s.db.ExecContext(status, `
+UPDATE beichen_usage_checkpoints SET lease_id=NULL,lease_until=NULL,
+ last_error=CASE WHEN $4 THEN '北辰账单读取未完成' ELSE last_error END,
+ failed_at=CASE WHEN $4 THEN clock_timestamp() WHEN $5 THEN NULL ELSE failed_at END,
+ retry_at=CASE WHEN $4 THEN GREATEST(clock_timestamp()+interval '1 minute',$6::timestamptz) WHEN $5 THEN NULL ELSE retry_at END
+WHERE credential_id=$1 AND revision=$2 AND lease_id=$3 AND upstream_key_id=$7`,
+			j.credential, j.revision, j.lease, failed, err == nil, retryAt, j.key)
+		err = errors.Join(err, finishErr)
+	}()
+	var session websiteSessionVersion
+	readCtx := context.WithValue(ctx, websiteSessionVersionKey{}, &session)
+	binding, err := s.panelUsageAccess(readCtx, j.credential)
 	if err != nil {
 		return err
 	}
@@ -120,8 +167,8 @@ WHERE beichen_usage_checkpoints.revision < excluded.revision`, j.credential, j.r
 		"end_date": {s.now().In(beijing).Format(dayLayout)}, "timezone": {"Asia/Shanghai"},
 		"page_size": {strconv.Itoa(receiptPageSize)}, "sort_by": {"id"}, "sort_order": {"asc"}}
 	fetchPage := func(page int) (receiptPage, error) {
-		return readPanelUsage(ctx, s, &binding, func(token string) (receiptPage, error) {
-			data, err := fetchReceiptPage(ctx, s.client, token, query, page)
+		return readPanelUsage(readCtx, s, &binding, func(token string) (receiptPage, error) {
+			data, err := fetchReceiptPage(readCtx, s.client, token, query, page)
 			return data, s.webReadError(token, err)
 		})
 	}
@@ -130,13 +177,15 @@ WHERE beichen_usage_checkpoints.revision < excluded.revision`, j.credential, j.r
 		if err != nil && !errors.Is(err, errReceiptPagination) {
 			return err
 		}
-		last := prior.Data.Items
-		j.restart = err != nil || len(last) != receiptPageSize || last[len(last)-1].ID != j.previous
+		last := prior.PageRows
+		j.restart = err != nil || len(last) != receiptPageSize || last[len(last)-1].Row.ID != j.previous
 	}
 	if j.restart {
 		// CAS also protects a second backend which made progress during the fetch.
 		res, err := s.db.ExecContext(ctx, `UPDATE beichen_usage_checkpoints SET page=1,previous_last_id=0,
- caught_up=false,generation=generation+1,scan_started_at=clock_timestamp() WHERE credential_id=$1 AND revision=$2 AND generation=$3`, j.credential, j.revision, j.generation)
+ caught_up=false,generation=generation+1,scan_started_at=clock_timestamp()
+ WHERE credential_id=$1 AND revision=$2 AND generation=$3 AND lease_id=$4 AND lease_until>clock_timestamp() AND upstream_key_id=$5`,
+			j.credential, j.revision, j.generation, j.lease, j.key)
 		if err != nil {
 			return err
 		}
@@ -155,9 +204,10 @@ WHERE beichen_usage_checkpoints.revision < excluded.revision`, j.credential, j.r
 		if err != nil {
 			return err
 		}
-		items := data.Data.Items
+		rows := data.PageRows
 		last := j.previous
-		for _, r := range items {
+		for _, pageRow := range rows {
+			r := pageRow.Row
 			if j.owner == 0 {
 				j.owner = r.UserID
 			}
@@ -173,7 +223,7 @@ WHERE beichen_usage_checkpoints.revision < excluded.revision`, j.credential, j.r
 		if tail {
 			nextPage, nextBoundary = j.page, j.previous
 		}
-		saved, err := s.saveUsagePage(ctx, j, items, nextPage, nextBoundary, tail)
+		saved, err := s.saveUsagePage(ctx, j, binding.provider, session, data, nextPage, nextBoundary, tail)
 		if err != nil || !saved || tail {
 			return err
 		}
@@ -183,7 +233,8 @@ WHERE beichen_usage_checkpoints.revision < excluded.revision`, j.credential, j.r
 	return nil
 }
 
-func (s *Service) saveUsagePage(ctx context.Context, j usageCheckpoint, items []receiptRow, next int, boundary int64, tail bool) (bool, error) {
+func (s *Service) saveUsagePage(ctx context.Context, j usageCheckpoint, provider uuid.UUID, session websiteSessionVersion,
+	data receiptPage, next int, boundary int64, tail bool) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -196,13 +247,22 @@ func (s *Service) saveUsagePage(ctx context.Context, j usageCheckpoint, items []
  JOIN providers p ON p.id=c.provider_id JOIN beichen_panel_access a ON a.credential_id=c.id
  WHERE c.id=$1 AND cp.revision=$2 AND cp.page=$3 AND cp.previous_last_id=$4 AND cp.upstream_key_id=$5
  AND (cp.upstream_user_id IS NULL OR cp.upstream_user_id=$6) AND a.upstream_key_id=$5 AND a.updated_at=$2 AND c.updated_at=$2
- AND cp.generation=$7 AND c.status='active' AND p.status='active' AND `+beichenProvider+` FOR SHARE OF p,c,a FOR UPDATE OF cp`, j.credential, j.revision, j.page, j.previous, j.key, j.owner, j.generation).Scan(&id)
+ AND cp.generation=$7 AND cp.lease_id=$8 AND cp.lease_until>clock_timestamp()
+ AND c.status='active' AND p.status='active' AND `+beichenProvider+` FOR SHARE OF p,c,a FOR UPDATE OF cp`, j.credential, j.revision, j.page, j.previous, j.key, j.owner, j.generation, j.lease).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
+	current, unlock, err := s.lockWebsiteSessionVersion(ctx, tx, provider, session)
+	if unlock != nil {
+		defer unlock()
+	}
+	if err != nil || !current {
+		return false, err
+	}
+	items := data.Data.Items
 	if len(items) > 0 {
 		type archivedRow struct {
 			receiptRow
@@ -253,8 +313,27 @@ WHERE u.provider_id=excluded.provider_id AND u.upstream_key_id=excluded.upstream
 			return false, errors.New("北辰历史流水归属冲突")
 		}
 	}
+	if err := recordPageRows(ctx, tx, j.credential, pageStageArchive, j.page, data); err != nil {
+		return false, err
+	}
+	rejected, rejectionReasons, err := unresolvedPageRejections(ctx, tx, j.credential, pageStageArchive)
+	if err != nil {
+		return false, err
+	}
+	rejectionError := ""
+	caughtUp := tail
+	if rejected > 0 {
+		rejectionError = "archive_rejected_rows:" + rejectionReasons
+		caughtUp = false
+		if tail {
+			next, boundary = 1, 0
+		}
+	}
 	_, err = tx.ExecContext(ctx, `UPDATE beichen_usage_checkpoints SET page=$2,previous_last_id=$3,upstream_user_id=nullif($4,0),
-	 last_success=clock_timestamp(),last_error=NULL,caught_up=$5,generation=generation+1 WHERE credential_id=$1`, j.credential, next, boundary, j.owner, tail)
+	 last_success=clock_timestamp(),last_error=NULLIF($8,''),caught_up=$5,generation=generation+1,
+	 confirmed_through=CASE WHEN $5 THEN statement_timestamp() ELSE confirmed_through END
+WHERE credential_id=$1 AND upstream_key_id=$6 AND revision=$7`,
+		j.credential, next, boundary, j.owner, caughtUp, j.key, j.revision, rejectionError)
 	if err != nil {
 		return false, err
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"math/big"
 	"time"
 
 	"github.com/google/uuid"
@@ -40,11 +41,19 @@ type ReconciliationUpstream struct {
 	MixedUnits       bool                       `json:"mixed_units"`
 	Stale            bool                       `json:"stale"`
 	AmountsByUnit    []ReconciliationUnitAmount `json:"amounts_by_unit,omitempty"`
+	WebsiteKeyIDs    []int64                    `json:"website_key_ids,omitempty"`
+	WebsiteKeys      []ReconciliationWebsiteKey `json:"website_keys,omitempty"`
 }
 
 type ReconciliationUnitAmount struct {
 	Unit       *string `json:"unit"`
 	ActualCost *string `json:"actual_cost"`
+}
+
+type ReconciliationWebsiteKey struct {
+	WebsiteKeyID int64                      `json:"website_key_id"`
+	Requests     int64                      `json:"requests"`
+	Amounts      []ReconciliationUnitAmount `json:"amounts"`
 }
 
 type ReconciliationMoney struct {
@@ -74,9 +83,11 @@ type ReconciliationLine struct {
 }
 
 type ReconciliationModel struct {
-	CredentialID uuid.UUID `json:"credential_id"`
-	Label        *string   `json:"label"`
-	Model        string    `json:"model"`
+	CredentialID       uuid.UUID `json:"credential_id"`
+	Label              *string   `json:"label"`
+	Model              string    `json:"model"`
+	TrialCredits       *string   `json:"trial_credits"`
+	TrialUnpricedCalls *int64    `json:"trial_unpriced_calls"`
 	ReconciliationLine
 }
 
@@ -117,6 +128,8 @@ type ReconciliationCoverage struct {
 	KeyUsageDays                      int64                              `json:"key_usage_days"`
 	KeyUsageModelDays                 int64                              `json:"key_usage_model_days"`
 	StaleKeyUsageDays                 int64                              `json:"stale_key_usage_days"`
+	RejectedRows                      int64                              `json:"rejected_rows"`
+	RejectionReasons                  []string                           `json:"rejection_reasons"`
 }
 
 type ReconciliationView struct {
@@ -145,7 +158,7 @@ type ReconciliationReport struct {
 // 两侧先各自聚合再 FULL JOIN，保留每条渠道独有的模型记录。
 const reconciliationSQL = reportAttributionSQL + `,
    c.id AS call_id, c.beichen_receipt_response_id, c.beichen_receipt_conflict,
-   COALESCE(c.student_credits, c.beichen_credit_exact) AS settled_student_credits,
+   c.student_credits,c.billing_state,c.credit_milli,
    CASE WHEN c.student_credits IS NOT NULL THEN c.school_absorbed_credits END AS settled_school_credits,
    COALESCE(c.beichen_base_credits, (c.pricing_detail->>'base_credits')::numeric) AS recorded_base_credits,
    COALESCE(c.actual_credits, c.beichen_credit_exact) AS full_charge_credits
@@ -154,7 +167,13 @@ usage_scope AS (
  SELECT $1::uuid AS provider_id,$4::text::date AS first_day,$5::text::date AS end_day,
    $6::text::date AS today,$7::timestamptz AS as_of
 )` + usage.BeichenDailyEvidenceSQL + reconciliationKeyFactsSQL + `,
-selected_calls AS (
+rejection_summary AS (
+ SELECT count(*) AS rejected_rows,
+   COALESCE(jsonb_agg(DISTINCT reason_code ORDER BY reason_code),'[]'::jsonb) AS reasons
+ FROM beichen_page_rejections
+ WHERE provider_id=$1 AND resolved_at IS NULL
+   AND ($8::text[] IS NULL OR (occurred_at AT TIME ZONE 'Asia/Shanghai')::date = ANY($8::text[]::date[]))
+), selected_calls AS (
  SELECT * FROM report_calls WHERE $8::text[] IS NULL OR (sent_at AT TIME ZONE 'Asia/Shanghai')::date = ANY($8::text[]::date[])
 ), selected_models AS (
  SELECT * FROM model_usage_rows WHERE $8::text[] IS NULL OR day = ANY($8::text[]::date[])
@@ -189,7 +208,7 @@ selected_calls AS (
    COALESCE(sum(cache_read_tokens), 0) AS cache_read_tokens,
    COALESCE(sum(cache_write_tokens), 0) AS cache_write_tokens,
    CASE WHEN count(estimated_weight) = count(*) THEN round(sum(estimated_weight) / 1000000) END AS estimated_micros,
-   COALESCE(sum(settled_student_credits) FILTER (WHERE beichen_state = 'charged'), 0) AS student_credits,
+   COALESCE(sum(` + settledCreditSQL + `), 0) AS student_credits,
    sum(settled_school_credits) FILTER (WHERE beichen_state = 'charged') AS school_absorbed_credits,
    COALESCE(sum(COALESCE(recorded_base_credits,
      full_charge_credits / NULLIF(COALESCE(beichen_school_multiplier, 1), 0)))
@@ -210,22 +229,17 @@ credential_lifecycle AS (
    ($5::text::date - 1)::timestamp, interval '1 day') d(day)
  WHERE c.required OR (c.retired_day IS NOT NULL AND d.day::date <= c.retired_day)
  UNION
- SELECT f.credential_id, f.day
- FROM (
+ SELECT credential_id, day FROM (
    SELECT credential_id, (sent_at AT TIME ZONE 'Asia/Shanghai')::date AS day FROM report_calls
    UNION
    SELECT credential_id, day FROM model_usage_rows
    UNION
-   SELECT credential_id, day FROM key_usage_days
- ) f
- LEFT JOIN credential_lifecycle c ON c.id = f.credential_id
- WHERE c.id IS NULL OR c.required OR (c.retired_day IS NOT NULL AND f.day <= c.retired_day)
+   SELECT credential_id, day FROM daily_coverage
+ ) observed
 ), coverage_days AS (
- SELECT e.*, COALESCE(NOT d.stale,false) OR w.credential_id IS NOT NULL AS synced,
-   COALESCE(d.stale,false) AND w.credential_id IS NULL AS stale
+ SELECT e.*, COALESCE(d.synced,false) AS synced, COALESCE(d.stale,false) AS stale
  FROM expected_days e
- LEFT JOIN scoped_days d ON d.credential_id=e.credential_id AND d.day=e.day
- LEFT JOIN website_days w ON w.credential_id=e.credential_id AND w.day=e.day
+ LEFT JOIN daily_coverage d ON d.credential_id=e.credential_id AND d.day=e.day
  WHERE $8::text[] IS NULL OR e.day = ANY($8::text[]::date[])
 ), day_cost_quality AS (
  SELECT day, bool_and(actual_cost IS NOT NULL) AS amounts_known,
@@ -283,7 +297,11 @@ credential_lifecycle AS (
      'completeness', COALESCE(u.token_completeness, 'missing'),
      'billed_micros', CASE WHEN u.unit IS NULL AND NOT u.mixed_units AND u.actual_cost * 1000000 <= 9223372036854775807
        THEN (u.actual_cost * 1000000)::bigint END,
-     'actual_cost', trim_scale(u.actual_cost)::text, 'unit', u.unit,
+     'actual_cost', trim_scale(u.actual_cost)::text, 'unit', u.unit, 'website_key_ids', u.website_key_ids,
+     'website_keys', CASE WHEN u.level=1 THEN (
+       SELECT jsonb_agg(jsonb_build_object('website_key_id', k.website_key_id, 'requests', k.requests, 'amounts', k.amounts)
+         ORDER BY k.website_key_id) FROM website_key_totals k WHERE k.credential_id=u.credential_id
+     ) END,
      'amounts_by_unit', CASE WHEN u.mixed_units THEN (
        SELECT jsonb_agg(jsonb_build_object('unit', a.unit, 'actual_cost', trim_scale(a.actual_cost)::text) ORDER BY a.unit NULLS LAST)
        FROM upstream_amounts a WHERE a.level=u.level AND a.credential_id IS NOT DISTINCT FROM u.credential_id
@@ -339,7 +357,9 @@ SELECT jsonb_build_object(
    'unpriced_calls', (SELECT unpriced_calls FROM local_summary WHERE level = 3),
    'verified_matched_calls', (SELECT requests FROM verified_calls),
    'verified_matched_complete_token_calls', (SELECT complete_token_calls FROM verified_calls),
-   'multiplier_mixed', (SELECT multiplier_mixed FROM local_summary WHERE level = 3)))`
+   'multiplier_mixed', (SELECT multiplier_mixed FROM local_summary WHERE level = 3),
+   'rejected_rows', (SELECT rejected_rows FROM rejection_summary),
+   'rejection_reasons', (SELECT reasons FROM rejection_summary)))`
 
 func readReconciliation(ctx context.Context, tx *sql.Tx, providerID uuid.UUID, period ReportPeriod, now time.Time) (ReconciliationReport, error) {
 	return readReconciliationPage(ctx, tx, providerID, period, now, unmatchedScopeObserved, "")
@@ -364,6 +384,9 @@ func readReconciliationPage(ctx context.Context, tx *sql.Tx, providerID uuid.UUI
 			return err
 		}
 		if err := json.Unmarshal(raw, view); err != nil {
+			return err
+		}
+		if err := fillReconciliationTrial(ctx, tx, providerID, period, view, dates); err != nil {
 			return err
 		}
 		view.describeCoverage()
@@ -404,6 +427,56 @@ func (view *ReconciliationView) describeCoverage() {
 	default:
 		view.Coverage.CoverageKind = "partial"
 	}
+}
+
+// fillReconciliationTrial adds the dispatch-quote total beside the settled
+// debit. It reuses the same evaluator as the teacher comparison so a model
+// cannot show two different trial amounts.
+func fillReconciliationTrial(ctx context.Context, tx *sql.Tx, providerID uuid.UUID,
+	period ReportPeriod, view *ReconciliationView, dates []string) error {
+	start := time.Time{}
+	if period.Start != nil {
+		start = *period.Start
+	}
+	trials, err := usage.BeichenTrialCreditsInDates(ctx, tx, providerID, start, period.End, dates)
+	if err != nil {
+		return err
+	}
+	schoolModel, err := modelAliasResolver(ctx, tx, providerID)
+	if err != nil {
+		return err
+	}
+	type key struct{ credential, model string }
+	sum := map[key]*big.Rat{}
+	unpriced := map[key]int64{}
+	calls := map[key]int64{}
+	for _, trial := range trials {
+		k := key{trial.CredentialID.String(), schoolModel(trial.CredentialID, trial.Model)}
+		if trial.Credits != nil {
+			if sum[k] == nil {
+				sum[k] = new(big.Rat)
+			}
+			sum[k].Add(sum[k], trial.Credits)
+		}
+		unpriced[k] += trial.Unpriced
+		calls[k] += trial.Calls
+	}
+	for i := range view.Models {
+		if view.Models[i].Local.Requests == 0 {
+			continue
+		}
+		k := key{view.Models[i].CredentialID.String(), view.Models[i].Model}
+		if total, ok := sum[k]; ok && total != nil {
+			credits := ratDecimal(total)
+			view.Models[i].TrialCredits = &credits
+		}
+		if missing := view.Models[i].Local.Requests - calls[k]; missing > 0 {
+			unpriced[k] += missing
+		}
+		count := unpriced[k]
+		view.Models[i].TrialUnpricedCalls = &count
+	}
+	return nil
 }
 
 func (s *Service) Reconciliation(ctx context.Context, providerID uuid.UUID, value string, now time.Time) (ReconciliationReport, error) {

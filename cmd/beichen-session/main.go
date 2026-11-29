@@ -155,7 +155,8 @@ func run(args []string, input *os.File, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "请设置 DATABASE_URL 和有效的 PROVIDER_CREDENTIAL_ENCRYPTION_KEY")
 		return 2
 	}
-	manager, err := crypto.NewManager(nil, nil, nil, cfg.ProviderEncryptionKey, 0)
+	manager, err := crypto.NewRuntimeManager(nil, nil, nil, cfg.ProviderEncryptionKey, 0,
+		crypto.KeyRotation{NextEncryptionKey: cfg.NextProviderEncryptionKey, WriteNextEncrypted: cfg.WriteNextProviderEncryptionKey})
 	if err != nil {
 		fmt.Fprintln(stderr, "初始化北辰会话加密服务失败")
 		return 1

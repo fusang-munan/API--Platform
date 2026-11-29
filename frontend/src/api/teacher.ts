@@ -1,6 +1,7 @@
 import { del, get, page, patch, post, request } from './client'
 import type { BeichenModelAlias, BeichenModelAliasUpdate, BeichenRebindPlan } from './types'
 import type { BeichenWebsiteKeyInventory, PendingAuditReport } from './types'
+import type { MemberQuotaUpdate } from './types'
 import type { BeichenAccount, BeichenAccountLogin, BeichenBatchEnableResult, BeichenCapabilities, BeichenCrawlSummary, BeichenImport, BeichenModelPriceResult, BeichenModelPriceUpdate, BeichenModelUsage, BeichenOverview, BeichenPriceUpdate, BeichenProbeRun, BeichenProbes, BeichenReceiptPage, BeichenReconcile, BeichenUsageRange } from './types'
 import type { Application, Binding, BindingCreate, BindingRouteProbeEndpoint, BindingRouteProbeStep, BindingUpdate, MentorCandidate, Model, ModelCatalogPage, ModelCreate, ModelUpdate, Organization, OrganizationCreate, OrganizationUpdate, ProbeEndpoint, ProbeResponse, Project, ProjectBudget, ProjectBudgetUpdate, ProjectCreate, ProjectUpdate, Provider, ProviderCatalogSyncView, ProviderCreate, ProviderCredential, ProviderCredentialCreate, ProviderCredentialUpdate, ProviderUpdate, ProjectUsage, StudentAccount } from './types'
 interface BeichenPanelStatus { configured: boolean; group_id?: number; upstream_key_id?: number }
@@ -26,12 +27,12 @@ export const teacherAPI = {
   assignProjectMentor: (project: string, mentor: string) => post<void>(`/api/v1/teacher/projects/${project}/mentors/${mentor}`),
   removeProjectMentor: (project: string, mentor: string) => del(`/api/v1/teacher/projects/${project}/mentors/${mentor}`),
   projects: (filters: { organization_id?: string; status?: string } = {}) => { const query = new URLSearchParams(filters); return get<Project[]>(`/api/v1/teacher/projects${query.size ? `?${query}` : ''}`) },
-  projectBudgets: (query = '') => get<ProjectBudget[]>(`/api/v1/teacher/project-budgets${query ? `?${query}` : ''}`),
+  projectBudgets: (query = '') => page<ProjectBudget[]>(`/api/v1/teacher/project-budgets${query ? `?${query}` : ''}`),
   updateProjectBudget: (id: string, body: ProjectBudgetUpdate) => patch<ProjectBudget>(`/api/v1/teacher/project-budgets/${id}`, body),
-  projectSpend: (query = '') => get<ProjectUsage[]>(`/api/v1/teacher/project-spend${query ? `?${query}` : ''}`),
+  projectSpend: (query = '') => page<ProjectUsage[]>(`/api/v1/teacher/project-spend${query ? `?${query}` : ''}`),
   projectUsage: (id: string, month?: string) => get<ProjectUsage>(`/api/v1/teacher/projects/${id}/usage${month ? `?month=${month}` : ''}`),
-  updateMemberQuota: (project: string, user: string, monthly_credits: string) =>
-    patch<void>(`/api/v1/teacher/projects/${encodeURIComponent(project)}/members/${encodeURIComponent(user)}/monthly-credit-quota`, { monthly_credits }),
+  updateMemberQuota: (project: string, user: string, body: MemberQuotaUpdate) =>
+    patch<void>(`/api/v1/teacher/projects/${encodeURIComponent(project)}/members/${encodeURIComponent(user)}/monthly-credit-quota`, body),
   createProject: (body: ProjectCreate) => post<Project>('/api/v1/teacher/projects', body),
   updateProject: (id: string, body: ProjectUpdate) => patch<Project>(`/api/v1/teacher/projects/${id}`, body),
   mentorApplications: (status = 'pending') => get<Application[]>(`/api/v1/teacher/mentor-project-applications?status=${status}`),
@@ -70,8 +71,9 @@ export const teacherAPI = {
   enableBeichenModel: (id: string, model: string, schoolModel?: string) =>
     post<{ model_id: string; status: 'active' }>(`/api/v1/teacher/providers/${encodeURIComponent(id)}/beichen/models/enable`,
       { model, ...(schoolModel && schoolModel !== model ? { school_model: schoolModel } : {}) }),
-  enableBeichenModelsBatch: (id: string, models: string[]) =>
-    post<BeichenBatchEnableResult>(`/api/v1/teacher/providers/${encodeURIComponent(id)}/beichen/models/enable-batch`, { models }),
+  enableBeichenModelsBatch: (id: string, models: string[], upstreamModels?: Record<string, string>) =>
+    post<BeichenBatchEnableResult>(`/api/v1/teacher/providers/${encodeURIComponent(id)}/beichen/models/enable-batch`,
+      { models, ...(upstreamModels && Object.keys(upstreamModels).length ? { upstream_models: upstreamModels } : {}) }),
   setBeichenModelPrice: (id: string, body: BeichenModelPriceUpdate) =>
     patch<BeichenModelPriceResult>(`/api/v1/teacher/providers/${encodeURIComponent(id)}/beichen/models/price`, body),
   modelUsage: (range: BeichenUsageRange, providerID?: string) => {

@@ -87,7 +87,8 @@ coalesce(beichen_base_source,''),coalesce(trim_scale(beichen_credit_exact)::text
 		{"manual-priced", "openai_responses", "23.25", "teacher_manual_price", "25.575"},
 		{"manual-only", "openai_responses", "23.25", "teacher_manual_price", "25.575"},
 		{"manual-free", "openai_responses", "0", "teacher_manual_price", "0"},
-		{"manual-fallback", "openai_responses", "12.25", "teacher_manual_price", "13.475"},
+		{"manual-fallback", "openai_responses", "12.25", "gateway_usage_price", "13.475"},
+		{"manual-fallback", "google_gemini_v1beta", "13.25", "gateway_usage_price", "14.575"},
 		{"manual-priced", "anthropic", "23.25", "teacher_manual_price", "25.575"},
 	} {
 		t.Run(tc.name+"/"+tc.protocol, func(t *testing.T) {

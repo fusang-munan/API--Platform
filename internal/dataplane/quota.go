@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/starprince1234/Nebula-api/internal/domain"
 	"github.com/starprince1234/Nebula-api/internal/usage"
 )
 
@@ -66,7 +67,10 @@ func applyOutputBudget(payload map[string]json.RawMessage, field string, limit i
 func modelCallRejection(err error) (status int, kind, code, message string) {
 	var quota *usage.QuotaError
 	if !errors.As(err, &quota) {
-		return http.StatusBadRequest, "invalid_request_error", "billing_unavailable", "Unable to authorize this model call."
+		if domain.ErrorCode(err) == domain.CodeNotFound {
+			return http.StatusForbidden, "permission_error", "model_not_allowed", "The model is no longer authorized for this key."
+		}
+		return http.StatusServiceUnavailable, "server_error", "billing_unavailable", "Unable to authorize this model call."
 	}
 	switch quota.Code {
 	case usage.StudentConcurrencyExceeded:

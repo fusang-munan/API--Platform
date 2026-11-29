@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/access"
 	"github.com/starprince1234/Nebula-api/internal/domain"
 )
 
@@ -18,23 +19,53 @@ const (
 	UnresolvedExposureLimit    = "unresolved_exposure_limit"
 )
 
-// Take the student row lock in both Reserve and StartAttempt. The limit check
-// must run in a later statement so it sees the dispatch that held the lock.
-const activeCallAccessSQL = `
-FROM projects p
-JOIN api_keys k ON k.project_id=p.id
-JOIN organizations o ON o.id=p.organization_id
-JOIN users u ON u.id=k.owner_user_id
-JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=u.id
+const activeModelAccessSQL = access.StudentProjectScope + `
+JOIN api_keys k ON k.project_id=p.id AND k.owner_user_id=u.id
 JOIN api_key_models km ON km.api_key_id=k.id
 JOIN models m ON m.id=km.model_id
 WHERE k.id=$1 AND m.id=$2 AND k.status='active' AND m.status='active'
-  AND u.status='active' AND p.status='active' AND o.status='active'
-FOR NO KEY UPDATE OF u FOR SHARE OF p,k,o,pm,km,m`
+  AND m.credit_multiplier_milli>0
+  AND ($3::bigint IS NULL OR k.key_version=$3) AND ($4::uuid IS NULL OR km.id=$4)
+  AND ` + access.ActiveStudentProject
+
+const activeKeyAccessSQL = access.StudentProjectScope + `
+JOIN api_keys k ON k.project_id=p.id AND k.owner_user_id=u.id
+WHERE k.id=$1 AND k.status='active' AND ($2::bigint IS NULL OR k.key_version=$2)
+  AND ` + access.ActiveStudentProject
+
+// Lock the project before the student and Key, as mentor actions do. Check the
+// call limit in a later statement so it sees the dispatch holding the student.
+const activeCallAccessSQL = activeModelAccessSQL + `
+FOR SHARE OF p,o,pm,sp FOR NO KEY UPDATE OF u FOR SHARE OF k,km,m`
+
+// GatewayModelAccess binds an admitted request to the presented Key version.
+// For a socket, GrantID also pins the authorization for the selected model.
+type GatewayModelAccess struct {
+	KeyID, ModelID, GrantID uuid.UUID
+	KeyVersion              int64
+}
+
+type GatewayKeyAccess struct {
+	KeyID      uuid.UUID
+	KeyVersion int64
+}
+
+func (s *Store) ReadGatewayKeyAccess(ctx context.Context, scope GatewayKeyAccess) error {
+	var keyID uuid.UUID
+	err := s.db.QueryRowContext(ctx, `SELECT k.id `+activeKeyAccessSQL,
+		scope.KeyID, scope.KeyVersion).Scan(&keyID)
+	return callAccessError(err)
+}
+
+func (s *Store) ReadGatewayModelAccess(ctx context.Context, scope GatewayModelAccess) (GatewayModelAccess, error) {
+	err := s.db.QueryRowContext(ctx, `SELECT km.id `+activeModelAccessSQL,
+		scope.KeyID, scope.ModelID, scope.KeyVersion, nullableUUID(scope.GrantID)).Scan(&scope.GrantID)
+	return scope, callAccessError(err)
+}
 
 const callDispatchStartedSQL = `c.sent_at IS NOT NULL OR c.beichen_dispatch_at IS NOT NULL OR EXISTS (
 	SELECT 1 FROM gateway_call_attempts a WHERE a.call_id=c.id AND a.status='connecting'
-)`
+) OR EXISTS (SELECT 1 FROM gateway_call_finalizations q WHERE q.call_id=c.id)`
 
 func callAccessError(err error) error {
 	if errors.Is(err, sql.ErrNoRows) {
@@ -55,6 +86,10 @@ func pendingReserveCredits() int {
 	return studentCallLimit("NEBULA_STUDENT_PENDING_RESERVE_CREDITS", 10)
 }
 
+func StudentConcurrencyLimit() int {
+	return studentCallLimit("NEBULA_STUDENT_CONCURRENCY_LIMIT", 5)
+}
+
 func unresolvedExposureEnabled() bool {
 	return strings.TrimSpace(os.Getenv("NEBULA_UNRESOLVED_EXPOSURE")) != "0"
 }
@@ -64,7 +99,7 @@ func unresolvedCreditLimit() int {
 }
 
 func checkStudentCallLimits(ctx context.Context, tx *sql.Tx, studentID, ownCallID uuid.UUID, beichen bool) error {
-	concurrency := studentCallLimit("NEBULA_STUDENT_CONCURRENCY_LIMIT", 5)
+	concurrency := StudentConcurrencyLimit()
 	exposure := unresolvedExposureEnabled()
 	reviewLimit := studentCallLimit("NEBULA_STUDENT_PENDING_REVIEW_LIMIT", 20)
 	var concurrentFull, exposureFull bool
@@ -95,13 +130,17 @@ func checkStudentCallLimits(ctx context.Context, tx *sql.Tx, studentID, ownCallI
 // StartAttempt takes an in-flight slot and saves the exact outgoing limit
 // before any request bytes can be sent. A reservation alone takes no slot.
 func (s *Store) StartAttempt(ctx context.Context, r Reservation, route CallRoute, quotaBudgetTokens int64) (uuid.UUID, error) {
+	if !route.Beichen && r.MultiplierMilli <= 0 {
+		return uuid.Nil, domain.NewError(domain.CodeModelNotReady, "model credit multiplier must be positive")
+	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return uuid.Nil, err
 	}
 	defer tx.Rollback()
 	var studentID uuid.UUID
-	if err = tx.QueryRowContext(ctx, `SELECT u.id `+activeCallAccessSQL, r.APIKeyID, r.ModelID).Scan(&studentID); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT u.id `+activeCallAccessSQL,
+		r.APIKeyID, r.ModelID, r.keyVersion, nullableUUID(r.modelGrantID)).Scan(&studentID); err != nil {
 		return uuid.Nil, callAccessError(err)
 	}
 	if err = checkStudentCallLimits(ctx, tx, studentID, r.CallID, route.Beichen); err != nil {

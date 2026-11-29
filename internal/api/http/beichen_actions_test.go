@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"database/sql/driver"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -14,6 +16,15 @@ import (
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/controlplane"
 )
+
+type priceSQLValueConverter struct{}
+
+func (priceSQLValueConverter) ConvertValue(value any) (driver.Value, error) {
+	if ids, ok := value.([]int64); ok {
+		return fmt.Sprint(ids), nil
+	}
+	return driver.DefaultParameterConverter.ConvertValue(value)
+}
 
 func beichenActionsTestRouter(server *Server, actor uuid.UUID) *gin.Engine {
 	router := gin.New()
@@ -81,16 +92,19 @@ func TestBeichenModelPriceHandlerScalesDecimalsExactly(t *testing.T) {
 		{"恢复选中渠道跟随", "follow", "", nil, nil, nil, nil, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db, mock, err := sqlmock.New()
+			db, mock, err := sqlmock.New(sqlmock.ValueConverterOption(priceSQLValueConverter{}))
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer db.Close()
 			provider, actor, credential := uuid.New(), uuid.New(), uuid.New()
-			at := time.Now()
+			stagedAt := time.Now().Add(time.Minute)
+			const versionID int64 = 42
 			lookup := `SELECT k.model_id::text,c.label::text`
 			var jsonScope string
 			mock.ExpectBegin()
+			mock.ExpectExec(regexp.QuoteMeta("SET LOCAL transaction_timeout = '30s'")).WithoutArgs().
+				WillReturnResult(sqlmock.NewResult(0, 0))
 			if tc.scoped {
 				lookup += `.*AND c.status='active'`
 				jsonScope = `,"scope":"credentials","credential_ids":["` + credential.String() + `"]`
@@ -102,12 +116,14 @@ func TestBeichenModelPriceHandlerScalesDecimalsExactly(t *testing.T) {
 				WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(credential))
 			mock.ExpectQuery(lookup).WithArgs(provider, credential, "model").
 				WillReturnRows(sqlmock.NewRows([]string{"model", "label"}).AddRow("model", "G3"))
-			mock.ExpectQuery(regexp.QuoteMeta("SELECT clock_timestamp()")).
-				WillReturnRows(sqlmock.NewRows([]string{"time"}).AddRow(at))
-			mock.ExpectExec(`INSERT INTO beichen_price_versions`).
-				WithArgs(credential, "model", "school", tc.mode, "teacher", actor, tc.input, tc.output, tc.read, tc.write, at).
-				WillReturnResult(sqlmock.NewResult(1, 1))
+			mock.ExpectQuery(regexp.QuoteMeta("SELECT clock_timestamp() + interval '1 minute'")).WithoutArgs().
+				WillReturnRows(sqlmock.NewRows([]string{"effective_at"}).AddRow(stagedAt))
+			mock.ExpectQuery(`INSERT INTO beichen_price_versions .* RETURNING id`).
+				WithArgs(credential, "model", "school", tc.mode, "teacher", actor, tc.input, tc.output, tc.read, tc.write, stagedAt).
+				WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(versionID))
 			mock.ExpectCommit()
+			mock.ExpectExec(regexp.QuoteMeta("WITH publish AS (SELECT clock_timestamp() AS at) UPDATE beichen_price_versions pending")).
+				WithArgs([]int64{versionID}).WillReturnResult(sqlmock.NewResult(0, 1))
 			service := controlplane.NewService(nil, db, nil, nil, nil, controlplane.Config{})
 			router := beichenActionsTestRouter(&Server{service: service}, actor)
 			w := httptest.NewRecorder()
@@ -135,6 +151,8 @@ func TestBeichenActionsNotFoundAndBatchEnvelope(t *testing.T) {
 	service := controlplane.NewService(nil, db, nil, nil, nil, controlplane.Config{})
 	router := beichenActionsTestRouter(&Server{service: service}, actor)
 	mock.ExpectBegin()
+	mock.ExpectExec(regexp.QuoteMeta("SET LOCAL transaction_timeout = '30s'")).WithoutArgs().
+		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(`SELECT c.id,c.label::text`).WithArgs(provider, "absent").WillReturnRows(sqlmock.NewRows([]string{"id", "label"}))
 	mock.ExpectRollback()
 	w := httptest.NewRecorder()

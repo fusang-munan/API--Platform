@@ -58,7 +58,7 @@ func reviewSocket(t *testing.T, f pendingGateway, id, event string) {
 		upstreamResult <- err
 	}))
 	defer upstream.Close()
-	useBeichenWebSocketFixture(f.gateway, upstream)
+	UseGatewayWebSocketFixture(f.gateway, upstream)
 	finished := make(chan struct{})
 	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(finished)
@@ -93,7 +93,7 @@ func reviewSocket(t *testing.T, f pendingGateway, id, event string) {
 	}
 }
 
-func reviewHTTP(t *testing.T, f pendingGateway, id, contentType, reply string, stream bool) {
+func reviewHTTP(t *testing.T, f pendingGateway, id, contentType, reply string, stream, wantAbort bool) {
 	t.Helper()
 	f.gateway.client.Transport = beichenGatewayTestTransport(func(r *http.Request) (*http.Response, error) {
 		defer r.Body.Close()
@@ -105,7 +105,7 @@ func reviewHTTP(t *testing.T, f pendingGateway, id, contentType, reply string, s
 	req.Header.Set("Authorization", "Bearer "+studentKey)
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
-	f.gateway.ServeHTTP(w, req)
+	serveGatewayFixture(t, f.gateway, w, req, wantAbort)
 	if w.Code != 200 || w.Body.String() != reply {
 		t.Fatalf("unexpected HTTP %d %s", w.Code, w.Body)
 	}
@@ -134,9 +134,9 @@ func TestReworkTransports(t *testing.T) {
 				event := `{"type":"response.created","response":` + resp + `}`
 				switch path {
 				case "HTTP":
-					reviewHTTP(t, f, id, "application/json", resp, false)
+					reviewHTTP(t, f, id, "application/json", resp, false, false)
 				case "SSE":
-					reviewHTTP(t, f, id, "text/event-stream", "event: response.created\ndata: "+event+"\n\n", true)
+					reviewHTTP(t, f, id, "text/event-stream", "event: response.created\ndata: "+event+"\n\n", true, true)
 				case "WS":
 					reviewSocket(t, f, id, event)
 				}
@@ -169,7 +169,7 @@ func TestReworkSSEFailureFrame(t *testing.T) {
 	created := `{"type":"response.created","response":{"id":"resp_probe","model":"` + upstreamModel + `","status":"in_progress","usage":{"input_tokens":11,"output_tokens":2,"prompt_cache_miss_tokens":11,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0}}}}`
 	failed := `{"type":"response.failed","response":{"id":"resp_probe","model":"different-model-without-price","status":"failed","usage":{"input_tokens":11,"output_tokens":2,"prompt_cache_miss_tokens":11,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0}}}}`
 	reply := "event: response.created\ndata: " + created + "\n\nevent: response.failed\ndata: " + failed + "\n\n"
-	reviewHTTP(t, f, "sse-failure-mismatch", "text/event-stream", reply, true)
+	reviewHTTP(t, f, "sse-failure-mismatch", "text/event-stream", reply, true, false)
 	before := reviewRead(t, f, "sse-failure-mismatch")
 	if before.state != "pending_review" || before.review != "upstream_model_mismatch" || before.credits != "NULL" {
 		t.Fatalf("before=%+v", before)
@@ -325,7 +325,7 @@ func TestReworkReportedTotals(t *testing.T) {
 		{"no-output", "", 14},
 	} {
 		resp := fmt.Sprintf(`{"id":"resp_sum","model":%q,"status":"in_progress","usage":{"input_tokens":11,%s"total_tokens":%d,"prompt_cache_miss_tokens":11,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0}}}`, upstreamModel, s.output, s.total)
-		reviewHTTP(t, f, s.id, "application/json", resp, false)
+		reviewHTTP(t, f, s.id, "application/json", resp, false, false)
 		reviewAge(t, f, s.id)
 	}
 	report, err := usage.ResolveProviderTerminalPending(f.ctx, f.db, f.provider)

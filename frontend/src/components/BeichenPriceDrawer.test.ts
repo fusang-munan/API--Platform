@@ -258,7 +258,9 @@ describe('北辰模型定价范围', () => {
     ])
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(api.setBeichenModelPrice).toHaveBeenCalledExactlyOnceWith('north', { model: 'lab/model', mode: 'follow', scope: 'all' })
+    expect(api.setBeichenModelPrice).toHaveBeenCalledExactlyOnceWith('north', {
+      model: 'lab/model', mode: 'follow', scope: 'all', confirmed_credential_ids: ['four', 'one', 'three', 'two'],
+    })
     expect(wrapper.get('[role="status"]').text()).toBe('已保存 4 个 Key 的价格。')
     expect(wrapper.emitted('saved')).toHaveLength(1)
     expect(wrapper.emitted('update:open')).toBeUndefined()
@@ -365,11 +367,11 @@ describe('北辰模型手动价', () => {
       ['输入', '0.00500001', '0.500001'], ['输出', '1.23456789', '123.456789'],
       ['缓存读取', '0', '0'], ['缓存写入', '0.00000001', '0.000001'],
     ])
-    expect(wrapper.text()).toContain('新渠道同步后按此价生效')
+    expect(wrapper.text()).toContain('保存后新建的 Key，在目录发现该模型时自动采用本规则')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(api.setBeichenModelPrice).toHaveBeenCalledExactlyOnceWith('north', {
-      model: 'lab/model', mode: 'manual', scope: 'all',
+      model: 'lab/model', mode: 'manual', scope: 'all', confirmed_credential_ids: ['four', 'one', 'three', 'two'],
       rates: { input: '0.500001', output: '123.456789', cache_read: '0', cache_write: '0.000001' },
     })
     expect(wrapper.emitted('saved')).toHaveLength(1)
@@ -385,7 +387,9 @@ describe('北辰模型手动价', () => {
     await wrapper.get('input[value="follow"]').setValue(true)
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(api.setBeichenModelPrice).toHaveBeenCalledExactlyOnceWith('north', { model: 'lab/model', mode: 'follow', scope: 'all' })
+    expect(api.setBeichenModelPrice).toHaveBeenCalledExactlyOnceWith('north', {
+      model: 'lab/model', mode: 'follow', scope: 'all', confirmed_credential_ids: ['four', 'one', 'three', 'two'],
+    })
   })
 
   it('带入官网基础价并精确预览 0.5 积分折合 0.005 元和实扣 0.55 积分', async () => {

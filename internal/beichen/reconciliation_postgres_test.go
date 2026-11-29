@@ -31,8 +31,20 @@ ALTER TABLE gateway_calls ADD COLUMN id uuid PRIMARY KEY DEFAULT gen_random_uuid
 		"0034_beichen_panel_access.sql", "0035_beichen_receipts.sql", "0041_beichen_upstream_usage.sql",
 		"0044_beichen_conditional_billing.sql",
 		"0050_beichen_crawl_runs.sql", "0052_beichen_key_usage.sql", "0054_beichen_key_website_evidence.sql")
+	applyReconciliationEvidenceTestMigration(t, ctx, tx)
 	execTestSQL(t, ctx, tx, "INSERT INTO users(id) VALUES($1)", reportImportActor)
 	return ctx, db, tx
+}
+
+func applyReconciliationEvidenceTestMigration(t *testing.T, ctx context.Context, tx *sql.Tx) {
+	t.Helper()
+	execTestSQL(t, ctx, tx, `
+ALTER TABLE beichen_usage_checkpoints ADD COLUMN confirmed_through timestamptz;
+CREATE TABLE beichen_receipt_scan_progress (
+ credential_id uuid PRIMARY KEY REFERENCES provider_credentials(id) ON DELETE CASCADE
+);`)
+	applyBeichenTestMigrations(t, ctx, tx, "0086_beichen_reconciliation_evidence.sql")
+	applyBeichenTestMigrations(t, ctx, tx, "0091_beichen_page_rejections.sql")
 }
 
 func TestReconciliationUsesVerifiedArchiveWithoutRecentSnapshot(t *testing.T) {
@@ -43,28 +55,29 @@ func TestReconciliationUsesVerifiedArchiveWithoutRecentSnapshot(t *testing.T) {
 INSERT INTO provider_credentials(id,provider_id,label,created_at,status,updated_at,retired_at)
 VALUES($1,$2,'已换下的 Key','2026-11-07 00:00+08','inactive','2026-11-10 00:00+08','2026-11-10 00:00+08')`, credential, provider)
 	execTestSQL(t, ctx, tx, `
-INSERT INTO beichen_usage_checkpoints(credential_id,revision,upstream_key_id,upstream_user_id,caught_up,last_success)
-VALUES($1,'2026-11-07 00:00+08',41,13,true,'2026-11-09 00:00+08')`, credential)
+INSERT INTO beichen_usage_checkpoints(credential_id,revision,upstream_key_id,upstream_user_id,caught_up,last_success,last_error,confirmed_through)
+VALUES($1,'2026-11-07 00:00+08',41,13,false,'2026-11-21 00:00+08','rescan failed','2026-11-09 00:00+08')`, credential)
 	execTestSQL(t, ctx, tx, `
 INSERT INTO beichen_upstream_usage_rows(upstream_user_id,row_id,upstream_key_id,provider_id,credential_id,channel,model,
  occurred_at,actual_cost,currency,billing_type,cost_details,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens)
 VALUES (13,1,41,$1,$2,'CC1','archived','2026-11-08 23:59:59+08',0.25,'CNY',0,'{}',9,1,0,0),
+       (13,5,41,$1,$2,'CC1','uncorrected','2026-11-08 12:00:00+08',0.12,'CNY',0,'{}',4,1,0,0),
        (13,2,41,$1,$2,'CC1','after-cutoff','2026-11-09 00:00:01+08',9,'CNY',0,'{}',9,1,0,0),
        (13,3,99,$1,$2,'CC1','different-key','2026-11-08 12:00+08',9,'CNY',0,'{}',9,1,0,0),
        (45,4,41,$1,$2,'CC1','different-account','2026-11-08 12:00+08',9,'CNY',0,'{}',9,1,0,0)`, provider, credential)
 	now := time.Date(2026, 11, 21, 0, 0, 0, 0, beijing)
 	period, _ := reportPeriod("all", now)
 	report, err := readReconciliation(ctx, tx, provider, period, now)
-	if err != nil || len(report.Models) != 1 || report.Models[0].Model != "archived" ||
-		report.Totals.Upstream.Requests != 1 || report.Totals.Upstream.Tokens != 10 ||
-		reportDecimal(report.Totals.Money.ActualYuan) != "0.25" || report.Coverage.SyncedDays != 1 {
+	if err != nil || len(report.Models) != 2 || report.Models[0].Model != "archived" ||
+		report.Totals.Upstream.Requests != 2 || report.Totals.Upstream.Tokens != 15 ||
+		reportDecimal(report.Totals.Money.ActualYuan) != "0.37" || report.Coverage.SyncedDays != 1 {
 		t.Fatalf("closed archived day was omitted or counted with unverified rows: %+v, %v", report, err)
 	}
 	checkUsageSource(t, report.Totals.Upstream.Source, "website_receipts")
 
 	start, _ := dayStart("2026-11-08")
 	var overview Overview
-	if err := readComparison(ctx, tx, provider, start, now, &overview); err != nil || len(overview.Comparison) != 1 {
+	if err := readComparison(ctx, tx, provider, start, now, &overview); err != nil || len(overview.Comparison) != 2 {
 		t.Fatalf("daily report missed the verified archive: %+v, %v", overview.Comparison, err)
 	}
 	checkCount(t, overview.Comparison[0].BilledUpstreamMicros, 250000)
@@ -72,13 +85,13 @@ VALUES (13,1,41,$1,$2,'CC1','archived','2026-11-08 23:59:59+08',0.25,'CNY',0,'{}
 
 	execTestSQL(t, ctx, tx, `
 INSERT INTO beichen_daily_usage(provider_id,credential_id,day,model,requests,billed_upstream_micros,source,actor_id)
-VALUES($1,$2,'2026-11-08','corrected',1,300000,'csv',$3)`, provider, credential, reportImportActor)
+VALUES($1,$2,'2026-11-08','archived',1,300000,'csv',$3)`, provider, credential, reportImportActor)
 	report, err = readReconciliation(ctx, tx, provider, period, now)
-	if err != nil || len(report.Models) != 1 || report.Models[0].Model != "corrected" ||
-		reportDecimal(report.Totals.Money.ActualYuan) != "0.3" || report.Coverage.SyncedDays != 1 {
-		t.Fatalf("manual correction did not replace the archive or retain complete-day evidence: %+v, %v", report, err)
+	if err != nil || len(report.Models) != 2 || report.Models[1].Model != "uncorrected" || report.Totals.Upstream.Requests != 2 ||
+		reportDecimal(report.Totals.Money.ActualYuan) != "0.42" || report.Coverage.SyncedDays != 1 {
+		t.Fatalf("manual correction replaced another model or lost complete-day evidence: %+v, %v", report, err)
 	}
-	checkUsageSource(t, report.Totals.Upstream.Source, "csv")
+	checkUsageSource(t, report.Totals.Upstream.Source, "csv,website_receipts")
 }
 
 func TestReconciliationClosedComparableDaysPostgres(t *testing.T) {
@@ -259,15 +272,7 @@ func TestReconciliationUnmatchedCursorPostgres(t *testing.T) {
 }
 
 func TestSaveCredentialRetiredAtPostgres(t *testing.T) {
-	ctx, db, tx := reconciliationTestSetup(t)
-	applyBeichenTestMigrations(t, ctx, tx, credentialRetirementMigration)
-	execTestSQL(t, ctx, tx, `ALTER TABLE provider_credentials ADD COLUMN group_hint text;
-CREATE TABLE provider_model_catalog(credential_id uuid, status text, updated_at timestamptz)`)
-	provider := uuid.New()
-	execTestSQL(t, ctx, tx, "INSERT INTO providers VALUES($1,$2,'active')", provider, origin)
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
+	ctx, db, provider, _, _ := newActionsPostgres(t)
 	service := New(db, nil)
 	active, inactive := "active", "inactive"
 	save := func(id uuid.UUID, edit CredentialEdit) (uuid.UUID, time.Time) {
@@ -502,7 +507,8 @@ func TestReconciliationPostgresVerifiedCallsRequireUnconflictedReceipt(t *testin
 		insertReportCall(t, ctx, tx, call)
 		responseID := uuid.New()
 		var callID uuid.UUID
-		if err := tx.QueryRowContext(ctx, `UPDATE gateway_calls SET beichen_receipt_response_id=$1, beichen_receipt_conflict=$2
+		if err := tx.QueryRowContext(ctx, `UPDATE gateway_calls SET beichen_receipt_response_id=$1, beichen_receipt_conflict=$2,
+ beichen_receipt_api_key_id=1,sent_at=beichen_dispatch_at,finalized_at=beichen_dispatch_at+'1 second'::interval
  WHERE beichen_dispatch_model=$3 RETURNING id`, responseID, tc.gatewayConflict, call.model).Scan(&callID); err != nil {
 			t.Fatal(err)
 		}
@@ -536,7 +542,7 @@ func TestReconciliationPostgresVerifiedCallsRequireUnconflictedReceipt(t *testin
 		if view.UnmatchedTotal != 3 || len(rows) != 3 || rows[0].Model != "gateway-conflict" || rows[1].Model != "claim-conflict" ||
 			rows[2].Model != "claim-without-receipt" || rows[0].ReceiptID == nil || rows[2].ReceiptID != nil ||
 			rows[0].RequestID == nil || rows[0].Output != nil || rows[0].CacheRead == nil || *rows[0].CacheRead != 0 ||
-			reportDecimal(rows[0].LocalStatus) != "charged" || reportDecimal(rows[0].LocalSource) != "unique_claim" ||
+			rows[0].LocalStatus != nil || reportDecimal(rows[0].LocalSource) != "receipt_without_unique_claim" ||
 			rows[1].LocalStatus != nil || reportDecimal(rows[1].LocalSource) != "receipt_without_unique_claim" ||
 			reportDecimal(rows[2].LocalStatus) != "pending_review" || reportDecimal(rows[2].LocalSource) != "unique_claim" ||
 			rows[0].OccurredAt.Format(time.RFC3339) != "2026-11-20T10:00:00+08:00" {

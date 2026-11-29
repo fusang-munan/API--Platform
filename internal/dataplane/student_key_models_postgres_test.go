@@ -18,6 +18,7 @@ import (
 	"github.com/starprince1234/Nebula-api/internal/catalog"
 	"github.com/starprince1234/Nebula-api/internal/controlplane"
 	"github.com/starprince1234/Nebula-api/internal/dataplane"
+	"github.com/starprince1234/Nebula-api/internal/domain"
 	security "github.com/starprince1234/Nebula-api/internal/infrastructure/crypto"
 )
 
@@ -139,6 +140,8 @@ func TestStudentKeyModelAuthorizationPostgres(t *testing.T) {
 	seedProbe := func(id uuid.UUID, modelID string, status int, errorCode string) {
 		t.Helper()
 		addBinding(id, beichenProvider, beichenCredential, "openai_responses", modelID)
+		exec(`INSERT INTO beichen_price_versions(credential_id,model,track,basis,source,actor_id,input_rate,output_rate)
+			VALUES($1,$2,'school','manual','teacher',$3,1000000,1000000)`, beichenCredential, modelID, teacher)
 		exec(`INSERT INTO upstream_probes(provider_id,credential_id,model,protocol,status_code,error_code,duration_ms,checked_at)
 			VALUES($1,$2,$3,'openai_responses',$4,NULLIF($5,''),1,clock_timestamp())`, beichenProvider, beichenCredential, modelID, status, errorCode)
 	}
@@ -181,7 +184,7 @@ func TestStudentKeyModelAuthorizationPostgres(t *testing.T) {
 	}
 	studentToken := token(student, "student")
 	serve := func(method, path, credential, body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(method, path, strings.NewReader(body)).WithContext(ctx)
+		req := httptest.NewRequest(method, "https://school.example"+path, strings.NewReader(body)).WithContext(ctx)
 		req.Header.Set("Authorization", "Bearer "+credential)
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
@@ -571,7 +574,7 @@ func TestStudentKeyModelAuthorizationPostgres(t *testing.T) {
 
 	exec("UPDATE beichen_datasets SET last_error='sensitive fixture detail' WHERE credential_id=$1 AND kind='catalog'", beichenCredential)
 	assertKeyState(terra, "maintenance", "unverified", "渠道目录读取失败")
-	assertKeyState(verifiedIDs[0], "available", "unverified", "渠道目录读取失败")
+	assertKeyState(verifiedIDs[0], "unverified", "unverified", "渠道目录读取失败")
 	exec("UPDATE beichen_datasets SET last_error=NULL, last_success=clock_timestamp()-interval '31 minutes' WHERE credential_id=$1 AND kind='catalog'", beichenCredential)
 	assertKeyState(terra, "maintenance", "unverified", "过期")
 	exec("UPDATE beichen_datasets SET last_success=clock_timestamp() WHERE credential_id=$1 AND kind='catalog'", beichenCredential)
@@ -614,5 +617,114 @@ FROM provider_credentials WHERE id=$1`, beichenCredential)
 SELECT id,1,42,updated_at FROM provider_credentials WHERE id=$1`, beichenCredential)
 	exec(`INSERT INTO beichen_multiplier_versions(credential_id,multiplier,group_id,effective_at)
 VALUES($1,1,43,clock_timestamp())`, beichenCredential)
-	assertKeyState(verifiedIDs[0], "available", "unverified", "渠道目录")
+	assertKeyState(verifiedIDs[0], "maintenance", "unverified", "渠道目录")
+
+	t.Run("pricing, authentication and project access recover without changing the Key", func(t *testing.T) {
+		const model = "gemini-fixture-key-only"
+		modelID := addModel(model, "active", "", "", true)
+		addBinding(modelID, beichenProvider, beichenCredential, "openai_responses", model)
+		exec("UPDATE beichen_datasets SET last_success=clock_timestamp(),last_error=NULL WHERE credential_id=$1 AND kind='catalog'", beichenCredential)
+		request := `{"model_ids":["` + model + `"]}`
+		checkAddable := func(wanted bool) {
+			t.Helper()
+			body := requireStatus(serve("GET", "/api/v1/student/model-catalog?q="+model, studentToken, ""), 200)
+			var directory struct{ Data controlplane.ModelCatalogPage }
+			if err := json.Unmarshal([]byte(body), &directory); err != nil || len(directory.Data.Items) != 1 ||
+				directory.Data.Items[0].RawEntry["addable"] != wanted {
+				t.Fatalf("addable want %t: %s (%v)", wanted, body, err)
+			}
+		}
+		checkAddable(false)
+		requireStatus(serve("POST", endpoint, studentToken, request), 409)
+		exec(`INSERT INTO beichen_price_versions(credential_id,model,track,basis,source,actor_id,input_rate,output_rate)
+VALUES($1,$2,'school','manual','teacher',$3,1000000,1000000)`, beichenCredential, model, teacher)
+		exec(`INSERT INTO maintenance_state(id,name,last_error,created_at,updated_at)
+SELECT gen_random_uuid(),'beichen_catalog_auth/'||id::text,jsonb_build_object('credential_revision',updated_at)::text,clock_timestamp(),clock_timestamp()
+FROM provider_credentials WHERE id=$1`, beichenCredential)
+		checkAddable(false)
+		requireStatus(serve("POST", endpoint, studentToken, request), 409)
+		exec("DELETE FROM maintenance_state WHERE name='beichen_catalog_auth/'||$1::uuid::text", beichenCredential)
+		checkAddable(true)
+		if granted := readGrant(serve("POST", endpoint, studentToken, request)); !slices.Equal(granted.AddedModelIDs, []string{model}) {
+			t.Fatalf("route evidence did not automatically restore grant eligibility: %+v", granted)
+		}
+		exec("UPDATE projects SET status='inactive' WHERE id=$1", project)
+		keyJSON := requireStatus(serve("GET", keyPath, studentToken, ""), 200)
+		if !strings.Contains(keyJSON, `"access_active":false`) || !strings.Contains(keyJSON, model) {
+			t.Fatalf("inactive project concealed a previously granted model or still advertises access: %s", keyJSON)
+		}
+		if len(modelList()) != 0 {
+			t.Fatal("active Key row on an inactive project is still advertising callable models")
+		}
+		requireStatus(serve("POST", endpoint, studentToken, newBody), 409)
+		exec("UPDATE projects SET status='active' WHERE id=$1", project)
+		if !slices.Contains(modelList(), model) {
+			t.Fatal("project recovery should reuse the existing Key and grant")
+		}
+	})
+
+	t.Run("only the callable selected protocol can authorize a model", func(t *testing.T) {
+		const model = "gemini-fixture-selected-protocol"
+		modelID := addModel(model, "active", "", "", true)
+		addBinding(modelID, beichenProvider, beichenCredential, "openai_compatible", model)
+		exec(`UPDATE beichen_datasets SET last_success=clock_timestamp(),last_error=NULL
+WHERE credential_id=$1 AND kind='catalog'`, beichenCredential)
+		exec(`INSERT INTO model_bindings(id,model_id,provider_id,credential_id,upstream_model_name,adapter,created_at,updated_at)
+VALUES(gen_random_uuid(),$1,$2,$3,$4,'google_gemini_v1beta',now(),now())`, modelID, beichenProvider, beichenCredential, model)
+		exec(`INSERT INTO beichen_price_versions(credential_id,model,track,basis,source,actor_id,input_rate,output_rate)
+VALUES($1,$2,'school','manual','teacher',$3,1000000,1000000)`, beichenCredential, model, teacher)
+		exec(`INSERT INTO upstream_probes(provider_id,credential_id,model,protocol,checked_at,status_code,duration_ms,error_code)
+VALUES($1,$2,$3,'openai_compatible',clock_timestamp(),200,1,NULL),
+      ($1,$2,$3,'google_gemini_v1beta',clock_timestamp(),503,1,'http_error')`, beichenProvider, beichenCredential, strings.ToUpper(model))
+
+		catalogBody := requireStatus(serve("GET", "/api/v1/student/model-catalog?q="+model, studentToken, ""), 200)
+		if !strings.Contains(catalogBody, `"callable_protocols":["openai_compatible"]`) ||
+			!strings.Contains(catalogBody, `"addable_protocols":["openai_compatible"]`) {
+			t.Fatalf("directory did not isolate the failed protocol: %s", catalogBody)
+		}
+		grant := func(protocol string) *httptest.ResponseRecorder {
+			return serve("POST", endpoint, studentToken, `{"model_ids":["`+model+`"],"protocol":"`+protocol+`"}`)
+		}
+		requireStatus(grant("unknown"), 400)
+		if body := requireStatus(grant("google_gemini_v1beta"), 409); !strings.Contains(body, "MODEL_NOT_READY") {
+			t.Fatalf("failed protocol returned the wrong error: %s", body)
+		}
+		if got := readGrant(grant("openai_compatible")); !slices.Equal(got.AddedModelIDs, []string{model}) {
+			t.Fatalf("Chat did not add the previously rejected model: %+v", got)
+		}
+		requireStatus(grant("google_gemini_v1beta"), 409)
+		req := httptest.NewRequest(http.MethodPost, "https://school.example/v1beta/models/"+model+":generateContent",
+			strings.NewReader(`{"contents":[{"parts":[{"text":"fixture"}]}]}`)).WithContext(ctx)
+		req.Header.Set("x-goog-api-key", studentKey)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, req)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("gateway accepted the same failed protocol: %d %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("last usable binding and provider are protected without touching legacy binding", func(t *testing.T) {
+		var bindingID uuid.UUID
+		if err := db.QueryRowContext(ctx, `UPDATE model_bindings SET credential_id=NULL
+WHERE upstream_model_name='fixture-responses' RETURNING id`).Scan(&bindingID); err != nil {
+			t.Fatal(err)
+		}
+		view, _, err := service.TeacherModel(ctx, newModel, &credential)
+		if err != nil || !view.RouteReady {
+			t.Fatalf("teacher could not resolve the old unpinned binding: %+v (%v)", view, err)
+		}
+		if _, err := service.UpdateBinding(ctx, bindingID, controlplane.BindingInput{Status: "inactive"}); domain.ErrorCode(err) != domain.CodeModelRoutingRequired {
+			t.Fatalf("last binding was not protected: %v", err)
+		}
+		inactive := "inactive"
+		if _, err := service.UpdateProvider(ctx, providerID, controlplane.ProviderInput{Status: &inactive}); domain.ErrorCode(err) != domain.CodeModelRoutingRequired {
+			t.Fatalf("last provider was not protected: %v", err)
+		}
+		exec("UPDATE provider_credentials SET credential_ciphertext='unreadable' WHERE id=$1", credential)
+		view, _, err = service.TeacherModel(ctx, newModel, &credential)
+		if err != nil || view.RouteReady {
+			t.Fatalf("teacher advertised unreadable credentials: %+v (%v)", view, err)
+		}
+	})
 }

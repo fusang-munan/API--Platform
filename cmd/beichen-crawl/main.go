@@ -122,7 +122,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "使用北辰数据库会话或保存 Key 清单需要 DATABASE_URL 和有效的 PROVIDER_CREDENTIAL_ENCRYPTION_KEY")
 			return 2
 		}
-		manager, err = crypto.NewManager(nil, nil, nil, cfg.ProviderEncryptionKey, 0)
+		manager, err = crypto.NewRuntimeManager(nil, nil, nil, cfg.ProviderEncryptionKey, 0,
+			crypto.KeyRotation{NextEncryptionKey: cfg.NextProviderEncryptionKey, WriteNextEncrypted: cfg.WriteNextProviderEncryptionKey})
 		if err != nil {
 			fmt.Fprintln(stderr, "初始化北辰会话加密服务失败")
 			return 1

@@ -53,7 +53,7 @@ func credentialModelCounts(models []Model) map[uuid.UUID]keyModelCounts {
 	return counts
 }
 
-func buildCredentialHealth(credential CredentialSummary, counts keyModelCounts, enabled, configured bool, revision time.Time, datasetErrors map[string]*string) CredentialHealth {
+func buildCredentialHealth(credential CredentialSummary, counts keyModelCounts, enabled, configured, authFailed bool, now, evidenceSince time.Time, datasetErrors map[string]*string) CredentialHealth {
 	const available, unavailable, pending = "available", "unavailable", "pending"
 	if !enabled {
 		disabled := HealthDimension{unavailable, "供应商或 Key 已停用"}
@@ -69,15 +69,17 @@ func buildCredentialHealth(credential CredentialSummary, counts keyModelCounts, 
 	switch {
 	case !configured:
 		health.Credential = HealthDimension{unavailable, "Key 尚未配置"}
-	case counts.checked > 0 && counts.authRejected == counts.checked,
-		catalogError != nil && (*catalogError == "北辰接口返回 HTTP 401" || *catalogError == "北辰接口返回 HTTP 403"):
+	case authFailed, counts.checked > 0 && counts.authRejected == counts.checked:
 		health.Credential = HealthDimension{unavailable, "Key 无法读取或被北辰拒绝"}
 	}
 	switch {
 	case catalogError != nil:
 		health.Catalog = HealthDimension{unavailable, *catalogError}
-	case credential.CatalogLastSuccess != nil && !credential.CatalogLastSuccess.Before(revision):
+	case credential.CatalogLastSuccess != nil && !credential.CatalogLastSuccess.Before(evidenceSince) &&
+		credential.CatalogLastSuccess.After(now.Add(-30*time.Minute)):
 		health.Catalog = HealthDimension{available, fmt.Sprintf("目录已读取，包含 %d 个模型", counts.total)}
+	case credential.CatalogLastSuccess != nil:
+		health.Catalog.Message = "上次目录已过期或渠道已变更，等待重新读取"
 	}
 	switch {
 	case counts.priced > 0:

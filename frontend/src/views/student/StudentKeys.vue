@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { studentAPI } from '../../api/student'
-import type { ApiKey, BindingAdapter, Model, Organization, StudentProject, StudentUsage, SubmitApiKey } from '../../api/types'
+import { studentAPI, type StudentUsageSnapshot } from '../../api/student'
+import type { ApiKey, BindingAdapter, Model, Organization, StudentProject, SubmitApiKey } from '../../api/types'
 import { APIError } from '../../api/client'
 import StatusProgress from '../../components/StatusProgress.vue'
 import StatusBadge from '../../components/StatusBadge.vue'
@@ -11,9 +11,9 @@ import StudentHarnessConfig from '../../components/StudentHarnessConfig.vue'
 import { useLoadState } from '../../composables/useLoadState'
 import { usePendingActions } from '../../composables/usePendingActions'
 import { useToast } from '../../composables/useToast'
-import { changedApiKeyID } from '../../utils/keyStatusEvents'
+import { changedApiKeyID, parseApiKeyStatusEvent } from '../../utils/keyStatusEvents'
 import { calculateCredits, fullTime, quotaBalance } from '../../utils/format'
-import { formatCredits } from '../../utils/credits'
+import { formatUsageCredits } from '../../utils/studentUsage'
 import { harnessDialogTitle, keyCanWithdraw, keyHarnessSupport } from '../../utils/studentHarnessConfig'
 import { BINDING_ADAPTER_OPTIONS, bindingAdapterMeta } from '../../utils/bindingAdapters'
 
@@ -31,7 +31,7 @@ type KeyHealthItem = {
 const orgs = ref<Organization[]>([])
 const projects = ref<StudentProject[]>([])
 const keys = ref<ApiKey[]>([])
-const usage = ref<StudentUsage | null>(null)
+const usage = ref<StudentUsageSnapshot | null>(null)
 const usageLoaded = ref(false)
 const usageFailed = ref(false)
 const detail = ref<ApiKey | null>(null)
@@ -40,10 +40,12 @@ const memberBalance = computed(() => {
   if (key?.member_monthly_credits == null || key.member_used_credits == null) return
   const available = key.member_pending_credits == null ? undefined :
     calculateCredits(key.member_monthly_credits, calculateCredits(key.member_used_credits, key.member_pending_credits, 'add'), 'subtract')
-  return quotaBalance(key.member_monthly_credits, key.member_used_credits, available)
+  return quotaBalance(key.member_monthly_credits, key.member_used_credits, key.available_effective ?? available)
 })
 const claimConfirm = ref<ApiKey | null>(null)
 const withdrawConfirm = ref<ApiKey | null>(null)
+const withdrawReason = ref('')
+const withdrawError = ref('')
 const configKey = ref<ApiKey | null>(null)
 const regeneratingId = ref('')
 const error = ref('')
@@ -58,6 +60,7 @@ const keyDisplayStatus = (key: ApiKey) => {
   if (key.status === 'rejected' && key.audits?.some(audit => audit.action === 'student_withdrawn')) return 'withdrawn'
   return key.status
 }
+const keyCanCall = (key: ApiKey) => key.status === 'active' && key.access_active !== false
 const liveKeyStatuses = new Set<ApiKey['status']>(['pending_mentor', 'pending_teacher', 'approved', 'active', 'inactive'])
 const blockedProjectIds = computed(() => new Set(keys.value.filter(key => liveKeyStatuses.has(key.status)).map(key => key.project.id)))
 const selectableProjects = computed(() => projects.value.filter(project =>
@@ -68,7 +71,7 @@ const keyUsageByID = computed(() => {
   const rows = new Map<string, { used: string; available: string | null }>()
   for (const project of usage.value?.projects ?? []) {
     for (const key of project.keys ?? []) {
-      const available = key.available?.trim() ? key.available.trim() : (project.available?.trim() || null)
+      const available = key.available_effective?.trim() || project.available?.trim() || key.available?.trim() || null
       rows.set(key.id, { used: key.used, available })
     }
   }
@@ -78,12 +81,14 @@ const keyCards = computed(() => keys.value.map(key => {
   const rows = keyModelList(key).map(model => ({ model, availability: keyModelAvailability(model) }))
   const availableModels = rows.filter(row => row.availability === 'available' || row.availability === 'degraded').map(row => row.model)
   const hasUnverified = rows.some(row => row.availability === 'unverified')
-  const degradedCount = key.status === 'active' ? rows.filter(row => row.availability === 'degraded').length : 0
+  const degradedCount = keyCanCall(key) ? rows.filter(row => row.availability === 'degraded').length : 0
+  const measured = keyUsageByID.value.get(key.id)
   return {
-    key, rows, availableCount: key.status === 'active' ? availableModels.length : 0, degradedCount,
+    key, rows, availableCount: keyCanCall(key) ? availableModels.length : 0, degradedCount,
     protocols: keyProtocols(key),
     health: keyHealth(key, availableModels, hasUnverified, degradedCount),
-    usage: keyUsageByID.value.get(key.id) ?? null,
+    used: measured?.used ?? key.member_used_credits,
+    available: key.available_effective ?? measured?.available,
   }
 }))
 const maskedKey = (key: ApiKey) => key.key_prefix ? key.key_prefix + '••••••' : '密钥已生成，点击「查看密钥」'
@@ -184,6 +189,12 @@ function keyModelReason(model: Model, availability: KeyModelAvailability) {
 
 function credentialHealth(key: ApiKey): KeyHealthItem {
   if (key.status === 'active') {
+    if (!keyCanCall(key)) {
+      return {
+        id: 'credential', title: '凭据', state: 'blocked', value: '项目访问已失效',
+        detail: '当前 Key 暂停调用，已授权模型和历史记录仍可查看。', action: '',
+      }
+    }
     if (key.key_prefix) {
       return {
         id: 'credential', title: '凭据', state: 'ok', value: '已签发',
@@ -247,7 +258,7 @@ function keyHealth(key: ApiKey, availableModels: Model[], hasUnverified: boolean
     detail: '每个模型的可用状态见下方 Key 白名单。', action: '',
   }
 
-  const probe: KeyHealthItem = key.status !== 'active'
+  const probe: KeyHealthItem = !keyCanCall(key)
     ? {
         id: 'probe', title: '探活', state: 'pending', value: 'Key 当前未启用',
         detail: '已登记模型的探活记录见下方白名单。', action: '',
@@ -300,9 +311,8 @@ async function load() {
             usageFailed.value = true
           })
         : Promise.resolve()
-      const [organizations, apiKeys] = await Promise.all([
-        studentAPI.organizations(), studentAPI.keys(), usageRequest,
-      ])
+      void usageRequest
+      const [organizations, apiKeys] = await Promise.all([studentAPI.organizations(), studentAPI.keys()])
       if (sequence !== loadSequence) return
       orgs.value = organizations
       keys.value = apiKeys
@@ -347,6 +357,7 @@ async function show(id: string) {
   try {
     detail.value = await studentAPI.key(id)
   } catch (caught) {
+    if (caught instanceof APIError && caught.status === 404 && detail.value?.id === id) detail.value = null
     error.value = msg(caught)
   }
 }
@@ -361,6 +372,7 @@ function claim() {
       const active: ApiKey = {
         ...approved,
         status: 'active',
+        access_active: true,
         progress: { current: 'active', completed_steps: [...approved.progress.completed_steps, 'claimed'] },
         key_prefix: result.key_prefix,
         claimed_at: result.claimed_at,
@@ -396,27 +408,42 @@ function removeKeyModel(keyID: string, modelID: string) {
   })
 }
 
-async function withdraw() {
-  if (!withdrawConfirm.value) return
-  const keyId = withdrawConfirm.value.id
-  try {
-    await studentAPI.withdraw(keyId)
-    withdrawConfirm.value = null
-    detail.value = null
-    await load()
-    toast.success('申请已撤回')
-  } catch (caught) {
-    error.value = msg(caught)
-  }
+function openWithdraw(key: ApiKey) {
+  withdrawConfirm.value = key
+  withdrawReason.value = ''
+  withdrawError.value = ''
+}
+
+function withdraw() {
+  const keyId = withdrawConfirm.value?.id
+  const reason = withdrawReason.value.trim()
+  if (!keyId || !reason) return
+  return actions.run('withdraw', async () => {
+    withdrawError.value = ''
+    try {
+      await studentAPI.withdraw(keyId, reason)
+      withdrawConfirm.value = null
+      if (detail.value?.id === keyId) detail.value = null
+      await load()
+      toast.success('申请已撤回')
+    } catch (caught) {
+      withdrawError.value = msg(caught)
+    }
+  })
 }
 
 async function regenerate(key: ApiKey) {
+  if (regeneratingId.value) return
   if (!confirm('重新生成会使旧密钥立即失效，需在所有客户端更新为新密钥。继续？')) return
   regeneratingId.value = key.id
+  error.value = ''
   try {
     const result = await studentAPI.regenerate(key.id)
+    const updated = { ...key, key_prefix: result.key_prefix, claimed_at: result.claimed_at }
+    detail.value = { ...updated, api_key: result.api_key }
+    keys.value = keys.value.map(item => item.id === key.id ? { ...item, key_prefix: result.key_prefix } : item)
+    if (configKey.value?.id === key.id) closeHarness()
     await load()
-    detail.value = keys.value.find(item => item.id === key.id) ?? { ...key, api_key: result.api_key, key_prefix: result.key_prefix, status: key.status }
     toast.success('密钥已重新生成')
   } catch (caught) {
     error.value = msg(caught)
@@ -437,9 +464,14 @@ async function copy(text: string) {
 
 async function refresh(event: Event) {
   const payload = (event as CustomEvent).detail
-  const changedID = payload?.event === 'api_key.status_changed' ? changedApiKeyID(keys.value, payload.data) : null
+  const keyEvent = payload?.event === 'api_key.status_changed' ? parseApiKeyStatusEvent(payload.data) : null
+  const changedID = keyEvent ? changedApiKeyID(keys.value, keyEvent) : null
+  const rotatedID = keyEvent?.action === 'student_regenerated' ? keyEvent.api_key_id : null
+  const refreshID = changedID ?? (detail.value?.id === rotatedID ? rotatedID : null)
+  if (configKey.value?.id === (changedID ?? rotatedID)) closeHarness()
   await load()
-  if (changedID) await show(changedID)
+  if (refreshID && keys.value.some(key => key.id === refreshID)) await show(refreshID)
+  else if (refreshID && detail.value?.id === refreshID) detail.value = null
 }
 
 function msg(caught: unknown) { return caught instanceof APIError ? caught.message : '请求失败，请稍后重试' }
@@ -495,7 +527,7 @@ onBeforeUnmount(() => window.removeEventListener('nebula:refresh', refresh))
         <section class="panel">
           <h2>我的申请</h2>
           <p v-if="!keys.length" class="muted">暂无进行中的申请，可在左侧提交新申请。</p>
-          <article v-for="{ key, rows, availableCount, degradedCount, protocols, health, usage } in keyCards" :key="key.id" class="key-card">
+          <article v-for="{ key, rows, availableCount, degradedCount, protocols, health, used, available } in keyCards" :key="key.id" class="key-card">
             <div class="row">
               <div>
                 <strong>{{ key.name }}</strong>
@@ -504,11 +536,11 @@ onBeforeUnmount(() => window.removeEventListener('nebula:refresh', refresh))
               <StatusBadge :status="keyDisplayStatus(key)" />
             </div>
             <p class="muted key-credit-summary" data-testid="key-credit-summary">
-              <template v-if="usageFailed">本月用量暂不可用</template>
-              <template v-else-if="!usageLoaded">本月用量读取中…</template>
-              <template v-else-if="usage && Number(usage.used) > 0">本月已用 <strong>{{ formatCredits(usage.used) }}</strong> 积分</template>
+              <template v-if="used != null && Number(used) > 0">本月已用 <strong>{{ formatUsageCredits(used) }}</strong> 积分</template>
+              <template v-else-if="used == null && usageFailed">本月用量暂不可用</template>
+              <template v-else-if="used == null && !usageLoaded">本月用量读取中…</template>
               <template v-else>本月未使用</template>
-              · <template v-if="usageLoaded && usage?.available">余额 <strong>{{ formatCredits(usage.available) }}</strong> 积分</template>
+              · <template v-if="available != null">余额 <strong>{{ formatUsageCredits(available) }}</strong> 积分</template>
               <template v-else>余额 —</template>
             </p>
             <StatusProgress :current="key.progress.current" :completed="key.progress.completed_steps" />
@@ -562,7 +594,7 @@ onBeforeUnmount(() => window.removeEventListener('nebula:refresh', refresh))
               </ul>
               <p v-else class="muted" data-testid="empty-key-whitelist">已生效，待选择模型</p>
               <RouterLink
-                v-if="key.status === 'active'"
+                v-if="keyCanCall(key)"
                 class="button secondary key-models-link"
                 :to="{ name: 'student-models', query: { key: key.id } }"
               >去模型广场选择模型</RouterLink>
@@ -577,7 +609,7 @@ onBeforeUnmount(() => window.removeEventListener('nebula:refresh', refresh))
             <div class="actions key-card-actions">
               <button v-if="['active', 'inactive'].includes(key.status)" class="button secondary" @click="show(key.id)">查看密钥</button>
               <button class="button ghost" @click="show(key.id)">审核状态</button>
-              <button v-if="keyCanWithdraw(key)" class="button ghost" @click="withdrawConfirm = key">撤回申请</button>
+              <button v-if="keyCanWithdraw(key)" class="button ghost" @click="openWithdraw(key)">撤回申请</button>
               <button v-if="key.status === 'approved'" class="button primary" @click="claimConfirm = key">领取并启用</button>
             </div>
           </article>
@@ -593,8 +625,10 @@ onBeforeUnmount(() => window.removeEventListener('nebula:refresh', refresh))
     </AppDialog>
 
     <AppDialog :open="Boolean(withdrawConfirm)" title="确认撤回申请" @update:open="withdrawConfirm = $event ? withdrawConfirm : null">
-      <p>撤回后，这次申请将结束。</p>
-      <button class="button primary" @click="withdraw">确认撤回</button>
+      <p>撤回后，这次申请将结束。撤回原因会随申请保留。</p>
+      <label>撤回原因<textarea v-model="withdrawReason" maxlength="1000" required /></label>
+      <p v-if="withdrawError" role="alert">{{ withdrawError }}</p>
+      <button class="button primary" :disabled="!withdrawReason.trim() || actions.pending('withdraw')" @click="withdraw">确认撤回</button>
     </AppDialog>
 
     <AppDialog :open="Boolean(detail)" title="申请详情" @update:open="detail = $event ? detail : null">
@@ -610,8 +644,11 @@ onBeforeUnmount(() => window.removeEventListener('nebula:refresh', refresh))
         <p v-if="memberBalance">当前月额度 {{ detail.member_monthly_credits }} · 已用 {{ detail.member_used_credits }} · {{ memberBalance.label }} {{ memberBalance.amount }} 积分</p>
         <p v-if="keyModelList(detail).length">{{ keyModelList(detail).map(model => `${model.model_id}（${keyModelProtocolLabel(model)} · 推荐 ${keyModelRecommendedLabel(model)}）`).join('、') }}</p>
         <div v-if="keyCanWithdraw(detail)" class="actions key-card-actions">
-          <button class="button ghost" @click="withdrawConfirm = detail">撤回申请</button>
+          <button class="button ghost" @click="openWithdraw(detail)">撤回申请</button>
         </div>
+        <p v-if="detail.progress.current === 'withdrawn' && detail.audits?.find(item => item.action === 'student_withdrawn')?.comment">
+          撤回原因 {{ detail.audits?.find(item => item.action === 'student_withdrawn')?.comment }}
+        </p>
         <div v-if="detail.api_key" class="key-material">
           <p class="secret" data-testid="api-key-detail">{{ detail.api_key }}</p>
           <div class="actions key-card-actions">
@@ -619,11 +656,13 @@ onBeforeUnmount(() => window.removeEventListener('nebula:refresh', refresh))
             <button v-if="keySupportsHarness(detail)" class="button secondary" data-testid="configure-api-key" @click="openHarness(detail)">一键配置</button>
           </div>
         </div>
+        <p v-else-if="detail.status === 'active' && !keyCanCall(detail)" class="muted">项目访问资格已失效，历史记录仍可查看。</p>
         <p v-else-if="['active', 'inactive'].includes(detail.status)" class="muted">
           密钥暂不可读，请点击下方按钮重新生成。
-          <button class="button ghost" :disabled="regeneratingId === detail.id" @click="regenerate(detail)">重新生成密钥</button>
         </p>
-        <div v-if="detail.status === 'active'" class="key-models-next">
+        <button v-if="keyCanCall(detail) || detail.status === 'inactive'" class="button ghost"
+          :disabled="regeneratingId === detail.id" @click="regenerate(detail)">重新生成密钥</button>
+        <div v-if="keyCanCall(detail)" class="key-models-next">
           <p v-if="!keyModelList(detail).length" class="muted">已生效，待选择模型</p>
           <RouterLink
             class="button primary"

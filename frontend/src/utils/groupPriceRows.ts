@@ -15,6 +15,7 @@ export type GroupPriceValues = {
 export type GroupPriceKeyGroup = {
   id: number
   name?: string | null
+  platform?: string
   rate?: number | string | null
   account_rate?: number | string | null
 }
@@ -173,7 +174,14 @@ export function buildCurrentGroupPriceRow(locations: BeichenWebsiteLocation[],
   const name = keyGroup?.name?.trim() || websiteGroup?.name?.trim() || '分组 ' + groupID
 
   const current = chooseComplete(locations, groupID)
-  const fallback = current ? undefined : chooseComplete(locations, null, true)
+  const platforms = new Set(locations.filter(location =>
+    !location.stale && location.groups.some(group => group.id === groupID && activeGroup(group)))
+    .map(location => location.platform?.trim().toLowerCase()).filter(Boolean))
+  const directoryPlatform = keyGroup?.platform?.trim().toLowerCase()
+  if (directoryPlatform) platforms.add(directoryPlatform)
+  const platform = platforms.size === 1 ? [...platforms][0] : undefined
+  const fallback = !current && platform ? chooseComplete(locations.filter(location =>
+    location.platform?.trim().toLowerCase() === platform), null, true) : undefined
   const source = current ?? fallback
   const official = pickValues(source?.price_conditions_exact, 'official', null)
   const student = pickValues(source?.price_conditions_exact, 'student',

@@ -6,9 +6,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/catalog"
 )
 
 // Each authorization retains the version of the encrypted bearer used for a
@@ -20,6 +22,8 @@ type panelAuthorization struct {
 	shared       bool
 	local        bool
 	delivered    bool
+	checkAccount bool
+	accountGeneration uuid.UUID
 }
 
 // A cleared login keeps an empty row so the previous environment token or an
@@ -59,7 +63,8 @@ func (s *Service) authorizeStoredPanelAccount(ctx context.Context, account panel
 	if err != nil || !validPanelBearer(bearer) {
 		return panelAuthorization{}, errPanelAccountCrypto
 	}
-	return panelAuthorization{bearer: bearer, tokenVersion: account.token, verified: account.lastVerifiedAt != nil}, nil
+	return panelAuthorization{bearer: bearer, tokenVersion: account.token, verified: account.lastVerifiedAt != nil,
+		checkAccount: true, accountGeneration: account.generation}, nil
 }
 
 func panelAccountCleared(account panelAccount) bool {
@@ -102,30 +107,28 @@ func (s *Service) maintainPanelSession(ctx context.Context, account *panelAccoun
 		account.fail(panelStateExpired, errPanelTokenExpired.Error())
 		return true, errPanelTokenExpired
 	}
-	if !verify && account.status == panelStateError &&
-		(account.mode == panelModeToken || s.now().Before(account.updatedAt.Add(2*time.Minute))) {
-		return false, errors.New(account.lastError)
+	if !verify && account.nextAttempt != nil && s.now().Before(*account.nextAttempt) {
+		return false, catalog.WithRetryDeadline(errors.New(account.lastError), *account.nextAttempt)
 	}
-	renewed := account.mode == panelModePassword && (account.status != panelStateActive || account.hasExpired(s.now()))
+	verify = verify || account.status == panelStateError && len(account.token) != 0 && !account.hasExpired(s.now())
+	renewed := account.mode == panelModePassword && (len(account.token) == 0 || account.status == panelStateExpired || account.hasExpired(s.now()))
 	if renewed {
 		if err := s.renewPanelSession(ctx, account); err != nil {
-			account.fail(panelStateError, panelRenewalMessage(err))
-			return true, errors.New(account.lastError)
+			return true, s.deferPanelSession(account, err, panelRenewalMessage(err))
 		}
 	}
 	if !verify {
 		return renewed, nil
 	}
 	expiry, err := s.verifyPanelSession(ctx, *account)
-	if panelAuthFailed(err) && account.mode == panelModePassword && !renewed {
+	if panelSessionExpired(err) && account.mode == panelModePassword && !renewed {
 		if err := s.renewPanelSession(ctx, account); err != nil {
-			account.fail(panelStateError, panelRenewalMessage(err))
-			return true, errors.New(account.lastError)
+			return true, s.deferPanelSession(account, err, panelRenewalMessage(err))
 		}
 		expiry, err = s.verifyPanelSession(ctx, *account)
 	}
 	if err != nil {
-		if account.mode == panelModeToken && panelAuthFailed(err) {
+		if account.mode == panelModeToken && panelSessionExpired(err) {
 			account.fail(panelStateExpired, errPanelTokenExpired.Error())
 			return true, errPanelTokenExpired
 		}
@@ -135,14 +138,38 @@ func (s *Service) maintainPanelSession(ctx context.Context, account *panelAccoun
 		} else if errors.Is(err, errPanelAccountCrypto) {
 			message = errPanelAccountCrypto.Message
 		}
-		account.fail(panelStateError, message)
-		return true, errors.New(message)
+		return true, s.deferPanelSession(account, err, message)
 	}
 	if expiry != nil {
 		account.expiresAt = earliestPanelExpiry(account.expiresAt, *expiry)
 	}
 	account.verified(s.now())
 	return true, nil
+}
+
+func panelSessionExpired(err error) bool {
+	return errors.Is(err, errPanelLoginRequired) || errors.Is(err, upstreamHTTPStatus(http.StatusUnauthorized))
+}
+
+func (s *Service) deferPanelSession(account *panelAccount, cause error, message string) error {
+	account.fail(panelStateError, message)
+	at := s.now().UTC().Add(time.Minute * (1 << min(account.failureCount, 6)))
+	if retryAt := catalog.BeichenRetryAt(cause); retryAt.After(at) {
+		at = retryAt
+	}
+	account.nextAttempt = &at
+	return catalog.WithRetryDeadline(errors.New(message), at)
+}
+
+func (s *Service) markPanelTemporarilyUnavailable(ctx context.Context, provider uuid.UUID, auth panelAuthorization, cause error) error {
+	return s.withPanelAccountLock(ctx, provider, func(tx *sql.Tx) error {
+		account, found, err := readPanelAccount(ctx, tx, provider)
+		if err != nil || !found || account.generation != auth.accountGeneration || !bytes.Equal(account.token, auth.tokenVersion) {
+			return err
+		}
+		s.deferPanelSession(&account, cause, "北辰暂未授权本次网页读取，后台会重试")
+		return s.savePanelAccount(ctx, tx, account, uuid.Nil)
+	})
 }
 
 func (s *Service) verifyPanelSession(ctx context.Context, account panelAccount) (*time.Time, error) {
@@ -169,7 +196,6 @@ func (s *Service) renewPanelSession(ctx context.Context, account *panelAccount) 
 		if !panelSignInRejected(err) {
 			return err
 		}
-		account.refresh = nil
 	}
 	email, err := s.decryptPanelSecret(account.provider, "email", account.email)
 	if err != nil {
@@ -196,7 +222,8 @@ func panelRenewalMessage(err error) string {
 func (s *Service) markPanelRejected(ctx context.Context, provider uuid.UUID, authorization panelAuthorization, final bool) error {
 	return s.withPanelAccountLock(ctx, provider, func(tx *sql.Tx) error {
 		account, found, err := readPanelAccount(ctx, tx, provider)
-		if err != nil || !found || !bytes.Equal(account.token, authorization.tokenVersion) || account.status == panelStateExpired {
+		if err != nil || !found || account.generation != authorization.accountGeneration ||
+			!bytes.Equal(account.token, authorization.tokenVersion) || account.status == panelStateExpired {
 			return err
 		}
 		switch {
@@ -217,7 +244,8 @@ func (s *Service) notePanelVerified(ctx context.Context, provider uuid.UUID, aut
 	}
 	return s.withPanelAccountLock(ctx, provider, func(tx *sql.Tx) error {
 		account, found, err := readPanelAccount(ctx, tx, provider)
-		if err != nil || !found || !bytes.Equal(authorization.tokenVersion, account.token) || account.status != panelStateActive {
+		if err != nil || !found || account.generation != authorization.accountGeneration ||
+			!bytes.Equal(authorization.tokenVersion, account.token) || account.status != panelStateActive {
 			return err
 		}
 		account.verified(s.now())

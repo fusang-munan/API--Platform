@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/catalog"
 	"github.com/starprince1234/Nebula-api/internal/domain"
+	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
 )
 
@@ -43,6 +44,7 @@ type RebindPlan struct {
 	PreviewToken     string                  `json:"preview_token"`
 	EvidenceVersions []RebindEvidenceVersion `json:"evidence_versions,omitempty"`
 	Changes          []RebindChange          `json:"changes"`
+	Skipped          []SwitchBlocker         `json:"skipped,omitempty"`
 }
 
 type RebindEvidenceVersion struct {
@@ -69,6 +71,7 @@ type rebindCatalogEntry struct {
 	route                    RebindRoute
 	protocols                []string
 	probes                   map[string]rebindProbeEvidence
+	price                    activationPrice
 }
 
 type rebindProbeEvidence struct {
@@ -132,12 +135,19 @@ func (s *Service) rebind(ctx context.Context, provider, actor uuid.UUID, preview
 		return RebindPlan{}, unavailable("开启北辰绑定重建失败", err)
 	}
 	defer tx.Rollback()
+	var protected []*ent.Model
 	if preview {
 		if err := checkProvider(ctx, tx, provider); err != nil {
 			return RebindPlan{}, err
 		}
-	} else if err := lockRebindConfirmation(ctx, tx, provider); err != nil {
-		return RebindPlan{}, err
+	} else {
+		if err := lockRebindConfirmation(ctx, tx, provider); err != nil {
+			return RebindPlan{}, err
+		}
+		protected, err = s.lockProviderDispatchableModels(ctx, tx, provider)
+		if err != nil {
+			return RebindPlan{}, err
+		}
 	}
 	var school, credential *uuid.UUID
 	if restore != nil {
@@ -160,8 +170,9 @@ func (s *Service) rebind(ctx context.Context, provider, actor uuid.UUID, preview
 			"目录或分组待复核，请核对启用渠道的分组权限并重扫目录后重新预览")
 	}
 	var changes []RebindChange
+	var skipped []SwitchBlocker
 	if restore == nil {
-		changes, err = planRebind(bindings, entries, priorities)
+		changes, skipped = planProviderRebind(bindings, entries, priorities)
 	} else {
 		changes, err = planBindingRestore(bindings, entries, *restore)
 	}
@@ -172,7 +183,8 @@ func (s *Service) rebind(ctx context.Context, provider, actor uuid.UUID, preview
 		EvidenceVersions []RebindEvidenceVersion
 		Changes          []RebindChange
 		TargetProbes     []time.Time
-	}{versions, changes, rebindTargetProbeTimes(entries, changes)})
+		Skipped          []SwitchBlocker
+	}{versions, changes, rebindTargetProbeTimes(entries, changes), skipped})
 	if err != nil {
 		return RebindPlan{}, unavailable("生成北辰重建预览失败", err)
 	}
@@ -184,7 +196,7 @@ func (s *Service) rebind(ctx context.Context, provider, actor uuid.UUID, preview
 	if restore != nil {
 		fingerprint = restore.tokenPrefix() + "/" + fingerprint
 	}
-	view := RebindPlan{Preview: preview, PreviewToken: fingerprint, EvidenceVersions: versions, Changes: changes}
+	view := RebindPlan{Preview: preview, PreviewToken: fingerprint, EvidenceVersions: versions, Changes: changes, Skipped: skipped}
 	if !preview {
 		if token != fingerprint {
 			return RebindPlan{}, domain.NewError(domain.CodeInvalidTransition, "凭据、分组、探活、目录、别名或绑定已变化，请重新预览")
@@ -203,6 +215,11 @@ func (s *Service) rebind(ctx context.Context, provider, actor uuid.UUID, preview
 		}
 		if err := checkRebindTargets(ctx, tx, provider, credential, changes); err != nil {
 			return RebindPlan{}, err
+		}
+		if len(changes) > 0 {
+			if err := s.requireCredentialModelRoutes(ctx, tx, protected); err != nil {
+				return RebindPlan{}, err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -246,7 +263,7 @@ func checkRebindTargets(ctx context.Context, tx *sql.Tx, provider uuid.UUID, cre
 func rebindTarget(entries []rebindCatalogEntry, change RebindChange) *rebindCatalogEntry {
 	for i := range entries {
 		entry := &entries[i]
-		if entry.catalogCurrent && sameRouteKey(entry.route.CredentialID, change.After.CredentialID) &&
+		if entry.catalogCurrent && entry.price.ready() && sameRouteKey(entry.route.CredentialID, change.After.CredentialID) &&
 			strings.EqualFold(entry.route.UpstreamModel, strings.TrimSpace(change.After.UpstreamModel)) &&
 			slices.Contains(entry.protocols, change.Adapter) {
 			return entry
@@ -270,12 +287,13 @@ func readRebindEvidence(ctx context.Context, tx *sql.Tx, provider uuid.UUID, cre
 	var raw []byte
 	err := tx.QueryRowContext(ctx, `
 WITH `+catalog.BeichenKeyEvidenceCTE+`
-SELECT p.status='active' AND ($2::uuid IS NULL OR count(c.id)=1) AND COALESCE(bool_and(`+catalog.BeichenCatalogCurrentSQL+`
-  AND `+catalog.BeichenGroupAllowsRouteSQL+`) FILTER (WHERE c.id IS NOT NULL),true),
+SELECT p.status='active' AND ($2::uuid IS NULL OR count(c.id)=1) AND COALESCE(bool_or(`+catalog.BeichenCatalogCurrentSQL+`
+  AND `+catalog.BeichenGroupAllowsRouteSQL+`) FILTER (WHERE c.id IS NOT NULL),count(c.id)=0),
   COALESCE(jsonb_agg(jsonb_build_object(
     'credential_id', c.id, 'credential_revision', e.revision, 'group_id', e.group_id,
     'catalog_observed_at', e.catalog_at, 'evidence_since', e.evidence_since
-  ) ORDER BY c.id) FILTER (WHERE c.id IS NOT NULL),'[]'::jsonb)
+  ) ORDER BY c.id) FILTER (WHERE `+catalog.BeichenCatalogCurrentSQL+`
+    AND `+catalog.BeichenGroupAllowsRouteSQL+`),'[]'::jsonb)
 FROM providers p
 LEFT JOIN provider_credentials c ON c.provider_id=p.id AND c.status='active' AND ($2::uuid IS NULL OR c.id=$2)
 LEFT JOIN beichen_key_evidence e ON e.credential_id=c.id
@@ -318,6 +336,10 @@ func (s *Service) ConfirmCredentialSwitch(ctx context.Context, provider, actor u
 	if err := lockRebindConfirmation(ctx, tx, provider); err != nil {
 		return SwitchPreview{}, err
 	}
+	protected, err := s.lockProviderDispatchableModels(ctx, tx, provider)
+	if err != nil {
+		return SwitchPreview{}, err
+	}
 	keys, _, err := readSwitchCredentials(ctx, tx, provider)
 	if err != nil {
 		return SwitchPreview{}, unavailable("读取北辰渠道失败", err)
@@ -340,6 +362,9 @@ func (s *Service) ConfirmCredentialSwitch(ctx context.Context, provider, actor u
 		return SwitchPreview{}, err
 	}
 	if err := checkRebindTargets(ctx, tx, provider, &to.CredentialID, plan.Changes); err != nil {
+		return SwitchPreview{}, err
+	}
+	if err := s.requireCredentialModelRoutes(ctx, tx, protected); err != nil {
 		return SwitchPreview{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -524,12 +549,14 @@ SELECT a.model,k.credential_id,c.label::text,k.raw_entry,to_json(k.supported_pro
   `+catalog.BeichenKeyListsModelSQL+` AND `+catalog.BeichenCatalogCurrentSQL+` AND `+catalog.BeichenGroupAllowsRouteSQL+`
     AND octet_length(c.credential_ciphertext)>0 AND `+catalog.BeichenCatalogAuthReadySQL+`,
   COALESCE((SELECT jsonb_object_agg(r.protocol,jsonb_build_object('checked_at',r.checked_at,
-    'blocked',COALESCE(`+catalog.BeichenProbeBlocksRouteSQL+`,false)))
+    'blocked',COALESCE(`+catalog.BeichenProbeDisallowsDispatchSQL+`,false)) ORDER BY r.checked_at,r.model DESC)
     FROM upstream_probes r WHERE `+catalog.BeichenCurrentCatalogProbeSQL+`),'{}'::jsonb),
-  alias.school_model IS NOT NULL,m.id,m.model_id::text
+  alias.school_model IS NOT NULL,m.id,m.model_id::text,
+  COALESCE(`+catalog.BeichenFixedPriceSQL+`,false),`+catalog.BeichenRoutePriceTermsSQL+`
 FROM provider_model_catalog k
 JOIN provider_credentials c ON c.id=k.credential_id AND c.provider_id=k.provider_id
 JOIN beichen_key_evidence e ON e.credential_id=c.id
+`+catalog.BeichenRoutePriceJoinsSQL+`
 CROSS JOIN LATERAL (SELECT k.credential_id,k.model_id::text AS model) a
 `+joinModelAliasSQL+`
 LEFT JOIN models m ON m.model_id=COALESCE(alias.school_model,a.model)::citext
@@ -544,11 +571,13 @@ WHERE k.provider_id=$1 AND k.status='active' AND c.status='active'
 		var entry rebindCatalogEntry
 		var schoolID *uuid.UUID
 		var schoolName *string
-		var raw, protocols, probes []byte
+		var raw, protocols, probes, terms []byte
+		var fixedPrice bool
 		if err := rows.Scan(&entry.route.UpstreamModel, &entry.route.CredentialID, &entry.route.CredentialLabel,
-			&raw, &protocols, &entry.catalogCurrent, &probes, &entry.explicit, &schoolID, &schoolName); err != nil {
+			&raw, &protocols, &entry.catalogCurrent, &probes, &entry.explicit, &schoolID, &schoolName, &fixedPrice, &terms); err != nil {
 			return nil, err
 		}
+		entry.price = routePriceReadiness(fixedPrice, terms)
 		if schoolID != nil {
 			entry.school = rebindSchool{*schoolID, *schoolName}
 		}
@@ -571,7 +600,38 @@ WHERE k.provider_id=$1 AND k.status='active' AND c.status='active'
 // A provider rebuild operates on school models with an active binding.
 // Explicit aliases can change those routes. Directory omissions alone leave
 // the bindings in place.
-func planRebind(bindings map[rebindSlot]RebindChange, entries []rebindCatalogEntry, priorities map[rebindSlot]int) ([]RebindChange, error) {
+func planProviderRebind(bindings map[rebindSlot]RebindChange, entries []rebindCatalogEntry, priorities map[rebindSlot]int) ([]RebindChange, []SwitchBlocker) {
+	byModel := make(map[uuid.UUID]map[rebindSlot]RebindChange)
+	for slot, binding := range bindings {
+		if byModel[binding.ModelID] == nil {
+			byModel[binding.ModelID] = make(map[rebindSlot]RebindChange)
+		}
+		byModel[binding.ModelID][slot] = binding
+	}
+	changes := []RebindChange{}
+	var skipped []SwitchBlocker
+	for _, schoolBindings := range byModel {
+		modelChanges, err := planRebind(schoolBindings, entries, priorities, &skipped)
+		if err != nil {
+			for _, binding := range schoolBindings {
+				skipped = append(skipped, SwitchBlocker{binding.SchoolModel, binding.Adapter, "multi_candidate",
+					"接替线路无法唯一确认，请核对该型号的别名与渠道。"})
+			}
+			continue
+		}
+		changes = append(changes, modelChanges...)
+	}
+	slices.SortFunc(changes, compareRebindChanges)
+	slices.SortFunc(skipped, func(a, b SwitchBlocker) int {
+		if order := strings.Compare(a.SchoolModel, b.SchoolModel); order != 0 {
+			return order
+		}
+		return strings.Compare(a.Adapter, b.Adapter)
+	})
+	return changes, skipped
+}
+
+func planRebind(bindings map[rebindSlot]RebindChange, entries []rebindCatalogEntry, priorities map[rebindSlot]int, skipped *[]SwitchBlocker) ([]RebindChange, error) {
 	schools := map[uuid.UUID]rebindSchool{}
 	anchors := map[string][]RebindChange{}
 	for _, b := range bindings {
@@ -587,6 +647,7 @@ func planRebind(bindings map[rebindSlot]RebindChange, entries []rebindCatalogEnt
 		ambiguous bool
 	}
 	chosen := map[rebindSlot]rankedChange{}
+	unpriced := map[rebindSlot]SwitchBlocker{}
 	for _, entry := range entries {
 		if !entry.catalogCurrent {
 			continue
@@ -638,6 +699,10 @@ func planRebind(bindings map[rebindSlot]RebindChange, entries []rebindCatalogEnt
 					change = RebindChange{ModelID: school.id, SchoolModel: school.name, Adapter: adapter, Action: "add"}
 				}
 				change.After = route
+				if !entry.price.ready() && (change.Before == nil || !sameRebindRoute(*change.Before, route)) {
+					unpriced[slot] = SwitchBlocker{change.SchoolModel, change.Adapter, "missing_price", entry.price.blocker.Message}
+					continue
+				}
 				if previous, exists := chosen[slot]; !exists || previous.rank < rank {
 					chosen[slot] = rankedChange{change: change, rank: rank}
 				} else if previous.rank == rank && !sameRebindRoute(previous.change.After, route) {
@@ -657,12 +722,19 @@ func planRebind(bindings map[rebindSlot]RebindChange, entries []rebindCatalogEnt
 			changes = append(changes, c)
 		}
 	}
+	for slot, blocker := range unpriced {
+		if selected, exists := chosen[slot]; !exists || selected.change.Before != nil &&
+			sameRebindRoute(*selected.change.Before, selected.change.After) {
+			*skipped = append(*skipped, blocker)
+		}
+	}
 	slices.SortFunc(changes, compareRebindChanges)
 	return changes, nil
 }
 
 func planBindingRestore(bindings map[rebindSlot]RebindChange, entries []rebindCatalogEntry, scope bindingRestore) ([]RebindChange, error) {
 	changes := []RebindChange{}
+	var priceBlocker *CatalogBlocker
 	for _, b := range bindings {
 		if b.ModelID != scope.schoolModelID || b.Before.Status != "inactive" || sameRouteKey(b.Before.CredentialID, &scope.credentialID) {
 			continue
@@ -684,6 +756,10 @@ func planBindingRestore(bindings map[rebindSlot]RebindChange, entries []rebindCa
 			if entry.explicit {
 				rank += 3
 			}
+			if rank > 0 && !entry.price.ready() {
+				priceBlocker = entry.price.blocker
+				continue
+			}
 			if rank > best {
 				route, best, ambiguous = entry.route, rank, false
 			} else if rank > 0 && rank == best && !sameRebindRoute(route, entry.route) {
@@ -700,6 +776,9 @@ func planBindingRestore(bindings map[rebindSlot]RebindChange, entries []rebindCa
 		}
 	}
 	if len(changes) == 0 {
+		if priceBlocker != nil {
+			return nil, domain.NewError(domain.CodeInvalidTransition, "接替线路缺少可计算报价。"+priceBlocker.Message)
+		}
 		return nil, domain.NewError(domain.CodeInvalidTransition, "所选模型没有可在接替渠道恢复的停用线路")
 	}
 	slices.SortFunc(changes, compareRebindChanges)

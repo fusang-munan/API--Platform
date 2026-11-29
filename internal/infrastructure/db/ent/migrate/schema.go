@@ -15,8 +15,11 @@ var (
 		{Name: "created_at", Type: field.TypeTime},
 		{Name: "updated_at", Type: field.TypeTime},
 		{Name: "name", Type: field.TypeString, Size: 128, SchemaType: map[string]string{"postgres": "citext"}},
-		{Name: "status", Type: field.TypeEnum, Enums: []string{"pending_mentor", "pending_teacher", "approved", "active", "rejected", "revoked"}, Default: "pending_mentor"},
+		{Name: "status", Type: field.TypeEnum, Enums: []string{"pending_mentor", "pending_teacher", "approved", "active", "rejected", "inactive"}, Default: "pending_mentor"},
 		{Name: "key_hash", Type: field.TypeBytes, Unique: true, Nullable: true},
+		{Name: "key_ciphertext", Type: field.TypeBytes, Nullable: true},
+		{Name: "key_version", Type: field.TypeInt64, Default: 0},
+		{Name: "legacy_name_duplicate", Type: field.TypeBool, Default: false},
 		{Name: "key_prefix", Type: field.TypeString, Nullable: true, Size: 32},
 		{Name: "claimed_at", Type: field.TypeTime, Nullable: true},
 		{Name: "revoked_at", Type: field.TypeTime, Nullable: true},
@@ -34,35 +37,51 @@ var (
 		ForeignKeys: []*schema.ForeignKey{
 			{
 				Symbol:     "api_keys_projects_api_keys",
-				Columns:    []*schema.Column{APIKeysColumns[12]},
+				Columns:    []*schema.Column{APIKeysColumns[15]},
 				RefColumns: []*schema.Column{ProjectsColumns[0]},
 				OnDelete:   schema.NoAction,
 			},
 			{
 				Symbol:     "api_keys_users_api_keys",
-				Columns:    []*schema.Column{APIKeysColumns[13]},
+				Columns:    []*schema.Column{APIKeysColumns[16]},
 				RefColumns: []*schema.Column{UsersColumns[0]},
 				OnDelete:   schema.NoAction,
 			},
 		},
 		Indexes: []*schema.Index{
 			{
-				Name:    "apikey_owner_user_id_name",
+				Name:    "api_keys_owner_name_live",
 				Unique:  true,
-				Columns: []*schema.Column{APIKeysColumns[13], APIKeysColumns[3]},
+				Columns: []*schema.Column{APIKeysColumns[16], APIKeysColumns[3]},
 				Annotation: &entsql.IndexAnnotation{
-					Where: "status IN ('pending_mentor', 'pending_teacher', 'approved', 'active')",
+					Where: "NOT legacy_name_duplicate AND status IN ('pending_mentor', 'pending_teacher', 'approved', 'active', 'inactive')",
+				},
+			},
+			{
+				Name:    "api_keys_owner_name_legacy_live",
+				Unique:  false,
+				Columns: []*schema.Column{APIKeysColumns[16], APIKeysColumns[3]},
+				Annotation: &entsql.IndexAnnotation{
+					Where: "legacy_name_duplicate AND status IN ('pending_mentor', 'pending_teacher', 'approved', 'active', 'inactive')",
+				},
+			},
+			{
+				Name:    "apikey_owner_user_id_project_id",
+				Unique:  true,
+				Columns: []*schema.Column{APIKeysColumns[16], APIKeysColumns[15]},
+				Annotation: &entsql.IndexAnnotation{
+					Where: "status IN ('pending_mentor', 'pending_teacher', 'approved', 'active', 'inactive')",
 				},
 			},
 			{
 				Name:    "apikey_owner_user_id_created_at",
 				Unique:  false,
-				Columns: []*schema.Column{APIKeysColumns[13], APIKeysColumns[1]},
+				Columns: []*schema.Column{APIKeysColumns[16], APIKeysColumns[1]},
 			},
 			{
 				Name:    "apikey_project_id_status_created_at",
 				Unique:  false,
-				Columns: []*schema.Column{APIKeysColumns[12], APIKeysColumns[4], APIKeysColumns[1]},
+				Columns: []*schema.Column{APIKeysColumns[15], APIKeysColumns[4], APIKeysColumns[1]},
 			},
 			{
 				Name:    "apikey_status_created_at",
@@ -75,7 +94,7 @@ var (
 	APIKeyAuditsColumns = []*schema.Column{
 		{Name: "id", Type: field.TypeUUID},
 		{Name: "created_at", Type: field.TypeTime},
-		{Name: "action", Type: field.TypeEnum, Enums: []string{"mentor_approved", "mentor_rejected", "teacher_approved", "teacher_rejected", "mentor_revoked", "mentor_deactivated", "mentor_activated", "student_withdrawn", "student_model_added", "student_model_removed"}},
+		{Name: "action", Type: field.TypeEnum, Enums: []string{"mentor_approved", "mentor_rejected", "teacher_approved", "teacher_rejected", "mentor_revoked", "mentor_deactivated", "mentor_activated", "student_withdrawn", "student_model_added", "student_model_removed", "student_claimed", "student_regenerated"}},
 		{Name: "comment", Type: field.TypeString, Nullable: true, Size: 1000},
 		{Name: "api_key_id", Type: field.TypeUUID},
 		{Name: "actor_user_id", Type: field.TypeUUID},
@@ -304,6 +323,48 @@ var (
 		Name:       "maintenance_state",
 		Columns:    MaintenanceStateColumns,
 		PrimaryKey: []*schema.Column{MaintenanceStateColumns[0]},
+	}
+	// MentorProfilesColumns holds the columns for the "mentor_profiles" table.
+	MentorProfilesColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeUUID},
+		{Name: "created_at", Type: field.TypeTime},
+		{Name: "updated_at", Type: field.TypeTime},
+		{Name: "status", Type: field.TypeEnum, Enums: []string{"active", "disabled"}, Default: "active"},
+		{Name: "granted_at", Type: field.TypeTime, Nullable: true},
+		{Name: "user_id", Type: field.TypeUUID, Unique: true},
+		{Name: "granted_by", Type: field.TypeUUID, Nullable: true},
+	}
+	// MentorProfilesTable holds the schema information for the "mentor_profiles" table.
+	MentorProfilesTable = &schema.Table{
+		Name:       "mentor_profiles",
+		Columns:    MentorProfilesColumns,
+		PrimaryKey: []*schema.Column{MentorProfilesColumns[0]},
+		ForeignKeys: []*schema.ForeignKey{
+			{
+				Symbol:     "mentor_profiles_users_mentor_profile",
+				Columns:    []*schema.Column{MentorProfilesColumns[5]},
+				RefColumns: []*schema.Column{UsersColumns[0]},
+				OnDelete:   schema.NoAction,
+			},
+			{
+				Symbol:     "mentor_profiles_users_granted_mentor_profiles",
+				Columns:    []*schema.Column{MentorProfilesColumns[6]},
+				RefColumns: []*schema.Column{UsersColumns[0]},
+				OnDelete:   schema.SetNull,
+			},
+		},
+		Indexes: []*schema.Index{
+			{
+				Name:    "mentorprofile_status",
+				Unique:  false,
+				Columns: []*schema.Column{MentorProfilesColumns[3]},
+			},
+			{
+				Name:    "mentorprofile_granted_by",
+				Unique:  false,
+				Columns: []*schema.Column{MentorProfilesColumns[6]},
+			},
+		},
 	}
 	// MentorProjectApplicationsColumns holds the columns for the "mentor_project_applications" table.
 	MentorProjectApplicationsColumns = []*schema.Column{
@@ -948,6 +1009,35 @@ var (
 			},
 		},
 	}
+	// StudentProfilesColumns holds the columns for the "student_profiles" table.
+	StudentProfilesColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeUUID},
+		{Name: "created_at", Type: field.TypeTime},
+		{Name: "updated_at", Type: field.TypeTime},
+		{Name: "status", Type: field.TypeEnum, Enums: []string{"active", "disabled"}, Default: "active"},
+		{Name: "user_id", Type: field.TypeUUID, Unique: true},
+	}
+	// StudentProfilesTable holds the schema information for the "student_profiles" table.
+	StudentProfilesTable = &schema.Table{
+		Name:       "student_profiles",
+		Columns:    StudentProfilesColumns,
+		PrimaryKey: []*schema.Column{StudentProfilesColumns[0]},
+		ForeignKeys: []*schema.ForeignKey{
+			{
+				Symbol:     "student_profiles_users_student_profile",
+				Columns:    []*schema.Column{StudentProfilesColumns[4]},
+				RefColumns: []*schema.Column{UsersColumns[0]},
+				OnDelete:   schema.NoAction,
+			},
+		},
+		Indexes: []*schema.Index{
+			{
+				Name:    "studentprofile_status",
+				Unique:  false,
+				Columns: []*schema.Column{StudentProfilesColumns[3]},
+			},
+		},
+	}
 	// UsersColumns holds the columns for the "users" table.
 	UsersColumns = []*schema.Column{
 		{Name: "id", Type: field.TypeUUID},
@@ -956,7 +1046,8 @@ var (
 		{Name: "name", Type: field.TypeString, Size: 64},
 		{Name: "email", Type: field.TypeString, Unique: true, Size: 254, SchemaType: map[string]string{"postgres": "citext"}},
 		{Name: "password_hash", Type: field.TypeString, Size: 255},
-		{Name: "role", Type: field.TypeEnum, Enums: []string{"student", "mentor", "teacher"}},
+		{Name: "auth_version", Type: field.TypeInt64, Default: 0},
+		{Name: "role", Type: field.TypeEnum, Enums: []string{"student", "mentor", "teacher"}, Default: "student"},
 		{Name: "status", Type: field.TypeEnum, Enums: []string{"pending_invite", "active", "disabled"}, Default: "active"},
 	}
 	// UsersTable holds the schema information for the "users" table.
@@ -968,7 +1059,7 @@ var (
 			{
 				Name:    "user_role_status",
 				Unique:  false,
-				Columns: []*schema.Column{UsersColumns[6], UsersColumns[7]},
+				Columns: []*schema.Column{UsersColumns[7], UsersColumns[8]},
 			},
 		},
 	}
@@ -981,6 +1072,7 @@ var (
 		GatewayCallsTable,
 		GatewayCallAttemptsTable,
 		MaintenanceStateTable,
+		MentorProfilesTable,
 		MentorProjectApplicationsTable,
 		ModelsTable,
 		ModelBindingsTable,
@@ -998,6 +1090,7 @@ var (
 		ProviderModelCatalogTable,
 		QuotaAdjustmentAuditsTable,
 		StudentModelLibrariesTable,
+		StudentProfilesTable,
 		UsersTable,
 	}
 )
@@ -1009,7 +1102,7 @@ func init() {
 		Table: "api_keys",
 	}
 	APIKeysTable.Annotation.Checks = map[string]string{
-		"api_key_material_matches_status": "\n\t\t\t\t(status IN ('pending_mentor', 'pending_teacher', 'approved', 'rejected')\n\t\t\t\t\tAND key_hash IS NULL AND key_prefix IS NULL AND claimed_at IS NULL AND revoked_at IS NULL)\n\t\t\t\tOR (status = 'active'\n\t\t\t\t\tAND key_hash IS NOT NULL AND key_prefix IS NOT NULL AND claimed_at IS NOT NULL AND revoked_at IS NULL)\n\t\t\t\tOR (status = 'revoked'\n\t\t\t\t\tAND key_hash IS NOT NULL AND key_prefix IS NOT NULL AND claimed_at IS NOT NULL AND revoked_at IS NOT NULL)\n\t\t\t",
+		"api_key_material_matches_status": "\n\t\t\t\t(status IN ('pending_mentor', 'pending_teacher', 'approved', 'rejected')\n\t\t\t\t\tAND key_hash IS NULL AND key_prefix IS NULL AND claimed_at IS NULL AND revoked_at IS NULL)\n\t\t\t\tOR (status = 'active'\n\t\t\t\t\tAND key_hash IS NOT NULL AND key_prefix IS NOT NULL AND claimed_at IS NOT NULL AND revoked_at IS NULL)\n\t\t\t\tOR (status = 'inactive'\n\t\t\t\t\tAND key_hash IS NOT NULL AND key_prefix IS NOT NULL AND claimed_at IS NOT NULL AND revoked_at IS NOT NULL)\n\t\t\t",
 	}
 	APIKeyAuditsTable.ForeignKeys[0].RefTable = APIKeysTable
 	APIKeyAuditsTable.ForeignKeys[1].RefTable = UsersTable
@@ -1017,8 +1110,9 @@ func init() {
 		Table: "api_key_audits",
 	}
 	APIKeyAuditsTable.Annotation.Checks = map[string]string{
-		"api_key_audit_model_required":  "action NOT IN ('student_model_added', 'student_model_removed') OR (comment IS NOT NULL AND btrim(comment) <> '')",
-		"api_key_audit_reason_required": "\n\t\t\t\taction NOT IN ('mentor_rejected', 'teacher_rejected', 'mentor_revoked')\n\t\t\t\tOR (comment IS NOT NULL AND btrim(comment) <> '')\n\t\t\t",
+		"api_key_audit_model_required":           "action NOT IN ('student_model_added', 'student_model_removed') OR (comment IS NOT NULL AND btrim(comment) <> '')",
+		"api_key_audit_reason_required":          "\n\t\t\t\taction NOT IN ('mentor_rejected', 'teacher_rejected', 'mentor_revoked')\n\t\t\t\tOR (comment IS NOT NULL AND btrim(comment) <> '')\n\t\t\t",
+		"api_key_audit_withdraw_reason_required": "action <> 'student_withdrawn' OR (comment IS NOT NULL AND btrim(comment) <> '')",
 	}
 	APIKeyModelsTable.ForeignKeys[0].RefTable = APIKeysTable
 	APIKeyModelsTable.ForeignKeys[1].RefTable = ModelsTable
@@ -1040,6 +1134,11 @@ func init() {
 	MaintenanceStateTable.Annotation = &entsql.Annotation{
 		Table: "maintenance_state",
 	}
+	MentorProfilesTable.ForeignKeys[0].RefTable = UsersTable
+	MentorProfilesTable.ForeignKeys[1].RefTable = UsersTable
+	MentorProfilesTable.Annotation = &entsql.Annotation{
+		Table: "mentor_profiles",
+	}
 	MentorProjectApplicationsTable.ForeignKeys[0].RefTable = ProjectsTable
 	MentorProjectApplicationsTable.ForeignKeys[1].RefTable = UsersTable
 	MentorProjectApplicationsTable.ForeignKeys[2].RefTable = UsersTable
@@ -1054,7 +1153,7 @@ func init() {
 		Table: "models",
 	}
 	ModelsTable.Annotation.Checks = map[string]string{
-		"active_model_requires_credit_multiplier": "status <> 'active' OR credit_multiplier_milli IS NOT NULL",
+		"active_model_requires_credit_multiplier": "status <> 'active' OR (credit_multiplier_milli IS NOT NULL AND credit_multiplier_milli >= 10 AND credit_multiplier_milli % 10 = 0)",
 	}
 	ModelBindingsTable.ForeignKeys[0].RefTable = ModelsTable
 	ModelBindingsTable.ForeignKeys[1].RefTable = ProvidersTable
@@ -1115,6 +1214,10 @@ func init() {
 	StudentModelLibrariesTable.ForeignKeys[1].RefTable = UsersTable
 	StudentModelLibrariesTable.Annotation = &entsql.Annotation{
 		Table: "student_model_libraries",
+	}
+	StudentProfilesTable.ForeignKeys[0].RefTable = UsersTable
+	StudentProfilesTable.Annotation = &entsql.Annotation{
+		Table: "student_profiles",
 	}
 	UsersTable.Annotation = &entsql.Annotation{
 		Table: "users",

@@ -21,10 +21,11 @@ type billingGroupObservation struct {
 }
 
 type websiteKeyBindingObservation struct {
-	KeyID     int64     `json:"key_id"`
-	GroupID   *int64    `json:"group_id,omitempty"` // Zero records a confirmed unassignment.
-	CheckedAt time.Time `json:"checked_at"`
-	Revision  time.Time `json:"credential_revision"`
+	KeyID     int64      `json:"key_id"`
+	GroupID   *int64     `json:"group_id,omitempty"` // Zero records a confirmed unassignment.
+	CheckedAt time.Time  `json:"checked_at"`
+	Revision  time.Time  `json:"credential_revision"`
+	ChangedAt *time.Time `json:"changed_at,omitempty"`
 }
 
 type billingAccountRateObservation struct {
@@ -223,6 +224,10 @@ FROM beichen_datasets WHERE credential_id=$1 AND kind='billing'`, credential).Sc
 		}
 		if binding.KeyID == previous.KeyID && binding.GroupID == nil && previous.GroupID != nil {
 			return true, nil
+		}
+		binding.ChangedAt = previous.ChangedAt
+		if changed {
+			binding.ChangedAt = &binding.CheckedAt
 		}
 	}
 	raw, err := json.Marshal(binding)

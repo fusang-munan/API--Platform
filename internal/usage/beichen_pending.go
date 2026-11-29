@@ -94,8 +94,7 @@ func decidePendingReport(ctx context.Context, tx *sql.Tx, callID uuid.UUID, prot
 	err := tx.QueryRowContext(ctx, `SELECT p.upstream_input*1e-12, p.upstream_output*1e-12,
 		p.upstream_cache_read*1e-12, p.upstream_cache_write*1e-12,
 		GREATEST(0.05, LEAST(0.95, COALESCE(h.share,0.5))), COALESCE(c.cache_ttl,'')
-		FROM gateway_calls c
-		CROSS JOIN LATERAL beichen_price_at(c.beichen_dispatch_credential_id,c.beichen_dispatch_model,c.beichen_price_at) p
+		FROM gateway_calls c`+beichenDispatchQuoteJoin+`
 		CROSS JOIN LATERAL (
 			SELECT sum(g.cache_hit_tokens)::numeric / nullif(sum(CASE WHEN g.protocol='anthropic'
 				THEN g.prompt_tokens::numeric+g.cache_hit_tokens+g.cache_write_tokens ELSE g.prompt_tokens END),0) AS share

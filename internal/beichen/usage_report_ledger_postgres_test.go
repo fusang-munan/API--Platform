@@ -44,7 +44,7 @@ func (f modelUsagePostgresFixture) schoolModel(t *testing.T, name string) uuid.U
 	t.Helper()
 	id := uuid.New()
 	f.exec(t, `INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
-VALUES($1,$2,'校内显示名','active',0,now(),now())`, id, name)
+VALUES($1,$2,'校内显示名','active',1000,now(),now())`, id, name)
 	return id
 }
 

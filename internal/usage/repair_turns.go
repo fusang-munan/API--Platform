@@ -53,7 +53,7 @@ func (s *Store) RepairCallTurnHistory(ctx context.Context, dryRun bool) (RepairT
 	stats.PromptsFixed += fixedAfterMerge
 
 	if dryRun {
-		return stats, nil
+		return stats, tx.Rollback()
 	}
 	return stats, tx.Commit()
 }
@@ -77,46 +77,69 @@ WHERE t.id = c.turn_id AND COALESCE(t.task_key, '') = ''`)
 }
 
 func repairTurnPrompts(ctx context.Context, tx *sql.Tx) (int, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM gateway_call_turns ORDER BY started_at`)
-	if err != nil {
-		return 0, err
-	}
-	defer rows.Close()
-
+	const pageSize = 500
 	fixed := 0
-	for rows.Next() {
-		var turnID uuid.UUID
-		if err := rows.Scan(&turnID); err != nil {
-			return fixed, err
-		}
-		best, err := bestPromptForTurn(ctx, tx, turnID)
+	var after *uuid.UUID
+	for {
+		rows, err := tx.QueryContext(ctx, `
+SELECT id FROM gateway_call_turns WHERE ($1::uuid IS NULL OR id > $1)
+ORDER BY id LIMIT $2`, after, pageSize)
 		if err != nil {
 			return fixed, err
 		}
-		if best == "" {
-			continue
+		ids, err := readUUIDRows(rows)
+		if err != nil {
+			return fixed, err
 		}
-		result, err := tx.ExecContext(ctx, `
+		for _, turnID := range ids {
+			best, err := bestPromptForTurn(ctx, tx, turnID)
+			if err != nil {
+				return fixed, err
+			}
+			if best == "" {
+				continue
+			}
+			result, err := tx.ExecContext(ctx, `
 UPDATE gateway_call_turns
 SET root_prompt = $1, root_prompt_bytes = $2, updated_at = now()
 WHERE id = $3 AND (root_prompt = '' OR root_prompt LIKE 'You are Codex%' OR root_prompt LIKE 'You are a coding agent%' OR root_prompt_bytes > 1024)`,
-			best, len([]byte(best)), turnID)
-		if err != nil {
-			return fixed, err
+				best, len(best), turnID)
+			if err != nil {
+				return fixed, err
+			}
+			if n, err := result.RowsAffected(); err != nil {
+				return fixed, err
+			} else if n > 0 {
+				fixed++
+			}
 		}
-		if n, _ := result.RowsAffected(); n > 0 {
-			fixed++
+		if len(ids) < pageSize {
+			return fixed, nil
 		}
+		after = &ids[len(ids)-1]
 	}
-	return fixed, rows.Err()
+}
+
+func readUUIDRows(rows *sql.Rows) ([]uuid.UUID, error) {
+	defer rows.Close()
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 func bestPromptForTurn(ctx context.Context, tx *sql.Tx, turnID uuid.UUID) (string, error) {
 	rows, err := tx.QueryContext(ctx, `
 SELECT mi.content, mi.source
 FROM monitored_inputs mi
-JOIN gateway_calls c ON c.id = mi.call_id
-WHERE c.turn_id = $1
+JOIN gateway_calls c ON (mi.call_id,mi.project_id,mi.user_id)=(c.id,c.project_id,c.user_id)
+JOIN gateway_call_turns t ON `+turnCallMatch("c", "t")+`
+WHERE t.id = $1
 ORDER BY c.call_index, c.created_at`, turnID)
 	if err != nil {
 		return "", err
@@ -141,66 +164,57 @@ ORDER BY c.call_index, c.created_at`, turnID)
 
 type turnRow struct {
 	ID        uuid.UUID
-	APIKeyID  uuid.UUID
+	Scope     turnScope
 	TaskKey   string
 	StartedAt time.Time
 }
 
 func mergeTurnsByTaskKey(ctx context.Context, tx *sql.Tx) (mergedGroups, removedTurns int, err error) {
 	rows, err := tx.QueryContext(ctx, `
-SELECT id, api_key_id, COALESCE(task_key, ''), started_at
-FROM gateway_call_turns
-WHERE COALESCE(task_key, '') <> ''
-ORDER BY api_key_id, task_key, started_at, id`)
+SELECT t.id, t.api_key_id, t.project_id, t.user_id, t.task_key, t.started_at
+FROM gateway_call_turns t
+WHERE COALESCE(t.task_key, '') <> ''
+  AND t.call_count = (SELECT count(*) FROM gateway_calls c WHERE c.turn_id = t.id)
+  AND NOT EXISTS (SELECT 1 FROM gateway_calls c WHERE c.turn_id = t.id AND c.billing_state='pending')
+ORDER BY t.api_key_id, t.project_id, t.user_id, t.task_key, t.started_at, t.id`)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer rows.Close()
 
 	var batch []turnRow
-	var currentKey string
-	var currentAPI uuid.UUID
-	flush := func() error {
-		if len(batch) < 2 {
-			batch = batch[:0]
-			return nil
-		}
-		groups := clusterTurnRows(batch)
-		for _, group := range groups {
-			if len(group) < 2 {
-				continue
+	var groups [][]turnRow
+	collect := func() {
+		for _, group := range clusterTurnRows(batch) {
+			if len(group) > 1 {
+				groups = append(groups, group)
 			}
-			if err := mergeTurnGroup(ctx, tx, group); err != nil {
-				return err
-			}
-			mergedGroups++
-			removedTurns += len(group) - 1
 		}
 		batch = batch[:0]
-		return nil
 	}
-
 	for rows.Next() {
 		var row turnRow
-		if err := rows.Scan(&row.ID, &row.APIKeyID, &row.TaskKey, &row.StartedAt); err != nil {
+		if err := rows.Scan(&row.ID, &row.Scope.keyID, &row.Scope.projectID, &row.Scope.userID, &row.TaskKey, &row.StartedAt); err != nil {
 			return mergedGroups, removedTurns, err
 		}
-		key := row.APIKeyID.String() + "\x00" + row.TaskKey
-		if currentKey != "" && key != currentKey {
-			if err := flush(); err != nil {
-				return mergedGroups, removedTurns, err
-			}
+		if len(batch) > 0 && (batch[0].Scope != row.Scope || batch[0].TaskKey != row.TaskKey) {
+			collect()
 		}
-		currentKey = key
-		currentAPI = row.APIKeyID
-		_ = currentAPI
 		batch = append(batch, row)
 	}
 	if err := rows.Err(); err != nil {
 		return mergedGroups, removedTurns, err
 	}
-	if err := flush(); err != nil {
+	if err := rows.Close(); err != nil {
 		return mergedGroups, removedTurns, err
+	}
+	collect()
+	for _, group := range groups {
+		if err := mergeTurnGroup(ctx, tx, group); err != nil {
+			return mergedGroups, removedTurns, err
+		}
+		mergedGroups++
+		removedTurns += len(group) - 1
 	}
 	return mergedGroups, removedTurns, nil
 }
@@ -242,6 +256,21 @@ func mergeTurnGroup(ctx context.Context, tx *sql.Tx, group []turnRow) error {
 		if err := reassignCalls(ctx, tx, duplicate.ID, canonical); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `UPDATE gateway_call_turn_correlations SET turn_id=$2 WHERE turn_id=$1`, duplicate.ID, canonical); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE gateway_call_turn_scope_history SET current_turn_id=$2 WHERE current_turn_id=$1`, duplicate.ID, canonical); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO gateway_call_turn_legacy_views
+			(turn_id,root_prompt,root_prompt_bytes,call_count,credit_milli,charged_milli_remainder,
+			 prompt_tokens,completion_tokens,total_tokens,outcome,started_at,finished_at,reason,created_at)
+			SELECT $2,root_prompt,root_prompt_bytes,call_count,credit_milli,charged_milli_remainder,
+			       prompt_tokens,completion_tokens,total_tokens,outcome,started_at,finished_at,reason,created_at
+			FROM gateway_call_turn_legacy_views WHERE turn_id=$1
+			ON CONFLICT (turn_id) DO NOTHING`, duplicate.ID, canonical); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM gateway_call_turns WHERE id = $1`, duplicate.ID); err != nil {
 			return err
 		}
@@ -250,51 +279,43 @@ func mergeTurnGroup(ctx context.Context, tx *sql.Tx, group []turnRow) error {
 }
 
 func reassignCalls(ctx context.Context, tx *sql.Tx, fromTurn, toTurn uuid.UUID) error {
-	rows, err := tx.QueryContext(ctx, `
-SELECT id FROM gateway_calls WHERE turn_id = $1 ORDER BY created_at, call_index`, fromTurn)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	var maxIndex int
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(call_index), 0) FROM gateway_calls WHERE turn_id = $1`, toTurn).Scan(&maxIndex); err != nil {
-		return err
-	}
-	for rows.Next() {
-		var callID uuid.UUID
-		if err := rows.Scan(&callID); err != nil {
-			return err
-		}
-		maxIndex++
-		if _, err := tx.ExecContext(ctx, `UPDATE gateway_calls SET turn_id = $1, call_index = $2 WHERE id = $3`, toTurn, maxIndex, callID); err != nil {
-			return err
-		}
-	}
-	return rows.Err()
+	_, err := tx.ExecContext(ctx, `
+WITH destination AS (
+  SELECT COALESCE(MAX(call_index), 0) AS last_index FROM gateway_calls WHERE turn_id = $2
+), moving AS (
+  SELECT id, row_number() OVER (ORDER BY created_at, call_index, id) AS position
+  FROM gateway_calls WHERE turn_id = $1
+)
+UPDATE gateway_calls c SET turn_id = $2, call_index = destination.last_index + moving.position
+FROM destination, moving WHERE c.id = moving.id`, fromTurn, toTurn)
+	return err
 }
 
 func recomputeTurn(ctx context.Context, tx *sql.Tx, turnID uuid.UUID) error {
 	var (
-		callCount     int
-		creditMilli   int64
-		promptTokens  int64
-		completionTok int64
-		totalTokens   int64
-		startedAt     time.Time
-		finishedAt    sql.NullTime
-		outcome       string
+		callCount       int
+		creditMilli     int64
+		creditRemainder string
+		promptTokens    int64
+		completionTok   int64
+		totalTokens     int64
+		startedAt       sql.NullTime
+		finishedAt      sql.NullTime
+		outcome         string
 	)
 	err := tx.QueryRowContext(ctx, `
-SELECT
-  COALESCE(MAX(call_index), 0),
-  COALESCE(SUM(credit_milli), 0),
-  COALESCE(SUM(COALESCE(prompt_tokens, 0)), 0),
-  COALESCE(SUM(COALESCE(completion_tokens, 0)), 0),
-  COALESCE(SUM(COALESCE(total_tokens, 0)), 0),
-  MIN(created_at),
-  MAX(finalized_at)
-FROM gateway_calls WHERE turn_id = $1`, turnID).Scan(
-		&callCount, &creditMilli, &promptTokens, &completionTok, &totalTokens, &startedAt, &finishedAt,
+WITH totals AS (
+  SELECT COALESCE(MAX(call_index), 0) AS call_count,
+         COALESCE(SUM(COALESCE(beichen_credit_exact * 1000, credit_milli)), 0) AS credits,
+         COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+         COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+         COALESCE(SUM(total_tokens), 0) AS total_tokens,
+         MIN(created_at) AS started_at, MAX(finalized_at) AS finished_at
+  FROM gateway_calls WHERE turn_id = $1
+)
+SELECT call_count, trunc(credits)::bigint, mod(credits,1)::text,
+       prompt_tokens, completion_tokens, total_tokens, started_at, finished_at FROM totals`, turnID).Scan(
+		&callCount, &creditMilli, &creditRemainder, &promptTokens, &completionTok, &totalTokens, &startedAt, &finishedAt,
 	)
 	if err != nil {
 		return err
@@ -316,9 +337,10 @@ UPDATE gateway_call_turns SET
   started_at = $7,
   finished_at = $8,
   outcome = $9,
+  charged_milli_remainder = $10::text::numeric,
   updated_at = now()
 WHERE id = $1`,
-		turnID, callCount, creditMilli, promptTokens, completionTok, totalTokens, startedAt, finishedAt, outcome,
+		turnID, callCount, creditMilli, promptTokens, completionTok, totalTokens, startedAt, finishedAt, outcome, creditRemainder,
 	)
 	return err
 }

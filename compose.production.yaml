@@ -11,7 +11,12 @@ x-application-environment: &application-environment
   REFRESH_TOKEN_TTL_HOURS:
   AUTH_STATE_HASH_PEPPER:
   API_KEY_HASH_PEPPER:
+  API_KEY_HASH_PEPPER_NEXT:
+  API_KEY_HASH_PEPPER_WRITE_NEXT:
   PROVIDER_CREDENTIAL_ENCRYPTION_KEY:
+  PROVIDER_CREDENTIAL_ENCRYPTION_KEY_NEXT:
+  PROVIDER_CREDENTIAL_ENCRYPTION_KEY_WRITE_NEXT:
+  HTTP_TRUSTED_PROXY_CIDRS:
   BOOTSTRAP_TEACHER_NAME:
   BOOTSTRAP_TEACHER_EMAIL:
   BOOTSTRAP_TEACHER_PASSWORD:
@@ -34,6 +39,9 @@ x-application-environment: &application-environment
   TEST_MENTOR_3_EMAIL:
   TEST_MENTOR_3_PASSWORD:
   SMTP_HOST:
+  SMTP_MODE:
+  EXPOSE_VERIFICATION_CODE_IN_RESPONSE:
+  LOG_AUTH_MAIL_SECRETS:
   SMTP_PORT:
   SMTP_USER:
   SMTP_PASS:
@@ -51,8 +59,11 @@ x-application-environment: &application-environment
   UPSTREAM_CONNECT_TIMEOUT_SECONDS:
   UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECONDS:
   GATEWAY_MAX_REQUEST_BYTES:
+  GATEWAY_REQUEST_BODY_TIMEOUT_SECONDS:
+  CONTROL_MAX_REQUEST_BYTES:
+  CONTROL_REQUEST_BODY_TIMEOUT_SECONDS:
   GATEWAY_RESOURCE_ROUTE_TTL_HOURS:
-  NEBULA_STUDENT_CONCURRENCY_LIMIT: "5"
+  NEBULA_STUDENT_CONCURRENCY_LIMIT: ${NEBULA_STUDENT_CONCURRENCY_LIMIT:-5}
   NEBULA_STUDENT_UNRESOLVED_CREDIT_LIMIT:
   NEBULA_UNRESOLVED_EXPOSURE:
   NEBULA_STUDENT_PENDING_REVIEW_LIMIT:
@@ -64,9 +75,11 @@ x-application-environment: &application-environment
   NEBULA_TERMINAL_PENDING_GRACE_SECONDS:
   NEBULA_TERMINAL_PENDING_BATCH:
   BEICHEN_PROBES_ENABLED:
+  BEICHEN_PROBE_DAILY_LIMIT:
+  NEBULA_RELEASE_ID:
 
 x-application-image: &application-image
-  image: nebula-api-backend:${NEBULA_VERSION:?run through scripts/deploy.sh}
+  image: nebula-api-backend:${NEBULA_IMAGE_TAG:-${NEBULA_VERSION:?run through scripts/deploy.sh}}
   build:
     context: .
     dockerfile: Dockerfile
@@ -126,7 +139,9 @@ services:
 
   backend:
     <<: *application-image
-    environment: *application-environment
+    environment:
+      <<: *application-environment
+      DATABASE_URL: ${DATABASE_RUNTIME_URL:-}
     ports:
       - "127.0.0.1:8080:8080"
     networks: [edge, data]
@@ -138,30 +153,40 @@ services:
     cap_drop: [ALL]
     read_only: true
     tmpfs:
-      - "/tmp:size=32m,mode=1777"
+      - "/tmp:size=256m,mode=1777"
     init: true
+    stop_grace_period: 40s
     restart: unless-stopped
 
   maintenance:
     <<: *application-image
     entrypoint: ["/app/nebula-maintenance"]
     environment:
-      DATABASE_URL:
+      DATABASE_URL: ${DATABASE_RUNTIME_URL:-}
     networks: [data]
     depends_on:
       migrate: {condition: service_completed_successfully}
-    healthcheck: {disable: true}
+    healthcheck:
+      test: ["CMD", "/app/nebula-maintenance", "healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 100s
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
     read_only: true
+    tmpfs: ["/tmp:size=4m,mode=1777"]
+    stop_grace_period: 40s
     restart: unless-stopped
 
   provider-catalog:
     <<: *application-image
     entrypoint: ["/app/nebula-provider-catalog"]
     environment:
-      DATABASE_URL:
+      DATABASE_URL: ${DATABASE_RUNTIME_URL:-}
       PROVIDER_CREDENTIAL_ENCRYPTION_KEY:
+      PROVIDER_CREDENTIAL_ENCRYPTION_KEY_NEXT:
+      PROVIDER_CREDENTIAL_ENCRYPTION_KEY_WRITE_NEXT:
     networks: [edge, data]
     depends_on:
       migrate: {condition: service_completed_successfully}
@@ -176,7 +201,9 @@ services:
     command: ["tunnel", "--no-autoupdate", "--protocol", "http2", "run"]
     environment:
       TUNNEL_TOKEN:
-    networks: [edge]
+    networks:
+      edge:
+        ipv4_address: 172.31.10.2
     depends_on:
       backend: {condition: service_started}
     security_opt: [no-new-privileges:true]
@@ -188,6 +215,9 @@ services:
 
 networks:
   edge:
+    ipam:
+      config:
+        - subnet: 172.31.10.0/24
   management:
   data:
     internal: true

@@ -59,11 +59,8 @@ func (s *Server) beichenAccountLogin(c *gin.Context) {
 		writeError(c, domain.NewError(domain.CodeValidation, "请先配置可信 HTTPS 管理入口，再提交北辰凭证"))
 		return
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 32<<10))
-	decoder.DisallowUnknownFields()
 	var input beichen.PanelAccountLogin
-	if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF {
-		writeError(c, domain.NewError(domain.CodeValidation, "北辰网页登录请求格式无效"))
+	if !bindSmallBeichenJSON(c, &input, 32<<10, "北辰网页登录请求格式无效") {
 		return
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 35*time.Second)
@@ -111,9 +108,10 @@ func (s *Server) beichenAccountExport(c *gin.Context) {
 	var input struct {
 		Confirm bool `json:"confirm"`
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 1024))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF || !input.Confirm {
+	if !bindSmallBeichenJSON(c, &input, 1024, "请先确认导出北辰本机配置") {
+		return
+	}
+	if !input.Confirm {
 		writeError(c, domain.NewError(domain.CodeValidation, "请先确认导出北辰本机配置"))
 		return
 	}
@@ -141,10 +139,7 @@ func (s *Server) beichenLocalSession(c *gin.Context) {
 	var input struct {
 		Rejected string `json:"rejected_token_sha256"`
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 1024))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF {
-		writeError(c, domain.NewError(domain.CodeValidation, "北辰本机会话请求格式无效"))
+	if !bindSmallBeichenJSON(c, &input, 1024, "北辰本机会话请求格式无效") {
 		return
 	}
 	if input.Rejected != "" {
@@ -158,4 +153,23 @@ func (s *Server) beichenLocalSession(c *gin.Context) {
 	defer cancel()
 	session, err := s.service.Beichen().ReadSharedPanelSession(ctx, provider, "nblbc_"+grant, input.Rejected)
 	respondBeichenAccount(c, session, err)
+}
+
+func bindSmallBeichenJSON(c *gin.Context, destination any, limit int64, invalidMessage string) bool {
+	var err error
+	if c.Request.ContentLength > limit {
+		err = &http.MaxBytesError{Limit: limit}
+	} else {
+		decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, limit))
+		decoder.DisallowUnknownFields()
+		if err = decoder.Decode(destination); err == nil {
+			err = decoder.Decode(new(any))
+			if err == io.EOF {
+				return true
+			}
+		}
+	}
+	_, code, message := controlBodyError(err, invalidMessage)
+	writeError(c, domain.NewError(code, message))
+	return false
 }

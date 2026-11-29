@@ -48,10 +48,11 @@ WITH days AS (
 daily AS (
   SELECT provider_id,credential_id,model,day,
     CASE WHEN count(actual_cost)=count(*) AND bool_and(unit IS NULL OR unit='CNY') AND NOT bool_or(stale)
-         THEN sum(actual_cost)*100 END AS credits
+         THEN sum(actual_cost)*100 END AS credits,
+    CASE WHEN count(DISTINCT COALESCE(unit,'CNY'))>1 THEN 'mixed' ELSE min(unit) END AS unit,
+    CASE WHEN count(actual_cost)=count(*) AND count(DISTINCT COALESCE(unit,'CNY'))=1
+         THEN sum(actual_cost) END AS actual_cost
   FROM model_usage_rows GROUP BY provider_id,credential_id,model,day
-), confirmed_empty AS (
-  SELECT provider_id,credential_id,day FROM key_usage_days WHERE requests=0 AND NOT stale
 ), archived AS (
   SELECT DISTINCT u.provider_id, u.credential_id, u.model, (u.occurred_at AT TIME ZONE 'Asia/Shanghai')::date AS day
   FROM beichen_upstream_usage_rows u JOIN providers_to_check p ON p.id=u.provider_id
@@ -66,23 +67,27 @@ daily AS (
 ), compared AS (
   SELECT d.*,
     CASE WHEN l.credential_id IS NULL THEN 0 ELSE l.credits END AS local_credits,
-    CASE WHEN u.credential_id IS NULL AND e.credential_id IS NOT NULL THEN 0 ELSE u.credits END AS upstream_credits
+    CASE WHEN u.credential_id IS NULL AND e.credential_id IS NOT NULL THEN 0 ELSE u.credits END AS upstream_credits,
+    u.unit,u.actual_cost
   FROM dimensions d
   LEFT JOIN local l USING (provider_id,credential_id,model,day)
   LEFT JOIN daily u USING (provider_id,credential_id,model,day)
-  LEFT JOIN confirmed_empty e USING (provider_id,credential_id,day)
+  LEFT JOIN confirmed_empty_days e USING (provider_id,credential_id,day)
 )
-INSERT INTO billing_checks AS b (provider_id,credential_id,model,day,local_credits,upstream_credits,diff_credits,status)
+INSERT INTO billing_checks AS b (provider_id,credential_id,model,day,local_credits,upstream_credits,diff_credits,status,
+  upstream_currency,upstream_actual_cost)
 SELECT provider_id,credential_id,model,day,local_credits,upstream_credits,local_credits-upstream_credits,
   CASE WHEN local_credits IS NULL OR upstream_credits IS NULL THEN 'missing'
        WHEN abs(local_credits-upstream_credits) > GREATEST(abs(upstream_credits)*0.01::numeric,1) THEN 'anomaly'
-       ELSE 'ok' END
+       ELSE 'ok' END, unit,actual_cost
 FROM compared
 ON CONFLICT (provider_id,credential_id,model,day) DO UPDATE
 SET local_credits=EXCLUDED.local_credits,upstream_credits=EXCLUDED.upstream_credits,
-  diff_credits=EXCLUDED.diff_credits,status=EXCLUDED.status
-WHERE ROW(b.local_credits,b.upstream_credits,b.diff_credits,b.status) IS DISTINCT FROM
-  ROW(EXCLUDED.local_credits,EXCLUDED.upstream_credits,EXCLUDED.diff_credits,EXCLUDED.status)`
+  diff_credits=EXCLUDED.diff_credits,status=EXCLUDED.status,
+  upstream_currency=EXCLUDED.upstream_currency,upstream_actual_cost=EXCLUDED.upstream_actual_cost
+WHERE ROW(b.local_credits,b.upstream_credits,b.diff_credits,b.status,b.upstream_currency,b.upstream_actual_cost) IS DISTINCT FROM
+  ROW(EXCLUDED.local_credits,EXCLUDED.upstream_credits,EXCLUDED.diff_credits,EXCLUDED.status,
+      EXCLUDED.upstream_currency,EXCLUDED.upstream_actual_cost)`
 
 // Refresh the same three completed Shanghai days as the upstream day sync.
 // The hourly maintenance pass lets late bills and receipts correct a check.

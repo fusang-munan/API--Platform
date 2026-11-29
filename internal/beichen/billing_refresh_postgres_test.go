@@ -113,7 +113,8 @@ VALUES($1,'CC1',sha256('cc1-fixture'::bytea),false)`, key)
 		t.Helper()
 		var id int64
 		var versions int
-		if err := db.QueryRowContext(ctx, `SELECT max(id),count(*) FROM beichen_multiplier_versions WHERE credential_id=$1`, key).
+		if err := db.QueryRowContext(ctx, `SELECT max(id),count(*) FROM beichen_multiplier_versions
+WHERE credential_id=$1 AND stale_at IS DISTINCT FROM effective_at`, key).
 			Scan(&id, &versions); err != nil || versions != count {
 			t.Fatalf("expected %d multiplier versions, got %d: %v", count, versions, err)
 		}
@@ -142,6 +143,7 @@ VALUES($1,'CC1',sha256('cc1-fixture'::bytea),false)`, key)
 	exec("INSERT INTO organizations(id,name,created_at,updated_at) VALUES($1,'Fixture Org',now(),now())", org)
 	exec(`INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at)
 VALUES($1,'Fixture Student','learner@example.test','fixture','student',now(),now())`, student)
+	exec("INSERT INTO student_profiles(id,user_id,created_at,updated_at) VALUES(gen_random_uuid(),$1,now(),now())", student)
 	exec(`INSERT INTO projects(id,organization_id,name,monthly_credit_quota_milli,created_at,updated_at)
 VALUES($1,$2,'Fixture Project',10000,now(),now())`, project, org)
 	exec(`INSERT INTO project_members(id,project_id,user_id,monthly_credit_quota_milli,created_at)
@@ -182,8 +184,12 @@ VALUES(gen_random_uuid(),$1,$2,$3,$4,'anthropic','active',10,now(),now())`, scho
 	if err := service.SyncCredential(ctx, provider, key); err != nil {
 		t.Fatal(err)
 	}
-	if directoryReads.Load() != 4 {
-		t.Fatal("manual sync must read the selected group's price and Key capability")
+	if directoryReads.Load() != 5 {
+		t.Fatalf("manual sync must read the price, Key capability and website Key group metadata, reads=%d", directoryReads.Load())
+	}
+	if keys, err := service.WebsiteKeys(ctx, provider); err != nil || keys.Status != "current" || len(keys.Keys) != 1 ||
+		keys.Keys[0].GroupID == nil || *keys.Keys[0].GroupID != 60 {
+		t.Fatalf("manual sync did not refresh the website Key group: %+v %v", keys, err)
 	}
 	view := overview()
 	current := billing(view, "current", "0.6", 60)

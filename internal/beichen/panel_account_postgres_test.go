@@ -46,7 +46,6 @@ func TestBeichenPanelAccountPasswordPostgres(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	service.now = func() time.Time { return now }
 	restarted.now = service.now
-	service.ConfigurePanelFallback("unused-panel-environment-token")
 
 	const email = "session@example.test"
 	const password = "fixture-only-panel-password"
@@ -129,6 +128,7 @@ func TestBeichenPanelAccountPasswordPostgres(t *testing.T) {
 			t.Fatalf("登录失败未按中文状态记录，第 %d 次: %v", i, err)
 		}
 	}
+	service.ConfigurePanelFallback("unused-panel-environment-token")
 	if _, _, err := service.managedPanelAuthorization(ctx, provider, "another-old-token"); err == nil || reads.Load() != 0 {
 		t.Fatal("失败的存储账号允许使用旧 Token")
 	}
@@ -140,6 +140,14 @@ func TestBeichenPanelAccountPasswordPostgres(t *testing.T) {
 	account, _, err := readPanelAccount(ctx, db, provider)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := service.LoginPanelAccount(ctx, provider, actor, wrong); err == nil {
+		t.Fatal("a rejected replacement login reported success")
+	}
+	unchanged, _, err := readPanelAccount(ctx, db, provider)
+	if err != nil || unchanged.generation != account.generation || !bytes.Equal(unchanged.token, account.token) ||
+		!bytes.Equal(unchanged.password, account.password) || unchanged.failureCount != account.failureCount {
+		t.Fatalf("a rejected replacement login changed the original account: %v", err)
 	}
 	for _, field := range []struct {
 		data   []byte
@@ -196,6 +204,47 @@ func TestBeichenPanelAccountPasswordPostgres(t *testing.T) {
 		if strings.Contains(logs.String(), secret) || bytes.Contains(encoded, []byte(secret)) {
 			t.Fatal("日志或状态响应包含测试秘密")
 		}
+	}
+}
+
+func TestReviewPanelTokenRetriesForbiddenVerificationPostgres(t *testing.T) {
+	ctx, db, provider, actor, _ := newActionsPostgres(t)
+	service := New(db, switchTestManager(t))
+	now := time.Now().UTC().Truncate(time.Second)
+	service.now = func() time.Time { return now }
+	var attempts atomic.Int32
+	usePanelAuthFixture(t, service, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/auth/session" || r.Header.Get("Authorization") != "Bearer fixture-review-token" {
+			t.Error("unexpected verification request")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		fmt.Fprint(w, `{"code":0,"data":{"authenticated":true}}`)
+	})
+	view, err := service.LoginPanelAccount(ctx, provider, actor, PanelAccountLogin{Mode: panelModeToken, Token: "fixture-review-token"})
+	if err != nil || view.Status != panelStatePending || view.LastVerifiedAt != nil {
+		t.Fatalf("a newly stored token was not pending: %+v %v", view, err)
+	}
+	view, err = service.VerifyPanelAccount(ctx, provider)
+	if err != nil || view.Status != panelStateError || view.LastVerifiedAt != nil {
+		t.Fatalf("a 403 was treated as expiration or success: %+v %v", view, err)
+	}
+	account, _, err := readPanelAccount(ctx, db, provider)
+	if err != nil || account.nextAttempt == nil || !account.nextAttempt.After(now) || len(account.token) == 0 {
+		t.Fatalf("temporary rejection did not keep the token and a retry deadline: %v", err)
+	}
+	if _, _, err := service.storedPanelAuthorization(ctx, provider); err == nil || attempts.Load() != 1 {
+		t.Fatalf("verification was retried before its deadline: %v", err)
+	}
+	now = account.nextAttempt.Add(time.Second)
+	auth, found, err := service.storedPanelAuthorization(ctx, provider)
+	if err != nil || !found || !auth.verified || attempts.Load() != 2 {
+		t.Fatalf("background authorization did not verify the same token: found=%t verified=%t attempts=%d err=%v",
+			found, auth.verified, attempts.Load(), err)
 	}
 }
 
@@ -325,7 +374,7 @@ func TestBeichenPanelAccountTokenAndCrawlPostgres(t *testing.T) {
 	service.now = func() time.Time { return now }
 	exp := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"exp":%d}`, now.Add(time.Minute).Unix())))
 	view, err = service.LoginPanelAccount(ctx, provider, actor, PanelAccountLogin{Mode: "token", Token: "header." + exp + ".signature"})
-	if err != nil || view.ExpiresAt == nil || view.Status != "active" {
+	if err != nil || view.ExpiresAt == nil || view.Status != "pending" || view.LastVerifiedAt != nil {
 		t.Fatalf("无法读出 Token 到期时间: %v", err)
 	}
 	now = now.Add(time.Minute)

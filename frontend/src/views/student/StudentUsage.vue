@@ -115,7 +115,7 @@ const keySummaries = computed(() => projectSummaries.value.flatMap(({ project, k
 
 function tokenSample(value: unknown) {
   const count = formatUsageTokenCount(value)
-  return count === '—' ? '无样本' : count
+  return count === '—' ? '未回报' : count
 }
 
 function tokenCoverage(metrics: StudentUsageFields) {
@@ -153,7 +153,11 @@ const modelColumns: Array<{
     value: model => isUsageCount(model.calls) ? formatUsageCount(model.calls) : '未回报',
     numeric: true,
   },
-  { label: 'Token', value: model => tokenSample(model.tokens?.total), detail: tokenCoverage, numeric: true },
+  { label: '普通输入（净输入）', value: model => tokenSample(model.tokens?.input), numeric: true },
+  { label: '输出', value: model => tokenSample(model.tokens?.output), numeric: true },
+  { label: '缓存读', value: model => tokenSample(model.tokens?.cache_read), numeric: true },
+  { label: '缓存写', value: model => tokenSample(model.tokens?.cache_write), numeric: true },
+  { label: '总 Token', value: model => tokenSample(model.tokens?.total), detail: tokenCoverage, numeric: true },
   {
     label: '缓存命中率',
     value: cacheRate,
@@ -249,13 +253,17 @@ const callTime = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', dateStyle: 'medium', timeStyle: 'medium',
 })
 const callTokenFields = [
-  { field: 'input_tokens', label: '输入' },
+  { field: 'input', label: '普通输入（净输入）' },
+  { field: 'output', label: '输出' },
+  { field: 'cache_read', label: '缓存读' },
+  { field: 'cache_write', label: '缓存写' },
+  { field: 'total', label: '已知总 Token' },
+] as const
+const receiptTokenFields = [
+  { field: 'input_tokens', label: '普通输入（净输入）' },
   { field: 'output_tokens', label: '输出' },
   { field: 'cache_read_tokens', label: '缓存读' },
   { field: 'cache_write_tokens', label: '缓存写' },
-] as const
-const receiptTokenFields = [
-  ...callTokenFields,
   { field: 'total_tokens', label: '总 Token' },
 ] as const
 const usageStateLabels: Record<string, string> = {
@@ -274,10 +282,41 @@ const usageReasonLabels: Record<string, string> = {
   inconsistent_token_breakdown: '分项用量不一致',
   inconsistent_token_total: '总量与分项不一致',
 }
+const settlementStateLabels: Record<string, string> = {
+  charged: '已扣费（已结算）', pending_review: '待核账', released: '未扣费（已释放）',
+  failed: '未扣费（结算失败）', pending: '处理中',
+}
+const recheckLabels: Record<string, string> = {
+  completed: '已完成', automatic: '后台自动重查', none: '无需重查',
+}
+const receiptSettlementSourceLabels: Record<string, string> = {
+  receipt_actual_cost: '北辰实扣回执折算', receipt_usage_price: '北辰回报用量与报价',
+  gateway_usage_price: '网关用量与报价', teacher_manual_price: '教师手动价', legacy: '历史账目',
+}
 
 function receiptAppliedLabel(applied: boolean | null) {
   if (typeof applied !== 'boolean') return '暂无匹配回执'
   return applied ? '已用回执补记' : '已匹配回执，未用于补记'
+}
+
+const receiptSourceLabels: Record<string, string> = {
+  gateway_usage_price: '网关用量与报价',
+  receipt_usage_price: '北辰回报用量与报价',
+  receipt_actual_cost: '北辰实扣回执折算',
+  confirmed_tokens_only: '仅按已确认 Token 计价',
+  estimated_unique_amount: '依据唯一金额自动结算',
+  legacy: '历史账目',
+}
+
+function receiptSource(value: string | null | undefined) {
+  return value ? `${value}（${receiptSourceLabels[value] ?? '来源待核'}）` : '未回报'
+}
+
+function recentAmount(call: StudentRecentCall) {
+  if (call.credits != null) return `${formatUsageCredits(call.credits)} 积分`
+  if (call.billing_state === 'pending_review' || call.status === 'pending_review') return '待核账，未计入已扣'
+  if (call.billing_state === 'failed' || call.billing_state === 'released') return '未扣费'
+  return '未回报'
 }
 
 const recentRanges: { value: StudentRecentRange; label: string }[] = [
@@ -292,6 +331,7 @@ const recentOpen = ref(false)
 const recentRange = ref<StudentRecentRange>('today')
 const recentCalls = ref<StudentRecentCall[]>([])
 const recentCursor = ref<string | null>(null)
+const recentWindow = ref<{ range: StudentRecentRange; start: string | null; end: string | null }>()
 const recentLoading = ref(false)
 const recentError = ref('')
 const expandedCallID = ref('')
@@ -301,6 +341,7 @@ async function loadRecent() {
   if (!recentOpen.value || recentRequest) return
   const request = new AbortController()
   recentRequest = request
+  const requestedCursor = recentCursor.value
   recentLoading.value = true
   recentError.value = ''
   try {
@@ -309,6 +350,19 @@ async function loadRecent() {
     if (!Array.isArray(page?.items) || !page.items.every(call =>
       typeof call?.id === 'string' && typeof call.created_at === 'string' && Number.isFinite(Date.parse(call.created_at)),
     )) throw new Error('Invalid student recent calls')
+    if (page.range != null) {
+      const pageWindow = {
+        range: page.range,
+        start: typeof page.range_start === 'string' ? page.range_start : null,
+        end: typeof page.range_end === 'string' ? page.range_end : null,
+      }
+      if (pageWindow.range !== recentRange.value) throw new Error('最近调用范围与当前筛选不一致')
+      if (requestedCursor && recentWindow.value &&
+        (pageWindow.range !== recentWindow.value.range || pageWindow.start !== recentWindow.value.start || pageWindow.end !== recentWindow.value.end)) {
+        throw new Error('最近调用翻页范围已变化，已保留现有结果')
+      }
+      if (!requestedCursor) recentWindow.value = pageWindow
+    }
     recentCalls.value = [...recentCalls.value, ...page.items]
     recentCursor.value = typeof page.next_cursor === 'string' && page.next_cursor ? page.next_cursor : null
   } catch (error) {
@@ -327,6 +381,7 @@ function setRecentRange(range: StudentRecentRange) {
   recentRange.value = range
   recentCalls.value = []
   recentCursor.value = null
+  recentWindow.value = undefined
   recentLoading.value = false
   recentError.value = ''
   expandedCallID.value = ''
@@ -375,7 +430,7 @@ onBeforeUnmount(() => recentRequest?.abort())
                     <time class="muted" :datetime="call.created_at">{{ callTime.format(new Date(call.created_at)) }}</time>
                   </span>
                   <span class="usage-recent-amount">
-                    <strong>{{ formatUsageCredits(call.credits) }} 积分</strong>
+                    <strong>{{ recentAmount(call) }}</strong>
                     <small class="muted">{{ billingStateLabels[call.billing_state] ?? statusLabel(call.billing_state) }}</small>
                   </span>
                   <ChevronDown :size="16" aria-hidden="true" />
@@ -390,7 +445,7 @@ onBeforeUnmount(() => recentRequest?.abort())
                     </dl>
                     <dl class="usage-receipt-tokens" aria-label="Token 明细">
                       <div v-for="{ field, label } in callTokenFields" :key="field">
-                        <dt>{{ label }}</dt><dd>{{ tokenSample(call[field]) }}</dd>
+                        <dt>{{ label }}</dt><dd>{{ tokenSample(call.tokens[field]) }}</dd>
                       </div>
                     </dl>
                   </div>
@@ -433,8 +488,25 @@ onBeforeUnmount(() => recentRequest?.abort())
                 <dt>时间（北京时间）</dt>
                 <dd><time :datetime="receipt.created_at">{{ callTime.format(new Date(receipt.created_at)) }}</time></dd>
               </div>
-              <div><dt>已扣积分</dt><dd>{{ formatUsageCredits(receipt.charged_credits) }}</dd></div>
-              <div><dt>结算状态</dt><dd>{{ billingStateLabels[receipt.billing_state] ?? statusLabel(receipt.billing_state) }}</dd></div>
+              <div><dt>已扣积分</dt><dd>
+                <template v-if="receipt.charged_credits != null">
+                  {{ formatUsageCredits(receipt.charged_credits) }} 积分
+                  <small class="beichen-note">{{ receipt.receipt_applied ? '回执补记' : '已结算' }}</small>
+                </template>
+                <template v-else-if="receipt.settlement_state === 'pending_review'">
+                  待核<template v-if="receipt.pending_credits"> · 预留 {{ receipt.pending_credits }} 积分</template>
+                </template>
+                <template v-else>未扣费</template>
+              </dd></div>
+              <div><dt>base_credits（基础积分）</dt><dd>{{ receipt.base_credits ?? '未回报' }}</dd></div>
+              <div><dt>school_multiplier（学校倍率）</dt><dd>{{ receipt.school_multiplier ?? '未回报' }}</dd></div>
+              <div><dt>actual_cost（北辰余额单位）</dt><dd>{{ receipt.actual_cost ?? '未回报' }}</dd></div>
+              <div><dt>amount_source</dt><dd>{{ receiptSource(receipt.amount_source) }}</dd></div>
+              <div><dt>base_source（基础积分依据）</dt><dd>{{ receiptSource(receipt.base_source) }}</dd></div>
+              <div><dt>结算状态</dt><dd>{{ settlementStateLabels[receipt.settlement_state] ?? statusLabel(receipt.settlement_state) }}</dd></div>
+              <div><dt>结算依据</dt><dd>{{ receipt.settlement_source ? receiptSettlementSourceLabels[receipt.settlement_source] ?? receipt.settlement_source : '未扣费' }}</dd></div>
+              <div><dt>原因码</dt><dd>{{ receipt.reason_code ?? '无' }}<small v-if="receipt.reason_code" class="beichen-note"> · {{ usageReasonLabels[receipt.reason_code] ?? '待人工核对' }}</small></dd></div>
+              <div><dt>自动重查</dt><dd>{{ recheckLabels[receipt.recheck_state] ?? receipt.recheck_state }}</dd></div>
               <div><dt>渠道</dt><dd>{{ receipt.channel }}</dd></div>
               <div class="usage-receipt-status"><dt>回执状态</dt><dd>{{ receiptAppliedLabel(receipt.receipt_applied) }}</dd></div>
             </dl>
@@ -503,9 +575,10 @@ onBeforeUnmount(() => recentRequest?.abort())
                   <dl class="usage-key-details">
                     <div><dt>在途积分</dt><dd>{{ formatUsageCredits(studentInFlightCredits(key)) }}</dd></div>
                     <div><dt>本项目个人可用积分</dt><dd>{{ formatUsageCredits(studentKeyAvailable(key)) }}</dd></div>
-                    <div>
-                      <dt>Token</dt><dd>{{ tokenSample(key.tokens?.total) }}</dd>
-                      <small v-if="tokenCoverage(key)">{{ tokenCoverage(key) }}</small>
+                    <div class="usage-key-tokens">
+                      <dt>Token 分项</dt>
+                      <dd>普通输入（净输入）{{ tokenSample(key.tokens?.input) }} · 输出 {{ tokenSample(key.tokens?.output) }} · 缓存读 {{ tokenSample(key.tokens?.cache_read) }} · 缓存写 {{ tokenSample(key.tokens?.cache_write) }}</dd>
+                      <small>已知总 Token {{ tokenSample(key.tokens?.total) }} · {{ tokenCoverage(key) || '完整性未知' }}</small>
                     </div>
                     <div>
                       <dt>缓存命中率</dt><dd>{{ cacheRate(key) }}</dd>
@@ -559,6 +632,9 @@ onBeforeUnmount(() => recentRequest?.abort())
                   <span class="usage-project-balance">{{ balance.label }}<strong>{{ formatUsageCredits(balance.amount) }}</strong></span>
                   <span v-if="isUsageCount(project.calls)">已结算 {{ formatUsageCount(project.calls) }} 次</span>
                 </div>
+                <p v-if="Number(project.legacy_aggregate_gap)" class="usage-review">
+                  {{ project.legacy_aggregate_gap_note || '历史汇总缺明细' }}：{{ formatUsageCredits(project.legacy_aggregate_gap || '0') }} 积分
+                </p>
                 <p v-if="pendingReview" class="usage-review">{{ pendingReview }}</p>
               </div>
               <button class="button ghost usage-disclosure" type="button"

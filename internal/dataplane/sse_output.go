@@ -10,11 +10,12 @@ import (
 // Only generated output or a protocol terminal event can settle the charge.
 func sseHasOutput(adapter modelbinding.Adapter, eventType string, payload map[string]json.RawMessage) bool {
 	switch adapter {
-	case modelbinding.AdapterOpenaiResponses:
+	case modelbinding.AdapterOpenaiResponses, modelbinding.AdapterOpenaiRealtime:
 		switch eventType {
 		case "response.output_text.delta", "response.refusal.delta", "response.function_call_arguments.delta",
 			"response.custom_tool_call_input.delta", "response.reasoning_summary_text.delta", "response.reasoning_text.delta",
-			"response.output_audio.delta", "response.output_audio_transcript.delta":
+			"response.output_audio.delta", "response.output_audio_transcript.delta",
+			"response.audio.delta", "response.audio_transcript.delta", "response.text.delta":
 			return hasText(payload, "delta")
 		case "response.output_text.done", "response.reasoning_summary_text.done", "response.reasoning_text.done":
 			return hasText(payload, "text")
@@ -59,6 +60,11 @@ func sseHasOutput(adapter modelbinding.Adapter, eventType string, payload map[st
 				}
 			}
 		}
+	case modelbinding.AdapterOpenaiImages:
+		return (eventType == "image_generation.partial_image" || eventType == "image_edit.partial_image" ||
+			eventType == "image_generation.completed" || eventType == "image_edit.completed") && hasText(payload, "b64_json", "url")
+	case modelbinding.AdapterOpenaiAudio:
+		return (eventType == "transcript.text.delta" || eventType == "transcript.text.done") && hasText(payload, "delta", "text")
 	default:
 		for _, choice := range sseObjects(payload["choices"]) {
 			if hasText(choice, "text") || hasChatOutput(jsonObject(choice["delta"])) || hasChatOutput(jsonObject(choice["message"])) {

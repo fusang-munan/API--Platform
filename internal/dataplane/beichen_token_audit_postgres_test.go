@@ -160,6 +160,23 @@ func TestBeichenGeminiIncompleteGenerationStaysPendingPostgres(t *testing.T) {
 		WHERE id=$1`, fx.binding); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := fx.db.ExecContext(ctx, `INSERT INTO beichen_multiplier_versions(credential_id,multiplier)
+VALUES($1,0.60)`, fx.credential); err != nil {
+		t.Fatal(err)
+	}
+	var mode string
+	var base, factor, input, output, cacheRead, cacheWrite sql.NullInt64
+	if err := fx.db.QueryRowContext(ctx, `SELECT mode,upstream_version,multiplier_version,
+school_input::bigint,school_output::bigint,school_cache_read::bigint,school_cache_write::bigint
+FROM beichen_price_at($1,$2,statement_timestamp())`,
+		fx.credential, upstreamModel).Scan(&mode, &base, &factor, &input, &output, &cacheRead, &cacheWrite); err != nil {
+		t.Fatal(err)
+	}
+	if mode != "follow" || !base.Valid || !factor.Valid || input.Int64 != 1200000 ||
+		output.Int64 != 6000000 || cacheRead.Int64 != 60000 || cacheWrite.Int64 != 1500000 {
+		t.Fatalf("fixture has no effective 0.60 school quote: mode=%s base=%v factor=%v rates=%v/%v/%v/%v",
+			mode, base, factor, input, output, cacheRead, cacheWrite)
+	}
 	cases := []struct{ name, body, contentType string }{
 		{"sse late output without usage", "data: {\"usageMetadata\":{\"promptTokenCount\":10,\"totalTokenCount\":10}}\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"late\"}]},\"finishReason\":\"STOP\"}]}\n\n", "text/event-stream"},
 		{"array one candidate unfinished", `[{"candidates":[{"index":0,"content":{"parts":[{"text":"a"}]}},{"index":1,"content":{"parts":[{"text":"b"}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}},{"candidates":[{"index":0,"finishReason":"STOP"}]}]`, "application/json"},
@@ -199,6 +216,82 @@ func TestBeichenGeminiIncompleteGenerationStaysPendingPostgres(t *testing.T) {
 					state, charged, usageState, reason)
 			}
 		})
+	}
+}
+
+func TestBeichenReportedModelCaseUsesDispatchQuotePostgres(t *testing.T) {
+	ctx := context.Background()
+	fx := newBeichenGatewayFixture(t, ctx)
+	const catalogModel = "Review-Case-Exact"
+	const dispatchedModel = "REVIEW-CASE-EXACT"
+	if _, err := fx.db.ExecContext(ctx, `UPDATE provider_model_catalog SET model_id=$2
+WHERE provider_id=$1 AND credential_id=$3`, fx.provider, catalogModel, fx.credential); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.db.ExecContext(ctx, `UPDATE model_bindings SET upstream_model_name=$2 WHERE id=$1`,
+		fx.binding, dispatchedModel); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.db.ExecContext(ctx, `INSERT INTO beichen_price_versions
+(credential_id,model,track,basis,source,actor_id,input_rate,output_rate,cache_read_rate,cache_write_rate)
+VALUES($1,$2,'school','manual','teacher',$3,1000000,1000000,1000000,1000000)`,
+		fx.credential, catalogModel, fx.teacher); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.db.ExecContext(ctx, `INSERT INTO beichen_datasets(credential_id,kind,last_success)
+VALUES($1,'catalog',now()) ON CONFLICT(credential_id,kind) DO UPDATE SET last_success=EXCLUDED.last_success`,
+		fx.credential); err != nil {
+		t.Fatal(err)
+	}
+
+	credits := make(map[string]string)
+	for _, reported := range []string{catalogModel, dispatchedModel} {
+		t.Run(reported, func(t *testing.T) {
+			requestID := uuid.NewString()
+			forwarded := ""
+			fx.gateway.client.Transport = beichenGatewayTestTransport(func(r *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var payload map[string]any
+				if json.Unmarshal(body, &payload) != nil {
+					t.Fatalf("forwarded body is invalid JSON: %s", body)
+				}
+				forwarded, _ = payload["model"].(string)
+				httptrace.ContextClientTrace(r.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+				response := fmt.Sprintf(`{"type":"response.completed","response":{"id":%q,"model":%q,"status":"completed",`+
+					`"usage":{"input_tokens":1000,"output_tokens":0,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0}}}}`,
+					"resp_"+requestID, reported)
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+					Body: io.NopCloser(strings.NewReader(response))}, nil
+			})
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses",
+				strings.NewReader(`{"model":"`+publicModel+`","input":"case fixture"}`)).WithContext(ctx)
+			req.Header.Set("Authorization", "Bearer "+studentKey)
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			fx.gateway.ServeHTTP(w, req.WithContext(usage.WithRequestID(req.Context(), requestID)))
+			if w.Code != http.StatusOK {
+				t.Fatalf("gateway returned %d: %s", w.Code, w.Body.String())
+			}
+			if forwarded != dispatchedModel {
+				t.Fatalf("forwarded model=%q, want binding spelling %q", forwarded, dispatchedModel)
+			}
+			var state, booked, priceModel, sentModel string
+			var priced bool
+			err := fx.db.QueryRowContext(ctx, `SELECT beichen_state,COALESCE(trim_scale(beichen_credit_exact)::text,''),
+COALESCE(beichen_dispatch_model,''),COALESCE(upstream_model_name,''),beichen_price_at IS NOT NULL
+FROM gateway_calls WHERE request_id=$1`, requestID).Scan(&state, &booked, &priceModel, &sentModel, &priced)
+			if err != nil || state != "charged" || !priced || priceModel != catalogModel || sentModel != dispatchedModel {
+				t.Fatalf("case variant state=%s booked=%s price=%q sent=%q priced=%t (%v)",
+					state, booked, priceModel, sentModel, priced, err)
+			}
+			credits[reported] = booked
+		})
+	}
+	if credits[catalogModel] == "" || credits[catalogModel] != credits[dispatchedModel] {
+		t.Fatalf("reported model case changed the quote: catalog=%q dispatched=%q", credits[catalogModel], credits[dispatchedModel])
 	}
 }
 

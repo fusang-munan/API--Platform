@@ -1,8 +1,8 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { authAPI } from '../api/auth'
-import { token } from '../api/client'
-import type { LoginChallenge, Role, User } from '../api/types'
+import { bindSessionRefresh, token } from '../api/client'
+import type { LoginChallenge, Role, Session, User } from '../api/types'
 
 export const useAuthStore = defineStore('auth', () => {
   const user = ref<User | null>(null)
@@ -13,24 +13,54 @@ export const useAuthStore = defineStore('auth', () => {
   const isAuthenticated = computed(() => Boolean(user.value && token.get()))
   let bootstrapFlight: Promise<void> | null = null
 
+  function clearSession() {
+    token.set(null)
+    user.value = null
+    identity.value = null
+    identities.value = []
+  }
+
+  function applySession(session: Session) {
+    user.value = session.user
+    identity.value = session.identity
+    if (session.identities) identities.value = session.identities
+    else if (!identities.value.includes(session.identity)) identities.value = [session.identity]
+  }
+
+  async function establishSession(session: Session) {
+    applySession(session)
+    token.set(session.access_token)
+    ready.value = true
+    if (!session.identities) {
+      // Older servers returned the full list only from /me.
+      try { await loadMe() } catch { /* the session response still establishes the selected identity */ }
+    }
+  }
+
+  bindSessionRefresh({
+    update(session) {
+      if (session.user.id !== user.value?.id || session.identity !== identity.value) {
+        clearSession()
+        // Reload the workspace with the browser's current session. Retire old
+        // components before any of their requests can use the new identity.
+        window.location.replace('/')
+        return false
+      }
+      applySession(session)
+      return true
+    },
+    expired: clearSession,
+  })
+
   async function bootstrap() {
     if (ready.value) return
     if (!bootstrapFlight) {
       bootstrapFlight = (async () => {
         try {
           const session = await authAPI.refresh()
-          token.set(session.access_token)
-          user.value = session.user
-          identity.value = session.identity
-          const me = await authAPI.me()
-          user.value = me.user
-          identity.value = me.identity
-          identities.value = me.identities
+          if (!ready.value) await establishSession(session)
         } catch {
-          token.set(null)
-          user.value = null
-          identity.value = null
-          identities.value = []
+          if (!ready.value) clearSession()
         } finally {
           ready.value = true
         }
@@ -57,26 +87,15 @@ export const useAuthStore = defineStore('auth', () => {
   async function completeSession(selected: Role) {
     loading.value = true
     try {
-      const session = await authAPI.createSession(selected)
-      token.set(session.access_token)
-      user.value = session.user
-      identity.value = session.identity
-      const me = await authAPI.me()
-      user.value = me.user
-      identity.value = me.identity
-      identities.value = me.identities
+      await establishSession(await authAPI.createSession(selected))
     } finally {
       loading.value = false
     }
   }
 
   async function logout() {
-    try { await authAPI.logout() } finally {
-      token.set(null)
-      user.value = null
-      identity.value = null
-      identities.value = []
-    }
+    await authAPI.logout()
+    clearSession()
   }
 
   async function loadMe() {

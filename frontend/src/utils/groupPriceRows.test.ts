@@ -75,6 +75,15 @@ describe('当前 Key 分组价格行', () => {
     expect(row?.effective_rate).toBe('0.6')
   })
 
+  it('跨组参考价只取当前组所在平台的同一型号', () => {
+    const current = location({ id: 16 }, null, { platform: 'anthropic' })
+    const same = location({ id: 0 }, claudePrice, { price_scope: 'platform', platform: 'anthropic' })
+    const other = location({ id: 0 }, { ...claudePrice, input_price: '0.0009' },
+      { price_scope: 'platform', platform: 'other', observed_at: '2026-11-22T00:00:00Z' })
+    expect(buildCurrentGroupPriceRow([other, current, same], 16)?.official.input).toBe('4')
+    expect(buildCurrentGroupPriceRow([other, current], 16)?.official.input).toBeNull()
+  })
+
   it('表头生效倍率优先 account_rate，并单独说明分组倍率差异', () => {
     const row = buildCurrentGroupPriceRow([
       location({ id: 10, name: 'GPT 分组', status: 'active', rate_multiplier: '0.24' },

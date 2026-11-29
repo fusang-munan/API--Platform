@@ -19,11 +19,18 @@ func (s *Service) ConfigurePanelFallback(token string) {
 	s.panelFallback = strings.TrimSpace(token)
 }
 
-func (s *Service) managedPanelAuthorization(ctx context.Context, provider uuid.UUID, fallback string) (panelAuthorization, bool, error) {
+func (s *Service) managedPanelAuthorization(ctx context.Context, provider uuid.UUID, fallback string) (authorization panelAuthorization, managed bool, resultErr error) {
 	account, stored, err := s.loadStoredPanelAccount(ctx, provider)
 	if err != nil {
 		return panelAuthorization{}, true, err
 	}
+	defer func() {
+		if !authorization.checkAccount {
+			authorization.accountGeneration = account.generation
+			authorization.checkAccount = s.db != nil && provider != uuid.Nil
+		}
+		captureWebsiteSession(ctx, authorization)
+	}()
 	if stored && panelAccountCleared(account) {
 		if s.deliveredWebSessionConfigured() {
 			return panelAuthorization{delivered: true}, false, nil
@@ -74,9 +81,15 @@ func readWithPanelAuthorization[T any](ctx context.Context, service *Service, pr
 
 func readWithPanelSession[T any](ctx context.Context, service *Service, provider uuid.UUID,
 	authorization panelAuthorization, retry bool, read func(panelAuthorization) (T, error)) (T, error) {
+	doRead := read
+	read = func(auth panelAuthorization) (T, error) {
+		captureWebsiteSession(ctx, auth)
+		return doRead(auth)
+	}
 	if authorization.delivered {
 		return readWithCapturedPanelSession(ctx, service, retry, func(auth panelAuthorization) (T, error) {
 			auth.delivered = true
+			auth.accountGeneration, auth.checkAccount = authorization.accountGeneration, authorization.checkAccount
 			return read(auth)
 		})
 	}
@@ -87,11 +100,15 @@ func readWithPanelSession[T any](ctx context.Context, service *Service, provider
 	if !panelAuthFailed(err) {
 		return value, err
 	}
+	if authorization.checkAccount && len(authorization.tokenVersion) != 0 && !panelSessionExpired(err) {
+		return value, errors.Join(err, service.markPanelTemporarilyUnavailable(ctx, provider, authorization, err))
+	}
 	if authorization.local {
 		renewed, err := service.localLoginAuthorization(ctx, authorization.bearer)
 		if err != nil {
 			return value, err
 		}
+		renewed.accountGeneration, renewed.checkAccount = authorization.accountGeneration, authorization.checkAccount
 		value, err = read(renewed)
 		if panelAuthFailed(err) {
 			return value, localSessionError(err)
@@ -106,9 +123,13 @@ func readWithPanelSession[T any](ctx context.Context, service *Service, provider
 		if !retry || renewed.bearer == authorization.bearer {
 			return value, errors.New("本次检测使用的北辰网页会话遭到拒绝，请查看学校服务器会话状态后重试")
 		}
+		renewed.accountGeneration, renewed.checkAccount = authorization.accountGeneration, authorization.checkAccount
 		return read(renewed)
 	}
 	if authorization.tokenVersion == nil {
+		if !panelSessionExpired(err) {
+			return value, err
+		}
 		return value, errEnvironmentPanelToken
 	}
 	if err := service.markPanelRejected(ctx, provider, authorization, false); err != nil {
@@ -125,11 +146,14 @@ func readWithPanelSession[T any](ctx context.Context, service *Service, provider
 		return value, errors.New("北辰拒绝本次检查使用的 Token，网页会话已更新，请重新运行 check")
 	}
 	value, err = read(renewed)
-	if panelAuthFailed(err) {
+	if panelSessionExpired(err) {
 		if err := service.markPanelRejected(ctx, provider, renewed, true); err != nil {
 			return value, err
 		}
 		return value, errors.New("续期后北辰渠道页仍拒绝网页会话")
+	}
+	if panelAuthFailed(err) {
+		return value, errors.Join(err, service.markPanelTemporarilyUnavailable(ctx, provider, renewed, err))
 	}
 	if err == nil {
 		err = service.notePanelVerified(ctx, provider, renewed, false)
@@ -137,28 +161,47 @@ func readWithPanelSession[T any](ctx context.Context, service *Service, provider
 	return value, err
 }
 
-// Hold the version stable until the snapshot transaction commits. Database
-// logins use the row lock, and captured sessions use the refresh mutex.
-func (s *Service) lockWebsiteSessionVersion(ctx context.Context, tx *sql.Tx, provider uuid.UUID, version []byte) (bool, func(), error) {
-	if version == nil {
-		return true, nil, nil
+type websiteSessionVersion struct {
+	account uuid.UUID
+	token   []byte
+	fenced  bool
+}
+
+type websiteSessionVersionKey struct{}
+
+func captureWebsiteSession(ctx context.Context, auth panelAuthorization) {
+	if version, ok := ctx.Value(websiteSessionVersionKey{}).(*websiteSessionVersion); ok {
+		*version = websiteSessionVersion{account: auth.accountGeneration, token: auth.tokenVersion, fenced: auth.checkAccount}
 	}
-	if len(version) == capturedWebVersionSize {
+}
+
+// The account lock also covers the first database login and clears while a
+// delivered or environment session is doing a read.
+func (s *Service) lockWebsiteSessionVersion(ctx context.Context, tx *sql.Tx, provider uuid.UUID, version websiteSessionVersion) (bool, func(), error) {
+	if version.fenced {
+		if err := lockPanelAccount(ctx, tx, provider); err != nil {
+			return false, nil, err
+		}
+		var generation uuid.UUID
+		var token []byte
+		err := tx.QueryRowContext(ctx, `
+SELECT session_generation,token_ciphertext FROM beichen_panel_accounts WHERE provider_id=$1`, provider).Scan(&generation, &token)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return false, nil, err
+		}
+		if generation != version.account || len(version.token) > capturedWebVersionSize && !bytes.Equal(token, version.token) {
+			return false, nil, nil
+		}
+	}
+	if len(version.token) == capturedWebVersionSize {
 		account := s.webAccount
 		if account == nil {
 			return false, nil, nil
 		}
 		account.mu.Lock()
-		return account.generation == binary.BigEndian.Uint64(version), account.mu.Unlock, nil
+		return account.generation == binary.BigEndian.Uint64(version.token), account.mu.Unlock, nil
 	}
-	var current []byte
-	err := tx.QueryRowContext(ctx, `
-SELECT token_ciphertext FROM beichen_panel_accounts
-WHERE provider_id=$1 AND status='active' FOR SHARE`, provider).Scan(&current)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false, nil, err
-	}
-	return bytes.Equal(current, version), nil, nil
+	return true, nil, nil
 }
 
 func (s *Service) managedChannelQuote(ctx context.Context, access priceAccess, key string, group int64,

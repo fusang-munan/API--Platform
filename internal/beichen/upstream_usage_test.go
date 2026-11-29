@@ -264,6 +264,8 @@ func TestUpstreamUsageWithoutSchoolCallsPostgres(t *testing.T) {
 	count("SELECT count(*) FROM beichen_upstream_usage_rows", 406)
 	count("SELECT page FROM beichen_usage_checkpoints WHERE credential_id=$1", 5, creds[0])
 	badPage = false
+	count("SELECT count(*) FROM beichen_usage_checkpoints WHERE credential_id=$1 AND retry_at>clock_timestamp()", 1, creds[0])
+	exec("UPDATE beichen_usage_checkpoints SET retry_at=clock_timestamp()-interval '1 second' WHERE credential_id=$1", creds[0])
 	// New process state resumes the persisted cursor.
 	fresh := New(db, manager)
 	fresh.client = s.client
@@ -301,6 +303,23 @@ func TestUpstreamUsageWithoutSchoolCallsPostgres(t *testing.T) {
 		}
 	}
 	count("SELECT count(*) FROM beichen_upstream_usage_rows", 530)
+	rotatedKey := int64(51)
+	rotatedRow := receiptFixture(stamp, 510001, "rotation-fixture")
+	rotatedRow.KeyID = rotatedKey
+	history[51] = []receiptRow{rotatedRow}
+	if err := fresh.SetPanelAccess(ctx, provider, creds[0], uuid.MustParse(ProvisionActorID), PanelAccessInput{
+		Enabled: true, GroupID: 21, UpstreamKeyID: &rotatedKey, Token: "panel-fixture",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fresh.archiveUsage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	count("SELECT count(*) FROM beichen_usage_checkpoints WHERE credential_id=$1 AND upstream_key_id IN (41,51) AND confirmed_through IS NOT NULL", 2, creds[0])
+	report, err := fresh.Reconciliation(ctx, provider, "all", now)
+	if err != nil || report.Totals.Upstream.Requests != 531 {
+		t.Fatalf("new website Key displaced a confirmed archive: requests=%d, %v", report.Totals.Upstream.Requests, err)
+	}
 	count("SELECT count(*) FROM gateway_calls", 0)
 	count("SELECT count(*) FROM beichen_call_receipts", 0)
 	fresh.client.Transport = receiptTestTransport(func(*http.Request) (*http.Response, error) {
@@ -326,7 +345,7 @@ func TestUpstreamUsageWithoutSchoolCallsPostgres(t *testing.T) {
 		}
 		total += group.Rows
 	}
-	if total != 530 {
+	if total != 531 {
 		t.Fatalf("overview counted %d archived rows", total)
 	}
 }

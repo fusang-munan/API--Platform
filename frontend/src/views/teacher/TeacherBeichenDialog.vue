@@ -202,10 +202,10 @@ async function importCSV() {
   }, kind === 'usage_export' ? '明细已处理，请查看按日对账。' : 'CSV 已导入。', 'CSV 导入失败，请核对文件后重试')
 }
 
-function amount(value: number | string | null | undefined, unit: 'USD' | 'credit', digits = 6) {
+function amount(value: number | string | null | undefined, unit: 'USD' | 'credit' | '北辰余额单位', digits = 6) {
   const number = scaledNumber(value, digits, true)
   if (number == null) return '—'
-  return unit === 'USD' ? `${number} 单位` : `${number} credit`
+  return `${number} ${unit === 'USD' ? '单位' : unit}`
 }
 
 function trialCredits(row: BeichenComparison) {
@@ -353,8 +353,11 @@ async function savePrice() {
                         <span class="sr-only">北辰 </span>{{ count(row[field.upstream]) }}
                       </td>
                       <td class="numeric-cell">
-                        估算 {{ amount(row.estimated_upstream_micros, 'USD') }}<br>
-                        账单 {{ amount(row.billed_upstream_micros, 'USD') }}
+                        估算 {{ amount(row.estimated_upstream_micros, '北辰余额单位') }}<br>
+                        账单 <template v-if="row.upstream_actual_cost != null">{{ row.upstream_actual_cost }} {{ row.upstream_currency === 'unknown' ? '币种未知' : (row.upstream_currency ?? '北辰余额单位') }}</template>
+                        <template v-else-if="row.upstream_currency === 'mixed'">多种币种</template>
+                        <template v-else>{{ amount(row.billed_upstream_micros, '北辰余额单位') }}</template>
+                        <small v-if="row.website_key_ids?.length" class="muted">官网 Key {{ row.website_key_ids.join('、') }}</small>
                         <small v-if="row.upstream_usage_source" class="muted">{{ usageSourceLabels[row.upstream_usage_source] }}</small>
                       </td>
                       <td class="numeric-cell">{{ trialCredits(row) }}<br>未定价次数 {{ count(row.trial_unpriced_calls) }}</td>
@@ -401,8 +404,8 @@ async function savePrice() {
               </p>
               <template v-if="importKind === 'usage_export'">
                 <p :id="usageExportImpactId" class="muted">
-                  系统核对凭据名称和单日范围，按模型汇总为待核对补账。若该凭据已有自动同步确认的日账，整日以自动日账为准。
-                  已有手工日汇总也优先，后续同步到的自动日账可替代补账。
+                  系统核对凭据名称和单日范围，按模型汇总为待核对补账。Billed Cost 保留美元金额，人民币差额留空。
+                  若自动同步确认了账日，则使用官网日账和对应模型的手工更正。
                   若使用了默认「近 24 小时」范围，或记录不完整，请重新导出后再导入。
                 </p>
                 <p class="muted">文件含 IP 地址等使用明细，请勿将原文件或内容发到聊天、工单或日志。</p>

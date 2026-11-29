@@ -52,7 +52,10 @@ func TestFinalizeBillsTheReservedMultiplierOnce(t *testing.T) {
 	reservation := Reservation{
 		CallID: uuid.New(), OrganizationID: uuid.New(), ProjectID: uuid.New(), UserID: uuid.New(),
 		APIKeyID: uuid.New(), ModelID: uuid.New(), Month: Month(sentAt.Add(-2 * time.Second)), MultiplierMilli: 1450,
+		TurnID: uuid.New(), CallIndex: 7,
 	}
+	// A history repair moved this call after it was reserved.
+	currentTurn := uuid.New()
 	route := CallRoute{
 		ProviderID: uuid.New(), ProviderName: "test provider", CredentialID: uuid.New(),
 		BindingID: uuid.New(), UpstreamModelName: "actual-model", SentAt: sentAt,
@@ -64,7 +67,8 @@ func TestFinalizeBillsTheReservedMultiplierOnce(t *testing.T) {
 		mock.ExpectExec("SELECT id FROM users .*FOR NO KEY UPDATE").WithArgs(reservation.CallID, false).
 			WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectQuery(`SELECT beichen_state IS NOT NULL,billing_state='pending'`).WithArgs(reservation.CallID).
-			WillReturnRows(sqlmock.NewRows([]string{"routed", "pending", "expired"}).AddRow(false, affected != 0, false))
+			WillReturnRows(sqlmock.NewRows([]string{"routed", "pending", "expired", "turn_id", "call_index"}).
+				AddRow(false, affected != 0, false, currentTurn, 2))
 		mock.ExpectExec(`UPDATE gateway_calls SET billing_state=.*sent_at=COALESCE\(\$11::timestamptz,sent_at\) WHERE id=\$7 AND billing_state='pending'`).WithArgs(
 			"charged", "succeeded", "", "", route.ProviderID, route.ProviderName, reservation.CallID,
 			route.CredentialID, route.BindingID, route.UpstreamModelName, sentAt,
@@ -81,6 +85,10 @@ func TestFinalizeBillsTheReservedMultiplierOnce(t *testing.T) {
 				reservation.UserID, reservation.APIKeyID, reservation.ModelID, "", "", "", "", "", int64(1450), 1, 0,
 			).WillReturnResult(sqlmock.NewResult(0, 1))
 			mock.ExpectExec(`UPDATE monitored_inputs SET visible=true`).WithArgs(reservation.CallID).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectQuery(`FROM gateway_calls WHERE turn_id = \$1`).WithArgs(currentTurn).
+				WillReturnRows(sqlmock.NewRows([]string{"succeeded", "failed", "seconds", "stuck"}).AddRow(1, 0, 1, false))
+			mock.ExpectExec(`UPDATE gateway_call_turns SET`).WithArgs(currentTurn, 2, int64(1450), "succeeded").
 				WillReturnResult(sqlmock.NewResult(0, 1))
 		}
 		mock.ExpectQuery(`SELECT turn_id,COALESCE.*FOR UPDATE`).WithArgs(reservation.CallID).

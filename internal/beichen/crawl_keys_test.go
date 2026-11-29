@@ -16,7 +16,7 @@ import (
 )
 
 const crawlKeyChannelsFixture = `{"code":0,"data":[{"platforms":[
- {"platform":"anthropic","groups":[{"id":2,"name":"示例 CC1","rate_multiplier":0.15,"models":["fixture-claude","fixture-claude"]},
+ {"platform":"anthropic","groups":[{"id":2,"name":"示例 CC1","rate_multiplier":0.15,"models":["fixture-claude"]},
  {"id":99,"name":"空分组","models":[]}]},
  {"platform":"openai","models":[{"id":"fixture-openai"}],"groups":[{"id":10}]}
 ]}]}`
@@ -76,7 +76,7 @@ func TestBeichenCrawlWebsiteKeys(t *testing.T) {
 	bearer, cc2Secret := uuid.NewString(), "sk-"+uuid.NewString()
 	cc1Secret, deniedSecret := "sk-"+uuid.NewString(), "sk-"+uuid.NewString()
 	channels := strings.Replace(crawlKeyChannelsFixture, `"id":"fixture-openai"`, `"id":"fixture-openai","pricing":{"input_price":{}}`, 1)
-	channels = strings.Replace(channels, `"fixture-claude","fixture-claude"`, `"fixture-claude","fixture-claude","fixture-only-group"`, 1)
+	channels = strings.Replace(channels, `"fixture-claude"]`, `"fixture-claude","fixture-only-group"]`, 1)
 	keyBody := crawlKeyListFixture(cc2Secret, cc1Secret, deniedSecret)
 	models := map[string]crawlModelFixture{
 		"Bearer " + cc2Secret:    {http.StatusOK, `{"data":[]}`},

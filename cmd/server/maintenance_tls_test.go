@@ -3,14 +3,70 @@ package main
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	httpapi "github.com/starprince1234/Nebula-api/internal/api/http"
 	"github.com/starprince1234/Nebula-api/internal/dataplane"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/labtls"
 )
+
+func TestMaintenanceListenerAndHealthcheckRequireValidIdentity(t *testing.T) {
+	const origin = "https://school.example:8443"
+	dir := t.TempDir()
+	bad := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bad, "identity.pem"), []byte("invalid identity"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Addr: "127.0.0.1:0", Handler: http.NotFoundHandler()}
+	if listener, _, err := openMaintenanceListener(server, bad, origin); err == nil {
+		listener.Close()
+		t.Fatal("invalid identity did not fail startup")
+	}
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	if listener, _, err := openMaintenanceListener(&http.Server{Addr: busy.Addr().String()}, dir, origin); err == nil {
+		listener.Close()
+		t.Fatal("blocked HTTPS listener did not fail startup")
+	}
+	listener, _, err := openMaintenanceListener(server, dir, origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = server.ServeTLS(listener, "", "") }()
+	defer server.Close()
+	ready := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health/ready" {
+			t.Errorf("unexpected health probe path %s", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ready.Close()
+	t.Setenv("HTTP_ADDRESS", strings.TrimPrefix(ready.URL, "http://"))
+	t.Setenv("LAB_MAINTENANCE_TLS_ADDR", listener.Addr().String())
+	t.Setenv("LAB_MAINTENANCE_TLS_ORIGIN", origin)
+	t.Setenv("LAB_MAINTENANCE_TLS_DIR", dir)
+	if err := checkMaintenanceEndpoint(); err != nil {
+		t.Fatalf("valid HTTPS listener: %v", err)
+	}
+	t.Setenv("LAB_MAINTENANCE_TLS_DIR", t.TempDir())
+	if err := checkMaintenanceEndpoint(); err == nil {
+		t.Fatal("HTTP-only health was accepted with a missing TLS identity")
+	}
+	t.Setenv("LAB_MAINTENANCE_TLS_DIR", dir)
+	_ = server.Close()
+	if err := checkMaintenanceEndpoint(); err == nil {
+		t.Fatal("HTTP-only health was accepted with a closed TLS listener")
+	}
+}
 
 func TestMaintenanceHTTPSUsesNormalAuthentication(t *testing.T) {
 	cert, err := labtls.LoadOrCreate(t.TempDir(), "https://127.0.0.1")

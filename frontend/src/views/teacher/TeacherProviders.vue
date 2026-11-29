@@ -542,53 +542,31 @@ function validateKeyRows() {
   return true
 }
 
-async function saveKeys(providerId: string) {
-  for (const credentialId of deletedCredentialIds.value) {
-    await teacherAPI.deleteProviderCredential(providerId, credentialId)
-  }
-  for (const row of keyRows.value) {
-    const payload = {
-      label: row.label.trim(),
-      credential: row.key.trim() || undefined,
-      status: row.status,
-    }
-    if (row.id) await teacherAPI.updateProviderCredential(providerId, row.id, payload)
-    else await teacherAPI.createProviderCredential(providerId, { ...payload, credential: row.key.trim() })
-  }
-}
-
 async function save() {
   if (isBeichenProvider(form.base_url)) return
   if (!validateKeyRows()) return
+  const payload = {
+    name: form.name, base_url: form.base_url, status: form.status,
+    credentials: [
+      ...deletedCredentialIds.value.map(id => ({ id, remove: true as const })),
+      ...keyRows.value.flatMap(row => {
+        const previous = editing.value?.credentials?.find(key => key.id === row.id)
+        const label = row.label.trim()
+        const credential = row.key.trim() || undefined
+        if (previous && previous.label === label && previous.status === row.status && !credential) return []
+        return [{ id: row.id, label, credential, status: row.status }]
+      }),
+    ],
+  }
   saving.value = true
+  error.value = ''
   try {
     if (editing.value) {
-      await teacherAPI.updateProvider(editing.value.id, { name: form.name, base_url: form.base_url, status: form.status })
-      await saveKeys(editing.value.id)
+      await teacherAPI.updateProvider(editing.value.id, payload)
       deletedCredentialIds.value = []
-      toast.success('供应商与 Key 已保存（仅刷新上游目录，不改动模型配置）')
+      toast.success('供应商与 Key 已保存')
     } else {
-      const first = keyRows.value[0]
-      const result = await teacherAPI.createProvider({
-        name: form.name,
-        base_url: form.base_url,
-        credential: first.key.trim(),
-        status: form.status,
-      })
-      const defaultCred = result.credentials?.[0]
-      if (defaultCred) {
-        await teacherAPI.updateProviderCredential(result.id, defaultCred.id, {
-          label: first.label.trim() || defaultCred.label,
-          status: first.status,
-        })
-      }
-      for (const row of keyRows.value.slice(1)) {
-        await teacherAPI.createProviderCredential(result.id, {
-          label: row.label.trim(),
-          credential: row.key.trim(),
-          status: row.status,
-        })
-      }
+      const result = await teacherAPI.createProvider(payload)
       toast.success(result.last_catalog_sync
         ? `供应商已创建，已同步 ${result.last_catalog_sync.synced} 个上游模型`
         : '供应商已创建')
@@ -611,7 +589,7 @@ async function resetCatalog(p: Provider) {
     toast.error('请先添加并启用至少一个 Key')
     return
   }
-  if (!confirm('重新爬取上游模型、按 Key 分别导入并重置倍率/常用标记（不会在日常改 Key 或停启服务时自动执行），是否继续？')) return
+  if (!confirm('将按 Key 重新读取目录，并重置仍在目录中的模型倍率及常用标记。消失的线路会停用，历史授权和账单会保留。是否继续？')) return
   resetting.value = p.id
   try {
     const result = await teacherAPI.resetProviderCatalog(p.id)
@@ -636,11 +614,15 @@ async function toggle(p: Provider) {
 }
 
 async function remove(p: Provider) {
-  if (!confirm(`删除「${p.name}」？将同时移除 Key、上游目录及该供应商下的模型路由。`)) return
+  const north = isBeichenProvider(p.base_url)
+  const prompt = north
+    ? `停用「${p.name}」及其全部 Key？历史账单仍可查询。`
+    : `删除「${p.name}」？将同时移除 Key、上游目录及该供应商下的模型路由。`
+  if (!confirm(prompt)) return
   deleting.value = p.id
   try {
     await teacherAPI.deleteProvider(p.id)
-    toast.success('供应商已删除')
+    toast.success(north ? '供应商及其 Key 已停用' : '供应商已删除')
     await load()
   } catch (e) {
     error.value = msg(e)
@@ -702,7 +684,9 @@ onBeforeUnmount(() => { loadVersion++; closeChannelSwitch() })
               <template v-else>
                 <button class="button secondary" :disabled="resetting === p.id" @click="resetCatalog(p)">{{ resetting === p.id ? '重置中…' : '配置重置' }}</button>
                 <button class="button ghost" @click="open(p)">编辑</button>
-                <button class="button danger" :disabled="deleting === p.id" @click="remove(p)">{{ deleting === p.id ? '删除中…' : '删除' }}</button>
+                <button class="button danger" :disabled="deleting === p.id" @click="remove(p)">
+                  {{ isBeichenProvider(p.base_url) ? '停用全部 Key' : (deleting === p.id ? '删除中…' : '删除') }}
+                </button>
                 <button class="button" :class="p.status === 'active' ? 'danger' : 'secondary'" @click="toggle(p)">{{ p.status === 'active' ? '停用' : '启用' }}</button>
               </template>
             </div>
@@ -899,6 +883,7 @@ onBeforeUnmount(() => { loadVersion++; closeChannelSwitch() })
     </AppDialog>
     <AppDialog :open="drawer" :title="editing ? '编辑供应商' : '创建供应商'" description="维护供应商地址、渠道凭据与启用状态。" @update:open="drawer = $event">
       <form class="provider-form" @submit.prevent="save">
+        <p v-if="error" class="error" role="alert">{{ error }}</p>
         <div class="grid two">
           <label>名称<input v-model="form.name" required></label>
           <label>状态<select v-model="form.status"><option value="active">启用</option><option value="inactive">停用</option></select></label>

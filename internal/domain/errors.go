@@ -42,10 +42,13 @@ func ErrorCode(err error) string {
 const (
 	CodePendingAuditChanged        = "pending_audit_changed"
 	CodeValidation                 = "VALIDATION_ERROR"
+	CodeRequestBodyTooLarge        = "REQUEST_BODY_TOO_LARGE"
+	CodeRequestBodyTimeout         = "REQUEST_BODY_TIMEOUT"
 	CodeRejectionReasonRequired    = "REJECTION_REASON_REQUIRED"
 	CodeAuthenticationRequired     = "AUTHENTICATION_REQUIRED"
 	CodeInvalidCredentials         = "INVALID_CREDENTIALS"
 	CodeTokenExpired               = "TOKEN_EXPIRED"
+	CodeRefreshInProgress          = "REFRESH_IN_PROGRESS"
 	CodeForbidden                  = "FORBIDDEN"
 	CodeAccountDisabled            = "ACCOUNT_DISABLED"
 	CodeNotFound                   = "RESOURCE_NOT_FOUND"

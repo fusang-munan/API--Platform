@@ -85,7 +85,47 @@ func (s *Server) teacherStudentUsageDetail(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	result, err := s.service.TeacherStudentUsage(c.Request.Context(), userID, scope)
+	result, err := s.service.TeacherStudentUsageForActor(c.Request.Context(), identity(c).UserID, userID, scope)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	respond(c, http.StatusOK, result)
+}
+
+func (s *Server) teacherStudentUsageCalls(c *gin.Context) {
+	userID, ok := pathID(c, "user_id")
+	if !ok {
+		return
+	}
+	scope, err := teacherStudentUsageScope(c)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	keyID, err := controlplane.UUID(strings.TrimSpace(c.Query("key_id")))
+	if err != nil || keyID == uuid.Nil {
+		writeError(c, domain.NewError(domain.CodeValidation, "请选择有效的 Key"))
+		return
+	}
+	modelID := strings.TrimSpace(c.Query("model_id"))
+	if modelID == "" || len(modelID) > 128 || !utf8.ValidString(modelID) || strings.ContainsRune(modelID, 0) {
+		writeError(c, domain.NewError(domain.CodeValidation, "请选择有效的模型"))
+		return
+	}
+	limit, err := teacherStudentUsagePageValue(c, "limit", 20, 100)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	cursor, err := usage.DecodeCursor(c.Query("cursor"))
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	result, err := s.service.TeacherStudentUsageCalls(c.Request.Context(), userID, usage.TeacherStudentUsageCallsQuery{
+		TeacherStudentUsageScope: scope, APIKeyID: keyID, ModelID: modelID, Cursor: cursor, Limit: limit,
+	})
 	if err != nil {
 		writeError(c, err)
 		return

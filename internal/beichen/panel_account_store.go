@@ -16,6 +16,7 @@ const (
 	panelModePassword = "password"
 	panelModeToken    = "token"
 	panelStateNone    = "none"
+	panelStatePending = "pending"
 	panelStateActive  = "active"
 	panelStateExpired = "expired"
 	panelStateError   = "error"
@@ -58,6 +59,8 @@ type panelAccount struct {
 	expiresAt, lastVerifiedAt       *time.Time
 	failureCount                    int
 	updatedAt                       time.Time
+	generation                      uuid.UUID
+	nextAttempt                     *time.Time
 }
 
 type panelAccountReader interface {
@@ -68,10 +71,11 @@ func readPanelAccount(ctx context.Context, db panelAccountReader, provider uuid.
 	account := panelAccount{provider: provider, mode: panelModePassword, status: panelStateNone}
 	err := db.QueryRowContext(ctx, `
 SELECT mode,status,email_ciphertext,password_ciphertext,token_ciphertext,refresh_token_ciphertext,
-       expires_at,last_verified_at,COALESCE(last_error,''),failure_count,updated_at
+       expires_at,last_verified_at,COALESCE(last_error,''),failure_count,updated_at,session_generation,next_attempt
 FROM beichen_panel_accounts WHERE provider_id=$1`, provider).Scan(
 		&account.mode, &account.status, &account.email, &account.password, &account.token, &account.refresh,
-		&account.expiresAt, &account.lastVerifiedAt, &account.lastError, &account.failureCount, &account.updatedAt)
+		&account.expiresAt, &account.lastVerifiedAt, &account.lastError, &account.failureCount, &account.updatedAt,
+		&account.generation, &account.nextAttempt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return account, false, nil
 	}
@@ -107,9 +111,9 @@ func (s *Service) savePanelAccount(ctx context.Context, tx *sql.Tx, account pane
 	if actor == uuid.Nil {
 		_, err := tx.ExecContext(ctx, `
 UPDATE beichen_panel_accounts SET token_ciphertext=$2,refresh_token_ciphertext=$3,expires_at=$4,
-    last_verified_at=$5,status=$6,last_error=NULLIF($7,''),failure_count=$8,updated_at=clock_timestamp()
+    last_verified_at=$5,status=$6,last_error=NULLIF($7,''),failure_count=$8,updated_at=clock_timestamp(),next_attempt=$9
 WHERE provider_id=$1`, account.provider, account.token, account.refresh, account.expiresAt,
-			account.lastVerifiedAt, account.status, account.lastError, account.failureCount)
+			account.lastVerifiedAt, account.status, account.lastError, account.failureCount, account.nextAttempt)
 		if err != nil {
 			return errPanelAccountDB
 		}
@@ -117,16 +121,17 @@ WHERE provider_id=$1`, account.provider, account.token, account.refresh, account
 	}
 	_, err := tx.ExecContext(ctx, `
 INSERT INTO beichen_panel_accounts(provider_id,mode,email_ciphertext,password_ciphertext,token_ciphertext,
-    refresh_token_ciphertext,expires_at,last_verified_at,status,last_error,failure_count,created_by)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULLIF($10,''),$11,$12)
+    refresh_token_ciphertext,expires_at,last_verified_at,status,last_error,failure_count,created_by,next_attempt)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULLIF($10,''),$11,$12,$13)
 ON CONFLICT(provider_id) DO UPDATE SET mode=excluded.mode,email_ciphertext=excluded.email_ciphertext,
     password_ciphertext=excluded.password_ciphertext,token_ciphertext=excluded.token_ciphertext,
     refresh_token_ciphertext=excluded.refresh_token_ciphertext,expires_at=excluded.expires_at,
     last_verified_at=excluded.last_verified_at,status=excluded.status,last_error=excluded.last_error,
     failure_count=excluded.failure_count,created_by=excluded.created_by,updated_at=clock_timestamp(),
+    session_generation=gen_random_uuid(),next_attempt=excluded.next_attempt,
     local_grant_hash=NULL,local_granted_by=NULL,local_granted_at=NULL`,
 		account.provider, account.mode, account.email, account.password, account.token, account.refresh,
-		account.expiresAt, account.lastVerifiedAt, account.status, account.lastError, account.failureCount, actor)
+		account.expiresAt, account.lastVerifiedAt, account.status, account.lastError, account.failureCount, actor, account.nextAttempt)
 	if err != nil {
 		return errPanelAccountDB
 	}
@@ -141,8 +146,7 @@ func (s *Service) withPanelAccountLock(ctx context.Context, provider uuid.UUID, 
 	defer tx.Rollback()
 	// CLI and server workers share this lock when they share a database.
 	// Keep it independent of the provider locks used for billing writes.
-	if _, err := tx.ExecContext(ctx, `
-SELECT pg_advisory_xact_lock(hashtextextended('beichen_panel_accounts'::regclass::oid::text || ':' || $1::uuid::text, 0))`, provider); err != nil {
+	if err := lockPanelAccount(ctx, tx, provider); err != nil {
 		return errPanelAccountDB
 	}
 	if err := action(tx); err != nil {
@@ -152,6 +156,12 @@ SELECT pg_advisory_xact_lock(hashtextextended('beichen_panel_accounts'::regclass
 		return errPanelAccountDB
 	}
 	return nil
+}
+
+func lockPanelAccount(ctx context.Context, tx *sql.Tx, provider uuid.UUID) error {
+	_, err := tx.ExecContext(ctx, `
+SELECT pg_advisory_xact_lock(hashtextextended('beichen_panel_accounts'::regclass::oid::text || ':' || $1::uuid::text, 0))`, provider)
+	return err
 }
 
 func (s *Service) encryptPanelSecret(provider uuid.UUID, field, value string) ([]byte, error) {

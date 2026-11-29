@@ -15,6 +15,7 @@ type Mode = BeichenAccount['mode']
 const statusMeta: Record<BeichenAccountStatus, { label: string; tone: string; hint: string }> = {
   none: { label: '未配置', tone: 'neutral', hint: '还没有保存北辰网页登录凭证，自动抓取暂不可用。' },
   active: { label: '正常', tone: 'success', hint: '网页会话可用，抓取会自动使用这份凭证。' },
+  pending: { label: '待验证', tone: 'warning', hint: '后台会验证已保存的网页 Token，也可点「验证会话」。' },
   expired: { label: '已过期', tone: 'warning', hint: '网页会话已过期，请重新登录或粘贴新的 Token。' },
   error: { label: '错误', tone: 'danger', hint: '最近一次登录或验证失败，请检查下方原因后重试。' },
 }
@@ -110,6 +111,8 @@ function announce(value: BeichenAccount, success: string) {
   if (value.status === 'active') {
     error.value = ''
     notice.value = success
+  } else if (value.status === 'pending') {
+    notice.value = currentStatus.value.hint
   } else {
     notice.value = ''
     error.value = value.last_error || currentStatus.value.hint

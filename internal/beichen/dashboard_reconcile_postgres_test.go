@@ -14,7 +14,7 @@ func TestDashboardLocalReconciliationPostgres(t *testing.T) {
 ALTER TABLE gateway_calls ADD COLUMN id uuid, ADD COLUMN request_path text,
  ADD COLUMN beichen_receipt_api_key_id bigint, ADD COLUMN beichen_receipt_response_id uuid,
  ADD COLUMN beichen_receipt_conflict boolean NOT NULL DEFAULT false, ADD COLUMN beichen_upstream_price_version bigint,
- ADD COLUMN price_snapshot jsonb, ADD COLUMN price_tier text, ADD COLUMN student_credits numeric;
+ ADD COLUMN price_snapshot jsonb, ADD COLUMN price_tier text;
 CREATE TABLE beichen_receipt_response_claims(response_id uuid, first_call_id uuid, conflicted_at timestamptz);
 CREATE TABLE beichen_call_receipts(call_id uuid, response_id uuid, credential_id uuid, api_key_id bigint, model text, actual_cost numeric);
 `)

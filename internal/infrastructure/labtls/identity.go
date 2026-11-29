@@ -41,12 +41,8 @@ func LoadOrCreate(dir string, publicURL string) (tls.Certificate, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return tls.Certificate{}, fmt.Errorf("create maintenance TLS directory: %w", err)
 	}
-	info, err := os.Lstat(filepath.Clean(dir))
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("inspect maintenance TLS directory: %w", err)
-	}
-	if !info.IsDir() || (runtime.GOOS != "windows" && info.Mode().Perm()&0022 != 0) {
-		return tls.Certificate{}, errors.New("maintenance TLS directory must be a directory writable only by its owner")
+	if err := validateDirectory(dir); err != nil {
+		return tls.Certificate{}, err
 	}
 	path := filepath.Join(dir, identityName)
 	cert, err := loadIdentity(path, host, time.Now())
@@ -61,6 +57,32 @@ func LoadOrCreate(dir string, publicURL string) (tls.Certificate, error) {
 		return tls.Certificate{}, err
 	}
 	return loadIdentity(path, host, time.Now())
+}
+
+// Load validates the persisted identity without generating a certificate.
+func Load(dir, publicURL string) (tls.Certificate, error) {
+	host, err := publicHost(publicURL)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	if err := validateDirectory(dir); err != nil {
+		return tls.Certificate{}, err
+	}
+	return loadIdentity(filepath.Join(dir, identityName), host, time.Now())
+}
+
+func validateDirectory(dir string) error {
+	if dir == "" {
+		return errors.New("maintenance TLS identity directory is empty")
+	}
+	info, err := os.Lstat(filepath.Clean(dir))
+	if err != nil {
+		return fmt.Errorf("inspect maintenance TLS directory: %w", err)
+	}
+	if !info.IsDir() || (runtime.GOOS != "windows" && info.Mode().Perm()&0022 != 0) {
+		return errors.New("maintenance TLS directory must be a directory writable only by its owner")
+	}
+	return nil
 }
 
 // Fingerprint returns the lowercase SHA-256 hex digest of the leaf DER.

@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -54,7 +53,7 @@ func TestReceiptSweepPostgresG3(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	paths, err := filepath.Glob("../infrastructure/db/migrations/*.sql")
+	paths, err := testutil.LegacySchemaMigrationPaths("../infrastructure/db/migrations/*.sql")
 	if err != nil || len(paths) == 0 {
 		t.Fatalf("locate migrations: %v", err)
 	}
@@ -69,6 +68,7 @@ func TestReceiptSweepPostgresG3(t *testing.T) {
 	exec(`INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at) VALUES
 		($1,'Student','student@example.test','fixture','student',now(),now()),
 		($2,'Teacher','teacher@example.test','fixture','teacher',now(),now())`, student, teacher)
+	exec("INSERT INTO student_profiles(id,user_id,created_at,updated_at) VALUES(gen_random_uuid(),$1,now(),now())", student)
 	exec(`INSERT INTO organizations(id,name,created_at,updated_at) VALUES($1,'School',now(),now())`, organization)
 	exec(`INSERT INTO projects(id,organization_id,name,monthly_credit_quota_milli,created_at,updated_at)
 		VALUES($1,$2,'Project',10000,now(),now())`, project, organization)
@@ -170,15 +170,27 @@ func TestReceiptSweepPostgresG3(t *testing.T) {
 			}
 		}
 	}
-	cursor, progress := uuid.Nil, make(map[uuid.UUID]*receiptProgress)
+	cursor := uuid.Nil
 	sweep := func() {
 		t.Helper()
-		if err := s.sweepReceipts(ctx, store, &cursor, progress); err != nil {
+		if err := s.sweepReceipts(ctx, store, &cursor); err != nil {
 			t.Fatal(err)
 		}
 	}
 	sweep()
 	assertLedger("pending_review", "0", 0)
+	var nextPage int
+	var released bool
+	if err := db.QueryRowContext(ctx, `SELECT (checkpoint->'scan'->>'Page')::int,lease_id IS NULL
+FROM beichen_receipt_scan_progress WHERE credential_id=$1`, credential).Scan(&nextPage, &released); err != nil ||
+		nextPage != receiptMaxPages+1 || !released {
+		t.Fatalf("receipt checkpoint page=%d released=%t: %v", nextPage, released, err)
+	}
+	// A new worker starts without any in-memory scan state.
+	replacement := New(db, manager)
+	replacement.client.Transport = s.client.Transport
+	s = replacement
+	cursor = uuid.Nil
 	sweep()
 	assertLedger("charged", "15.7872", 1)
 	sweep()
@@ -342,6 +354,36 @@ func TestReceiptSweepPostgresG3(t *testing.T) {
 		}
 		if _, err = s.ArchivedReceipts(ctx, provider, "2020-06-13", *first.NextCursor); err == nil {
 			t.Fatal("cursor from a different Beijing day was accepted")
+		}
+	})
+	t.Run("archived duplicate prevents automatic receipt", func(t *testing.T) {
+		call, err := store.Reserve(ctx, key, model, uuid.NewString(), "openai_responses", "/v1/responses", "", "", usage.CallCorrelation{}, route)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.PrepareDispatch(ctx, call.CallID, route); err != nil {
+			t.Fatal(err)
+		}
+		responseID := uuid.New()
+		if err := store.RecordBeichenReceiptID(ctx, call.CallID, credential, responseID); err != nil {
+			t.Fatal(err)
+		}
+		route.SentAt = time.Now().UTC().Truncate(time.Microsecond)
+		if err := store.Finalize(ctx, call, true, "succeeded", "", "", route, usage.CallMetrics{}); err != nil {
+			t.Fatal(err)
+		}
+		exec(`INSERT INTO beichen_upstream_usage_rows(upstream_user_id,row_id,upstream_key_id,provider_id,credential_id,
+ channel,model,occurred_at,request_id,cost_details)
+SELECT 17,n,42,$1,$2,'G3',$3,$4,'client:'||$5::text,'{}' FROM generate_series(701,702) n`,
+			provider, credential, modelName, route.SentAt, responseID)
+		receipt := usage.BeichenReceipt{ResponseID: responseID, APIKeyID: 42, RowID: 701, Model: modelName,
+			ActualCost: "0.001", OccurredAt: route.SentAt}
+		if applied, err := store.ApplyBeichenReceipt(ctx, credential, receipt); err != nil || applied {
+			t.Fatalf("ambiguous website rows were settled: applied=%t, %v", applied, err)
+		}
+		var state string
+		if err := db.QueryRowContext(ctx, "SELECT beichen_state FROM gateway_calls WHERE id=$1", call.CallID).Scan(&state); err != nil || state != "pending_review" {
+			t.Fatalf("ambiguous call must remain pending, got %s, %v", state, err)
 		}
 	})
 }

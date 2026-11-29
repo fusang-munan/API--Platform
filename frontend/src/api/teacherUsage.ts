@@ -1,5 +1,5 @@
 import { request } from './client'
-import type { KeyUsage, StudentProjectUsage, UsageSlice } from './types'
+import type { CallTurn, KeyUsage, StudentProjectUsage, UsageSlice } from './types'
 
 type UsageCompleteness = 'complete' | 'partial' | 'unknown'
 export type TeacherUsageSort = 'credits' | 'calls' | 'tokens'
@@ -23,6 +23,8 @@ export type TeacherStudentUsageRow = StudentIdentity & UsageCounts & {
   project_count: number
   key_count: number
   credits: string
+  legacy_aggregate_gap?: string
+  legacy_aggregate_gap_note?: string | null
   calls: number
   total_tokens: string | null
   last_call_at: string | null
@@ -79,7 +81,37 @@ export type TeacherStudentUsageDetail = StudentIdentity & {
   totals: TeacherUsageMetrics & { credits: string; calls: number }
   projects: TeacherUsageProject[]
   models: TeacherUsageModel[]
+  historical_turns?: CallTurn[]
 }
+
+export type TeacherStudentUsageCall = {
+  id: string
+  request_id: string
+  project_name: string
+  api_key_name: string
+  model_id: string
+  model_name: string
+  outcome: string
+  billing_state: string
+  created_at: string
+  charged_credits: string | null
+  pending_credits: string | null
+  base_credits: string | null
+  base_source: string | null
+  school_multiplier: string | null
+  actual_cost: string | null
+  amount_source?: string | null
+  receipt_applied: boolean | null
+  settlement_state: string
+  settlement_source: string | null
+  reason_code: string | null
+  recheck_state: string
+  usage_state: string | null
+  usage_reason: string | null
+  tokens: { input: string | null; output: string | null; cache_read: string | null; cache_write: string | null; total: string | null }
+}
+
+export type TeacherStudentUsageCallPage = { items: TeacherStudentUsageCall[]; next_cursor: string | null }
 
 export const usageCompletenessLabel = { complete: '完整', partial: '部分', unknown: '未知' } as const
 
@@ -101,5 +133,13 @@ export const teacherUsageAPI = {
   },
   student(userId: string, scope: TeacherUsageScope, signal: AbortSignal) {
     return request<TeacherStudentUsageDetail>(`${path}/${encodeURIComponent(userId)}?${scopeParams(scope)}`, { signal })
+  },
+  calls(userId: string, scope: TeacherUsageScope, keyId: string, modelId: string, cursor: string | null, signal: AbortSignal) {
+    const params = scopeParams(scope)
+    params.set('key_id', keyId)
+    params.set('model_id', modelId)
+    params.set('limit', '20')
+    if (cursor) params.set('cursor', cursor)
+    return request<TeacherStudentUsageCallPage>(`${path}/${encodeURIComponent(userId)}/calls?${params}`, { signal })
   },
 }

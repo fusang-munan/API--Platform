@@ -31,6 +31,7 @@ func (User) Fields() []ent.Field {
 			SchemaType(map[string]string{dialect.Postgres: "citext"}).
 			Unique(),
 		field.String("password_hash").NotEmpty().MaxLen(255).Sensitive(),
+		field.Int64("auth_version").NonNegative().Default(0),
 		field.Enum("role").Values("student", "mentor", "teacher").Default("student"),
 		field.Enum("status").
 			Values("pending_invite", "active", "disabled").

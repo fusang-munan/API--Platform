@@ -15,7 +15,6 @@ import (
 	"github.com/starprince1234/Nebula-api/internal/domain"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
 	entmodel "github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/model"
-	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/provider"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/providercredential"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/providermodelcatalog"
@@ -151,27 +150,9 @@ func (s *Service) CreateProviderCredential(ctx context.Context, providerID uuid.
 	if input.Channel != nil || input.ReplacesCredentialID != nil {
 		return ProviderCredentialView{}, domain.NewError(domain.CodeValidation, "登记或接替学校渠道仅适用于北辰")
 	}
-	builder := s.db.ProviderCredential.Create().
-		SetProviderID(row.ID).
-		SetLabel(label).
-		SetCredentialCiphertext(ciphertext).
-		SetStatus(providercredential.Status(status))
-	if input.GroupHint != nil && strings.TrimSpace(*input.GroupHint) != "" {
-		builder.SetGroupHint(strings.TrimSpace(*input.GroupHint))
-	}
-	cred, err := builder.Save(ctx)
-	if ent.IsConstraintError(err) {
-		return ProviderCredentialView{}, domain.NewError(domain.CodeNameConflict, "credential label already exists for this provider")
-	}
-	if err != nil {
-		return ProviderCredentialView{}, domain.WrapError(domain.CodeDependencyUnavailable, "create provider credential", err)
-	}
-	if cred.Status == providercredential.StatusActive && row.Status == provider.StatusActive {
-		if _, syncErr := s.refreshCredentialCatalog(ctx, row, cred); syncErr != nil {
-			return ProviderCredentialView{}, syncErr
-		}
-	}
-	return providerCredentialView(cred), nil
+	return s.editOrdinaryProviderKey(ctx, providerID, ProviderCredentialChange{
+		Label: label, Credential: input.Credential, GroupHint: input.GroupHint, Status: &status,
+	})
 }
 
 func (s *Service) UpdateProviderCredential(ctx context.Context, providerID, credentialID uuid.UUID, input ProviderCredentialInput) (ProviderCredentialView, error) {
@@ -227,57 +208,22 @@ func (s *Service) UpdateProviderCredential(ctx context.Context, providerID, cred
 		}
 		return s.saveBeichenCredential(ctx, providerID, credentialID, edit)
 	}
-	builder := row.Update()
-	if input.Label != "" {
-		label, labelErr := ValidateName(input.Label, 128)
-		if labelErr != nil {
-			return ProviderCredentialView{}, labelErr
-		}
-		builder.SetLabel(label)
-	}
-	if input.GroupHint != nil {
-		hint := strings.TrimSpace(*input.GroupHint)
-		if hint == "" {
-			builder.ClearGroupHint()
-		} else {
-			builder.SetGroupHint(hint)
-		}
-	}
-	if input.Credential != nil {
-		ciphertext, encErr := s.security.EncryptCredential(*input.Credential)
-		if encErr != nil {
-			return ProviderCredentialView{}, domain.NewError(domain.CodeValidation, encErr.Error())
-		}
-		builder.SetCredentialCiphertext(ciphertext)
-	}
-	if input.Status != nil {
-		status, statusErr := resourceStatus(input.Status, "")
-		if statusErr != nil {
-			return ProviderCredentialView{}, statusErr
-		}
-		builder.SetStatus(providercredential.Status(status))
-	}
-	updated, err := builder.Save(ctx)
-	if ent.IsConstraintError(err) {
-		return ProviderCredentialView{}, domain.NewError(domain.CodeNameConflict, "credential label already exists for this provider")
-	}
+	return s.editOrdinaryProviderKey(ctx, providerID, ProviderCredentialChange{
+		ID: &credentialID, Label: input.Label, Credential: input.Credential, GroupHint: input.GroupHint, Status: input.Status,
+	})
+}
+
+func (s *Service) editOrdinaryProviderKey(ctx context.Context, id uuid.UUID, change ProviderCredentialChange) (ProviderCredentialView, error) {
+	view, err := s.writeProvider(ctx, id, ProviderInput{Credentials: []ProviderCredentialChange{change}}, false)
 	if err != nil {
-		return ProviderCredentialView{}, domain.WrapError(domain.CodeDependencyUnavailable, "update provider credential", err)
+		return ProviderCredentialView{}, err
 	}
-	if updated.Status == providercredential.StatusActive && row.Edges.Provider != nil && row.Edges.Provider.Status == provider.StatusActive {
-		if _, syncErr := s.refreshCredentialCatalog(ctx, row.Edges.Provider, updated); syncErr != nil {
-			return ProviderCredentialView{}, syncErr
+	for _, key := range view.Credentials {
+		if change.ID != nil && key.ID == change.ID.String() || change.ID == nil && key.Label == change.Label {
+			return key, nil
 		}
 	}
-	if updated.Status == providercredential.StatusInactive {
-		if err := catalog.DeactivateCredentialCatalog(ctx, s.db, credentialID); err != nil {
-			return ProviderCredentialView{}, domain.WrapError(domain.CodeDependencyUnavailable, "deactivate provider catalog", err)
-		}
-		if err := catalog.ReconcileProviderBindingRoutes(ctx, s.db, providerID); err != nil {
-			return ProviderCredentialView{}, domain.WrapError(domain.CodeDependencyUnavailable, "reconcile provider routes", err)
-		}
-	}
-	return providerCredentialView(updated), nil
+	return ProviderCredentialView{}, domain.NewError(domain.CodeNotFound, "provider credential not found")
 }
 
 func (s *Service) saveBeichenCredential(ctx context.Context, providerID, credentialID uuid.UUID, edit beichen.CredentialEdit) (ProviderCredentialView, error) {
@@ -296,53 +242,59 @@ func (s *Service) saveBeichenCredential(ctx context.Context, providerID, credent
 }
 
 func (s *Service) DeleteProviderCredential(ctx context.Context, providerID, credentialID uuid.UUID) error {
-	exists, err := s.db.ProviderCredential.Query().
-		Where(
-			providercredential.IDEQ(credentialID),
-			providercredential.ProviderIDEQ(providerID),
-		).
-		Exist(ctx)
-	if err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "query provider credential", err)
-	}
-	if !exists {
-		return domain.NewError(domain.CodeNotFound, "provider credential not found")
-	}
-	keyCount, err := s.db.ProviderCredential.Query().
-		Where(providercredential.ProviderIDEQ(providerID)).
-		Count(ctx)
-	if err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "count provider credentials", err)
-	}
-	if keyCount <= 1 {
-		return domain.NewError(domain.CodeValidation, "provider must keep at least one key")
-	}
-	tx, err := s.db.Tx(ctx)
+	tx, err := s.sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.WrapError(domain.CodeDependencyUnavailable, "start provider credential delete transaction", err)
 	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ModelBinding.Delete().
-		Where(modelbinding.CredentialIDEQ(credentialID)).
-		Exec(ctx); err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "delete credential bindings", err)
-	}
-	if err := tx.ProviderCredential.DeleteOneID(credentialID).Exec(ctx); err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "delete provider credential", err)
-	}
-	owner, err := tx.Provider.Get(ctx, providerID)
+	defer tx.Rollback()
+	client := ent.ClientForSQLTx(tx)
+	owner, err := lockProvider(ctx, client, providerID)
 	if err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "read provider for route reconciliation", err)
+		return err
 	}
-	if !catalog.IsBeichenBaseURL(owner.BaseURL) {
-		if err := catalog.ReconcileProviderBindingRoutes(ctx, tx.Client(), providerID); err != nil {
-			return domain.WrapError(domain.CodeDependencyUnavailable, "reconcile provider routes", err)
+	keys, err := owner.QueryCredentials().All(ctx)
+	if err != nil {
+		return domain.WrapError(domain.CodeDependencyUnavailable, "query provider credentials", err)
+	}
+	north := catalog.IsBeichenBaseURL(owner.BaseURL)
+	for _, key := range keys {
+		if key.ID != credentialID {
+			continue
 		}
+		var protected []*ent.Model
+		withdrawRoute := owner.Status == provider.StatusActive && key.Status == providercredential.StatusActive
+		if withdrawRoute {
+			protected, err = s.lockProviderDispatchableModels(ctx, client, providerID)
+			if err != nil {
+				return err
+			}
+		}
+		if north {
+			if err := retireBeichenCredential(ctx, tx, key.ID); err != nil {
+				return err
+			}
+		} else if withdrawRoute {
+			if err := key.Update().SetStatus(providercredential.StatusInactive).Exec(ctx); err != nil {
+				return domain.WrapError(domain.CodeDependencyUnavailable, "deactivate provider credential for removal", err)
+			}
+		}
+		if err := s.requireRemainingModelRoutes(ctx, client, protected); err != nil {
+			return err
+		}
+		if !north {
+			if len(keys) <= 1 {
+				return domain.NewError(domain.CodeValidation, "provider must keep at least one key")
+			}
+			if err := deleteProviderKey(ctx, client, credentialID); err != nil {
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return providerDeleteError(err, "commit provider credential delete")
+		}
+		return nil
 	}
-	if err := tx.Commit(); err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "commit provider credential delete", err)
-	}
-	return nil
+	return domain.NewError(domain.CodeNotFound, "provider credential not found")
 }
 
 func (s *Service) syncProviderCatalog(ctx context.Context, providerID uuid.UUID, resetGovernance bool) (ProviderCatalogSyncView, error) {
@@ -361,60 +313,17 @@ func (s *Service) syncProviderCatalog(ctx context.Context, providerID uuid.UUID,
 		return ProviderCatalogSyncView{}, domain.NewError(domain.CodeInvalidTransition, "北辰目录支持同步候选，已发布线路请由教师启用或重绑")
 	}
 	syncedAt := s.now().UTC()
-	total, err := s.fetchAndStoreProviderCatalog(ctx, row, syncedAt)
-	if err != nil {
-		return ProviderCatalogSyncView{}, err
-	}
+	total, syncErr := s.fetchAndStoreProviderCatalog(ctx, row, syncedAt, resetGovernance)
 	view := ProviderCatalogSyncView{
 		ProviderID: providerID.String(),
 		Provider:   row.Name,
 		Synced:     total,
 		SyncedAt:   syncedAt.Format(time.RFC3339),
 	}
-	// Each Beichen key may list the same model. Refreshing a catalog must
-	// not move a teacher's binding to the last key or publish a model.
-	if isBeichen {
-		return view, nil
-	}
-	if err := s.materializeStoredProviderCatalog(ctx, providerID, resetGovernance, true); err != nil {
-		return ProviderCatalogSyncView{}, domain.WrapError(domain.CodeDependencyUnavailable, "materialize synced models", err)
-	}
-	if err := catalog.ReconcileProviderBindingRoutes(ctx, s.db, providerID); err != nil {
-		return ProviderCatalogSyncView{}, domain.WrapError(domain.CodeDependencyUnavailable, "reconcile provider routes", err)
-	}
-	if !resetGovernance {
-		if err := catalog.RestoreReadyGovernedModels(ctx, s.db, providerID); err != nil {
-			return ProviderCatalogSyncView{}, domain.WrapError(domain.CodeDependencyUnavailable, "restore governed models", err)
-		}
-	}
-	return view, nil
+	return view, syncErr
 }
 
-func (s *Service) refreshCredentialCatalog(ctx context.Context, providerRow *ent.Provider, credentialRow *ent.ProviderCredential) (int, error) {
-	if providerRow == nil || credentialRow == nil {
-		return 0, domain.NewError(domain.CodeValidation, "provider credential is unavailable")
-	}
-	if providerRow.Status != provider.StatusActive || credentialRow.Status != providercredential.StatusActive {
-		return 0, nil
-	}
-	syncedAt := s.now().UTC()
-	count, err := s.fetchAndStoreCredentialCatalog(ctx, providerRow, credentialRow, syncedAt)
-	if err != nil {
-		return 0, err
-	}
-	if catalog.IsBeichenBaseURL(providerRow.BaseURL) {
-		return count, nil
-	}
-	if err := catalog.ReconcileProviderBindingRoutes(ctx, s.db, providerRow.ID); err != nil {
-		return 0, domain.WrapError(domain.CodeDependencyUnavailable, "reconcile provider routes", err)
-	}
-	if err := catalog.RestoreReadyGovernedModels(ctx, s.db, providerRow.ID); err != nil {
-		return 0, domain.WrapError(domain.CodeDependencyUnavailable, "restore governed models", err)
-	}
-	return count, nil
-}
-
-func (s *Service) fetchAndStoreProviderCatalog(ctx context.Context, providerRow *ent.Provider, syncedAt time.Time) (int, error) {
+func (s *Service) fetchAndStoreProviderCatalog(ctx context.Context, providerRow *ent.Provider, syncedAt time.Time, resetGovernance bool) (int, error) {
 	credentials, err := catalog.ActiveCredentials(ctx, s.db, &providerRow.ID)
 	if err != nil {
 		return 0, domain.WrapError(domain.CodeDependencyUnavailable, "list active provider credentials", err)
@@ -424,14 +333,45 @@ func (s *Service) fetchAndStoreProviderCatalog(ctx context.Context, providerRow 
 	}
 	syncer := &catalog.ProviderCatalogSyncer{DB: s.sqlDB}
 	total := 0
+	var failures []error
 	for _, credential := range credentials {
-		count, _, fetchErr := s.fetchAndStoreCredentialCatalogEntries(ctx, providerRow, credential, syncedAt, syncer)
+		count, entries, fetchErr := s.fetchAndStoreCredentialCatalogEntries(ctx, providerRow, credential, syncedAt, syncer, resetGovernance)
 		if fetchErr != nil {
-			return 0, fetchErr
+			failures = append(failures, fetchErr)
+			continue
 		}
 		total += count
+		if !resetGovernance && !catalog.IsBeichenBaseURL(providerRow.BaseURL) {
+			if err := s.materializeOrdinarySnapshot(ctx, providerRow, credential, entries, syncedAt); err != nil {
+				failures = append(failures, domain.WrapError(domain.CodeDependencyUnavailable, "materialize synced models", err))
+			}
+		}
 	}
-	return total, nil
+	return total, errors.Join(failures...)
+}
+
+func (s *Service) materializeOrdinarySnapshot(ctx context.Context, owner *ent.Provider, key *ent.ProviderCredential,
+	entries []catalog.ProviderEntry, started time.Time) error {
+	tx, err := s.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := catalog.LockProviderCatalogVersion(ctx, tx, owner.ID, key.ID, ordinaryCatalogVersion(owner, key)); err != nil {
+		return err
+	}
+	var current bool
+	if err := tx.QueryRowContext(ctx, `SELECT last_started_at=$2 AND failure_count=0
+FROM provider_catalog_retries WHERE credential_id=$1`, key.ID, started).Scan(&current); err != nil {
+		return err
+	}
+	if !current {
+		return catalog.ErrProviderCatalogChanged
+	}
+	if err := catalog.MaterializeCredentialModels(ctx, ent.ClientForSQLTx(tx), owner.ID, key.ID, entries, false, true); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Service) materializeStoredProviderCatalog(ctx context.Context, providerID uuid.UUID, resetGovernance, touchBindings bool) error {
@@ -439,16 +379,29 @@ func (s *Service) materializeStoredProviderCatalog(ctx context.Context, provider
 	if err != nil {
 		return err
 	}
+	var failures []error
 	for _, credential := range credentials {
 		entries, loadErr := catalog.LoadActiveCatalogEntries(ctx, s.sqlDB, credential.ID)
 		if loadErr != nil {
-			return loadErr
+			failures = append(failures, fmt.Errorf("Key %s: %w", credential.ID, loadErr))
+			continue
 		}
-		if err := catalog.MaterializeCredentialModels(ctx, s.db, providerID, credential.ID, entries, resetGovernance, touchBindings); err != nil {
-			return err
+		if resetGovernance || touchBindings {
+			if err := catalog.MaterializeCredentialModels(ctx, s.db, providerID, credential.ID, entries, resetGovernance, touchBindings); err != nil {
+				failures = append(failures, fmt.Errorf("Key %s: %w", credential.ID, err))
+			}
+			continue
+		}
+		for _, entry := range entries {
+			if ctx.Err() != nil {
+				return errors.Join(append(failures, ctx.Err())...)
+			}
+			if err := catalog.MaterializeCredentialModels(ctx, s.db, providerID, credential.ID, []catalog.ProviderEntry{entry}, false, false); err != nil {
+				failures = append(failures, fmt.Errorf("Key %s: %w", credential.ID, err))
+			}
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 // MaterializeBeichenCatalogs makes scanned entries visible as candidates.
@@ -479,17 +432,13 @@ func (s *Service) MaterializeBeichenCatalogs(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
-func (s *Service) fetchAndStoreCredentialCatalog(ctx context.Context, providerRow *ent.Provider, credentialRow *ent.ProviderCredential, syncedAt time.Time) (int, error) {
-	count, _, err := s.fetchAndStoreCredentialCatalogEntries(ctx, providerRow, credentialRow, syncedAt, &catalog.ProviderCatalogSyncer{DB: s.sqlDB})
-	return count, err
-}
-
 func (s *Service) fetchAndStoreCredentialCatalogEntries(
 	ctx context.Context,
 	providerRow *ent.Provider,
 	credentialRow *ent.ProviderCredential,
 	syncedAt time.Time,
 	syncer *catalog.ProviderCatalogSyncer,
+	resetGovernance bool,
 ) (int, []catalog.ProviderEntry, error) {
 	isBeichen := catalog.IsBeichenBaseURL(providerRow.BaseURL)
 	if isBeichen && s.beichen != nil {
@@ -506,29 +455,48 @@ func (s *Service) fetchAndStoreCredentialCatalogEntries(
 		}
 		return count, nil, nil
 	}
+	if isBeichen {
+		entries, err := s.readOrdinaryProviderCatalog(ctx, providerRow.BaseURL, credentialRow, false)
+		if err != nil {
+			return 0, nil, err
+		}
+		count, err := syncer.UpsertCredentialEntries(ctx, providerRow.ID, credentialRow.ID, entries, syncedAt, &credentialRow.UpdatedAt)
+		return count, entries, err
+	}
+	version := ordinaryCatalogVersion(providerRow, credentialRow)
+	if err := syncer.CheckProviderCatalogVersion(ctx, providerRow.ID, credentialRow.ID, version); err != nil {
+		return 0, nil, domain.WrapError(domain.CodeDependencyUnavailable, "verify provider catalog configuration", err)
+	}
+	entries, fetchErr := s.readOrdinaryProviderCatalog(ctx, providerRow.BaseURL, credentialRow, resetGovernance)
+	save := syncer.SaveOrdinaryCatalog
+	if resetGovernance {
+		save = syncer.ResetOrdinaryCatalog
+	}
+	count, storeErr := save(ctx, providerRow.ID, credentialRow.ID, version, entries, syncedAt, fetchErr)
+	if storeErr != nil {
+		return 0, nil, domain.WrapError(domain.CodeDependencyUnavailable, "store provider catalog", storeErr)
+	}
+	return count, entries, fetchErr
+}
+
+func ordinaryCatalogVersion(owner *ent.Provider, key *ent.ProviderCredential) catalog.ProviderCatalogVersion {
+	return catalog.ProviderCatalogVersion{BaseURL: owner.BaseURL, Provider: owner.UpdatedAt, Credential: key.UpdatedAt}
+}
+
+func (s *Service) readOrdinaryProviderCatalog(ctx context.Context, baseURL string, credentialRow *ent.ProviderCredential, resetGovernance bool) ([]catalog.ProviderEntry, error) {
 	plain, decryptErr := s.security.DecryptCredential(credentialRow.CredentialCiphertext)
 	if decryptErr != nil {
-		return 0, nil, domain.NewError(domain.CodeValidation, "provider credential is unavailable")
+		return nil, domain.NewError(domain.CodeValidation, "provider credential is unavailable")
 	}
-	entries, fetchErr := catalog.FetchProviderModels(ctx, providerRow.BaseURL, plain, nil)
+	fetch := catalog.FetchProviderModels
+	if resetGovernance {
+		fetch = catalog.FetchProviderModelsForReset
+	}
+	entries, fetchErr := fetch(ctx, baseURL, plain, nil)
 	if fetchErr != nil {
-		upstreamURL := strings.TrimRight(strings.TrimSpace(providerRow.BaseURL), "/") + "/v1/models"
-		return 0, nil, domain.WrapError(
-			domain.CodeDependencyUnavailable,
-			fmt.Sprintf("无法连接上游模型接口 %s，请检查 Base URL、网络连通性和 API Key", upstreamURL),
-			fetchErr,
-		)
+		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "无法读取上游模型，请检查 Base URL、网络和 API Key", fetchErr)
 	}
-	entries = catalog.FilterProviderEntriesByCredential(credentialRow.Label, credentialRow.GroupHint, providerRow.BaseURL, entries)
-	var revision *time.Time
-	if isBeichen {
-		revision = &credentialRow.UpdatedAt
-	}
-	count, upsertErr := syncer.UpsertCredentialEntries(ctx, providerRow.ID, credentialRow.ID, entries, syncedAt, revision)
-	if upsertErr != nil {
-		return 0, nil, domain.WrapError(domain.CodeDependencyUnavailable, "store provider catalog", upsertErr)
-	}
-	return count, entries, nil
+	return catalog.FilterProviderEntriesByCredential(credentialRow.Label, credentialRow.GroupHint, baseURL, entries), nil
 }
 
 func (s *Service) SyncProviderCatalog(ctx context.Context, providerID uuid.UUID) (ProviderCatalogSyncView, error) {
@@ -660,10 +628,17 @@ func (s *Service) resolveCredentialForUpstreamLive(ctx context.Context, provider
 	if err != nil {
 		return nil, err
 	}
+	syncer := &catalog.ProviderCatalogSyncer{DB: s.sqlDB}
 	for _, credential := range credentials {
 		providerRow := credential.Edges.Provider
 		if providerRow == nil {
 			continue
+		}
+		if err := syncer.CheckProviderCatalogVersion(ctx, providerID, credential.ID, ordinaryCatalogVersion(providerRow, credential)); err != nil {
+			if errors.Is(err, catalog.ErrProviderCatalogChanged) {
+				continue
+			}
+			return nil, domain.WrapError(domain.CodeDependencyUnavailable, "check provider credential version", err)
 		}
 		plain, decryptErr := s.security.DecryptCredential(credential.CredentialCiphertext)
 		if decryptErr != nil {

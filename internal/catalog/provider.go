@@ -39,6 +39,15 @@ func IsBeichenBaseURL(baseURL string) bool {
 }
 
 func FetchProviderModels(ctx context.Context, baseURL, credential string, client *http.Client) ([]ProviderEntry, error) {
+	return fetchProviderModels(ctx, baseURL, credential, client, false)
+}
+
+// An explicit teacher reset can retire the last model from a complete, empty list.
+func FetchProviderModelsForReset(ctx context.Context, baseURL, credential string, client *http.Client) ([]ProviderEntry, error) {
+	return fetchProviderModels(ctx, baseURL, credential, client, true)
+}
+
+func fetchProviderModels(ctx context.Context, baseURL, credential string, client *http.Client, reset bool) ([]ProviderEntry, error) {
 	if IsBeichenBaseURL(baseURL) {
 		snapshot, err := FetchBeichenModelSnapshot(ctx, credential, client)
 		return snapshot.Entries, err
@@ -46,6 +55,8 @@ func FetchProviderModels(ctx context.Context, baseURL, credential string, client
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
+	noRedirect := *client
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	url := strings.TrimRight(strings.TrimSpace(baseURL), "/") + "/v1/models"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -53,7 +64,7 @@ func FetchProviderModels(ctx context.Context, baseURL, credential string, client
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(credential))
 	req.Header.Set("Accept", "application/json")
-	resp, err := client.Do(req)
+	resp, err := noRedirect.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -63,9 +74,10 @@ func FetchProviderModels(ctx context.Context, baseURL, credential string, client
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("upstream models returned HTTP %d", resp.StatusCode)
+		failure := fmt.Errorf("upstream models returned HTTP %d", resp.StatusCode)
+		return nil, WithRetryDeadline(failure, BeichenRetryAt(BeichenStatusError(resp.StatusCode, resp.Header.Get("Retry-After"))))
 	}
-	return ParseProviderModels(body)
+	return parseProviderModels(body, false, false, reset)
 }
 
 const (
@@ -117,7 +129,7 @@ func FetchBeichenModelSnapshot(ctx context.Context, credential string, client *h
 		if bytesRead > 16<<20 {
 			return fail(errors.New("合计响应超过 16 MiB"))
 		}
-		entries, err := ParseBeichenModels(body)
+		entries, err := parseProviderModels(body, true, true, false)
 		if err != nil {
 			return fail(err)
 		}
@@ -348,21 +360,46 @@ func (status BeichenHTTPStatus) Error() string {
 
 var ErrBeichenKeyGroupNotAllowed = errors.New("账号无分组权限")
 
-type beichenRateLimit struct{ retryAt time.Time }
+type upstreamRetryDeadline struct {
+	err     error
+	retryAt time.Time
+}
 
-func (e *beichenRateLimit) Error() string { return e.Unwrap().Error() }
-func (e *beichenRateLimit) Unwrap() error { return BeichenHTTPStatus(http.StatusTooManyRequests) }
+func (e *upstreamRetryDeadline) Error() string { return e.err.Error() }
+func (e *upstreamRetryDeadline) Unwrap() error { return e.err }
+
+func WithRetryDeadline(err error, at time.Time) error {
+	if err == nil || at.IsZero() {
+		return err
+	}
+	return &upstreamRetryDeadline{err: err, retryAt: at}
+}
 
 // BeichenRetryAt reads the upstream Retry-After deadline through wrapped errors.
 func BeichenRetryAt(err error) time.Time {
-	var limit *beichenRateLimit
-	if errors.As(err, &limit) {
-		return limit.retryAt
+	switch err := err.(type) {
+	case *upstreamRetryDeadline:
+		return maxRetryAt(err.retryAt, BeichenRetryAt(err.err))
+	case interface{ Unwrap() []error }:
+		var latest time.Time
+		for _, child := range err.Unwrap() {
+			latest = maxRetryAt(latest, BeichenRetryAt(child))
+		}
+		return latest
+	case interface{ Unwrap() error }:
+		return BeichenRetryAt(err.Unwrap())
 	}
 	return time.Time{}
 }
 
-func beichenRetryAt(header string, now time.Time) time.Time {
+func maxRetryAt(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return b
+	}
+	return a
+}
+
+func RetryAfter(header string, now time.Time) time.Time {
 	header = strings.TrimSpace(header)
 	const maxSeconds = int64((1<<63 - 1) / time.Second)
 	if seconds, err := strconv.ParseInt(header, 10, 64); err == nil && seconds >= 0 && seconds <= maxSeconds {
@@ -416,12 +453,7 @@ func readBeichenGET(client *http.Client, req *http.Request, limit int) ([]byte, 
 		if resp.StatusCode == http.StatusForbidden && req.URL.Host == "api.beichenapi.com" && BeichenGroupDenied(resp.Body) {
 			return nil, resp.Header, ErrBeichenKeyGroupNotAllowed
 		}
-		if resp.StatusCode == http.StatusTooManyRequests {
-			if at := beichenRetryAt(resp.Header.Get("Retry-After"), time.Now()); !at.IsZero() {
-				return nil, resp.Header, &beichenRateLimit{retryAt: at}
-			}
-		}
-		return nil, resp.Header, BeichenHTTPStatus(resp.StatusCode)
+		return nil, resp.Header, BeichenStatusError(resp.StatusCode, resp.Header.Get("Retry-After"))
 	}
 	if resp.ContentLength > int64(limit) {
 		return nil, resp.Header, fmt.Errorf("北辰接口响应超过 %d MiB", limit>>20)
@@ -434,6 +466,14 @@ func readBeichenGET(client *http.Client, req *http.Request, limit int) ([]byte, 
 		return nil, resp.Header, fmt.Errorf("北辰接口响应超过 %d MiB", limit>>20)
 	}
 	return body, resp.Header, nil
+}
+
+func BeichenStatusError(status int, header string) error {
+	err := BeichenHTTPStatus(status)
+	if status == http.StatusPaymentRequired || status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
+		return WithRetryDeadline(err, RetryAfter(header, time.Now()))
+	}
+	return err
 }
 
 func safeBeichenReadError(err error) error {
@@ -478,25 +518,25 @@ func BeichenGroupDenied(reader io.Reader) bool {
 }
 
 func ParseProviderModels(body []byte) ([]ProviderEntry, error) {
-	return parseProviderModels(body, false)
+	return parseProviderModels(body, false, false, false)
 }
 
 // A syntactically valid empty list can be evaluated by the snapshot writer.
 func ParseBeichenModels(body []byte) ([]ProviderEntry, error) {
-	return parseProviderModels(body, true)
+	return parseProviderModels(body, true, false, false)
 }
 
-func parseProviderModels(body []byte, beichen bool) ([]ProviderEntry, error) {
+func parseProviderModels(body []byte, beichen, rejectDuplicates, reset bool) ([]ProviderEntry, error) {
 	var payload any
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, fmt.Errorf("invalid upstream models response")
 	}
-	if envelope, ok := payload.(map[string]any); beichen && ok {
+	if envelope, ok := payload.(map[string]any); ok && (beichen || reset) {
 		if envelope["error"] != nil || envelope["object"] == "error" || envelope["success"] == false {
-			return nil, fmt.Errorf("Beichen returned a catalog error")
+			return nil, fmt.Errorf("upstream returned a catalog error")
 		}
-		if code, exists := envelope["code"]; exists && code != float64(0) {
-			return nil, fmt.Errorf("Beichen returned an unsuccessful catalog response")
+		if code, exists := envelope["code"]; exists && code != float64(0) && (beichen || code != float64(200)) {
+			return nil, fmt.Errorf("upstream returned an unsuccessful catalog response")
 		}
 	}
 	records := modelRecords(payload)
@@ -508,13 +548,11 @@ func parseProviderModels(body []byte, beichen bool) ([]ProviderEntry, error) {
 			}
 		}
 	}
-	if beichen && records != nil {
-		if len(records) == 0 {
-			return []ProviderEntry{}, nil
-		}
-		if len(records) > beichenMaxModels {
-			return nil, fmt.Errorf("Beichen model catalog exceeds 2000 records")
-		}
+	if (beichen || reset) && records != nil && len(records) == 0 {
+		return []ProviderEntry{}, nil
+	}
+	if beichen && len(records) > beichenMaxModels {
+		return nil, fmt.Errorf("Beichen model catalog exceeds 2000 records")
 	}
 	if len(records) == 0 {
 		return nil, fmt.Errorf("upstream models list is empty")
@@ -525,14 +563,17 @@ func parseProviderModels(body []byte, beichen bool) ([]ProviderEntry, error) {
 		item, ok := record.(map[string]any)
 		id, _ := item["id"].(string)
 		id = strings.TrimSpace(id)
-		if !ok || id == "" {
-			if beichen {
-				return nil, fmt.Errorf("invalid Beichen model catalog record")
+		if !ok || id == "" || reset && len([]rune(id)) > 256 {
+			if beichen || reset {
+				return nil, fmt.Errorf("invalid upstream model catalog record")
 			}
 			continue
 		}
 		key := strings.ToLower(id)
 		if _, exists := seen[key]; exists {
+			if rejectDuplicates {
+				return nil, fmt.Errorf("北辰型号清单包含重复型号")
+			}
 			continue
 		}
 		seen[key] = struct{}{}

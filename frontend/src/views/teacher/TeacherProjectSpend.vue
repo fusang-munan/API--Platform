@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { teacherAPI } from '../../api/teacher'
-import type { Organization, ProjectUsage, UsageSlice } from '../../api/types'
+import type { Organization, ProjectReadError, ProjectUsage, UsageSlice } from '../../api/types'
 import { APIError } from '../../api/client'
 import { beichenBillingExplanation, calculateCredits, quotaBalance, schoolMonth } from '../../utils/format'
 import CreditDonut from '../../components/CreditDonut.vue'
 import EmptyState from '../../components/EmptyState.vue'
+import LoadingRegion from '../../components/LoadingRegion.vue'
 import AppDialog from '../../components/AppDialog.vue'
 import { useVisibilityPolling } from '../../composables/useVisibilityPolling'
 import { memberModelRows, studentSpend } from '../../utils/teacherSpend'
@@ -23,38 +24,64 @@ const month = ref(schoolMonth())
 const organization = ref('')
 const query = ref('')
 const error = ref('')
+const failures = ref<ProjectReadError[]>([])
+const partial = ref(false)
+const loading = ref(false)
+const loaded = ref(false)
+let applied = { month: month.value, organization: '', query: '' }
 
 let latestRequest = 0
-let displayedQuery = ''
 async function load() {
   const request = ++latestRequest
+  const filters = applied
+  loading.value = true
+  error.value = ''
   try {
     const params = new URLSearchParams({
-      month: month.value,
-      ...(organization.value ? { organization_id: organization.value } : {}),
-      ...(query.value ? { q: query.value } : {}),
+      month: filters.month,
+      ...(filters.organization ? { organization_id: filters.organization } : {}),
+      ...(filters.query ? { q: filters.query } : {}),
     })
-    const queryString = params.toString()
-    if (queryString !== displayedQuery) {
-      rows.value = []
-      closeProjectDialog()
-    }
     const [projects, orgs] = await Promise.all([
-      teacherAPI.projectSpend(queryString),
+      teacherAPI.projectSpend(params.toString()),
       teacherAPI.organizations(),
     ])
     if (request !== latestRequest) return
-    displayedQuery = queryString
-    rows.value = projects
+    rows.value = projects.data
+    failures.value = projects.meta.errors ?? []
+    partial.value = projects.meta.partial === true
     organizations.value = orgs
-    error.value = ''
+    loaded.value = true
   } catch (caught) {
     if (request !== latestRequest) return
     error.value = caught instanceof APIError ? caught.message : '加载项目花费失败'
+  } finally {
+    if (request === latestRequest) loading.value = false
   }
 }
 
+function applyFilters(next: typeof applied) {
+  if (applied.month !== next.month || applied.organization !== next.organization || applied.query !== next.query) {
+    applied = next
+    rows.value = []
+    failures.value = []
+    partial.value = false
+    loaded.value = false
+    closeProjectDialog()
+  }
+  return load()
+}
+
+function applySearch() {
+  return applyFilters({ month: month.value, organization: organization.value, query: query.value.trim() })
+}
+
+function applyMonth() {
+  return applyFilters({ ...applied, month: month.value })
+}
+
 useVisibilityPolling(load)
+onBeforeUnmount(() => { latestRequest += 1 })
 
 function rateLabel(row: ProjectUsage) {
   if (Number(row.quota) === 0) return 'N/A'
@@ -67,15 +94,11 @@ function usagePercent(used: string, quota: string) {
   return Math.min(100, (Number(used) / total) * 100)
 }
 
-function remaining(row: ProjectUsage) {
-  return calculateCredits(row.quota, row.charged, 'subtract')
-}
-
 function segments(row: ProjectUsage) {
-  const unspent = remaining(row)
   return [
     ...row.models.map(model => ({ name: model.name, value: Number(model.credits), displayValue: model.credits })),
-    { name: '未消耗额度', value: Number(unspent), displayValue: unspent, color: '#dfe3ec' },
+    ...(Number(row.pending) > 0 ? [{ name: '在途及待核预留', value: Number(row.pending), displayValue: row.pending, color: '#c79b57' }] : []),
+    { name: '可用额度', value: Number(row.spendable), displayValue: row.spendable, color: '#dfe3ec' },
   ]
 }
 
@@ -108,26 +131,30 @@ function modelDisplayLine(model: UsageSlice) {
         <p class="muted page-lead">查看项目级消耗与各成员模型调用明细</p>
       </div>
       <div class="heading-actions">
-        <label>月份<input v-model="month" type="month" @change="load"></label>
+        <label>月份<input v-model="month" type="month" @change="applyMonth"></label>
         <button type="button" class="button secondary" @click="load">刷新</button>
       </div>
     </div>
-    <p v-if="error" class="error banner">{{ error }}</p>
+    <p v-if="error" class="error banner" role="alert">{{ error }}</p>
+    <div v-else-if="partial" class="error banner" role="alert">
+      部分项目账目读取失败，以下报表和学生小计仅含已读取项目。
+      <ul v-if="failures.length"><li v-for="item in failures" :key="item.project_id">{{ item.project_name }} · {{ item.message }}</li></ul>
+    </div>
     <p class="muted">{{ beichenBillingExplanation }}</p>
 
     <section class="panel filter-panel">
       <div class="filter-toolbar">
         <label>组织<select v-model="organization"><option value="">全部组织</option><option v-for="item in organizations" :key="item.id" :value="item.id">{{ item.name }}</option></select></label>
-        <label>项目名称<input v-model="query" placeholder="输入项目名称" @keyup.enter="load"></label>
+        <label>项目名称<input v-model="query" placeholder="输入项目名称" @keyup.enter="applySearch"></label>
         <div class="filter-action">
-          <button type="button" class="button primary" @click="load">查询</button>
+          <button type="button" class="button primary" @click="applySearch">查询</button>
         </div>
       </div>
     </section>
 
     <details v-if="students.length" class="panel student-summary">
       <summary>学生月度开销（{{ students.length }} 人）</summary>
-      <p class="muted">汇总当前查询范围内各项目的校内积分。北辰实扣仅合计已匹配的独立回执，待核笔数另列。</p>
+      <p class="muted">汇总当前查询范围内各项目的校内积分。北辰实扣合计已匹配的独立回执。</p>
       <div class="model-table-wrap">
         <table class="usage-table">
           <thead><tr><th scope="col">学生</th><th scope="col">校内积分合计</th><th scope="col">北辰回执小计</th><th scope="col">分项目明细</th></tr></thead>
@@ -145,7 +172,8 @@ function modelDisplayLine(model: UsageSlice) {
     </details>
 
     <section class="panel">
-      <table v-if="rows.length" class="usage-table project-spend-table">
+      <LoadingRegion :initial-loading="loading && !loaded" :refreshing="loading && loaded" label="正在加载项目花费">
+        <table v-if="rows.length" class="usage-table project-spend-table">
         <caption class="table-caption"><strong>项目级花费</strong></caption>
         <thead>
           <tr>
@@ -160,8 +188,9 @@ function modelDisplayLine(model: UsageSlice) {
             <th scope="row">
               <span class="project-spend-name">
                 <strong>{{ row.project_name }}</strong>
-                <small class="muted">剩余 {{ remaining(row) }} credits</small>
-                <small v-if="row.pending_review" class="muted">有调用待核账</small>
+                <small class="muted">可用 {{ row.spendable }} credits</small>
+                <small v-if="Number(row.in_flight_credits) > 0" class="muted">在途 {{ row.in_flight_credits }}</small>
+                <small v-if="row.pending_review" class="muted">待核 {{ row.pending_review_calls }} 笔 · 预留 {{ row.pending_review_credits }}</small>
               </span>
             </th>
             <td class="project-spend-chart">
@@ -180,8 +209,9 @@ function modelDisplayLine(model: UsageSlice) {
             <td><button type="button" class="button ghost" @click="projectId = row.project_id">查看详情</button></td>
           </tr>
         </tbody>
-      </table>
-      <EmptyState v-else title="暂无项目花费数据" />
+        </table>
+        <EmptyState v-else-if="loaded && !loading && !error && !partial" title="暂无项目花费数据" />
+      </LoadingRegion>
     </section>
 
     <AppDialog
@@ -196,7 +226,8 @@ function modelDisplayLine(model: UsageSlice) {
           <div class="usage-stat">项目月额度<strong>{{ expanded.quota }}</strong></div>
           <div class="usage-stat">已发给学生<strong>{{ expanded.allocated }}</strong></div>
           <div class="usage-stat">可再分配<strong>{{ expanded.available }}</strong></div>
-          <div class="usage-stat highlight">本月实际消耗<strong>{{ expanded.charged }}</strong><small v-if="expanded.pending_review">有调用待核账</small></div>
+          <div class="usage-stat">可用额度<strong>{{ expanded.spendable }}</strong></div>
+          <div class="usage-stat highlight">本月实际消耗<strong>{{ expanded.charged }}</strong><small v-if="expanded.pending_review">待核 {{ expanded.pending_review_calls }} 笔 · 预留 {{ expanded.pending_review_credits }}</small></div>
         </div>
 
         <section class="dialog-section">
@@ -213,10 +244,10 @@ function modelDisplayLine(model: UsageSlice) {
                 <div class="spend-member-identity">
                   <span class="member-avatar" aria-hidden="true">{{ initials(member.user_name) }}</span>
                   <div class="member-card-copy">
-                    <h3>{{ member.user_name }}</h3>
+                    <h3>{{ member.user_name }}<small v-if="member.student_status === 'disabled'" class="muted"> · 已停用</small></h3>
                     <div class="member-metrics">
                       <span>月额度 <strong>{{ member.quota }}</strong></span>
-                      <span>已用 <strong>{{ member.credits }}</strong><template v-if="member.pending_review"> · 有调用待核账</template></span>
+                      <span>已用 <strong>{{ member.credits }}</strong><template v-if="member.pending_review"> · 待核 {{ member.pending_review_calls }} 笔</template></span>
                       <span>{{ quotaBalance(member.quota, member.credits, member.available).label }} <strong>{{ quotaBalance(member.quota, member.credits, member.available).amount }}</strong></span>
                       <BeichenReceiptSpend :spend="member" />
                     </div>
@@ -280,9 +311,14 @@ function modelDisplayLine(model: UsageSlice) {
                     <td class="numeric-cell"><span class="call-pill free">{{ model.calls ?? 0 }}</span></td>
                     <td class="numeric-cell"><BeichenReceiptSpend :spend="model" /></td>
                   </tr>
-                  <tr v-if="Number(remaining(expanded)) > 0" class="remaining-row">
-                    <th scope="row">未消耗额度</th>
-                    <td class="numeric-cell">{{ remaining(expanded) }}</td>
+                  <tr v-if="Number(expanded.pending) > 0" class="remaining-row">
+                    <th scope="row">在途及待核预留</th>
+                    <td class="numeric-cell">{{ expanded.pending }}</td>
+                    <td class="numeric-cell" colspan="2">—</td>
+                  </tr>
+                  <tr v-if="Number(expanded.spendable) > 0" class="remaining-row">
+                    <th scope="row">可用额度</th>
+                    <td class="numeric-cell">{{ expanded.spendable }}</td>
                     <td class="numeric-cell" colspan="2">—</td>
                   </tr>
                 </tbody>

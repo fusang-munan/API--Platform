@@ -1,6 +1,8 @@
 package usage
 
 import (
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ func TestBeichenConditionalLedgerPostgres(t *testing.T) {
 		VALUES($1,'Conditional Org',now(),now())`, org)
 	exec(`INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at)
 		VALUES($1,'Student','conditional@example.test','fixture','student',now(),now())`, student)
+	exec(`INSERT INTO student_profiles(id,user_id,created_at,updated_at) VALUES(gen_random_uuid(),$1,now(),now())`, student)
 	exec(`INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
 		VALUES($1,'conditional-test','Conditional test','active',1250,now(),now())`, model)
 	exec(`INSERT INTO providers(id,name,base_url,created_at,updated_at)
@@ -113,7 +116,14 @@ func TestBeichenConditionalLedgerPostgres(t *testing.T) {
 		got, err := store.StudentCallReceipt(ctx, student, r.RequestID)
 		if err != nil || got.ChargedCredits == nil || *got.ChargedCredits != debit ||
 			got.BaseCredits == nil || *got.BaseCredits != base || got.BaseSource == nil || *got.BaseSource != source {
-			t.Fatalf("student receipt did not show debit=%s base=%s source=%s: %+v, %v", debit, base, source, got, err)
+			show := func(v *string) string {
+				if v == nil {
+					return "<nil>"
+				}
+				return *v
+			}
+			t.Fatalf("student receipt debit=%s base=%s source=%s want %s/%s/%s: %v",
+				show(got.ChargedCredits), show(got.BaseCredits), show(got.BaseSource), debit, base, source, err)
 		}
 	}
 
@@ -431,4 +441,150 @@ func TestBeichenConditionalLedgerPostgres(t *testing.T) {
 			t.Fatalf("capped receipt replay changed the total to %s", cappedTotalAfter)
 		}
 	})
+}
+
+func TestBeichenConditionalSnapshotAndSchoolPriceMatchModelCasePostgres(t *testing.T) {
+	ctx, db := newBeichenLedgerTestDB(t)
+	exec := func(q string, args ...any) { t.Helper(); ledgerTestExec(t, ctx, db, q, args...) }
+	migration, err := os.ReadFile("../infrastructure/db/migrations/0080_beichen_price_model_case.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(string(migration))
+	org, student, model, provider, credential := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	project, key, teacher := uuid.New(), uuid.New(), uuid.New()
+	const catalogModel = "Review-Case-Exact"
+	const dispatchedModel = "REVIEW-CASE-EXACT"
+	exec(`INSERT INTO organizations(id,name,created_at,updated_at) VALUES($1,'Case Org',now(),now())`, org)
+	exec(`INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at) VALUES
+($1,'Student','case-student@example.test','fixture','student',now(),now()),
+($2,'Teacher','case-teacher@example.test','fixture','teacher',now(),now())`, student, teacher)
+	exec(`INSERT INTO student_profiles(id,user_id,created_at,updated_at) VALUES(gen_random_uuid(),$1,now(),now())`, student)
+	exec(`INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
+VALUES($1,'case-model','Case model','active',1000,now(),now())`, model)
+	exec(`INSERT INTO providers(id,name,base_url,created_at,updated_at)
+VALUES($1,'Case Beichen','https://api.beichenapi.com',now(),now())`, provider)
+	exec(`INSERT INTO provider_credentials(id,provider_id,label,credential_ciphertext,created_at,updated_at)
+VALUES($1,$2,'Case key',decode('18','hex'),now()-interval '2 hours',now()-interval '2 hours')`, credential, provider)
+	exec(`INSERT INTO beichen_provision_channels(credential_id,channel,key_fingerprint,discover_ids)
+VALUES($1,'G3',sha256('case-price-key'::bytea),false)`, credential)
+	exec(`INSERT INTO beichen_panel_access(credential_id,group_id,upstream_key_id,token_ciphertext,updated_by,updated_at)
+SELECT id,1,91,decode('0b','hex'),$2,updated_at FROM provider_credentials WHERE id=$1`, credential, teacher)
+	exec(`INSERT INTO projects(id,organization_id,name,monthly_credit_quota_milli,created_at,updated_at)
+VALUES($1,$2,'Case project',1000000,now(),now())`, project, org)
+	exec(`INSERT INTO project_members(id,project_id,user_id,monthly_credit_quota_milli,created_at)
+VALUES(gen_random_uuid(),$1,$2,1000000,now())`, project, student)
+	exec(`INSERT INTO api_keys(id,project_id,owner_user_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at)
+VALUES($1,$2,$3,'Case Key','active','case-price-hash','fixture',now(),now(),now())`, key, project, student)
+	exec(`INSERT INTO api_key_models(id,api_key_id,model_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, key, model)
+
+	terms := `{"billing_mode":"token","intervals":[{"min_tokens":0,"max_tokens":100,"input_price":0.01,"output_price":0.01},` +
+		`{"min_tokens":100,"max_tokens":null,"input_price":0.000001,"output_price":0.000002,"cache_read_price":0.0000005,"cache_write_price":0.00000025}],` +
+		`"reasoning_effort_multipliers":{"medium":1}}`
+	exec(`WITH multiplier AS (
+  INSERT INTO beichen_multiplier_versions(credential_id,effective_at,group_id,multiplier)
+  VALUES($1,now()-interval '1 hour',1,1) RETURNING id,effective_at
+), quote AS (
+  INSERT INTO beichen_panel_snapshots(credential_id,effective_at,credential_revision,group_id,expires_at,
+    multiplier_version,model_pricing,credential_ciphertext_sha256)
+  SELECT c.id,m.effective_at,c.updated_at,1,now()+interval '1 hour',m.id,
+    jsonb_build_object($2::text,$3::jsonb),sha256(c.credential_ciphertext)
+  FROM multiplier m JOIN provider_credentials c ON c.id=$1
+  RETURNING effective_at
+)
+INSERT INTO beichen_price_versions(credential_id,model,track,basis,source,effective_at,input_rate,output_rate,cache_read_rate,cache_write_rate)
+SELECT $1,$2,'upstream','base','panel',effective_at,1000000,2000000,500000,250000
+FROM quote`, credential, catalogModel, terms)
+
+	store := NewStore(db)
+	route := CallRoute{Beichen: true, ProviderID: provider, CredentialID: credential, UpstreamModelName: dispatchedModel, PriceModel: catalogModel}
+	var sameUpstreamVersion bool
+	if err := db.QueryRowContext(ctx, `SELECT a.upstream_version IS NOT NULL AND a.upstream_version=b.upstream_version
+FROM beichen_price_at($1,$2,statement_timestamp()) a
+CROSS JOIN beichen_price_at($1,$3,statement_timestamp()) b`, credential, catalogModel, dispatchedModel).
+		Scan(&sameUpstreamVersion); err != nil || !sameUpstreamVersion {
+		t.Fatalf("catalog and dispatch spelling picked different upstream versions: %t (%v)", sameUpstreamVersion, err)
+	}
+	reservation, err := store.Reserve(ctx, key, model, uuid.NewString(), "openai_responses", "/v1/responses", "", "", CallCorrelation{}, route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PrepareDispatch(ctx, reservation.CallID, route); err != nil {
+		t.Fatal(err)
+	}
+	route.SentAt = time.Now().UTC()
+	input, output, zero := int64(50), int64(1), int64(0)
+	metrics := CallMetrics{State: UsageReported, PromptTokens: &input, CompletionTokens: &output,
+		CacheHitTokens: &zero, CacheWriteTokens: &zero}
+	if err := store.Finalize(ctx, reservation, true, "succeeded", "", "", route, metrics); err != nil {
+		t.Fatal(err)
+	}
+	var state, tier, source, priceModel string
+	var snapshotMatches bool
+	if err := db.QueryRowContext(ctx, `SELECT beichen_state,COALESCE(price_tier,''),COALESCE(beichen_base_source,''),
+beichen_dispatch_model,price_snapshot=$2::jsonb FROM gateway_calls WHERE id=$1`,
+		reservation.CallID, terms).Scan(&state, &tier, &source, &priceModel, &snapshotMatches); err != nil {
+		t.Fatal(err)
+	}
+	if state != "charged" || tier != "[0,100)" || source != "gateway_usage_price" ||
+		priceModel != catalogModel || !snapshotMatches {
+		t.Fatalf("case variant lost the dispatch quote: state=%s tier=%s source=%s model=%s snapshot=%t",
+			state, tier, source, priceModel, snapshotMatches)
+	}
+	exec(`INSERT INTO beichen_price_versions(credential_id,model,track,basis,source,actor_id,input_rate,output_rate,cache_read_rate,cache_write_rate)
+VALUES($1,$2,'school','manual','teacher',$3,1000000,2000000,500000,250000)`, credential, strings.ToLower(catalogModel), teacher)
+	manual, err := store.Reserve(ctx, key, model, uuid.NewString(), "openai_responses", "/v1/responses", "", "", CallCorrelation{}, route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PrepareDispatch(ctx, manual.CallID, route); err != nil {
+		t.Fatal(err)
+	}
+	route.SentAt = time.Now().UTC()
+	if err := store.Finalize(ctx, manual, true, "succeeded", "", "", route, metrics); err != nil {
+		t.Fatal(err)
+	}
+	var firstDebit string
+	if err := db.QueryRowContext(ctx, `SELECT beichen_state,COALESCE(beichen_base_source,''),trim_scale(student_credits)::text
+FROM gateway_calls WHERE id=$1`, manual.CallID).Scan(&state, &source, &firstDebit); err != nil {
+		t.Fatal(err)
+	}
+	if state != "charged" || source != "teacher_manual_price" {
+		t.Fatalf("case variant school price was not used: state=%s source=%s", state, source)
+	}
+	pending, err := store.Reserve(ctx, key, model, uuid.NewString(), "openai_responses", "/v1/responses", "", "", CallCorrelation{}, route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PrepareDispatch(ctx, pending.CallID, route); err != nil {
+		t.Fatal(err)
+	}
+	route.SentAt = time.Now().UTC()
+	response := uuid.New()
+	if err := store.RecordBeichenReceiptID(ctx, pending.CallID, credential, response); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Finalize(ctx, pending, true, "succeeded", "", "", route, CallMetrics{State: UsageInterrupted}); err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO beichen_price_versions(credential_id,model,track,basis,source,actor_id,input_rate,output_rate,cache_read_rate,cache_write_rate)
+VALUES($1,$2,'school','manual','teacher',$3,2000000,4000000,1000000,500000)`, credential, dispatchedModel, teacher)
+	var sameCurrentSchoolVersion bool
+	if err := db.QueryRowContext(ctx, `SELECT a.school_version IS NOT NULL AND a.school_version=b.school_version
+AND a.school_input=2000000 AND b.school_input=2000000
+FROM beichen_price_at($1,$2,statement_timestamp()) a
+CROSS JOIN beichen_price_at($1,$3,statement_timestamp()) b`, credential, catalogModel, dispatchedModel).
+		Scan(&sameCurrentSchoolVersion); err != nil || !sameCurrentSchoolVersion {
+		t.Fatalf("case variants did not pick the same current school version: %t (%v)", sameCurrentSchoolVersion, err)
+	}
+	receipt := BeichenReceipt{ResponseID: response, RowID: 805, APIKeyID: 91, Model: dispatchedModel,
+		OccurredAt: route.SentAt, ActualCost: "0.1", InputTokens: input, OutputTokens: output}
+	if applied, err := store.ApplyBeichenReceipt(ctx, credential, receipt); err != nil || !applied {
+		t.Fatalf("receipt with the actual dispatch spelling applied=%t: %v", applied, err)
+	}
+	var receiptDebit string
+	if err := db.QueryRowContext(ctx, `SELECT trim_scale(student_credits)::text FROM gateway_calls WHERE id=$1`,
+		pending.CallID).Scan(&receiptDebit); err != nil || firstDebit != receiptDebit {
+		t.Fatalf("receipt used a different price from the dispatch-time debit: first=%q receipt=%q (%v)", firstDebit, receiptDebit, err)
+	}
 }

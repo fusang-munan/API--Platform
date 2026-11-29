@@ -14,6 +14,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/starprince1234/Nebula-api/internal/catalog"
+	"github.com/starprince1234/Nebula-api/internal/domain"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/cache"
 	security "github.com/starprince1234/Nebula-api/internal/infrastructure/crypto"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
@@ -29,6 +31,9 @@ import (
 	entmodel "github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/model"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/provider"
+	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/studentprofile"
+	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/user"
+	"github.com/starprince1234/Nebula-api/internal/requestbody"
 	"github.com/starprince1234/Nebula-api/internal/usage"
 )
 
@@ -40,6 +45,7 @@ type Config struct {
 	ConnectTimeout        time.Duration
 	ResponseHeaderTimeout time.Duration
 	MaxRequestBytes       int64
+	RequestBodyTimeout    time.Duration
 	ResourceRouteTTL      time.Duration
 	AllowedOrigin         string
 }
@@ -53,6 +59,11 @@ type Gateway struct {
 	dialer          *websocket.Dialer
 	config          Config
 	disconnectGrace time.Duration
+	bodyIdleTimeout time.Duration
+	webSocketMu     sync.Mutex
+	webSocketCounts map[uuid.UUID]int
+	firstFrameWait  time.Duration
+	leaseInterval   time.Duration
 }
 
 type route struct {
@@ -60,12 +71,27 @@ type route struct {
 	Provider     *ent.Provider
 	Credential   string
 	CredentialID uuid.UUID
+	PriceModel   string
 }
 
 func NewGateway(db *ent.Client, usageStore *usage.Store, cacheStore *cache.Store, securityManager *security.Manager, cfg Config) *Gateway {
+	if cfg.MaxRequestBytes <= 0 {
+		cfg.MaxRequestBytes = requestbody.GatewayBytes
+	}
+	if cfg.RequestBodyTimeout <= 0 {
+		cfg.RequestBodyTimeout = requestbody.GatewayTimeout
+	}
+	dialer := &net.Dialer{Timeout: cfg.ConnectTimeout, KeepAlive: 30 * time.Second}
+	dialUpstream := func(ctx context.Context, network, address string) (net.Conn, error) {
+		if cfg.ConnectTimeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, cfg.ConnectTimeout)
+			defer cancel()
+		}
+		return dialPublicUpstream(ctx, network, address, net.DefaultResolver, dialer)
+	}
 	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           (&net.Dialer{Timeout: cfg.ConnectTimeout, KeepAlive: 30 * time.Second}).DialContext,
+		DialContext:           dialUpstream,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          256,
 		MaxIdleConnsPerHost:   64,
@@ -76,19 +102,28 @@ func NewGateway(db *ent.Client, usageStore *usage.Store, cacheStore *cache.Store
 	}
 	return &Gateway{
 		db: db, usage: usageStore, cache: cacheStore, security: securityManager,
-		client: &http.Client{Transport: transport},
+		client: &http.Client{Transport: transport, CheckRedirect: stopUpstreamRedirect},
 		dialer: &websocket.Dialer{
-			Proxy:             http.ProxyFromEnvironment,
+			NetDialContext:    dialUpstream,
 			HandshakeTimeout:  cfg.ResponseHeaderTimeout,
 			EnableCompression: true,
 		},
 		config:          cfg,
 		disconnectGrace: beichenDisconnectGrace,
+		bodyIdleTimeout: 2 * time.Minute,
+		firstFrameWait:  15 * time.Second,
+		leaseInterval:   5 * time.Minute,
 	}
 }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if isWebSocketUpgrade(r) && (r.URL.Path == "/v1/realtime" || r.URL.Path == "/v1/responses") {
+	r = withGatewayRequestID(w, r)
+	var guard requestbody.Guard
+	if r.Method == http.MethodPost || r.Method == http.MethodPut {
+		guard = requestbody.Start(w, r, g.config.RequestBodyTimeout)
+		defer guard.Close()
+	}
+	if (r.URL.Path == "/v1/realtime" || r.URL.Path == "/v1/responses") && (r.Header.Get("Upgrade") != "" || r.Header.Get("Sec-WebSocket-Key") != "" || r.Method == http.MethodGet) {
 		g.serveWebSocket(w, r)
 		return
 	}
@@ -102,7 +137,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	key, err := g.authenticate(r)
 	if err != nil {
-		writeProtocolError(w, r.URL.Path, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Invalid API key.", "")
+		writeGatewayAuthenticationError(w, r.URL.Path, err)
 		return
 	}
 	if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
@@ -113,48 +148,74 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.serveCodexModelCatalog(w, r, key)
 		return
 	}
-	var replay *replayBody
-	if r.Body != nil {
-		replay, err = captureBody(r.Body, g.config.MaxRequestBytes)
-		if err != nil {
-			writeProtocolError(w, r.URL.Path, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", err.Error(), "")
+	resourceType, resourceID, isResource := routedResource(r.Method, r.URL.Path)
+	if !isResource {
+		if err := g.requireStudentKeyAccess(r.Context(), key); err != nil {
+			writeGatewayAuthenticationError(w, r.URL.Path, err)
 			return
 		}
+	}
+	var replay *replayBody
+	if r.Method == http.MethodPost && requestbody.Present(r) {
+		if r.ContentLength > g.config.MaxRequestBytes {
+			writeGatewayBodyError(w, r.URL.Path, &http.MaxBytesError{Limit: g.config.MaxRequestBytes})
+			return
+		}
+		replay, err = captureBody(r.Body, g.config.MaxRequestBytes)
+		if err != nil {
+			writeGatewayBodyError(w, r.URL.Path, err)
+			return
+		}
+		guard.Complete()
 		defer replay.Close()
 	}
 
 	adapter := adapterForPath(r.URL.Path)
+	if adapter == modelbinding.AdapterGoogleGeminiV1beta {
+		if _, err := decodeGeminiBody(r.Header.Get("Content-Type"), replay); err != nil {
+			writeProtocolError(w, r.URL.Path, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", err.Error(), "")
+			return
+		}
+	}
 	if adapter == modelbinding.AdapterAnthropic {
 		ensureAnthropicVersion(r.Header)
 	}
-	if resourceType, resourceID, ok := routedResource(r.Method, r.URL.Path); ok {
-		routes, routeErr := g.resourceRoutes(r.Context(), key.ID, resourceType, resourceID, adapter)
+	var routes []route
+	if isResource {
+		var routeErr error
+		routes, routeErr = g.resourceRoutes(r.Context(), key, resourceType, resourceID, adapter)
+		if routeErr != nil && !errors.Is(routeErr, errResourceRouteUnavailable) {
+			writeProtocolError(w, r.URL.Path, http.StatusServiceUnavailable, "server_error", "dependency_unavailable", "Unable to verify resource ownership.", "")
+			return
+		}
 		if routeErr != nil || len(routes) == 0 {
 			writeProtocolError(w, r.URL.Path, http.StatusNotFound, "invalid_request_error", "resource_not_found", "The requested upstream resource is unavailable.", "")
 			return
 		}
-		g.proxyHTTP(w, r, replay, routes, nil)
-		return
-	}
-
-	modelID, extractErr := extractRequestedModel(r.URL.Path, r.Header.Get("Content-Type"), replay)
-	if extractErr != nil {
-		writeProtocolError(w, r.URL.Path, http.StatusBadRequest, "invalid_request_error", "invalid_model", extractErr.Error(), "model")
-		return
-	}
-	var routes []route
-	if r.URL.Path == "/v1/messages" {
-		routes, err = g.routesForMessages(r.Context(), key.ID, modelID)
+		if r.Method == http.MethodGet {
+			g.proxyHTTP(w, r, nil, routes, nil)
+			return
+		}
 	} else {
-		routes, err = g.routesForModel(r.Context(), key.ID, modelID, adapter)
-	}
-	if err != nil || len(routes) == 0 {
-		g.writeModelProtocolRejection(w, r, key.ID, modelID, adapter)
-		return
+		modelID, extractErr := extractRequestedModel(r.URL.Path, r.Header.Get("Content-Type"), replay)
+		if extractErr != nil {
+			writeProtocolError(w, r.URL.Path, http.StatusBadRequest, "invalid_request_error", "invalid_model", extractErr.Error(), "model")
+			return
+		}
+		if r.URL.Path == "/v1/messages" {
+			routes, err = g.routesForMessages(r.Context(), key.ID, modelID)
+		} else {
+			routes, err = g.routesForModel(r.Context(), key.ID, modelID, adapter)
+		}
+		if err != nil || len(routes) == 0 {
+			g.writeModelProtocolRejection(w, r, key.ID, modelID, adapter)
+			return
+		}
 	}
 	prompt, promptSource := extractInputSnapshot(r.URL.Path, r.Header.Get("Content-Type"), replay)
 	prompt, usageCorrelation := turnCorrelation(prompt, extractCallCorrelation(r.URL.Path, r.Header.Get("Content-Type"), replay, r.Header), uuid.Nil)
-	reservation, reserveErr := g.usage.Reserve(r.Context(), key.ID, routes[0].Binding.ModelID, requestIDFromContext(r), string(adapter), r.URL.Path, prompt, promptSource, usageCorrelation, beichenReservationRoutes(routes)...)
+	scope := gatewayModelAccess(key, routes[0].Binding.ModelID)
+	reservation, reserveErr := g.usage.ReserveAuthorized(r.Context(), scope, requestIDFromContext(r), string(adapter), r.URL.Path, prompt, promptSource, usageCorrelation, beichenReservationRoutes(routes)...)
 	if reserveErr != nil {
 		writeModelCallRejection(w, r.URL.Path, reserveErr)
 		return
@@ -167,7 +228,10 @@ func (g *Gateway) routesForMessages(ctx context.Context, keyID uuid.UUID, modelI
 }
 
 func requestIDFromContext(r *http.Request) string {
-	if value := usage.RequestID(r.Context()); value != "" {
+	if value := usage.RequestID(r.Context()); usage.IsSafeRequestID(value) {
+		return value
+	}
+	if value := usage.SingleSafeRequestID(r.Header.Values("X-Request-ID")); value != "" {
 		return value
 	}
 	return uuid.Must(uuid.NewV7()).String()
@@ -175,16 +239,50 @@ func requestIDFromContext(r *http.Request) string {
 
 func (g *Gateway) authenticate(r *http.Request) (*ent.APIKey, error) {
 	return authenticateAPIKey(r, func(raw string) (*ent.APIKey, error) {
-		hash := g.security.HashAPIKey(raw)
-		key, err := g.db.APIKey.Query().Where(
-			apikey.KeyHashEQ(hash),
-			apikey.StatusEQ(apikey.StatusActive),
-		).Only(r.Context())
-		if err != nil {
-			return nil, errors.New("invalid API key")
-		}
-		return key, nil
+		return g.activeAPIKey(r.Context(), raw)
 	})
+}
+
+func (g *Gateway) activeAPIKey(ctx context.Context, raw string) (*ent.APIKey, error) {
+	hashes := g.security.APIKeyHashes(raw)
+	if len(hashes) == 0 {
+		return nil, errors.New("API key verifier is not configured")
+	}
+	key, err := g.db.APIKey.Query().Where(
+		apikey.KeyHashIn(hashes...),
+		apikey.StatusEQ(apikey.StatusActive),
+		apikey.HasOwnerWith(user.StatusEQ(user.StatusActive),
+			user.HasStudentProfileWith(studentprofile.StatusEQ(studentprofile.StatusActive))),
+	).Select(apikey.FieldID, apikey.FieldOwnerUserID, apikey.FieldProjectID, apikey.FieldStatus, apikey.FieldKeyVersion).Only(ctx)
+	if ent.IsNotFound(err) {
+		return nil, errInvalidAPIKey
+	}
+	return key, err
+}
+
+var errInvalidAPIKey = errors.New("invalid API key")
+
+func (g *Gateway) requireStudentKeyAccess(ctx context.Context, key *ent.APIKey) error {
+	eligible, err := catalog.StudentKeyAccessActive(ctx, g.db, key)
+	if err != nil {
+		return err
+	}
+	if !eligible {
+		return errInvalidAPIKey
+	}
+	return nil
+}
+
+func writeGatewayAuthenticationError(w http.ResponseWriter, path string, err error) {
+	if errors.Is(err, errInvalidAPIKey) {
+		writeProtocolError(w, path, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Invalid API key.", "")
+		return
+	}
+	writeProtocolError(w, path, http.StatusServiceUnavailable, "server_error", "dependency_unavailable", "Unable to verify the API key.", "")
+}
+
+func gatewayModelAccess(key *ent.APIKey, modelID uuid.UUID) usage.GatewayModelAccess {
+	return usage.GatewayModelAccess{KeyID: key.ID, KeyVersion: key.KeyVersion, ModelID: modelID}
 }
 
 // authenticateAPIKey accepts the protocol-native header first and then the
@@ -192,21 +290,15 @@ func (g *Gateway) authenticate(r *http.Request) (*ent.APIKey, error) {
 // header must not prevent the other valid credential from being used.
 func authenticateAPIKey(r *http.Request, verify func(string) (*ent.APIKey, error)) (*ent.APIKey, error) {
 	candidates := apiKeyCandidates(r)
-	if len(candidates) == 0 {
-		return nil, errors.New("missing API key")
-	}
-	var lastErr error
+	lastErr := errInvalidAPIKey
 	for _, raw := range candidates {
 		key, err := verify(raw)
 		if err == nil && key != nil {
 			return key, nil
 		}
-		if err != nil {
+		if err != nil && !errors.Is(err, errInvalidAPIKey) {
 			lastErr = err
 		}
-	}
-	if lastErr == nil {
-		lastErr = errors.New("invalid API key")
 	}
 	return nil, lastErr
 }
@@ -248,10 +340,18 @@ type listedKeyModel struct {
 	availability catalog.ModelAvailability
 }
 
-func (g *Gateway) listKeyModels(r *http.Request, keyID uuid.UUID) ([]listedKeyModel, error) {
+func (g *Gateway) listKeyModels(r *http.Request, key *ent.APIKey) ([]listedKeyModel, error) {
 	ctx := r.Context()
+	active, err := catalog.StudentKeyAccessActive(ctx, g.db, key)
+	if err != nil {
+		return nil, err
+	}
+	includeUnavailable := r.URL.Query().Get("include_unavailable") == "1"
+	if !active {
+		return nil, nil
+	}
 	rows, err := g.db.Model.Query().Where(
-		entmodel.HasAPIKeyModelsWith(apikeymodel.APIKeyIDEQ(keyID)),
+		entmodel.HasAPIKeyModelsWith(apikeymodel.APIKeyIDEQ(key.ID)),
 	).Order(ent.Asc(entmodel.FieldModelID)).All(ctx)
 	if err != nil {
 		return nil, err
@@ -264,7 +364,6 @@ func (g *Gateway) listKeyModels(r *http.Request, keyID uuid.UUID) ([]listedKeyMo
 	if err != nil {
 		return nil, err
 	}
-	includeUnavailable := r.URL.Query().Get("include_unavailable") == "1"
 	models := make([]listedKeyModel, 0, len(rows))
 	for _, row := range rows {
 		availability := catalog.SummarizeModelAvailability(row.ModelID, row.Status, protocols[row.ID])
@@ -277,7 +376,7 @@ func (g *Gateway) listKeyModels(r *http.Request, keyID uuid.UUID) ([]listedKeyMo
 
 func (g *Gateway) serveModels(w http.ResponseWriter, r *http.Request, key *ent.APIKey) {
 	w.Header().Set("Cache-Control", "no-store")
-	models, err := g.listKeyModels(r, key.ID)
+	models, err := g.listKeyModels(r, key)
 	if err != nil {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "dependency_unavailable", "Model catalog is unavailable.", "")
 		return
@@ -327,10 +426,11 @@ func (g *Gateway) modelProtocolRejection(ctx context.Context, keyID uuid.UUID, m
 	}
 	fields["supported_protocols"] = summary.Protocols
 	fields["available_protocols"] = summary.AvailableProtocols
+	fields["callable_protocols"] = summary.CallableProtocols
 	fields["recommended_protocol"] = summary.RecommendedProtocol
 	fields["requested_protocol"], fields["protocol_paths"] = requested, paths
 
-	if summary.Availability == catalog.AvailabilityMaintenance || summary.RecommendedProtocol == nil || *summary.RecommendedProtocol == string(requested) {
+	if summary.Availability == catalog.AvailabilityMaintenance || summary.RecommendedProtocol == nil || slices.Contains(summary.Protocols, string(requested)) {
 		reason := summary.AvailabilityReason
 		if reason == "" {
 			reason = "该协议的线路暂不可用，请稍后重试或联系老师检查绑定。"
@@ -381,7 +481,7 @@ func (g *Gateway) writeModelProtocolRejection(w http.ResponseWriter, r *http.Req
 
 func (g *Gateway) serveCodexModelCatalog(w http.ResponseWriter, r *http.Request, key *ent.APIKey) {
 	w.Header().Set("Cache-Control", "no-store")
-	models, err := g.listKeyModels(r, key.ID)
+	models, err := g.listKeyModels(r, key)
 	if err != nil {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "dependency_unavailable", "Model catalog is unavailable.", "")
 		return
@@ -416,6 +516,7 @@ func (g *Gateway) routesForModel(
 		apikeymodel.HasModelWith(
 			entmodel.ModelIDEQ(modelID),
 			entmodel.StatusEQ(entmodel.StatusActive),
+			entmodel.CreditMultiplierMilliGT(0),
 		),
 	).WithModel().Only(ctx)
 	if err != nil || allowed.Edges.Model == nil {
@@ -433,15 +534,23 @@ func (g *Gateway) routesForModel(
 	if err != nil {
 		return nil, err
 	}
-	return g.decryptRoutes(ctx, bindings), nil
-}
-
-func (g *Gateway) resourceRoutes(ctx context.Context, keyID uuid.UUID, resourceType, resourceID string, adapter modelbinding.Adapter) ([]route, error) {
-	bindingIDRaw, err := g.cache.GetGatewayResourceRoute(ctx, resourceType, resourceID)
+	evidence, err := catalog.LoadModelRoutes(ctx, g.db, []uuid.UUID{allowed.ModelID}, g.security)
 	if err != nil {
 		return nil, err
 	}
-	bindingID, err := uuid.Parse(bindingIDRaw)
+	routes := make([]route, 0, len(bindings))
+	for _, binding := range bindings {
+		qualified := evidence[binding.ID]
+		if credential := qualified.DispatchCredential(); credential != "" && qualified.MatchesBinding(binding) {
+			routes = append(routes, route{Binding: binding, Provider: binding.Edges.Provider, Credential: credential,
+				CredentialID: qualified.CredentialID, PriceModel: qualified.PriceModel})
+		}
+	}
+	return routes, nil
+}
+
+func (g *Gateway) resourceRoutes(ctx context.Context, key *ent.APIKey, resourceType, resourceID string, adapter modelbinding.Adapter) ([]route, error) {
+	bindingID, credentialID, err := g.ownedResourceRoute(ctx, key.ID, resourceType, resourceID)
 	if err != nil {
 		return nil, err
 	}
@@ -452,13 +561,26 @@ func (g *Gateway) resourceRoutes(ctx context.Context, keyID uuid.UUID, resourceT
 		modelbinding.HasProviderWith(provider.StatusEQ(provider.StatusActive)),
 		modelbinding.HasModelWith(
 			entmodel.StatusEQ(entmodel.StatusActive),
-			entmodel.HasAPIKeyModelsWith(apikeymodel.APIKeyIDEQ(keyID)),
+			entmodel.HasAPIKeyModelsWith(apikeymodel.APIKeyIDEQ(key.ID)),
 		),
 	).WithProvider().Only(ctx)
+	if ent.IsNotFound(err) {
+		return nil, errResourceRouteUnavailable
+	}
 	if err != nil {
 		return nil, err
 	}
-	return g.decryptRoutes(ctx, []*ent.ModelBinding{binding}), nil
+	if _, err := g.usage.ReadGatewayModelAccess(ctx, gatewayModelAccess(key, binding.ModelID)); err != nil {
+		if domain.ErrorCode(err) == domain.CodeNotFound {
+			return nil, errResourceRouteUnavailable
+		}
+		return nil, err
+	}
+	routes := g.decryptRoutes(ctx, []*ent.ModelBinding{binding})
+	if len(routes) != 1 || routes[0].CredentialID != credentialID {
+		return nil, errResourceRouteUnavailable
+	}
+	return routes, nil
 }
 
 func (g *Gateway) decryptRoutes(ctx context.Context, bindings []*ent.ModelBinding) []route {
@@ -508,6 +630,7 @@ func (g *Gateway) upstreamRequest(original *http.Request, replay *replayBody, ca
 	}
 	request.Header = original.Header.Clone()
 	removeHopByHop(request.Header)
+	request.Header.Del(agentTurnHeader)
 	if isBeichenAPI(candidate.Provider.BaseURL) {
 		for header := range request.Header {
 			if strings.EqualFold(header, beichenReceiptHeader) {
@@ -538,503 +661,6 @@ func (g *Gateway) upstreamRequest(original *http.Request, replay *replayBody, ca
 	request.Host = request.URL.Host
 	request.ContentLength = contentLength
 	return request, cleanup, nil
-}
-
-func (g *Gateway) serveWebSocket(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/v1/responses" {
-		g.serveResponsesWebSocket(w, r)
-		return
-	}
-	g.serveRealtimeWebSocket(w, r)
-}
-
-func (g *Gateway) serveRealtimeWebSocket(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Query().Get("api_key") != "" {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "api_key_query_forbidden", "API keys are not accepted in query parameters.", "")
-		return
-	}
-	key, err := g.authenticateRealtime(r)
-	if err != nil {
-		writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", gatewayErrorMessage(http.StatusUnauthorized, "invalid_api_key", "Invalid API key."), "")
-		return
-	}
-	modelID := strings.TrimSpace(r.URL.Query().Get("model"))
-	if modelID == "" {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "invalid_model", "model query parameter is required.", "model")
-		return
-	}
-	routes, err := g.routesForModel(r.Context(), key.ID, modelID, modelbinding.AdapterOpenaiRealtime)
-	if err != nil || len(routes) == 0 {
-		g.writeModelProtocolRejection(w, r, key.ID, modelID, modelbinding.AdapterOpenaiRealtime)
-		return
-	}
-	var upstream *websocket.Conn
-	var selected route
-	for _, candidate := range routes {
-		query := r.URL.Query()
-		query.Set("model", candidate.Binding.UpstreamModelName)
-		target, err := joinUpstreamURL(candidate.Provider.BaseURL, r.URL.Path, query.Encode())
-		if err != nil {
-			if isBeichenAPI(candidate.Provider.BaseURL) {
-				writeOpenAIError(w, http.StatusBadGateway, "server_error", "upstream_unavailable", "Unable to prepare the Realtime upstream.", "")
-				return
-			}
-			continue
-		}
-		target = strings.Replace(target, "https://", "wss://", 1)
-		target = strings.Replace(target, "http://", "ws://", 1)
-		headers := upstreamWebSocketHeaders(r.Header, candidate.Credential)
-		if isBeichenAPI(candidate.Provider.BaseURL) {
-			g.serveBeichenRealtime(w, r, candidate, key.ID, target, headers)
-			return
-		}
-		upstream, _, err = g.dialer.DialContext(r.Context(), target, headers)
-		if err == nil {
-			selected = candidate
-			break
-		}
-	}
-	if upstream == nil {
-		writeOpenAIError(w, http.StatusBadGateway, "server_error", "upstream_unavailable", "No WebSocket provider is available.", "")
-		return
-	}
-	defer upstream.Close()
-	upgrader := websocket.Upgrader{CheckOrigin: g.validWebSocketOrigin}
-	client, err := upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		return
-	}
-	defer client.Close()
-	client.SetReadLimit(g.config.MaxRequestBytes)
-	upstream.SetReadLimit(g.config.MaxRequestBytes)
-	proxyRealtimeWebSocket(client, upstream, selected.callRoute(), g, key.ID, selected.Binding.ModelID, uuid.Nil)
-}
-
-func (g *Gateway) serveResponsesWebSocket(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Query().Get("api_key") != "" {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "api_key_query_forbidden", "API keys are not accepted in query parameters.", "")
-		return
-	}
-	key, err := g.authenticateRealtime(r)
-	if err != nil {
-		writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", gatewayErrorMessage(http.StatusUnauthorized, "invalid_api_key", "Invalid API key."), "")
-		return
-	}
-	upgrader := websocket.Upgrader{CheckOrigin: g.validWebSocketOrigin}
-	client, err := upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		return
-	}
-	defer client.Close()
-	client.SetReadLimit(g.config.MaxRequestBytes)
-	messageType, firstMessage, err := client.ReadMessage()
-	if err != nil {
-		return
-	}
-	modelID, err := responsesWebSocketModel(firstMessage)
-	if err != nil {
-		_ = client.WriteJSON(map[string]any{"type": "error", "error": map[string]any{"type": "invalid_request_error", "code": "invalid_model", "message": err.Error()}})
-		return
-	}
-	routes, err := g.routesForModel(r.Context(), key.ID, modelID, modelbinding.AdapterOpenaiResponses)
-	if err != nil || len(routes) == 0 {
-		_, fields := g.modelProtocolRejection(r.Context(), key.ID, modelID, modelbinding.AdapterOpenaiResponses)
-		_ = client.WriteJSON(map[string]any{"type": "error", "error": fields})
-		return
-	}
-	var upstream *websocket.Conn
-	var rewritten []byte
-	var selected route
-	for _, candidate := range routes {
-		rewritten, err = rewriteResponsesWebSocketModel(firstMessage, candidate.Binding.UpstreamModelName)
-		if err != nil {
-			return
-		}
-		target, joinErr := joinUpstreamURL(candidate.Provider.BaseURL, "/v1/responses", r.URL.RawQuery)
-		if joinErr != nil {
-			continue
-		}
-		target = strings.Replace(target, "https://", "wss://", 1)
-		target = strings.Replace(target, "http://", "ws://", 1)
-		headers := upstreamWebSocketHeaders(r.Header, candidate.Credential)
-		upstream, _, err = g.dialer.DialContext(r.Context(), target, headers)
-		if err == nil {
-			selected = candidate
-			break
-		}
-	}
-	if upstream == nil {
-		_ = client.WriteJSON(map[string]any{"type": "error", "error": map[string]any{"type": "server_error", "code": "upstream_unavailable", "message": "No Responses WebSocket provider is available."}})
-		return
-	}
-	defer upstream.Close()
-	upstream.SetReadLimit(g.config.MaxRequestBytes)
-	if isBeichenAPI(selected.Provider.BaseURL) && messageType != websocket.TextMessage {
-		return
-	}
-	wsPrompt, wsPromptSource := extractPromptFromJSON(firstMessage)
-	wsPrompt, usageCorrelation := turnCorrelation(wsPrompt, extractCallCorrelationFromJSON(firstMessage), uuid.Nil)
-	reservation, reserveErr := g.usage.Reserve(r.Context(), key.ID, selected.Binding.ModelID, requestIDFromContext(r), string(modelbinding.AdapterOpenaiResponses), "/v1/responses", wsPrompt, wsPromptSource, usageCorrelation, beichenReservationRoutes([]route{selected})...)
-	if reserveErr != nil {
-		_ = client.WriteJSON(modelCallErrorEvent(reserveErr))
-		return
-	}
-	if isBeichenAPI(selected.Provider.BaseURL) {
-		g.proxyBeichenWebSocket(r.Context(), client, upstream, selected, key.ID, reservation, rewritten)
-		return
-	}
-	rejection, err := g.sendLegacyWebSocketCall(r.Context(), upstream, reservation, selected.callRoute(), messageType, rewritten)
-	if rejection != nil {
-		_ = client.WriteJSON(modelCallErrorEvent(rejection))
-		return
-	}
-	if err != nil {
-		return
-	}
-	proxyResponsesWebSockets(r.Context(), client, upstream, selected.callRoute(), g, key.ID, selected.Binding.ModelID, reservation)
-}
-
-func (g *Gateway) validWebSocketOrigin(request *http.Request) bool {
-	origin := request.Header.Get("Origin")
-	if origin == "" || origin == g.config.AllowedOrigin {
-		return true
-	}
-	parsed, err := url.Parse(origin)
-	return err == nil && strings.EqualFold(parsed.Host, request.Host)
-}
-
-func upstreamWebSocketHeaders(source http.Header, credential string) http.Header {
-	headers := source.Clone()
-	removeHopByHop(headers)
-	for _, name := range []string{
-		"Authorization", "Sec-WebSocket-Key", "Sec-WebSocket-Version",
-		"Sec-WebSocket-Extensions", "Sec-WebSocket-Protocol",
-	} {
-		headers.Del(name)
-	}
-	headers.Set("Authorization", "Bearer "+credential)
-	return headers
-}
-
-func responsesWebSocketModel(message []byte) (string, error) {
-	var payload struct {
-		Type  string `json:"type"`
-		Model string `json:"model"`
-	}
-	if err := json.Unmarshal(message, &payload); err != nil {
-		return "", errors.New("invalid response.create message")
-	}
-	payload.Model = strings.TrimSpace(payload.Model)
-	if payload.Type != "response.create" || payload.Model == "" || len(payload.Model) > 256 {
-		return "", errors.New("response.create with model is required")
-	}
-	return payload.Model, nil
-}
-
-func rewriteResponsesWebSocketModel(message []byte, upstreamModel string) ([]byte, error) {
-	var payload map[string]json.RawMessage
-	if err := json.Unmarshal(message, &payload); err != nil {
-		return nil, errors.New("invalid response.create message")
-	}
-	var messageType string
-	if err := json.Unmarshal(payload["type"], &messageType); err != nil || messageType != "response.create" {
-		return nil, errors.New("response.create message is required")
-	}
-	model, err := json.Marshal(upstreamModel)
-	if err != nil {
-		return nil, err
-	}
-	payload["model"] = model
-	return json.Marshal(payload)
-}
-
-func (g *Gateway) sendLegacyWebSocketCall(ctx context.Context, upstream *websocket.Conn, r usage.Reservation, selected usage.CallRoute, messageType int, data []byte) (rejection, writeErr error) {
-	started := time.Now()
-	attempt, err := g.usage.StartAttempt(ctx, r, selected, 0)
-	if err != nil {
-		_ = g.finalizeCall(ctx, r, false, "dispatch_rejected", "Unable to authorize upstream dispatch.", selected, usage.CallMetrics{})
-		return err, nil
-	}
-	if err = upstream.WriteMessage(messageType, data); err != nil {
-		const message = "Unable to send upstream WebSocket message."
-		g.finishAttempt(ctx, attempt, started, false, nil, "connection", message)
-		_ = g.usage.Finalize(ctx, r, false, "outcome_unknown", "connection", message, selected, usage.CallMetrics{})
-		return nil, err
-	}
-	g.markCallSent(ctx, r.CallID)
-	g.finishAttempt(ctx, attempt, started, true, nil, "", "")
-	_ = g.finalizeCall(ctx, r, true, "", "", selected, usage.CallMetrics{})
-	return nil, nil
-}
-
-func proxyResponsesWebSockets(ctx context.Context, client, upstream *websocket.Conn, selected usage.CallRoute, gateway *Gateway, keyID, modelID uuid.UUID, first usage.Reservation) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	errs := make(chan error, 2)
-	activeTurnID := first.TurnID
-	var clientWriteMu sync.Mutex
-	var observationMu sync.Mutex
-	observation := legacyResponsesObservation{callID: first.CallID, seen: make(map[string]struct{})}
-	record := func(callID uuid.UUID, metrics usage.CallMetrics) {
-		if callID != uuid.Nil {
-			gateway.completeCallMetrics(ctx, callID, metrics)
-		}
-	}
-	go func() {
-		for {
-			messageType, data, err := client.ReadMessage()
-			if err != nil {
-				errs <- err
-				return
-			}
-			if messageType == websocket.TextMessage {
-				var envelope struct {
-					Type string `json:"type"`
-				}
-				if json.Unmarshal(data, &envelope) == nil && envelope.Type == "response.create" {
-					wsPrompt, wsPromptSource := extractPromptFromJSON(data)
-					wsPrompt, usageCorrelation := turnCorrelation(wsPrompt, extractCallCorrelationFromJSON(data), activeTurnID)
-					reservation, reserveErr := gateway.usage.Reserve(ctx, keyID, modelID, uuid.Must(uuid.NewV7()).String(), string(modelbinding.AdapterOpenaiResponses), "/v1/responses", wsPrompt, wsPromptSource, usageCorrelation)
-					if reserveErr != nil {
-						clientWriteMu.Lock()
-						_ = client.WriteJSON(modelCallErrorEvent(reserveErr))
-						clientWriteMu.Unlock()
-						continue
-					}
-					activeTurnID = reservation.TurnID
-					data, err = rewriteResponsesWebSocketModel(data, selected.UpstreamModelName)
-					if err != nil {
-						errs <- err
-						return
-					}
-					observationMu.Lock()
-					rejection, err := gateway.sendLegacyWebSocketCall(ctx, upstream, reservation, selected, messageType, data)
-					if rejection == nil && err == nil {
-						if observation.ambiguous || observation.callID != uuid.Nil {
-							// Several possible calls for response.created. Keep
-							// legacy charging and preserve only tied counters.
-							observation.ambiguous = true
-							record(observation.callID, observation.metrics.finished(true))
-							observation.callID = uuid.Nil
-							record(reservation.CallID, usage.CallMetrics{State: usage.UsageMissing, UsageReason: "response_id_unconfirmed"})
-						} else {
-							observation.callID, observation.responseID, observation.metrics = reservation.CallID, "", ResponseMetrics{}
-						}
-					}
-					observationMu.Unlock()
-					if rejection != nil {
-						clientWriteMu.Lock()
-						_ = client.WriteJSON(modelCallErrorEvent(rejection))
-						clientWriteMu.Unlock()
-						continue
-					}
-					if err != nil {
-						errs <- err
-						return
-					}
-					continue
-				}
-			}
-			if err := upstream.WriteMessage(messageType, data); err != nil {
-				errs <- err
-				return
-			}
-		}
-	}()
-	go func() {
-		for {
-			messageType, data, err := upstream.ReadMessage()
-			if err != nil {
-				errs <- err
-				return
-			}
-			var callID uuid.UUID
-			var metrics usage.CallMetrics
-			if messageType == websocket.TextMessage {
-				observationMu.Lock()
-				callID, metrics = observation.observe(data)
-				observationMu.Unlock()
-			}
-			clientWriteMu.Lock()
-			err = client.WriteMessage(messageType, data)
-			clientWriteMu.Unlock()
-			record(callID, metrics)
-			if err != nil {
-				errs <- err
-				return
-			}
-		}
-	}()
-	<-errs
-	cancel()
-	_ = client.Close()
-	_ = upstream.Close()
-	<-errs
-	record(observation.callID, observation.metrics.finished(true))
-}
-
-type legacyResponsesObservation struct {
-	callID     uuid.UUID
-	responseID string
-	metrics    ResponseMetrics
-	ambiguous  bool
-	seen       map[string]struct{}
-}
-
-func (o *legacyResponsesObservation) observe(data []byte) (uuid.UUID, usage.CallMetrics) {
-	if o.callID == uuid.Nil {
-		return uuid.Nil, usage.CallMetrics{}
-	}
-	adapter := modelbinding.AdapterOpenaiResponses
-	payload := jsonObject(data)
-	event, id := rawString(payload["type"]), responsesEventID(payload)
-	if event == "response.created" && o.responseID == "" && id != "" && len(o.seen) < 4096 {
-		if _, duplicate := o.seen[id]; duplicate {
-			return uuid.Nil, usage.CallMetrics{}
-		}
-		o.responseID = id
-		o.seen[id] = struct{}{}
-	}
-	if id == "" || id != o.responseID {
-		return uuid.Nil, usage.CallMetrics{}
-	}
-	if !responsesTerminalEvent(event) {
-		o.metrics.applyPayload(adapter, payload)
-		return uuid.Nil, usage.CallMetrics{}
-	}
-	o.metrics.applyUsageSnapshot(adapter, payload)
-	status := rawString(jsonObject(payload["response"])["status"])
-	interrupted := (event != "response.completed" && event != "response.done") || (status != "" && status != "completed")
-	callID := o.callID
-	o.callID = uuid.Nil
-	return callID, o.metrics.finished(interrupted).ClassifyBeichenUsage(string(adapter))
-}
-
-func proxyRealtimeWebSocket(client, upstream *websocket.Conn, selected usage.CallRoute, gateway *Gateway, keyID, modelID, sessionTurnID uuid.UUID) {
-	errs := make(chan error, 2)
-	activeTurnID := sessionTurnID
-	var clientWriteMu sync.Mutex
-	go func() {
-		for {
-			messageType, data, err := client.ReadMessage()
-			if err != nil {
-				errs <- err
-				return
-			}
-			if messageType == websocket.TextMessage {
-				var event struct {
-					Type string `json:"type"`
-				}
-				if json.Unmarshal(data, &event) == nil && event.Type == "response.create" {
-					wsPrompt, wsPromptSource := extractPromptFromJSON(data)
-					wsPrompt, usageCorrelation := turnCorrelation(wsPrompt, extractCallCorrelationFromJSON(data), activeTurnID)
-					reservation, reserveErr := gateway.usage.Reserve(context.Background(), keyID, modelID, uuid.Must(uuid.NewV7()).String(), string(modelbinding.AdapterOpenaiRealtime), "/v1/realtime", wsPrompt, wsPromptSource, usageCorrelation)
-					if reserveErr != nil {
-						clientWriteMu.Lock()
-						_ = client.WriteJSON(modelCallErrorEvent(reserveErr))
-						clientWriteMu.Unlock()
-						continue
-					}
-					activeTurnID = reservation.TurnID
-					rejection, err := gateway.sendLegacyWebSocketCall(context.Background(), upstream, reservation, selected, messageType, data)
-					if rejection != nil {
-						clientWriteMu.Lock()
-						_ = client.WriteJSON(modelCallErrorEvent(rejection))
-						clientWriteMu.Unlock()
-						continue
-					}
-					if err != nil {
-						errs <- err
-						return
-					}
-					continue
-				}
-			}
-			if err := upstream.WriteMessage(messageType, data); err != nil {
-				errs <- err
-				return
-			}
-		}
-	}()
-	go func() {
-		for {
-			messageType, data, err := upstream.ReadMessage()
-			if err != nil {
-				errs <- err
-				return
-			}
-			clientWriteMu.Lock()
-			err = client.WriteMessage(messageType, data)
-			clientWriteMu.Unlock()
-			if err != nil {
-				errs <- err
-				return
-			}
-		}
-	}()
-	<-errs
-}
-
-func (g *Gateway) authenticateRealtime(r *http.Request) (*ent.APIKey, error) {
-	authorization := strings.TrimSpace(r.Header.Get("Authorization"))
-	raw := ""
-	if len(authorization) > 7 && strings.EqualFold(authorization[:7], "Bearer ") {
-		raw = strings.TrimSpace(authorization[7:])
-	}
-	if raw == "" {
-		for _, protocol := range websocket.Subprotocols(r) {
-			if strings.HasPrefix(protocol, "nebula-api-key.") {
-				raw = strings.TrimPrefix(protocol, "nebula-api-key.")
-				break
-			}
-		}
-	}
-	if raw == "" {
-		return nil, errors.New("missing API key")
-	}
-	hash := g.security.HashAPIKey(raw)
-	return g.db.APIKey.Query().Where(
-		apikey.KeyHashEQ(hash),
-		apikey.StatusEQ(apikey.StatusActive),
-	).Only(r.Context())
-}
-
-func proxyWebSockets(left, right *websocket.Conn, observeUpstream func(int, []byte), renewLease func()) {
-	done := make(chan struct{}, 2)
-	copyFrames := func(dst, src *websocket.Conn, observe func(int, []byte)) {
-		defer func() { done <- struct{}{} }()
-		for {
-			messageType, data, err := src.ReadMessage()
-			if err != nil {
-				return
-			}
-			if observe != nil {
-				observe(messageType, data)
-			}
-			if err := dst.WriteMessage(messageType, data); err != nil {
-				return
-			}
-		}
-	}
-	go copyFrames(right, left, nil)
-	go copyFrames(left, right, observeUpstream)
-	ticker := time.NewTicker(5 * time.Minute)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			renewLease()
-		case <-done:
-			deadline := time.Now().Add(time.Second)
-			message := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")
-			_ = left.WriteControl(websocket.CloseMessage, message, deadline)
-			_ = right.WriteControl(websocket.CloseMessage, message, deadline)
-			_ = left.Close()
-			_ = right.Close()
-			<-done
-			return
-		}
-	}
 }
 
 func supportedRoute(method, requestPath string) bool {
@@ -1093,8 +719,17 @@ func adapterForPath(requestPath string) modelbinding.Adapter {
 }
 
 func isWebSocketUpgrade(r *http.Request) bool {
-	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
-		strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		return false
+	}
+	for _, line := range r.Header.Values("Connection") {
+		for _, token := range strings.Split(line, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isVideoResourcePath(requestPath string) bool {
@@ -1119,11 +754,11 @@ func isVideoRemixPath(requestPath string) bool {
 }
 
 func validResourceID(value string) bool {
-	return value != "" && len(value) <= 256 && !strings.Contains(value, "/")
+	return value != "" && len(value) <= 256 && !strings.ContainsAny(value, "/\x00")
 }
 
 func createdResourceType(method, requestPath string) (string, bool) {
-	if method == http.MethodPost && requestPath == "/v1/videos" {
+	if method == http.MethodPost && (requestPath == "/v1/videos" || isVideoRemixPath(requestPath)) {
 		return "video", true
 	}
 	return "", false
@@ -1286,18 +921,9 @@ func rewriteUpstreamBody(contentType string, replay *replayBody, upstreamModel s
 	if replay == nil {
 		return nil, contentType, 0, func() {}, nil
 	}
-	mediaType, _, err := mime.ParseMediaType(contentType)
-	if err != nil || mediaType != "application/json" {
-		return nil, "", 0, func() {}, errors.New("Gemini requests require application/json")
-	}
-	source, err := replay.Open()
+	payload, err := decodeGeminiBody(contentType, replay)
 	if err != nil {
 		return nil, "", 0, func() {}, err
-	}
-	defer source.Close()
-	var payload map[string]any
-	if err := json.NewDecoder(source).Decode(&payload); err != nil {
-		return nil, "", 0, func() {}, errors.New("invalid JSON body")
 	}
 	qualifiedModel := "models/" + strings.TrimPrefix(upstreamModel, "models/")
 	if _, exists := payload["model"]; exists {
@@ -1315,6 +941,26 @@ func rewriteUpstreamBody(contentType string, replay *replayBody, upstreamModel s
 		return nil, "", 0, func() {}, err
 	}
 	return io.NopCloser(bytes.NewReader(body)), contentType, int64(len(body)), func() {}, nil
+}
+
+func decodeGeminiBody(contentType string, replay *replayBody) (map[string]any, error) {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil || mediaType != "application/json" || replay == nil {
+		return nil, errors.New("Gemini requests require a JSON object")
+	}
+	source, err := replay.Open()
+	if err != nil {
+		return nil, errors.New("Unable to read the request body.")
+	}
+	defer source.Close()
+	decoder := json.NewDecoder(source)
+	decoder.UseNumber()
+	var payload map[string]any
+	var extra json.RawMessage
+	if decoder.Decode(&payload) != nil || payload == nil || decoder.Decode(&extra) != io.EOF {
+		return nil, errors.New("invalid JSON body")
+	}
+	return payload, nil
 }
 
 func rewriteRealtimeBody(contentType string, replay *replayBody, upstreamModel string) (io.ReadCloser, string, int64, func(), error) {
@@ -1644,8 +1290,8 @@ func rewriteRequestBodyAdjusted(contentType string, replay *replayBody, upstream
 	if mediaType == "application/json" {
 		defer source.Close()
 		var payload map[string]json.RawMessage
-		if err := json.NewDecoder(source).Decode(&payload); err != nil {
-			return nil, "", 0, func() {}, err
+		if err := json.NewDecoder(source).Decode(&payload); err != nil || payload == nil {
+			return nil, "", 0, func() {}, errors.New("invalid JSON request")
 		}
 		modelValue, err := json.Marshal(upstreamModel)
 		if err != nil {
@@ -1769,18 +1415,31 @@ func joinUpstreamURL(baseURL, requestPath, rawQuery string) (string, error) {
 	return base.String(), nil
 }
 
+type upstreamCopyError struct {
+	started bool
+}
+
+func (*upstreamCopyError) Error() string { return "unable to read upstream response" }
+
 func copyUpstreamResponse(ctx context.Context, w http.ResponseWriter, response *http.Response) error {
 	defer response.Body.Close()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	copyHeaders(w.Header(), response.Header)
-	removeHopByHop(w.Header())
-	w.WriteHeader(response.StatusCode)
 	buffer := make([]byte, 32<<10)
 	controller := http.NewResponseController(w)
+	started := false
 	for {
 		n, err := response.Body.Read(buffer)
+		if err != nil && err != io.EOF {
+			return &upstreamCopyError{started: started}
+		}
+		if !started {
+			copyHeaders(w.Header(), response.Header)
+			removeHopByHop(w.Header())
+			w.WriteHeader(response.StatusCode)
+			started = true
+		}
 		if n > 0 {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -1792,14 +1451,14 @@ func copyUpstreamResponse(ctx context.Context, w http.ResponseWriter, response *
 		if err == io.EOF {
 			return nil
 		}
-		if err != nil {
-			return err
-		}
 	}
 }
 
 func copyHeaders(destination, source http.Header) {
 	for key, values := range source {
+		if strings.EqualFold(key, "X-Request-ID") {
+			continue
+		}
 		for _, value := range values {
 			destination.Add(key, value)
 		}
@@ -1807,6 +1466,11 @@ func copyHeaders(destination, source http.Header) {
 }
 
 func removeHopByHop(headers http.Header) {
+	for _, connection := range headers.Values("Connection") {
+		for _, namedHeader := range strings.Split(connection, ",") {
+			headers.Del(strings.TrimSpace(namedHeader))
+		}
+	}
 	for _, header := range []string{
 		"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate",
 		"Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
@@ -1874,6 +1538,12 @@ func geminiStatus(status int) string {
 	switch status {
 	case http.StatusBadRequest:
 		return "INVALID_ARGUMENT"
+	case http.StatusUpgradeRequired:
+		return "FAILED_PRECONDITION"
+	case http.StatusRequestTimeout:
+		return "DEADLINE_EXCEEDED"
+	case http.StatusRequestEntityTooLarge:
+		return "RESOURCE_EXHAUSTED"
 	case http.StatusUnauthorized:
 		return "UNAUTHENTICATED"
 	case http.StatusForbidden:
@@ -1917,24 +1587,13 @@ type replayBody struct {
 }
 
 func captureBody(source io.ReadCloser, maxBytes int64) (*replayBody, error) {
-	defer source.Close()
 	var memory bytes.Buffer
-	limited := io.LimitReader(source, maxBytes+1)
+	limited := http.MaxBytesReader(nil, source, maxBytes)
 	if _, err := io.CopyN(&memory, limited, replayMemoryThreshold+1); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("read request body: %w", err)
 	}
-	if int64(memory.Len()) > maxBytes {
-		return nil, errors.New("request body is too large")
-	}
 	if memory.Len() <= replayMemoryThreshold {
-		remaining, err := io.ReadAll(limited)
-		if err != nil {
-			return nil, fmt.Errorf("read request body: %w", err)
-		}
-		if int64(memory.Len()+len(remaining)) > maxBytes {
-			return nil, errors.New("request body is too large")
-		}
-		memory.Write(remaining)
+		_ = source.Close()
 		return &replayBody{memory: memory.Bytes()}, nil
 	}
 	file, err := os.CreateTemp("", "nebula-gateway-*")
@@ -1949,19 +1608,15 @@ func captureBody(source io.ReadCloser, maxBytes int64) (*replayBody, error) {
 		cleanup()
 		return nil, fmt.Errorf("write request spool: %w", err)
 	}
-	written, err := io.Copy(file, limited)
-	if err != nil {
+	if _, err := io.Copy(file, limited); err != nil {
 		cleanup()
 		return nil, fmt.Errorf("write request spool: %w", err)
-	}
-	if int64(memory.Len())+written > maxBytes {
-		cleanup()
-		return nil, errors.New("request body is too large")
 	}
 	if err := file.Close(); err != nil {
 		cleanup()
 		return nil, fmt.Errorf("close request spool: %w", err)
 	}
+	_ = source.Close()
 	return &replayBody{path: file.Name()}, nil
 }
 

@@ -91,6 +91,9 @@ func (s *Service) describePanelAccount(ctx context.Context, account panelAccount
 			account.lastError = errPanelTokenExpired.Error()
 		}
 	}
+	if view.Status == panelStateActive && view.LastVerifiedAt == nil {
+		view.Status = panelStatePending
+	}
 	if account.lastError != "" {
 		view.LastError = &account.lastError
 	}
@@ -132,6 +135,10 @@ func (s *Service) LoginPanelAccount(ctx context.Context, provider, actor uuid.UU
 				previous, _, err := readPanelAccount(ctx, tx, provider)
 				if err != nil {
 					return err
+				}
+				if len(previous.token) != 0 || len(previous.password) != 0 || s.WebSessionConfigured() ||
+					s.panelFallback != "" || s.panelToken != "" {
+					return invalid(panelSignInMessage(loginErr))
 				}
 				account.failureCount = previous.failureCount
 				account.fail(panelStateError, panelSignInMessage(loginErr))
@@ -240,6 +247,7 @@ func (account *panelAccount) verified(now time.Time) {
 	at := now.UTC()
 	account.lastVerifiedAt = &at
 	account.status, account.lastError, account.failureCount = panelStateActive, "", 0
+	account.nextAttempt = nil
 }
 
 func (account *panelAccount) fail(state, message string) {

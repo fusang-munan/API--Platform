@@ -55,6 +55,26 @@ func TestEnableModelsBatchRejectsInvalidInput(t *testing.T) {
 	}
 }
 
+func TestUnsafeActivationMultiplierUsesPublishedPriceRules(t *testing.T) {
+	for _, test := range []struct {
+		milli *int64
+		want  string
+	}{
+		{nil, ""},
+		{int64Ptr(0), ""},
+		{int64Ptr(1), "倍率 0.001 低于 0.01，请先修正"},
+		{int64Ptr(1251), "倍率 1.251 超过两位小数，请先修正"},
+		{int64Ptr(10), ""},
+		{int64Ptr(1250), ""},
+	} {
+		if got := unsafeActivationMultiplier(test.milli); got != test.want {
+			t.Fatalf("unsafeActivationMultiplier(%v) = %q, want %q", test.milli, got, test.want)
+		}
+	}
+}
+
+func int64Ptr(value int64) *int64 { return &value }
+
 func TestEnableModelsBatchRetriesSerializationAndDeduplicates(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	if err != nil {

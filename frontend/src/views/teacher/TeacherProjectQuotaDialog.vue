@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
-import { APIError, patch } from '../../api/client'
+import { APIError } from '../../api/client'
 import { teacherAPI } from '../../api/teacher'
-import type { Project, ProjectUsage } from '../../api/types'
+import type { Project, ProjectPendingBreakdown, ProjectUsage } from '../../api/types'
 import AppDialog from '../../components/AppDialog.vue'
 import CreditDonut, { type CreditSegment } from '../../components/CreditDonut.vue'
 import LoadingRegion from '../../components/LoadingRegion.vue'
 import { useToast } from '../../composables/useToast'
-import { formatCredits, formatTokens } from '../../utils/credits'
+import { formatCredits } from '../../utils/credits'
 import { calculateCredits, quotaBalance, schoolMonth } from '../../utils/format'
 
 const props = defineProps<{ project: Project; initialMonth: string }>()
@@ -27,13 +27,14 @@ const drafts = ref<Record<string, Draft>>({})
 const batchAmount = ref('')
 const batchError = ref('')
 const loadError = ref('')
+const writeError = ref('')
 const loading = ref(false)
 const saving = ref(false)
 const toast = useToast()
 const fieldId = useId()
 let request = 0
 
-const editable = computed(() => props.project.status === 'active'
+const editable = computed(() => !loadError.value && props.project.status === 'active'
   && quotaMonth.value === schoolMonth() && usage.value?.month === quotaMonth.value)
 const busy = computed(() => loading.value || saving.value)
 
@@ -62,12 +63,20 @@ const changedRows = computed(() => rows.value.filter(row => row.member.is_studen
 const canSaveBatch = computed(() => changedRows.value.some(row => !row.validation))
 const projectPending = computed(() => usage.value ? pendingDisplay(usage.value) : null)
 const allocation = computed<CreditSegment[]>(() => {
-  if (!usage.value) return []
-  return [
-    ...usage.value.members.filter(member => member.is_student && greater(member.quota, '0'))
-      .map(member => ({ name: member.user_name, value: chartMilli(member.quota), displayValue: formatCredits(member.quota) })),
-    { name: '可再分配', value: chartMilli(usage.value.available), color: '#dfe3ec', displayValue: formatCredits(usage.value.available) },
-  ]
+  const current = usage.value
+  if (!current) return []
+  const segments: CreditSegment[] = current.members.filter(member => greater(member.quota, '0'))
+    .map(member => ({
+      name: member.user_name + (member.student_status === 'disabled' ? '（停用）' : ''),
+      value: chartMilli(member.quota), displayValue: formatCredits(member.quota),
+    }))
+  const recorded = segments.reduce((sum, item) => sum + item.value, 0)
+  const other = chartMilli(current.allocated) - recorded
+  if (other > 0) segments.push({ name: '历史分配', value: other, displayValue: formatCredits(String(other / 1000)) })
+  const committed = calculateCredits(calculateCredits(current.quota, current.allocated, 'subtract'), current.available, 'subtract')
+  if (greater(committed, '0')) segments.push({ name: '已扣及预留多占额度', value: chartMilli(committed), displayValue: formatCredits(committed) })
+  segments.push({ name: '可再分配', value: chartMilli(current.available), color: '#dfe3ec', displayValue: formatCredits(current.available) })
+  return segments
 })
 
 function greater(left: string, right: string) {
@@ -79,13 +88,17 @@ function chartMilli(value: string) {
   return Number(whole + fraction.padEnd(3, '0'))
 }
 
-function pendingDisplay(item: { pending?: string | null; pending_review?: boolean }) {
-  const credits = formatCredits(item.pending)
-  const tokens = 'tokens_missing' in item ? item.tokens_missing : null
+function pendingDisplay(item: ProjectPendingBreakdown) {
   return {
-    credits: item.pending_review && credits === '0' ? '—' : credits,
-    tokens: typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens >= 0 ? formatTokens(tokens) : '—',
+    inFlight: formatCredits(item.in_flight_credits),
+    credits: formatCredits(item.pending_review_credits),
+    tokens: item.pending_review_tokens == null ? '未知' : BigInt(item.pending_review_tokens).toLocaleString('zh-CN'),
+    calls: item.pending_review_calls,
   }
+}
+
+function committedQuota(quota: string, minimum: string) {
+  return greater(minimum, quota) ? roundUpQuota(minimum) : quota
 }
 
 function parseQuota(value: string) {
@@ -97,9 +110,9 @@ function quotaError(target: string | null, member: Member, minimum: string, avai
   if (target === null) return '请输入非负积分，最多三位小数。'
   if (topUp && greater(member.quota, target)) return '当前额度已提高，请重新点击「补足已用」。'
   if (greater(minimum, target)) {
-    return `新额度不能低于已用与待核预留之和，至少需 ${formatCredits(roundUpQuota(minimum))} 积分。`
+    return `新额度须覆盖已用、在途及待核预留，至少需 ${formatCredits(roundUpQuota(minimum))} 积分。`
   }
-  if (greater(calculateCredits(target, member.quota, 'subtract'), available)) {
+  if (greater(calculateCredits(target, committedQuota(member.quota, minimum), 'subtract'), available)) {
     return `增加的额度超过项目可再分配的 ${formatCredits(available)} 积分。`
   }
   return ''
@@ -123,6 +136,7 @@ async function loadUsage(reset = false) {
     drafts.value = {}
     batchAmount.value = ''
     batchError.value = ''
+    writeError.value = ''
   }
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(selectedMonth)) {
     loading.value = false
@@ -171,31 +185,38 @@ function saveBatch() {
 
 async function saveQuotas(queue: QuotaRow[]) {
   const current = usage.value
-  if (!current || !editable.value || busy.value) return
+  if (!current || busy.value) return
+  if (current.month !== schoolMonth()) {
+    writeError.value = '账月已变化。请切换到本月并核对额度后重试。'
+    return
+  }
+  if (!editable.value) return
   const revision = request
   const projectID = props.project.id
   let saved = 0
   let refresh = false
   saving.value = true
+  writeError.value = ''
   try {
     for (const { member, draft, target, minimum, dirty } of queue) {
-      if (request !== revision || projectID !== props.project.id || !editable.value || current.month !== schoolMonth()) break
+      if (request !== revision || projectID !== props.project.id || !editable.value) break
+      if (current.month !== schoolMonth()) {
+        writeError.value = '账月已变化。请切换到本月并核对额度后重试。'
+        break
+      }
       if (!member.is_student || !draft || !dirty || target === null
         || quotaError(target, member, minimum, current.available, draft.topUp)) continue
       draft.state = 'saving'
       draft.error = ''
       try {
-        if (draft.topUp) {
-          await patch<void>(
-            `/api/v1/teacher/projects/${encodeURIComponent(projectID)}/members/${encodeURIComponent(member.user_id)}/monthly-credit-quota`,
-            { monthly_credits: target, increase_only: true },
-          )
-        } else {
-          await teacherAPI.updateMemberQuota(projectID, member.user_id, target)
-        }
+        await teacherAPI.updateMemberQuota(projectID, member.user_id, {
+          monthly_credits: target, expected_monthly_credits: member.quota, month: current.month,
+          ...(draft.topUp ? { increase_only: true } : {}),
+        })
       } catch (error) {
         draft.state = 'failed'
         const outdated = draft.topUp && error instanceof APIError && error.code === 'INVALID_STATE_TRANSITION'
+          && !error.serverMessage.includes('账月')
         draft.error = outdated ? '当前额度已提高，请重新点击「补足已用」。' : message(error)
         if (error instanceof APIError && (error.status === 409 || error.code === 'VALIDATION_ERROR')) refresh = true
         continue
@@ -206,9 +227,13 @@ async function saveQuotas(queue: QuotaRow[]) {
       // 下一行按已经保存的结果校验项目余额，整批结束后再读取服务器快照。
       const otherQuota = calculateCredits(current.allocated, member.quota, 'subtract')
       current.allocated = calculateCredits(otherQuota, target, 'add')
-      current.available = calculateCredits(current.quota, current.allocated, 'subtract')
+      const previousCommitment = committedQuota(member.quota, minimum)
+      const freed = calculateCredits(previousCommitment, target, 'subtract')
+      const consumed = calculateCredits(target, previousCommitment, 'subtract')
+      current.available = calculateCredits(calculateCredits(current.available, freed, 'add'), consumed, 'subtract')
       member.quota = target
-      member.available = calculateCredits(target, minimum, 'subtract')
+      const memberBalance = calculateCredits(target, minimum, 'subtract')
+      member.available = greater(memberBalance, current.spendable) ? current.spendable : memberBalance
     }
     if (request !== revision) return
     if (saved > 0) {
@@ -222,7 +247,8 @@ async function saveQuotas(queue: QuotaRow[]) {
 }
 
 function message(error: unknown) {
-  return error instanceof APIError ? error.message : '请求失败，请稍后重试。'
+  if (!(error instanceof APIError)) return '请求失败，请稍后重试。'
+  return error.code === 'INVALID_STATE_TRANSITION' ? error.serverMessage : error.message
 }
 
 function closeDialog() {
@@ -251,6 +277,7 @@ onBeforeUnmount(() => { request += 1 })
       <div class="quota-scroll" role="region" aria-label="项目额度和成员用量" tabindex="0">
         <p v-if="quotaMonth !== schoolMonth()" class="quota-notice" role="status">{{ quotaMonth < schoolMonth() ? '历史月份只读，不能调整额度。' : '仅可调整本月额度。' }}</p>
         <p v-else-if="project.status !== 'active'" class="quota-notice" role="status">项目已停用，额度仅供查看。</p>
+        <p v-if="writeError" class="error" role="alert">{{ writeError }}</p>
         <div v-if="loadError" class="quota-load-error" role="alert">
           <p class="error">{{ loadError }}</p>
           <button type="button" class="button secondary" :disabled="busy" @click="loadUsage()">重新加载</button>
@@ -270,24 +297,24 @@ onBeforeUnmount(() => { request += 1 })
                 <div class="quota-available"><dt>可再分配</dt><dd>{{ formatCredits(usage.available) }}</dd></div>
                 <div><dt>本月已消耗</dt><dd>{{ formatCredits(usage.charged) }}</dd></div>
                 <div>
-                  <dt>待核</dt>
+                  <dt>在途与待核</dt>
                   <dd class="quota-pending" :class="{ 'needs-review': usage.pending_review }">
-                    <span>积分 {{ projectPending?.credits }}</span>
-                    <span>Token {{ projectPending?.tokens }}</span>
-                    <small v-if="usage.pending_review">有调用待核</small>
+                    <span>在途 {{ projectPending?.inFlight }} 积分</span>
+                    <span>待核预留 {{ projectPending?.credits }} 积分</span>
+                    <small v-if="projectPending?.calls">待核 {{ projectPending.calls }} 笔 · Token {{ projectPending.tokens }}</small>
                   </dd>
                 </div>
               </dl>
               <div class="quota-allocation">
                 <h3>成员分配占比</h3>
                 <CreditDonut
-                  v-if="allocation.length > 1"
+                  v-if="greater(usage.allocated, '0') || usage.members.some(member => greater(member.quota, '0'))"
                   :segments="allocation"
                   :total="chartMilli(usage.quota)"
                   label="项目额度中已分配与可再分配的积分"
                   unit="积分"
                 />
-                <p v-else class="muted quota-empty">尚未分配</p>
+                <p v-else-if="!loading && !loadError" class="muted quota-empty">尚未分配</p>
               </div>
             </section>
             <section class="quota-members" :aria-labelledby="`${fieldId}-members`">
@@ -315,7 +342,7 @@ onBeforeUnmount(() => { request += 1 })
                     <th role="columnheader" scope="col">成员</th>
                     <th role="columnheader" scope="col">已分配</th>
                     <th role="columnheader" scope="col">已用</th>
-                    <th role="columnheader" scope="col">待核</th>
+                    <th role="columnheader" scope="col">在途与待核</th>
                     <th role="columnheader" scope="col">剩余</th>
                     <th role="columnheader" scope="col">本月新额度</th>
                   </tr>
@@ -324,16 +351,16 @@ onBeforeUnmount(() => { request += 1 })
                   <tr v-for="row in rows" :key="row.member.user_id" class="quota-member" role="row" :data-member-id="row.member.user_id">
                     <th scope="row" role="rowheader" class="quota-name">
                       {{ row.member.user_name }}
-                      <small v-if="row.member.is_student">学生</small>
+                      <small>{{ row.member.is_student ? '学生' : row.member.student_status === 'disabled' ? '学生已停用' : '历史成员' }}</small>
                     </th>
                     <td role="cell"><span class="quota-cell-label" aria-hidden="true">已分配</span>{{ formatCredits(row.member.quota) }}</td>
                     <td role="cell"><span class="quota-cell-label" aria-hidden="true">已用</span>{{ formatCredits(row.member.credits) }}</td>
                     <td role="cell">
-                      <span class="quota-cell-label" aria-hidden="true">待核</span>
+                      <span class="quota-cell-label" aria-hidden="true">在途与待核</span>
                       <div class="quota-pending" :class="{ 'needs-review': row.member.pending_review }">
-                        <span>积分 {{ row.pending.credits }}</span>
-                        <span>Token {{ row.pending.tokens }}</span>
-                        <small v-if="row.member.pending_review">有调用待核</small>
+                        <span>在途 {{ row.pending.inFlight }} 积分</span>
+                        <span>待核预留 {{ row.pending.credits }} 积分</span>
+                        <small v-if="row.pending.calls">待核 {{ row.pending.calls }} 笔 · Token {{ row.pending.tokens }}</small>
                       </div>
                     </td>
                     <td role="cell">
@@ -370,12 +397,12 @@ onBeforeUnmount(() => { request += 1 })
                           {{ row.draft.state === 'saved' ? '已保存' : row.draft.state === 'saving' ? '正在保存…' : row.dirty ? '待保存' : '' }}
                         </p>
                       </form>
-                      <span v-else class="muted">{{ row.member.is_student === false ? '导师只读' : '只读' }}</span>
+                      <span v-else class="muted">只读</span>
                     </td>
                   </tr>
                 </tbody>
               </table>
-              <p v-else class="muted quota-empty">该项目暂无成员用量。</p>
+              <p v-else-if="!loading && !loadError" class="muted quota-empty">该项目暂无成员用量。</p>
             </section>
           </div>
         </LoadingRegion>

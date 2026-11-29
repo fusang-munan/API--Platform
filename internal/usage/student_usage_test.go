@@ -52,7 +52,7 @@ func TestStudentUsageContractPostgres(t *testing.T) {
 		t.Helper()
 		id := uuid.New()
 		exec(`INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
-			VALUES($1,$2::text,$2::text,'active',0,now(),now())`, id, name)
+			VALUES($1,$2::text,$2::text,'inactive',0,now(),now())`, id, name)
 		return id
 	}
 	textModel, partialModel, freeModel, archivedModel := makeModel("text"), makeModel("partial"), makeModel("free"), makeModel("archived")
@@ -282,4 +282,92 @@ func checkStudentUsageFields(t *testing.T, got, want map[string]any) {
 			t.Errorf("%s = %#v (present %t), want %#v; row=%#v", name, actual, exists, value, got)
 		}
 	}
+}
+
+func TestStudentUsageDoesNotBorrowQuotaBeforeMembershipOrKeyApprovalPostgres(t *testing.T) {
+	ctx, db := newBeichenLedgerTestDB(t)
+	store := NewStore(db)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		ledgerTestExec(t, ctx, db, query, args...)
+	}
+	student, org := uuid.New(), uuid.New()
+	month := Month(time.Date(2024, 2, 10, 0, 0, 0, 0, shanghai))
+	memberJoinsLaterProject, keyApprovedLaterProject := uuid.New(), uuid.New()
+	historyProject := uuid.New()
+	lateMemberKey, lateApprovedKey, historyKey := uuid.New(), uuid.New(), uuid.New()
+	historyModel := uuid.New()
+	exec(`INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at)
+		VALUES($1,'Late access student','late-access@example.test','fixture','student',now(),now())`, student)
+	exec(`INSERT INTO organizations(id,name,created_at,updated_at) VALUES($1,'Late access school',now(),now())`, org)
+	exec(`INSERT INTO projects(id,organization_id,name,monthly_credit_quota_milli,created_at,updated_at)
+		VALUES($1,$4,'Joined after month',200000,now(),now()),($2,$4,'Key approved after month',200000,now(),now()),
+		($3,$4,'Historical account after joining',200000,now(),now())`,
+		memberJoinsLaterProject, keyApprovedLaterProject, historyProject, org)
+	exec(`INSERT INTO project_members(id,project_id,user_id,monthly_credit_quota_milli,created_at)
+		VALUES(gen_random_uuid(),$1,$2,100000,'2024-03-01T00:00:00Z'),
+		(gen_random_uuid(),$3,$2,100000,'2024-01-01T00:00:00Z'),
+		(gen_random_uuid(),$4,$2,100000,'2024-03-01T00:00:00Z')`,
+		memberJoinsLaterProject, student, keyApprovedLaterProject, historyProject)
+	exec(`INSERT INTO api_keys(id,project_id,owner_user_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at)
+		VALUES($1,$3,$2,'Later membership Key','active',digest($1::uuid::text,'sha256'),'fixture',now(),
+		'2024-03-01T00:00:00Z','2024-03-01T00:00:00Z'),
+		($4,$5,$2,'Later approval Key','active',digest($4::uuid::text,'sha256'),'fixture',now(),
+		'2024-03-01T00:00:00Z','2024-03-01T00:00:00Z'),
+		($6,$7,$2,'Historical late Key','active',digest($6::uuid::text,'sha256'),'fixture',now(),
+		'2024-03-01T00:00:00Z','2024-03-01T00:00:00Z')`,
+		lateMemberKey, student, memberJoinsLaterProject, lateApprovedKey, keyApprovedLaterProject, historyKey, historyProject)
+	exec(`INSERT INTO api_key_audits(id,api_key_id,actor_user_id,action,created_at)
+		VALUES(gen_random_uuid(),$1,$3,'mentor_approved','2024-03-01T00:00:00Z'),
+		(gen_random_uuid(),$2,$3,'mentor_approved','2024-03-01T00:00:00Z')`, lateMemberKey, lateApprovedKey, student)
+	exec(`INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
+		VALUES($1,'history-model','History model','inactive',0,now(),now())`, historyModel)
+	exec(`INSERT INTO monthly_usage_cube(id,month,organization_id,project_id,user_id,api_key_id,model_id,
+		organization_name,project_name,user_name,api_key_name,model_name,charged_milli,charged_count,created_at,updated_at)
+		VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,'Late access school','Historical account after joining',
+		'Late access student','Historical late Key','History model',1000,1,now(),now())`,
+		month, org, historyProject, student, historyKey, historyModel)
+
+	usage, err := store.StudentUsage(ctx, student, month)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := studentUsageJSON(t, usage)
+	if studentUsageHasKey(data, lateMemberKey.String()) || studentUsageHasKey(data, lateApprovedKey.String()) {
+		t.Fatalf("a Key approved or joined after the historical month must not appear: %#v", data["projects"])
+	}
+	if studentUsageHasProject(data, memberJoinsLaterProject.String()) {
+		t.Fatalf("a project joined after the historical month with no ledger must not appear: %#v", data["projects"])
+	}
+	// A real ledger row from that month stays visible even when the live Key
+	// metadata says it was approved later. Compatibility with old data wins.
+	history := studentUsageRow(t, data["projects"], "project_id", historyProject.String())
+	historyKeyRow := studentUsageRow(t, history["keys"], "id", historyKey.String())
+	checkStudentUsageFields(t, historyKeyRow, map[string]any{"used": "1.000", "calls": 1.0})
+}
+
+func studentUsageHasKey(data map[string]any, keyID string) bool {
+	projects, _ := data["projects"].([]any)
+	for _, rawProject := range projects {
+		project, _ := rawProject.(map[string]any)
+		keys, _ := project["keys"].([]any)
+		for _, rawKey := range keys {
+			key, _ := rawKey.(map[string]any)
+			if key["id"] == keyID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func studentUsageHasProject(data map[string]any, projectID string) bool {
+	projects, _ := data["projects"].([]any)
+	for _, rawProject := range projects {
+		project, _ := rawProject.(map[string]any)
+		if project["project_id"] == projectID {
+			return true
+		}
+	}
+	return false
 }

@@ -280,3 +280,29 @@ func TestBeichenGeminiConfirmedUsage(t *testing.T) {
 		t.Fatalf("inconsistent Gemini usage could be priced: %+v", got)
 	}
 }
+
+// BILL-04: both Anthropic cache durations reported with positive counts are
+// priced from their own rates instead of being written off as unknown.
+func TestBeichenMixedCacheWritePricing(t *testing.T) {
+	const timed = `{"billing_mode":"token","input_price":"0.000001","output_price":"0.000002",
+		"cache_read_price":"0.0000005","cache_write_price":"0.0000004","cache_write_1h_price":"0.0000007"}`
+	prompt, output, read := int64(1), int64(0), int64(0)
+	five, one := int64(3), int64(4)
+	write := five + one
+	metrics := CallMetrics{PromptTokens: &prompt, CompletionTokens: &output, CacheHitTokens: &read,
+		CacheWriteTokens: &write, cacheWrite5m: &five, cacheWrite1h: &one}
+	got, reason := evaluateBeichenConditional(json.RawMessage(timed), metrics, nil, "mixed", "anthropic", false)
+	if reason != "" || got.Credits != "0.0005" || got.Tier != "base" {
+		t.Fatalf("mixed credits=%s tier=%s reason=%s detail=%s", got.Credits, got.Tier, reason, got.Detail)
+	}
+	const noHour = `{"billing_mode":"token","input_price":"0.000001","output_price":"0.000002",
+		"cache_read_price":"0.0000005","cache_write_price":"0.0000004"}`
+	if _, reason := evaluateBeichenConditional(json.RawMessage(noHour), metrics, nil, "mixed", "anthropic", false); reason != "unknown_cache_ttl" {
+		t.Fatalf("missing 1h rate reason=%s", reason)
+	}
+	if _, reason := evaluateBeichenConditional(json.RawMessage(timed), CallMetrics{PromptTokens: &prompt,
+		CompletionTokens: &output, CacheHitTokens: &read, CacheWriteTokens: &write,
+		cacheWrite5m: &five, cacheWrite1h: &one}, nil, "mixed", "google_gemini_v1beta", false); reason == "" {
+		t.Fatal("mixed TTL accepted for a non-Anthropic protocol")
+	}
+}

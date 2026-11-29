@@ -283,7 +283,7 @@ FROM beichen_price_at($1,$2,COALESCE($3::timestamptz,statement_timestamp()))`, c
 	// An explicit denial is authoritative even while the entire table is down.
 	ratesStatus = http.StatusServiceUnavailable
 	billingStatus, billingErrorBody = http.StatusForbidden, `{"error":{"type":"GROUP_NOT_ALLOWED","message":"fixture-private"}}`
-	checkDirectory("", "", 0, websiteAccountRatesReadFailure)
+	checkDirectory("", "", 0, errAccountRateConflict.Error())
 	busy, err := service.runJob(ctx, job, true)
 	if busy || !errors.Is(err, errKeyGroupNotAllowed) {
 		t.Fatalf("explicit denial did not block the group fallback: busy=%t err=%v", busy, err)

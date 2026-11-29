@@ -64,6 +64,20 @@ func TestBeichenMultiplierTierRejectsInvalidFields(t *testing.T) {
 	}
 }
 
+// Flat projection is only safe for one unconditional Token rate. Timed cache
+// writes and reasoning multipliers must go through evaluateBeichenConditional.
+func TestBeichenFlatTokenPricesRejectsConditionalFees(t *testing.T) {
+	for _, raw := range []string{
+		`{"billing_mode":"token","input_price":0.000001,"output_price":0.000002,"cache_write_1h_price":0.000003}`,
+		`{"billing_mode":"token","input_price":0.000001,"output_price":0.000002,"cache_write_12h_price":0.000004}`,
+		`{"billing_mode":"token","input_price":0.000001,"output_price":0.000002,"reasoning_effort_multipliers":{"high":"1.5"}}`,
+	} {
+		if input, output, read, write := BeichenFlatTokenPrices(json.RawMessage(raw)); input != nil || output != nil || read != nil || write != nil {
+			t.Errorf("conditional quote projected as flat: %s", raw)
+		}
+	}
+}
+
 func TestBeichenDirectoryFixedNonTokenQuote(t *testing.T) {
 	for _, tc := range []struct{ pricing, code string }{
 		{`{"billing_mode":"image","per_request_price":0.04}`, ""},

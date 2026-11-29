@@ -44,23 +44,63 @@ func TestBeichenPostgresDailyComparison(t *testing.T) {
 	execTestSQL(t, ctx, tx, `
 CREATE TABLE providers (id uuid PRIMARY KEY, base_url text NOT NULL, status text);
 CREATE TABLE provider_credentials (id uuid PRIMARY KEY, provider_id uuid, label text NOT NULL DEFAULT '',
-  updated_at timestamptz NOT NULL DEFAULT now(), credential_ciphertext bytea, status text);
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  credential_ciphertext bytea, status text);
 CREATE TABLE users (id uuid PRIMARY KEY);
 CREATE TABLE gateway_calls (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   provider_id uuid, provider_credential_id uuid, binding_id uuid, upstream_model_name text,
   created_at timestamptz, sent_at timestamptz, outcome text, protocol text, usage_state text,
-  prompt_tokens int, completion_tokens int, cache_hit_tokens bigint, cache_miss_tokens bigint, cache_write_tokens bigint,
+  prompt_tokens int, completion_tokens int, total_tokens int, cache_hit_tokens bigint, cache_miss_tokens bigint, cache_write_tokens bigint,
   reasoning_tokens bigint, tool_prompt_tokens bigint, usage_reason text,
-  beichen_state text, beichen_credit_exact numeric, beichen_dispatch_kind text, beichen_dispatch_at timestamptz,
+  cache_ttl text, reasoning_effort text, pricing_detail jsonb, beichen_base_credits numeric,
+  beichen_state text, beichen_credit_exact numeric, beichen_school_multiplier numeric,
+  beichen_base_source text
+    CHECK (beichen_school_multiplier IN (1,1.10)),
+  beichen_dispatch_kind text, beichen_dispatch_at timestamptz,
   beichen_dispatch_credential_id uuid, beichen_dispatch_model text, beichen_price_at timestamptz
 )`)
-	applyBeichenTestMigrations(t, ctx, tx, "0030_beichen.sql", "0033_beichen_panel_prices.sql",
+	applyBeichenTestMigrations(t, ctx, tx, "0030_beichen.sql", "0031_beichen_usage_export.sql", "0033_beichen_panel_prices.sql",
 		"0034_beichen_panel_access.sql", "0035_beichen_receipts.sql", "0041_beichen_upstream_usage.sql",
 		"0042_beichen_price_credential_identity.sql", "0046_beichen_billing_checks_and_aliases.sql",
 		"0050_beichen_crawl_runs.sql", "0051_beichen_billing_observations.sql",
+		"0040_beichen_panel_price_conditions.sql",
 		"0052_beichen_key_usage.sql", "0054_beichen_key_website_evidence.sql", "0070_beichen_account_rate_source.sql",
-		"0071_beichen_group_rate_source.sql")
+		"0071_beichen_group_rate_source.sql", "0083_beichen_dispatch_quote.sql")
+	applyReconciliationEvidenceTestMigration(t, ctx, tx)
+	// The synthetic gateway_calls table mirrors the real one; quote previews and
+	// settlement both price with the production SQL helper from migration 0032.
+	execTestSQL(t, ctx, tx, `CREATE FUNCTION beichen_token_credits(
+  protocol text, input_tokens bigint, output_tokens bigint, cache_read bigint,
+  cache_miss bigint, cache_write bigint,
+  input_rate numeric, output_rate numeric, read_rate numeric, write_rate numeric
+) RETURNS numeric LANGUAGE sql IMMUTABLE AS $$
+  WITH normalized AS (
+    SELECT
+      CASE WHEN protocol IN ('openai_compatible','openai_responses','openai_realtime')
+                AND input_tokens::numeric = cache_miss::numeric + cache_write
+           THEN COALESCE(cache_read,0) ELSE cache_read END AS reads,
+      CASE WHEN protocol IN ('openai_compatible','openai_responses','openai_realtime')
+                AND input_tokens::numeric = cache_miss::numeric + cache_read
+           THEN COALESCE(cache_write,0) ELSE cache_write END AS writes
+  ), counts AS (
+    SELECT CASE WHEN protocol = 'anthropic' THEN input_tokens
+                ELSE COALESCE(cache_miss::numeric, input_tokens::numeric - reads - writes)
+           END AS uncached, reads, writes
+    FROM normalized
+  )
+  SELECT CASE
+    WHEN input_tokens IS NULL OR output_tokens IS NULL OR uncached IS NULL OR reads IS NULL OR writes IS NULL
+      OR input_tokens < 0 OR output_tokens < 0 OR uncached < 0
+      OR cache_read < 0 OR cache_write < 0 OR cache_miss < 0
+      OR (protocol <> 'anthropic' AND uncached + reads + writes <> input_tokens)
+      OR input_rate IS NULL OR output_rate IS NULL
+    THEN NULL
+    ELSE beichen_weighted_tokens(uncached::bigint, output_tokens, reads, writes,
+           input_rate, output_rate, read_rate, write_rate) * 0.0000000001::numeric
+  END
+  FROM counts;
+$$`)
 
 	job := syncJob{provider: uuid.New(), credential: uuid.New()}
 	actor := uuid.New()
@@ -227,12 +267,6 @@ SELECT requests FROM beichen_daily_usage WHERE credential_id = $1 AND day = '202
 	if err != nil || priorRequests != two {
 		t.Fatalf("verified prior snapshot changed: %d, %v", priorRequests, err)
 	}
-	// Apply the export migration to a database with existing 0030 records.
-	upgrade, err := os.ReadFile("../infrastructure/db/migrations/0031_beichen_usage_export.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	execTestSQL(t, ctx, tx, string(upgrade))
 	var todayBilled int64
 	err = tx.QueryRowContext(ctx, `
 SELECT billed_upstream_micros FROM beichen_daily_usage WHERE credential_id = $1 AND day = '2026-11-18' AND model = $2::text
@@ -304,6 +338,9 @@ func testUsageExportPostgres(t *testing.T, ctx context.Context, tx *sql.Tx, prov
 	checkCount(t, imported.UpstreamInputTokens, 12)
 	checkCount(t, imported.UpstreamCacheReadTokens, 0)
 	checkCount(t, imported.BilledUpstreamMicros, 2)
+	if reportDecimal(imported.UpstreamCurrency) != "USD" || reportDecimal(imported.UpstreamActualCost) != "0.000002" {
+		t.Fatalf("export amount lost its original currency: %+v", imported)
+	}
 	checkUsageSource(t, imported.UpstreamUsageSource, "export")
 	if imported.UpstreamOutputTokens != nil || imported.UpstreamCacheWriteTokens != nil {
 		t.Fatal("re-import changed the null fields")
@@ -327,6 +364,12 @@ func testUsageExportPostgres(t *testing.T, ctx context.Context, tx *sql.Tx, prov
 	byModel = readDay(day)
 	checkCount(t, byModel[otherModel].UpstreamRequests, manualRequests)
 	checkUsageSource(t, byModel[otherModel].UpstreamUsageSource, "csv")
+	var exportedCurrency string
+	if err := tx.QueryRowContext(ctx, `SELECT currency FROM beichen_daily_usage
+WHERE credential_id=$1 AND day=$2::text::date AND model=$3 AND source='export'`, credential, day, otherModel).
+		Scan(&exportedCurrency); err != nil || exportedCurrency != "USD" {
+		t.Fatalf("model correction erased the export evidence: %q, %v", exportedCurrency, err)
+	}
 	checkUsageSource(t, byModel[stale.model].UpstreamUsageSource, "export")
 
 	seedVerifiedKeyDay(t, ctx, tx, credential, 41, day, service.now(), "CNY",
@@ -340,11 +383,13 @@ VALUES ($1,$2,$3,'local-only','2026-11-18 08:00:00+08','succeeded')
 		t.Fatalf("partial export could replace a confirmed day: %v", err)
 	}
 	byModel = readDay(day)
-	checkCount(t, byModel[rows[0].model].UpstreamRequests, 2)
-	checkUsageSource(t, byModel[rows[0].model].UpstreamUsageSource, "export")
+	checkCount(t, byModel[rows[0].model].UpstreamRequests, 7)
+	checkUsageSource(t, byModel[rows[0].model].UpstreamUsageSource, "usage")
 	checkCount(t, byModel[otherModel].UpstreamRequests, manualRequests)
 	checkUsageSource(t, byModel[otherModel].UpstreamUsageSource, "csv")
-	checkUsageSource(t, byModel[stale.model].UpstreamUsageSource, "export")
+	if _, ok := byModel[stale.model]; ok {
+		t.Fatal("confirmed website day must supersede the provisional export")
+	}
 	localOnly := byModel["local-only"]
 	checkCount(t, localOnly.LocalRequests, 1)
 	if localOnly.UpstreamUsageSource != nil {

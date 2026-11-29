@@ -110,8 +110,12 @@ onMounted(() => {
             <td>{{ new Date(row.started_at).toLocaleString() }}</td>
             <td>{{ row.user_name }}<br><span class="muted">{{ row.api_key_name }}</span></td>
             <td>{{ row.project_name }}<br><span class="muted">{{ row.model_name }}</span></td>
-            <td class="prompt-cell">{{ row.root_prompt_preview || '—' }}<br><span class="muted">{{ row.root_prompt_bytes }} bytes</span></td>
-            <td><strong>{{ row.call_count }}</strong> 次<br><span class="muted">已结算 {{ row.credits }} credits</span></td>
+            <td class="prompt-cell">
+              {{ row.root_prompt_preview || '—' }}
+              <br><span class="muted">{{ row.root_prompt_bytes }} bytes</span>
+              <span v-if="row.history_read_only" class="muted"> · 历史只读/归属待核</span>
+            </td>
+            <td><strong>{{ row.call_count }}</strong> 次<br><span class="muted">已结算 {{ row.credits }} credits</span><span v-if="row.history_read_only" class="muted"> · 现存 {{ row.linked_call_count }} 笔</span></td>
             <td>{{ formatTokens(row.total_tokens) }}<br><span class="muted">in {{ formatTokens(row.prompt_tokens) }} / out {{ formatTokens(row.completion_tokens) }}</span></td>
             <td><StatusBadge :status="row.outcome" /></td>
             <td><button class="button ghost" @click="detail(row.id)">详情</button></td>
@@ -124,11 +128,11 @@ onMounted(() => {
     <AppDialog :open="Boolean(selected)" title="任务详情" wide @update:open="selected = $event ? selected : null">
       <template v-if="selected">
         <div class="usage-summary">
-          <div class="usage-stat">模型调用<strong>{{ selected.call_count }} 次</strong></div>
+          <div class="usage-stat">模型调用<strong>{{ selected.call_count }} 次</strong><span v-if="selected.history_read_only" class="muted">历史只读，现存 {{ selected.linked_call_count }} 笔</span></div>
           <div class="usage-stat">已结算 credits<strong>{{ selected.credits }}</strong></div>
           <div class="usage-stat">total tokens<strong>{{ formatTokens(selected.total_tokens) }}</strong></div>
         </div>
-        <p>{{ selected.user_name }} · {{ selected.project_name }} · {{ selected.model_name }}</p>
+        <p>{{ selected.user_name }} · {{ selected.project_name }} · {{ selected.model_name }} <span v-if="selected.history_scope_unknown" class="muted">· 历史归属待核</span></p>
         <h3>用户 prompt</h3>
         <pre class="sensitive-text">{{ selected.root_prompt || '—' }}</pre>
         <h3>每次模型调用</h3>

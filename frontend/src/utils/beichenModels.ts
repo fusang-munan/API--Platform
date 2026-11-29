@@ -159,6 +159,7 @@ export type TeacherBoundRoute = BeichenProtocolCapability & {
   credential_label: string
   priority: number
   published: boolean
+  dispatch_ready?: boolean
   key_enabled: boolean
   group_id: number | null
   group_status?: string

@@ -21,7 +21,7 @@ func studentModelPublicationIssue(row *ent.Model) string {
 	if row.Status != entmodel.StatusActive {
 		return "model is not enabled for students"
 	}
-	if row.CreditMultiplierMilli == nil || *row.CreditMultiplierMilli <= 0 {
+	if !catalog.ModelGovernanceConfigured(row) {
 		return "model is missing a student price"
 	}
 	return ""
@@ -38,15 +38,7 @@ func modelViewEnabledForStudents(item ModelView) bool {
 // directory, its counts and the catalog rows. It matches the Key authorization
 // check: published, priced, routed and not under maintenance.
 func studentModelAddable(item ModelView) bool {
-	if !modelViewEnabledForStudents(item) {
-		return false
-	}
-	switch item.AvailabilityState {
-	case catalog.AvailabilityAvailable, catalog.AvailabilityDegraded, catalog.AvailabilityUnverified:
-		return true
-	default:
-		return false
-	}
+	return modelViewEnabledForStudents(item) && item.ModelAvailability != nil && item.ModelAvailability.Addable()
 }
 
 func modelMatchesStudentQuery(row *ent.Model, query string) bool {
@@ -72,6 +64,7 @@ func modelCatalogCandidateFromPlatformModel(view ModelView) ModelCatalogCandidat
 		CreditMultiplier: view.CreditMultiplier,
 		RawEntry: map[string]any{
 			"protocols": view.Protocols, "available_protocols": view.AvailableProtocols,
+			"callable_protocols": view.CallableProtocols, "addable_protocols": view.AddableProtocols,
 			"recommended_protocol": view.RecommendedProtocol, "probe_state": view.ProbeState,
 			"availability": view.Availability, "availability_state": view.AvailabilityState,
 			"availability_reason": view.AvailabilityReason, "last_probe_at": view.LastProbeAt,
@@ -147,7 +140,11 @@ func (s *Service) setStudentModelStates(ctx context.Context, groups ...[]ModelVi
 		for i := range group {
 			item := &group[i]
 			if item.ModelAvailability != nil {
-				item.ModelAvailability.SetStudentState(item.ModelID, entmodel.Status(item.Status), channels[item.ModelID])
+				availability := *item.ModelAvailability
+				availability.SetStudentState(item.ModelID, entmodel.Status(item.Status), channels[item.ModelID])
+				item.setAvailability(availability)
+				addable := studentModelAddable(*item)
+				item.Addable = &addable
 			}
 		}
 	}

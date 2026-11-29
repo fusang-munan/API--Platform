@@ -34,6 +34,12 @@ type APIKey struct {
 	Status apikey.Status `json:"status,omitempty"`
 	// KeyHash holds the value of the "key_hash" field.
 	KeyHash *[]byte `json:"-"`
+	// KeyCiphertext holds the value of the "key_ciphertext" field.
+	KeyCiphertext *[]byte `json:"-"`
+	// KeyVersion holds the value of the "key_version" field.
+	KeyVersion int64 `json:"key_version,omitempty"`
+	// LegacyNameDuplicate holds the value of the "legacy_name_duplicate" field.
+	LegacyNameDuplicate bool `json:"legacy_name_duplicate,omitempty"`
 	// KeyPrefix holds the value of the "key_prefix" field.
 	KeyPrefix *string `json:"key_prefix,omitempty"`
 	// ClaimedAt holds the value of the "claimed_at" field.
@@ -123,9 +129,11 @@ func (*APIKey) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
 	for i := range columns {
 		switch columns[i] {
-		case apikey.FieldKeyHash:
+		case apikey.FieldKeyHash, apikey.FieldKeyCiphertext:
 			values[i] = new([]byte)
-		case apikey.FieldRequestedMonthlyCreditQuotaMilli, apikey.FieldMentorMonthlyCreditQuotaMilli, apikey.FieldMonthlyCreditQuotaMilli:
+		case apikey.FieldLegacyNameDuplicate:
+			values[i] = new(sql.NullBool)
+		case apikey.FieldKeyVersion, apikey.FieldRequestedMonthlyCreditQuotaMilli, apikey.FieldMentorMonthlyCreditQuotaMilli, apikey.FieldMonthlyCreditQuotaMilli:
 			values[i] = new(sql.NullInt64)
 		case apikey.FieldName, apikey.FieldStatus, apikey.FieldKeyPrefix:
 			values[i] = new(sql.NullString)
@@ -195,6 +203,24 @@ func (_m *APIKey) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field key_hash", values[i])
 			} else if value != nil {
 				_m.KeyHash = value
+			}
+		case apikey.FieldKeyCiphertext:
+			if value, ok := values[i].(*[]byte); !ok {
+				return fmt.Errorf("unexpected type %T for field key_ciphertext", values[i])
+			} else if value != nil {
+				_m.KeyCiphertext = value
+			}
+		case apikey.FieldKeyVersion:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field key_version", values[i])
+			} else if value.Valid {
+				_m.KeyVersion = value.Int64
+			}
+		case apikey.FieldLegacyNameDuplicate:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field legacy_name_duplicate", values[i])
+			} else if value.Valid {
+				_m.LegacyNameDuplicate = value.Bool
 			}
 		case apikey.FieldKeyPrefix:
 			if value, ok := values[i].(*sql.NullString); !ok {
@@ -317,6 +343,14 @@ func (_m *APIKey) String() string {
 	builder.WriteString(fmt.Sprintf("%v", _m.Status))
 	builder.WriteString(", ")
 	builder.WriteString("key_hash=<sensitive>")
+	builder.WriteString(", ")
+	builder.WriteString("key_ciphertext=<sensitive>")
+	builder.WriteString(", ")
+	builder.WriteString("key_version=")
+	builder.WriteString(fmt.Sprintf("%v", _m.KeyVersion))
+	builder.WriteString(", ")
+	builder.WriteString("legacy_name_duplicate=")
+	builder.WriteString(fmt.Sprintf("%v", _m.LegacyNameDuplicate))
 	builder.WriteString(", ")
 	if v := _m.KeyPrefix; v != nil {
 		builder.WriteString("key_prefix=")

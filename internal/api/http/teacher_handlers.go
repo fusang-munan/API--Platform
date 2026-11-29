@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -21,7 +22,7 @@ func (s *Server) inviteTeacher(c *gin.Context) {
 	if !bindJSON(c, &input) {
 		return
 	}
-	if err := s.service.InviteTeacher(c.Request.Context(), identity(c), input.Email); err != nil {
+	if err := s.service.InviteTeacher(c.Request.Context(), identity(c), input.Email, s.config.AllowedOrigin); err != nil {
 		writeError(c, err)
 		return
 	}
@@ -62,15 +63,25 @@ func (s *Server) updateOrganization(c *gin.Context) {
 		return
 	}
 	var input struct {
-		Name        string  `json:"name"`
-		Description *string `json:"description"`
-		Status      *string `json:"status"`
+		Name              *string   `json:"name"`
+		Description       *string   `json:"description"`
+		Status            *string   `json:"status"`
+		ExpectedUpdatedAt time.Time `json:"expected_updated_at" binding:"required"`
 	}
 	if !bindJSON(c, &input) {
 		return
 	}
+	var name string
+	if input.Name != nil {
+		var err error
+		name, err = controlplane.ValidateName(*input.Name, 128)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+	}
 	view, err := s.service.UpdateOrganization(c.Request.Context(), organizationID, controlplane.OrganizationInput{
-		Name: input.Name, Description: input.Description, Status: input.Status,
+		Name: name, Description: input.Description, Status: input.Status, ExpectedUpdatedAt: input.ExpectedUpdatedAt,
 	})
 	if err != nil {
 		writeError(c, err)
@@ -174,16 +185,38 @@ func (s *Server) updateProject(c *gin.Context) {
 		return
 	}
 	var input struct {
-		Name        string  `json:"name"`
-		Description *string `json:"description"`
-		Status      *string `json:"status"`
+		Name               *string   `json:"name"`
+		Description        *string   `json:"description"`
+		Status             *string   `json:"status"`
+		ExpectedUpdatedAt  time.Time `json:"expected_updated_at" binding:"required"`
+		MonthlyCreditQuota *string   `json:"monthly_credit_quota"`
+		Month              string    `json:"month"`
+		QuotaChangeReason  string    `json:"quota_change_reason" binding:"max=1000"`
 	}
 	if !bindJSON(c, &input) {
 		return
 	}
-	view, err := s.service.UpdateProject(c.Request.Context(), identity(c).UserID, projectID, controlplane.ProjectInput{
-		Name: input.Name, Description: input.Description, Status: input.Status,
-	})
+	edit := controlplane.ProjectInput{
+		Description: input.Description, Status: input.Status, ExpectedUpdatedAt: input.ExpectedUpdatedAt,
+		QuotaChangeReason: input.QuotaChangeReason,
+	}
+	var err error
+	if input.Name != nil {
+		edit.Name, err = controlplane.ValidateName(*input.Name, 128)
+	}
+	if err == nil && input.MonthlyCreditQuota != nil {
+		var quota int64
+		quota, err = domain.ParseCredits(*input.MonthlyCreditQuota)
+		edit.MonthlyCreditQuotaMilli = &quota
+		if err == nil {
+			edit.QuotaMonth, err = quotaMonthInput(input.Month)
+		}
+	}
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	view, err := s.service.UpdateProject(c.Request.Context(), identity(c).UserID, projectID, edit)
 	if err != nil {
 		writeError(c, err)
 		return
@@ -235,16 +268,20 @@ func (s *Server) teacherProviders(c *gin.Context) {
 
 func (s *Server) createProvider(c *gin.Context) {
 	var input struct {
-		Name       string  `json:"name" binding:"required"`
-		BaseURL    string  `json:"base_url" binding:"required"`
-		Credential string  `json:"credential" binding:"required"`
-		Status     *string `json:"status"`
+		Name        string                                  `json:"name" binding:"required"`
+		BaseURL     string                                  `json:"base_url" binding:"required"`
+		Credential  *string                                 `json:"credential"`
+		Status      *string                                 `json:"status"`
+		Credentials []controlplane.ProviderCredentialChange `json:"credentials"`
 	}
 	if !bindJSON(c, &input) {
 		return
 	}
+	if !s.providerCredentialHTTPS(c, input.Credential, input.Credentials) {
+		return
+	}
 	view, err := s.service.CreateProvider(c.Request.Context(), controlplane.ProviderInput{
-		Name: input.Name, BaseURL: input.BaseURL, Credential: &input.Credential, Status: input.Status,
+		Name: input.Name, BaseURL: input.BaseURL, Credential: input.Credential, Status: input.Status, Credentials: input.Credentials,
 	})
 	if err != nil {
 		writeError(c, err)
@@ -272,22 +309,41 @@ func (s *Server) updateProvider(c *gin.Context) {
 		return
 	}
 	var input struct {
-		Name       string  `json:"name"`
-		BaseURL    string  `json:"base_url"`
-		Credential *string `json:"credential"`
-		Status     *string `json:"status"`
+		Name        string                                  `json:"name"`
+		BaseURL     string                                  `json:"base_url"`
+		Credential  *string                                 `json:"credential"`
+		Status      *string                                 `json:"status"`
+		Credentials []controlplane.ProviderCredentialChange `json:"credentials"`
 	}
 	if !bindJSON(c, &input) {
 		return
 	}
+	if !s.providerCredentialHTTPS(c, input.Credential, input.Credentials) {
+		return
+	}
 	view, err := s.service.UpdateProvider(c.Request.Context(), providerID, controlplane.ProviderInput{
-		Name: input.Name, BaseURL: input.BaseURL, Credential: input.Credential, Status: input.Status,
+		Name: input.Name, BaseURL: input.BaseURL, Credential: input.Credential, Status: input.Status, Credentials: input.Credentials,
 	})
 	if err != nil {
 		writeError(c, err)
 		return
 	}
 	respond(c, http.StatusOK, view)
+}
+
+func (s *Server) providerCredentialHTTPS(c *gin.Context, legacy *string, changes []controlplane.ProviderCredentialChange) bool {
+	hasKey := legacy != nil
+	for _, change := range changes {
+		hasKey = hasKey || change.Credential != nil
+	}
+	if hasKey {
+		c.Header("Cache-Control", "no-store")
+		if !panelManagementHTTPS(c.Request, s.config.AllowedOrigin) {
+			writeError(c, domain.NewError(domain.CodeValidation, "请先配置可信 HTTPS 管理入口"))
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) deleteProvider(c *gin.Context) {
@@ -453,7 +509,7 @@ type modelPayload struct {
 	MaxOutputTokens        *int     `json:"max_output_tokens"`
 	IsCommon               *bool    `json:"is_common"`
 	Status                 *string  `json:"status"`
-	CreditMultiplier       string   `json:"credit_multiplier"`
+	CreditMultiplier       *string  `json:"credit_multiplier"`
 	MultiplierChangeReason string   `json:"multiplier_change_reason"`
 }
 
@@ -488,18 +544,22 @@ type modelPatchPayload struct {
 	MaxInputTokens         nullableIntPayload `json:"max_input_tokens"`
 	IsCommon               *bool              `json:"is_common"`
 	Status                 *string            `json:"status"`
-	CreditMultiplier       string             `json:"credit_multiplier"`
+	CreditMultiplier       *string            `json:"credit_multiplier"`
 	MultiplierChangeReason string             `json:"multiplier_change_reason"`
 }
 
-func (payload modelPayload) input() controlplane.ModelInput {
-	var multiplier *int64
-	if payload.CreditMultiplier != "" {
-		value, err := domain.ParseMultiplier(payload.CreditMultiplier)
-		if err == nil {
-			multiplier = &value
-		}
+func parseModelCreditMultiplier(raw *string) (*int64, error) {
+	if raw == nil {
+		return nil, nil
 	}
+	value, err := domain.ParseMultiplier(*raw)
+	if err != nil {
+		return nil, err
+	}
+	return &value, nil
+}
+
+func (payload modelPayload) input(multiplier *int64) controlplane.ModelInput {
 	return controlplane.ModelInput{
 		ModelID: payload.ModelID, DisplayName: payload.DisplayName,
 		Description: payload.Description, Category: payload.Category,
@@ -557,13 +617,12 @@ func (s *Server) createModel(c *gin.Context) {
 		writeError(c, domain.NewError(domain.CodeValidation, "model_id and display_name are required"))
 		return
 	}
-	if input.CreditMultiplier != "" {
-		if _, err := domain.ParseMultiplier(input.CreditMultiplier); err != nil {
-			writeError(c, err)
-			return
-		}
+	multiplier, err := parseModelCreditMultiplier(input.CreditMultiplier)
+	if err != nil {
+		writeError(c, err)
+		return
 	}
-	view, err := s.service.CreateModel(c.Request.Context(), input.input())
+	view, err := s.service.CreateModel(c.Request.Context(), input.input(multiplier))
 	if err != nil {
 		writeError(c, err)
 		return
@@ -602,14 +661,10 @@ func (s *Server) updateModel(c *gin.Context) {
 	if !bindJSON(c, &input) {
 		return
 	}
-	var multiplier *int64
-	if input.CreditMultiplier != "" {
-		value, err := domain.ParseMultiplier(input.CreditMultiplier)
-		if err != nil {
-			writeError(c, err)
-			return
-		}
-		multiplier = &value
+	multiplier, err := parseModelCreditMultiplier(input.CreditMultiplier)
+	if err != nil {
+		writeError(c, err)
+		return
 	}
 	view, err := s.service.UpdateModel(c.Request.Context(), identity(c).UserID, input.ModelID, controlplane.ModelInput{
 		DisplayName: input.DisplayName, Description: input.Description, Category: input.Category,
@@ -653,13 +708,14 @@ func (s *Server) probeModelBindingRoute(c *gin.Context) {
 
 func (s *Server) createBinding(c *gin.Context) {
 	var input struct {
-		ModelID           string   `json:"model_id" binding:"required"`
-		ProviderID        string   `json:"provider_id" binding:"required"`
-		UpstreamModelName string   `json:"upstream_model_name" binding:"required"`
-		Adapter           string   `json:"adapter"`
-		Priority          *int     `json:"priority"`
-		Status            string   `json:"status"`
-		ProbedAdapters    []string `json:"probed_adapters"`
+		ModelID                  string            `json:"model_id" binding:"required"`
+		ProviderID               string            `json:"provider_id" binding:"required"`
+		UpstreamModelName        string            `json:"upstream_model_name" binding:"required"`
+		Adapter                  string            `json:"adapter"`
+		Priority                 *int              `json:"priority"`
+		Status                   string            `json:"status"`
+		ProbedAdapters           []string          `json:"probed_adapters"`
+		ExpectedBindingRevisions map[string]string `json:"expected_binding_revisions"`
 	}
 	if !bindJSON(c, &input) {
 		return
@@ -682,6 +738,7 @@ func (s *Server) createBinding(c *gin.Context) {
 	view, err := s.service.CreateBinding(c.Request.Context(), input.ModelID, controlplane.BindingInput{
 		ProviderID: providerID, UpstreamModelName: input.UpstreamModelName,
 		Adapter: input.Adapter, Priority: priority, Status: input.Status, ProbedAdapters: input.ProbedAdapters,
+		ExpectedBindingRevisions: input.ExpectedBindingRevisions,
 	})
 	if err != nil {
 		writeError(c, err)
@@ -696,10 +753,11 @@ func (s *Server) updateBinding(c *gin.Context) {
 		return
 	}
 	var input struct {
-		UpstreamModelName string `json:"upstream_model_name"`
-		Adapter           string `json:"adapter"`
-		Priority          *int   `json:"priority"`
-		Status            string `json:"status"`
+		UpstreamModelName        string            `json:"upstream_model_name"`
+		Adapter                  string            `json:"adapter"`
+		Priority                 *int              `json:"priority"`
+		Status                   string            `json:"status"`
+		ExpectedBindingRevisions map[string]string `json:"expected_binding_revisions"`
 	}
 	if !bindJSON(c, &input) {
 		return
@@ -711,6 +769,7 @@ func (s *Server) updateBinding(c *gin.Context) {
 	view, err := s.service.UpdateBinding(c.Request.Context(), bindingID, controlplane.BindingInput{
 		UpstreamModelName: input.UpstreamModelName,
 		Adapter:           input.Adapter, Priority: priority, Status: input.Status,
+		ExpectedBindingRevisions: input.ExpectedBindingRevisions,
 	})
 	if err != nil {
 		writeError(c, err)
@@ -730,7 +789,7 @@ func (s *Server) teacherProjectBudgets(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	respondList(c, rows)
+	respondProjectList(c, rows)
 }
 
 func (s *Server) updateProjectBudget(c *gin.Context) {
@@ -739,7 +798,10 @@ func (s *Server) updateProjectBudget(c *gin.Context) {
 		return
 	}
 	var input struct {
-		MonthlyCreditQuota string `json:"monthly_credit_quota" binding:"required"`
+		MonthlyCreditQuota string    `json:"monthly_credit_quota" binding:"required"`
+		ExpectedUpdatedAt  time.Time `json:"expected_updated_at" binding:"required"`
+		Month              string    `json:"month" binding:"required"`
+		QuotaChangeReason  string    `json:"quota_change_reason" binding:"max=1000"`
 	}
 	if !bindJSON(c, &input) {
 		return
@@ -749,7 +811,14 @@ func (s *Server) updateProjectBudget(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	view, err := s.service.UpdateProjectBudget(c.Request.Context(), identity(c).UserID, projectID, quota, "update")
+	month, err := quotaMonthInput(input.Month)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	view, err := s.service.UpdateProjectBudget(c.Request.Context(), identity(c).UserID, projectID, controlplane.ProjectInput{
+		MonthlyCreditQuotaMilli: &quota, ExpectedUpdatedAt: input.ExpectedUpdatedAt, QuotaMonth: month, QuotaChangeReason: input.QuotaChangeReason,
+	})
 	if err != nil {
 		writeError(c, err)
 		return

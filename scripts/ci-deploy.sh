@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
+set +x
 set -Eeuo pipefail
 
-readonly remote_root="/opt/nebula-api"
+readonly release_store="/opt/nebula-api-releases"
 
 for name in \
   DOPPLER_TOKEN \
@@ -50,19 +51,43 @@ ssh_options=(
 )
 remote="$DEPLOY_SSH_USER@$DEPLOY_SSH_HOST"
 
-sshpass -e ssh "${ssh_options[@]}" "$remote" \
-  "rm -rf -- '$remote_root' && mkdir -p '$remote_root'"
-tar \
-  --exclude='./.git' \
-  --exclude='./frontend/node_modules' \
-  --exclude='./frontend/dist' \
-  --exclude='./.playwright-mcp' \
-  --exclude='./.env' \
-  --exclude='./.env.*' \
-  -czf - . | \
-  sshpass -e ssh "${ssh_options[@]}" "$remote" \
-    "tar -xzf - -C '$remote_root'"
+runner_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+commit="$(git -C "$runner_root" rev-parse HEAD)"
+[[ "$commit" =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ ]]
+package="$temporary_directory/release.tar.gz"
+git -C "$runner_root" archive --format=tar "$commit" | gzip -c >"$package"
+read -r checksum _ < <(sha256sum -- "$package")
+[[ "$checksum" =~ ^[a-f0-9]{64}$ ]]
 
-token_b64="$(printf '%s' "$DOPPLER_TOKEN" | base64 -w 0)"
-printf '%s\n' "$token_b64" | sshpass -e ssh "${ssh_options[@]}" "$remote" \
-  "IFS= read -r DOPPLER_TOKEN_B64 && export DOPPLER_TOKEN=\$(printf '%s' \"\$DOPPLER_TOKEN_B64\" | base64 -d) && exec bash '$remote_root/scripts/fetch-production-configuration.sh' bash '$remote_root/scripts/deploy.sh'"
+incoming="$(/usr/bin/env -u DOPPLER_TOKEN sshpass -e ssh "${ssh_options[@]}" "$remote" \
+  "umask 077; mkdir -p -- '$release_store/incoming' '$release_store/releases' &&
+   mktemp -d '$release_store/incoming/$commit-XXXXXXXX'")"
+release_id="${incoming##*/}"
+if [[ "$incoming" != "$release_store/incoming/$release_id" || ! "$release_id" =~ ^$commit-[A-Za-z0-9]{8}$ ]]; then
+  printf 'Remote did not return a valid staging directory\n' >&2
+  exit 1
+fi
+/usr/bin/env -u DOPPLER_TOKEN sshpass -e ssh "${ssh_options[@]}" "$remote" \
+  "umask 077; cat > '$incoming/release.tar.gz.part'" <"$package"
+
+candidate="$release_store/releases/$release_id"
+printf '%s\n' "$DOPPLER_TOKEN" | /usr/bin/env -u DOPPLER_TOKEN sshpass -e ssh "${ssh_options[@]}" "$remote" "
+  set -eu
+  umask 077
+  cd '$incoming'
+  if ! printf '%s  %s\n' '$checksum' release.tar.gz.part | sha256sum --check --status; then
+    printf 'Staged release archive checksum verification failed\n' >&2
+    exit 1
+  fi
+  mkdir source
+  tar -xzf release.tar.gz.part -C source --no-same-owner --no-same-permissions
+  test -s source/VERSION
+  test -s source/compose.production.yaml
+  test -s source/deploy/docker-default-seccomp-v26.1.4-enosys.json
+  test -s source/scripts/deploy.sh
+  mv -T -- source '$candidate'
+  rm -f -- release.tar.gz.part
+  IFS= read -r DOPPLER_TOKEN
+  export DOPPLER_TOKEN
+  exec bash '$candidate/scripts/fetch-production-configuration.sh' bash '$candidate/scripts/deploy.sh' deploy '$commit'
+"

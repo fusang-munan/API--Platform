@@ -24,47 +24,92 @@ const (
 // that has been usable; the UI marks it as risky instead.
 const stickyAvailabilityWindow = 7 * 24 * time.Hour
 
+const catalogPendingReason = "渠道目录读取失败、过期或尚未扫描，请等待重新核验。"
+
 type ModelAvailability struct {
 	ProtocolSummary
+	AddableProtocols   []string   `json:"addable_protocols"`
 	Availability       string     `json:"availability"`
 	AvailabilityState  string     `json:"availability_state,omitempty"`
 	AvailabilityReason string     `json:"availability_reason"`
 	LastProbeAt        *time.Time `json:"last_probe_at"`
 	routes             []ProtocolCapability
+	state              string
+}
+
+func (route ProtocolCapability) canDispatch() bool {
+	return route.BindingReady && route.blockState == "" &&
+		(route.ProbeState != probeFailed || recentlyProvenAvailable([]ProtocolCapability{route}, time.Now()))
+}
+
+// Addable permits a priced, eligible route with current directory evidence.
+// A stale directory can be explained to an existing grant without adding one.
+func (view ModelAvailability) Addable() bool {
+	return len(view.AddableProtocols) > 0
+}
+
+func (view ModelAvailability) AddableForProtocol(protocol string) bool {
+	if protocol == "" {
+		return view.Addable()
+	}
+	return slices.Contains(view.AddableProtocols, protocol)
 }
 
 // SummarizeModelAvailability describes the current published routes using
 // stored probe results. It does not reach out to an upstream provider.
 func SummarizeModelAvailability(modelID string, status entmodel.Status, capabilities []ProtocolCapability) ModelAvailability {
 	view := ModelAvailability{
-		ProtocolSummary: SummarizeProtocols(modelID, capabilities),
-		Availability:    AvailabilityAvailable,
-		routes:          capabilities,
+		ProtocolSummary:  SummarizeProtocols(modelID, capabilities),
+		AddableProtocols: []string{},
+		Availability:     AvailabilityAvailable,
+		routes:           capabilities,
 	}
 	for _, option := range capabilities {
+		if status == entmodel.StatusActive && !option.catalogPending && option.canDispatch() &&
+			slices.Contains(view.CallableProtocols, option.Protocol) && !slices.Contains(view.AddableProtocols, option.Protocol) {
+			view.AddableProtocols = append(view.AddableProtocols, option.Protocol)
+		}
 		if option.Probe != nil && (view.LastProbeAt == nil || option.Probe.CheckedAt.After(*view.LastProbeAt)) {
 			checkedAt := option.Probe.CheckedAt.UTC()
 			view.LastProbeAt = &checkedAt
 		}
 	}
+	slices.Sort(view.AddableProtocols)
 	switch {
 	case status != entmodel.StatusActive:
 		view.Availability = AvailabilityMaintenance
 		view.AvailabilityReason = "维护中。校内模型已停用或还未发布，请联系老师。"
-	case len(view.AvailableProtocols) == 0 && recentlyProvenAvailable(capabilities, time.Now()):
+	case len(view.AvailableProtocols) > 0:
+	case slices.ContainsFunc(capabilities, func(route ProtocolCapability) bool {
+		return !route.catalogPending && recentlyProvenAvailable([]ProtocolCapability{route}, time.Now())
+	}):
 		view.Availability = AvailabilityDegraded
 		view.AvailabilityReason = "过去 7 天内曾探活通过。仍可尝试调用，可能请求失败。" +
 			probeAvailabilityReasons(capabilities, true)
 	case view.ProbeState == probeFailed:
 		view.Availability = AvailabilityMaintenance
+		view.state = "probe_failed"
 		view.AvailabilityReason = "维护中。已配置线路最近一次连通测试均失败。" +
 			probeAvailabilityReasons(capabilities, false)
-	case len(view.Protocols) == 0:
+		if slices.ContainsFunc(capabilities, func(route ProtocolCapability) bool { return route.catalogPending }) {
+			view.state = AvailabilityUnverified
+		}
+	case view.RecommendedProtocol == nil:
 		view.Availability = AvailabilityMaintenance
 		view.AvailabilityReason = "维护中。当前没有可接入的线路，请联系老师核对渠道 Key 和模型绑定。"
-	case len(view.AvailableProtocols) == 0:
+		for _, state := range []string{AvailabilityUnverified, "probe_failed", "channel_unavailable", "price_missing", AvailabilityMaintenance} {
+			index := slices.IndexFunc(capabilities, func(route ProtocolCapability) bool { return route.blockState == state })
+			if index != -1 {
+				view.state, view.AvailabilityReason = state, capabilities[index].blockReason
+				break
+			}
+		}
+	default:
 		view.Availability = AvailabilityUnverified
 		view.AvailabilityReason = "已有绑定线路，当前还没有通过探活的协议。"
+		if !view.Addable() && slices.ContainsFunc(capabilities, func(route ProtocolCapability) bool { return route.catalogPending }) {
+			view.AvailabilityReason = catalogPendingReason
+		}
 	}
 	return view
 }
@@ -94,14 +139,10 @@ func (view *ModelAvailability) studentState(modelID string, status entmodel.Stat
 
 	routed := *view
 	if len(channels) > 0 {
-		currentRoutes := make([]ProtocolCapability, 0, len(view.routes))
 		eligibleRoutes := make([]ProtocolCapability, 0, len(view.routes))
 		for _, route := range view.routes {
-			current, restricted := studentRouteCatalogState(route, channels)
-			if current {
-				currentRoutes = append(currentRoutes, route)
-			}
-			if !restricted {
+			_, restricted := studentRouteCatalogState(route, channels)
+			if !restricted || route.websiteOnly {
 				eligibleRoutes = append(eligibleRoutes, route)
 			}
 		}
@@ -109,9 +150,9 @@ func (view *ModelAvailability) studentState(modelID string, status entmodel.Stat
 			*view = SummarizeModelAvailability(modelID, status, eligibleRoutes)
 		}
 		routed = *view
-		if len(currentRoutes) != len(eligibleRoutes) {
-			routed = SummarizeModelAvailability(modelID, status, currentRoutes)
-		}
+	}
+	if routed.state != "" {
+		return routed.state, routed.AvailabilityReason
 	}
 	switch routed.Availability {
 	case AvailabilityAvailable, AvailabilityDegraded, AvailabilityUnverified:
@@ -132,7 +173,7 @@ func (view *ModelAvailability) studentState(modelID string, status entmodel.Stat
 		if allCurrent {
 			return "channel_unavailable", "渠道目录未列出该模型，或渠道分组权限已失效。"
 		}
-		return AvailabilityUnverified, "渠道目录读取失败、过期或尚未扫描，请等待重新核验。"
+		return AvailabilityUnverified, catalogPendingReason
 	}
 	return AvailabilityMaintenance, "当前没有可用线路，请等待老师恢复。"
 }
@@ -149,7 +190,7 @@ func studentRouteCatalogState(route ProtocolCapability, channels []StudentChanne
 
 func recentlyProvenAvailable(capabilities []ProtocolCapability, now time.Time) bool {
 	for _, option := range capabilities {
-		if !option.BindingReady || option.ProbeState != probeFailed || option.Probe == nil || option.Probe.LastPassedAt == nil {
+		if !option.BindingReady || option.blockState != "" || option.ProbeState != probeFailed || option.Probe == nil || option.Probe.LastPassedAt == nil {
 			continue
 		}
 		temporary, _ := availabilityProbeFailure(*option.Probe)
@@ -207,4 +248,10 @@ func availabilityProbeFailure(probe ProbeEvidence) (temporary bool, reason strin
 	default:
 		return false, "当前线路未通过连通测试"
 	}
+}
+
+// DescribeProbeFailure keeps teacher activation diagnostics aligned with the
+// protocol reasons students see after a failed probe.
+func DescribeProbeFailure(probe ProbeEvidence) (temporary bool, reason string) {
+	return availabilityProbeFailure(probe)
 }

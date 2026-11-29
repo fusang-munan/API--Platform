@@ -6,6 +6,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"math"
+	"math/big"
 	"slices"
 	"strings"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/catalog"
 	"github.com/starprince1234/Nebula-api/internal/domain"
+	security "github.com/starprince1234/Nebula-api/internal/infrastructure/crypto"
 	"github.com/starprince1234/Nebula-api/internal/usage"
 )
 
@@ -115,6 +118,9 @@ type Comparison struct {
 	UpstreamCacheWriteTokens *int64    `json:"upstream_cache_write_tokens"`
 	EstimatedUpstreamMicros  *int64    `json:"estimated_upstream_micros"`
 	BilledUpstreamMicros     *int64    `json:"billed_upstream_micros"`
+	UpstreamActualCost       *string   `json:"upstream_actual_cost"`
+	UpstreamCurrency         *string   `json:"upstream_currency"`
+	WebsiteKeyIDs            []int64   `json:"website_key_ids,omitempty"`
 	UpstreamUsageSource      *string   `json:"upstream_usage_source"`
 	TrialCreditMilli         *int64    `json:"trial_credit_milli"`
 	TrialCredits             *string   `json:"trial_credits"`
@@ -279,7 +285,7 @@ func (s *Service) Overview(ctx context.Context, providerID uuid.UUID, day string
 		err = readKeyCapabilities(ctx, tx, providerID, day, s.now(), &view)
 	}
 	if err == nil {
-		err = readPreferredRoutes(ctx, tx, providerID, &view)
+		err = s.readPreferredRoutes(ctx, tx, providerID, &view)
 	}
 	if err == nil {
 		err = readCatalogDifferences(ctx, tx, providerID, &view)
@@ -436,7 +442,9 @@ SELECT k.credential_id, k.model_id::text, k.catalog_source, price.mode,
         'cache_read_price',trim_scale(version.cache_read_rate * 0.000000000001::numeric),
         'cache_write_price',trim_scale(version.cache_write_rate * 0.000000000001::numeric)))
        WHEN `+catalog.BeichenPanelQuoteCurrentSQL+`
-       THEN snap.model_pricing -> (k.model_id::text) END,
+       THEN (SELECT term.value FROM jsonb_each(snap.model_pricing) term
+         WHERE lower(term.key)=lower(k.model_id::text)
+         ORDER BY (term.key=k.model_id::text) DESC,term.key LIMIT 1) END,
   COALESCE(version.source,''),COALESCE(version.observed_at, CASE WHEN `+catalog.BeichenPanelQuoteCurrentSQL+` THEN snap.effective_at END),
   CASE WHEN `+catalog.BeichenPanelQuoteCurrentSQL+` THEN trim_scale(quote_rate.multiplier)::text END,
   CASE WHEN follow.current THEN trim_scale(price.upstream_input)::text END,
@@ -577,11 +585,14 @@ func readCredentials(ctx context.Context, tx *sql.Tx, providerID uuid.UUID, view
 	// retry interval when comparing errors from usage and the billing job.
 	// Catalog and price errors can be written as part of that billing job.
 	rows, err := tx.QueryContext(ctx, `
+WITH `+catalog.BeichenKeyEvidenceCTE+`
 SELECT c.id, c.label::text, c.status, s.catalog_at, s.prices_at, s.billing_at, s.usage_at, s.last_error,
-  p.status = 'active' AND c.status = 'active', octet_length(c.credential_ciphertext) > 0, c.updated_at,
+  p.status = 'active' AND c.status = 'active', octet_length(c.credential_ciphertext) > 0,
+  `+catalog.BeichenCatalogAuthFailureSQL+`, statement_timestamp(), e.evidence_since,
   (CASE WHEN EXISTS (SELECT 1 FROM beichen_provision_channels school WHERE school.credential_id=c.id)
     THEN 1.10 ELSE 1 END)::text
 FROM provider_credentials c JOIN providers p ON p.id = c.provider_id
+JOIN beichen_key_evidence e ON e.credential_id=c.id
 LEFT JOIN beichen_datasets b ON b.credential_id = c.id AND b.kind = 'billing'
 CROSS JOIN LATERAL (
   SELECT max(d.last_success) FILTER (WHERE d.kind = 'catalog') AS catalog_at,
@@ -607,12 +618,12 @@ ORDER BY c.label, c.id`, providerID)
 	view.SchoolMultipliers = make(map[uuid.UUID]string)
 	for rows.Next() {
 		var item CredentialSummary
-		var enabled, configured bool
-		var revision time.Time
+		var enabled, configured, authFailed bool
+		var now, evidenceSince time.Time
 		var schoolMultiplier string
 		times := []**time.Time{&item.CatalogLastSuccess, &item.PricesLastSuccess, &item.BillingLastSuccess, &item.UsageLastSuccess}
 		if err := rows.Scan(&item.CredentialID, &item.Label, &item.Status, times[0], times[1], times[2], times[3], &item.LastError,
-			&enabled, &configured, &revision, &schoolMultiplier); err != nil {
+			&enabled, &configured, &authFailed, &now, &evidenceSince, &schoolMultiplier); err != nil {
 			return err
 		}
 		view.SchoolMultipliers[item.CredentialID] = schoolMultiplier
@@ -625,7 +636,7 @@ ORDER BY c.label, c.id`, providerID)
 		}
 		count := counts[item.CredentialID]
 		item.ModelCount, item.PricedModelCount = count.total, count.priced
-		item.Health = buildCredentialHealth(item, count, enabled, configured, revision, datasetErrors[item.CredentialID])
+		item.Health = buildCredentialHealth(item, count, enabled, configured, authFailed, now, evidenceSince, datasetErrors[item.CredentialID])
 		view.Credentials = append(view.Credentials, item)
 	}
 	return rows.Err()
@@ -648,12 +659,16 @@ func stringifyPriceNumbers(value any) any {
 	return value
 }
 
-func readPreferredRoutes(ctx context.Context, tx *sql.Tx, providerID uuid.UUID, view *Overview) error {
-	models, err := loadActivationCatalog(ctx, tx, providerID, "")
+func (s *Service) readPreferredRoutes(ctx context.Context, tx *sql.Tx, providerID uuid.UUID, view *Overview) error {
+	return readPreferredRoutes(ctx, tx, providerID, view, s.crypto)
+}
+
+func readPreferredRoutes(ctx context.Context, tx *sql.Tx, providerID uuid.UUID, view *Overview, crypto ...*security.Manager) error {
+	models, err := loadActivationCatalog(ctx, tx, providerID, "", crypto...)
 	if err != nil {
 		return err
 	}
-	snapshot, err := catalog.ReadBeichenCapabilitySnapshot(ctx, tx, providerID)
+	snapshot, err := catalog.ReadBeichenCapabilitySnapshot(ctx, tx, providerID, crypto...)
 	if err != nil {
 		return err
 	}
@@ -862,6 +877,16 @@ func (item *CatalogModel) applyRouteEvidence(rows []catalog.ModelCapability,
 	invalidBinding, groupDenied, groupPending := false, false, false
 	item.StudentPrice = noStudentPriceRoute("")
 	var pricePriority int
+	var primary *catalog.BeichenBinding
+	for _, row := range rows {
+		for i := range row.Bindings {
+			binding := &row.Bindings[i]
+			if binding.BindingReady && (primary == nil || binding.Priority < primary.Priority ||
+				binding.Priority == primary.Priority && binding.Protocol < primary.Protocol) {
+				primary = binding
+			}
+		}
+	}
 	for _, row := range rows {
 		current := row.CatalogState == "key_listed" && row.KeyEnabled
 		if current {
@@ -899,7 +924,8 @@ func (item *CatalogModel) applyRouteEvidence(rows []catalog.ModelCapability,
 				(row.GroupStatus == "pending" || row.GroupStatus == "not_found")
 			if b.BindingReady {
 				rank, currentRank := studentPrice.rank(), item.StudentPrice.rank()
-				if rank > currentRank || rank == currentRank && b.Priority < pricePriority {
+				if primary != nil && b.Protocol == primary.Protocol &&
+					(rank > currentRank || rank == currentRank && b.Priority < pricePriority) {
 					item.StudentPrice, pricePriority = studentPrice, b.Priority
 				}
 				key := routeKey{*row.CredentialID, b.Protocol}
@@ -1095,17 +1121,134 @@ func readComparison(ctx context.Context, tx *sql.Tx, providerID uuid.UUID, start
 	defer rows.Close()
 	for rows.Next() {
 		var item Comparison
+		var keyIDs []byte
 		err := rows.Scan(&item.CredentialID, &item.Model, &item.LocalRequests, &item.UpstreamRequests,
 			&item.LocalInputTokens, &item.UpstreamInputTokens, &item.LocalOutputTokens, &item.UpstreamOutputTokens,
 			&item.LocalCacheReadTokens, &item.UpstreamCacheReadTokens, &item.LocalCacheWriteTokens, &item.UpstreamCacheWriteTokens,
 			&item.EstimatedUpstreamMicros, &item.BilledUpstreamMicros, &item.TrialCreditMilli, &item.TrialUnpricedCalls,
-			&item.UpstreamUsageSource, &item.TrialCredits, &item.ChargedCredits, &item.PendingReviewCalls)
+			&item.UpstreamUsageSource, &item.TrialCredits, &item.ChargedCredits, &item.PendingReviewCalls,
+			&item.UpstreamActualCost, &item.UpstreamCurrency, &keyIDs)
 		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(keyIDs, &item.WebsiteKeyIDs); err != nil {
 			return err
 		}
 		view.Comparison = append(view.Comparison, item)
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	return fillComparisonTrial(ctx, tx, providerID, start, end, view.Comparison)
+}
+
+// fillComparisonTrial replaces the fixed-rate estimate with the same quote
+// evaluator used for booking: fixed, tiered conditional and teacher manual
+// prices all follow the dispatch snapshot. Calls without a recorded base are
+// evaluated from their stored counters; unpriceable calls are counted.
+func fillComparisonTrial(ctx context.Context, tx *sql.Tx, providerID uuid.UUID, start, end time.Time, items []Comparison) error {
+	trials, err := usage.BeichenTrialCredits(ctx, tx, providerID, start, end)
+	if err != nil {
+		return err
+	}
+	schoolModel, err := modelAliasResolver(ctx, tx, providerID)
+	if err != nil {
+		return err
+	}
+	type key struct{ credential, model string }
+	sum := map[key]*big.Rat{}
+	unpriced := map[key]int64{}
+	calls := map[key]int64{}
+	for _, trial := range trials {
+		k := key{trial.CredentialID.String(), schoolModel(trial.CredentialID, trial.Model)}
+		if trial.Credits != nil {
+			if sum[k] == nil {
+				sum[k] = new(big.Rat)
+			}
+			sum[k].Add(sum[k], trial.Credits)
+		}
+		unpriced[k] += trial.Unpriced
+		calls[k] += trial.Calls
+	}
+	for i := range items {
+		if items[i].LocalRequests == nil {
+			continue
+		}
+		k := key{items[i].CredentialID.String(), items[i].Model}
+		if total, ok := sum[k]; ok && total != nil {
+			credits := ratDecimal(total)
+			milli := ratMilli(total)
+			items[i].TrialCredits = &credits
+			items[i].TrialCreditMilli = &milli
+		}
+		missing := *items[i].LocalRequests - calls[k]
+		if missing > 0 {
+			unpriced[k] += missing
+		}
+		count := unpriced[k]
+		items[i].TrialUnpricedCalls = &count
+	}
+	return nil
+}
+
+// modelAliasResolver maps an upstream model spelling to the school model used
+// by the daily comparison and reconciliation rows. Credential-specific aliases
+// win over provider-level ones.
+func modelAliasResolver(ctx context.Context, tx *sql.Tx, providerID uuid.UUID) (func(uuid.UUID, string) string, error) {
+	aliases, err := readModelAliases(ctx, tx, providerID)
+	if err != nil {
+		return nil, err
+	}
+	credAlias := map[uuid.UUID]map[string]string{}
+	globalAlias := map[string]string{}
+	for _, alias := range aliases {
+		name := strings.ToLower(alias.UpstreamModel)
+		if alias.CredentialID != nil {
+			entry := credAlias[*alias.CredentialID]
+			if entry == nil {
+				entry = map[string]string{}
+				credAlias[*alias.CredentialID] = entry
+			}
+			entry[name] = alias.SchoolModel
+		} else {
+			globalAlias[name] = alias.SchoolModel
+		}
+	}
+	return func(credential uuid.UUID, model string) string {
+		if value, ok := credAlias[credential][strings.ToLower(model)]; ok {
+			return value
+		}
+		if value, ok := globalAlias[strings.ToLower(model)]; ok {
+			return value
+		}
+		return model
+	}, nil
+}
+
+func ratDecimal(value *big.Rat) string {
+	places, _ := value.FloatPrec()
+	return value.FloatString(places)
+}
+
+func ratMilli(value *big.Rat) int64 {
+	// Round the exact rational rather than a binary float. The milli field is
+	// only a compatibility projection of trial_credits; it must never drift
+	// from the exact credit total because of float64 conversion.
+	scaled := new(big.Rat).Mul(value, big.NewRat(1000, 1))
+	integer, ok := new(big.Int).SetString(scaled.FloatString(0), 10)
+	if !ok {
+		return 0
+	}
+	switch {
+	case integer.Cmp(big.NewInt(math.MaxInt64)) > 0:
+		return math.MaxInt64
+	case integer.Cmp(big.NewInt(math.MinInt64)) < 0:
+		return math.MinInt64
+	}
+	return integer.Int64()
 }
 
 // 日对账、区间对账和学校用量共用归属及缓存归一化，避免把 OpenAI 的缓存输入重复计数。
@@ -1153,11 +1296,7 @@ WITH attributed AS (
   SELECT a.*, COALESCE(alias.school_model, a.model) AS school_model,
     CASE WHEN usage_state = 'reported' AND cache_read_tokens IS NOT NULL AND cache_write_tokens IS NOT NULL THEN
       beichen_weighted_tokens(input_tokens::bigint, output_tokens::bigint, cache_read_tokens, cache_write_tokens,
-      p.upstream_input, p.upstream_output, p.upstream_cache_read, p.upstream_cache_write) END AS estimated_weight,
-    CASE WHEN usage_state = 'reported' AND cache_read_tokens IS NOT NULL AND cache_write_tokens IS NOT NULL THEN
-      beichen_weighted_tokens(input_tokens::bigint, output_tokens::bigint, cache_read_tokens, cache_write_tokens,
-      p.school_input, p.school_output, p.school_cache_read, p.school_cache_write)
-      * CASE WHEN p.mode = 'follow' THEN 100 ELSE 1 END END AS trial_weight
+      p.upstream_input, p.upstream_output, p.upstream_cache_read, p.upstream_cache_write) END AS estimated_weight
   FROM attributed a ` + joinModelAliasSQL + `
   CROSS JOIN LATERAL beichen_price_at(a.credential_id, a.model, a.sent_at) p
 ), local AS (
@@ -1167,11 +1306,8 @@ WITH attributed AS (
     CASE WHEN count(cache_read_tokens) = count(*) THEN sum(cache_read_tokens) END AS cache_read_tokens,
     CASE WHEN count(cache_write_tokens) = count(*) THEN sum(cache_write_tokens) END AS cache_write_tokens,
     CASE WHEN count(estimated_weight) = count(*) THEN round(sum(estimated_weight) / 1000000) END AS estimated_micros,
-    round(sum(trial_weight) / 1000000000) AS trial_credit_milli,
-    trim_scale(sum(trial_weight) * 0.000000000001::numeric)::text AS trial_credits,
     trim_scale(sum(beichen_credit_exact) FILTER (WHERE beichen_state = 'charged'))::text AS charged_credits,
-    count(*) FILTER (WHERE beichen_state = 'pending_review') AS pending_review_calls,
-    count(*) FILTER (WHERE trial_weight IS NULL) AS unpriced_calls
+    count(*) FILTER (WHERE beichen_state = 'pending_review') AS pending_review_calls
   FROM priced_calls
   GROUP BY credential_id, school_model
 ), usage_scope AS (
@@ -1189,14 +1325,12 @@ upstream_rows AS (
     CASE WHEN count(output_tokens) = count(*) THEN sum(output_tokens) END AS output_tokens,
     CASE WHEN count(cache_read_tokens) = count(*) THEN sum(cache_read_tokens) END AS cache_read_tokens,
     CASE WHEN count(cache_write_tokens) = count(*) THEN sum(cache_write_tokens) END AS cache_write_tokens,
-    CASE WHEN count(actual_cost) = count(*) AND NOT bool_or(stale) AND bool_and(unit IS NULL OR unit='CNY')
-         THEN sum(actual_cost) * 1000000 END AS billed_upstream_micros,
+    CASE WHEN count(actual_cost) = count(*) AND NOT bool_or(stale) AND count(DISTINCT COALESCE(unit,'CNY'))=1
+         THEN sum(actual_cost) END AS actual_cost,
+    CASE WHEN count(DISTINCT COALESCE(unit,'CNY'))>1 THEN 'mixed' ELSE min(unit) END AS unit,
+    array_agg(DISTINCT website_key_id ORDER BY website_key_id) FILTER (WHERE website_key_id IS NOT NULL) AS website_key_ids,
     string_agg(DISTINCT comparison_source, ',' ORDER BY comparison_source) AS source
   FROM upstream_rows GROUP BY credential_id, school_model
-), confirmed_empty AS (
-  SELECT d.credential_id FROM scoped_days d
-  WHERE d.requests=0 AND NOT d.stale
-    AND NOT EXISTS (SELECT 1 FROM website_days w WHERE w.credential_id=d.credential_id AND w.day=d.day)
 )
 SELECT COALESCE(l.credential_id, u.credential_id), COALESCE(l.model, u.model), l.requests,
   CASE WHEN u.requests <= 9223372036854775807 THEN u.requests::bigint WHEN u.credential_id IS NULL AND e.credential_id IS NOT NULL THEN 0::bigint END,
@@ -1209,10 +1343,11 @@ SELECT COALESCE(l.credential_id, u.credential_id), COALESCE(l.model, u.model), l
   CASE WHEN l.cache_write_tokens <= 9223372036854775807 THEN l.cache_write_tokens::bigint END,
   CASE WHEN u.cache_write_tokens <= 9223372036854775807 THEN u.cache_write_tokens::bigint END,
   CASE WHEN l.estimated_micros <= 9223372036854775807 THEN l.estimated_micros::bigint END,
-  CASE WHEN u.billed_upstream_micros BETWEEN -9223372036854775808 AND 9223372036854775807 THEN u.billed_upstream_micros::bigint END,
-  CASE WHEN l.trial_credit_milli <= 9223372036854775807 THEN l.trial_credit_milli::bigint END, l.unpriced_calls,
-  COALESCE(u.source, CASE WHEN e.credential_id IS NOT NULL THEN 'usage' END), l.trial_credits,
-  l.charged_credits, l.pending_review_calls
+  CASE WHEN u.actual_cost*1000000 BETWEEN -9223372036854775808 AND 9223372036854775807 THEN (u.actual_cost*1000000)::bigint END,
+  NULL::bigint, 0::bigint,
+  COALESCE(u.source, CASE WHEN e.credential_id IS NOT NULL THEN 'usage' END), NULL::text,
+  l.charged_credits, l.pending_review_calls, trim_scale(u.actual_cost)::text, u.unit,
+  COALESCE(to_jsonb(u.website_key_ids),'null'::jsonb)
 FROM local l FULL JOIN upstream u USING (credential_id, model)
-LEFT JOIN confirmed_empty e ON e.credential_id = l.credential_id
+LEFT JOIN confirmed_empty_days e ON e.credential_id = l.credential_id
 ORDER BY 1, 2`

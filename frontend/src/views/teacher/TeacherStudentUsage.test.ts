@@ -1,8 +1,9 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 import type {
-  TeacherStudentUsageDetail, TeacherStudentUsagePage, TeacherStudentUsageRow, TeacherUsageMetrics,
+  TeacherStudentUsageCall, TeacherStudentUsageDetail, TeacherStudentUsagePage, TeacherStudentUsageRow, TeacherUsageMetrics,
 } from '../../api/teacherUsage'
+import type { CallTurn } from '../../api/types'
 import { schoolMonth } from '../../utils/format'
 import TeacherStudentUsage from './TeacherStudentUsage.vue'
 
@@ -129,7 +130,7 @@ it('按已应用条件分页，并以相同的月份和项目参数加载学生�
   expect(view.get('.key-detail > summary').text()).toContain('课程项目')
   expect(view.get('.model-list').text()).toContain('模型甲')
   expect(view.get('.model-list').text()).toContain('待核 2 笔')
-  expect(view.get('.model-list').text()).toContain('缓存读 无样本')
+  expect(view.get('.model-list').text()).toContain('缓存读 未回报')
   await expand.trigger('click')
   expect(view.find('.detail-row').exists()).toBe(false)
 })
@@ -237,4 +238,258 @@ it('明细错误可重试，换筛选时取消并忽略旧明细', async () => {
   await flushPromises()
   expect(view.get('.student-row').text()).toContain('学生乙')
   expect(view.find('.detail-row').exists()).toBe(false)
+})
+
+it('按学生、Key、模型读取单笔账目，展示金额依据和净输入并隔离失败调用', async () => {
+  const successful: TeacherStudentUsageCall = {
+    id: 'call-ok', request_id: 'req_ok_1', project_name: '课程项目', api_key_name: '历史 Key',
+    model_id: 'model-1', model_name: '模型甲', outcome: 'succeeded', billing_state: 'charged',
+    created_at: '2025-02-01T16:00:00Z', charged_credits: '1.100', pending_credits: null,
+    base_credits: '1.000', base_source: 'receipt_actual_cost', school_multiplier: '1.10',
+    actual_cost: '0.011', amount_source: 'receipt_actual_cost', receipt_applied: true,
+   settlement_state: 'charged', settlement_source: 'receipt_actual_cost', reason_code: null, recheck_state: 'completed',
+    usage_state: 'reported', usage_reason: null,
+    tokens: { input: '70', output: '20', cache_read: '30', cache_write: null, total: '120' },
+  }
+  const failed: TeacherStudentUsageCall = {
+    ...successful, id: 'call-failed', request_id: 'req_failed_1', outcome: 'upstream_failed',
+    billing_state: 'failed', charged_credits: null, receipt_applied: null,
+   settlement_state: 'released', settlement_source: null, reason_code: null, recheck_state: 'none',
+    tokens: { input: null, output: null, cache_read: null, cache_write: null, total: null },
+  }
+  const pending: TeacherStudentUsageCall = {
+    ...successful, id: 'call-pending', request_id: 'req_pending_1', outcome: 'pending_review',
+    billing_state: 'pending_review', charged_credits: null, pending_credits: '7.000', receipt_applied: null,
+   settlement_state: 'pending_review', settlement_source: null, reason_code: 'missing_terminal_usage', recheck_state: 'automatic',
+  }
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    const url = endpoint(path)
+    if (url.pathname === '/api/v1/teacher/projects') return json(projects)
+    if (url.pathname === route) return page(url, [student])
+    if (url.pathname === `${route}/${student.user_id}`) return json(detail)
+    expect(url.pathname).toBe(`${route}/${student.user_id}/calls`)
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      month: '2025-02', project_id: 'project-a', key_id: 'key-1', model_id: 'model-1', limit: '20',
+    })
+    return json({ items: [successful, failed, pending], next_cursor: null })
+  }))
+  const view = widget = mount(TeacherStudentUsage)
+  await flushPromises()
+  await view.get('.student-button').trigger('click')
+  await flushPromises()
+  await view.get('.call-toggle').trigger('click')
+  await flushPromises()
+  expect(view.get('.call-rows').text()).toContain('1.100 积分')
+  expect(view.get('.call-rows').text()).toContain('未扣费')
+  expect(view.get('.call-rows').text()).toContain('待核 · 预留 7.000 积分')
+  await view.get('.call-row').trigger('click')
+  await flushPromises()
+  const receipt = document.body.querySelector('[data-testid="teacher-call-receipt"]')
+  expect(receipt?.textContent).toContain('base_credits1.000')
+  expect(receipt?.textContent).toContain('school_multiplier1.10')
+  expect(receipt?.textContent).toContain('actual_cost（余额单位）0.011')
+  expect(receipt?.textContent).toContain('amount_source北辰实扣回执折算')
+  expect(receipt?.textContent).toContain('普通输入（净输入）70')
+  expect(receipt?.textContent).toContain('缓存写未回报')
+})
+
+it('逐笔下一页超时后保留已读调用并显示可重试状态', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] })
+  const call: TeacherStudentUsageCall = {
+    id: 'call-first-page', request_id: 'req_first_page', project_name: '课程项目', api_key_name: '历史 Key',
+    model_id: 'model-1', model_name: '模型甲', outcome: 'succeeded', billing_state: 'charged',
+    created_at: '2025-02-01T16:00:00Z', charged_credits: '1.100', pending_credits: null,
+    base_credits: '1.000', base_source: 'receipt_actual_cost', school_multiplier: '1.10',
+    actual_cost: '0.011', amount_source: 'receipt_actual_cost', receipt_applied: true,
+   settlement_state: 'charged', settlement_source: 'receipt_actual_cost', reason_code: null, recheck_state: 'completed',
+    usage_state: 'reported', usage_reason: null,
+    tokens: { input: '70', output: '20', cache_read: '30', cache_write: null, total: '120' },
+  }
+  let callReads = 0
+  let nextPageSignal: AbortSignal | null | undefined
+  const fetcher = vi.fn(async (path: string, init?: RequestInit) => {
+    const url = endpoint(path)
+    if (url.pathname === '/api/v1/teacher/projects') return json(projects)
+    if (url.pathname === route) return page(url, [student])
+    if (url.pathname === `${route}/${student.user_id}`) return json(detail)
+    if (url.pathname === `${route}/${student.user_id}/calls`) {
+      if (++callReads === 1) return json({ items: [call], next_cursor: 'older-calls' })
+      nextPageSignal = init?.signal
+      return new Promise<Response>((_resolve, reject) => {
+        nextPageSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+      })
+    }
+    throw new Error(`unexpected request ${path}`)
+  })
+  vi.stubGlobal('fetch', fetcher)
+  const view = widget = mount(TeacherStudentUsage)
+  await flushPromises()
+  await view.get('.student-button').trigger('click')
+  await flushPromises()
+  await view.get('.call-toggle').trigger('click')
+  await flushPromises()
+  expect(view.get('.call-rows').text()).toContain('req_first_page')
+
+  await view.get('.call-list > .button').trigger('click')
+  await flushPromises()
+  expect(nextPageSignal?.aborted).toBe(false)
+  await vi.advanceTimersByTimeAsync(8_000)
+  await flushPromises()
+  expect(nextPageSignal?.aborted).toBe(true)
+  expect(view.get('.call-list [role="alert"]').text()).toContain('单笔记录陈旧：单笔记录查询超时')
+  expect(view.get('.call-rows').text()).toContain('req_first_page')
+  expect(view.get('.student-row').text()).toContain(student.user_name)
+})
+
+it('明细自动刷新超时后保留旧内容并标陈旧，学生列表继续更新', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] })
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+  let listReads = 0
+  let detailReads = 0
+  let refreshSignal: AbortSignal | null | undefined
+  const fetcher = vi.fn(async (path: string, init?: RequestInit) => {
+    const url = endpoint(path)
+    if (url.pathname === '/api/v1/teacher/projects') return json(projects)
+    if (url.pathname === route) return page(url, [{ ...student, credits: ++listReads === 1 ? '1.000' : '2.000' }])
+    if (url.pathname === `${route}/${student.user_id}`) {
+      if (++detailReads === 1) return json(detail)
+      refreshSignal = init?.signal
+      return new Promise<Response>((_resolve, reject) => {
+        refreshSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+      })
+    }
+    throw new Error(`unexpected request ${path}`)
+  })
+  vi.stubGlobal('fetch', fetcher)
+  const view = widget = mount(TeacherStudentUsage)
+  await flushPromises()
+  await view.get('.student-button').trigger('click')
+  await flushPromises()
+  expect(view.get('.key-detail').text()).toContain('历史 Key')
+
+  await vi.advanceTimersByTimeAsync(60_000)
+  await flushPromises()
+  expect(detailReads).toBe(2)
+  expect(view.get('.student-row').text()).toContain('2.000')
+  expect(refreshSignal?.aborted).toBe(false)
+
+  await vi.advanceTimersByTimeAsync(8_000)
+  await flushPromises()
+  expect(refreshSignal?.aborted).toBe(true)
+  expect(view.get('.detail-stale').text()).toContain('明细陈旧')
+  expect(view.get('.detail-stale').text()).toContain('重试更新明细')
+  expect(view.get('.key-detail').text()).toContain('历史 Key')
+  expect(view.get('.model-list').text()).toContain('模型甲')
+  expect(view.get('.student-row').text()).toContain('2.000')
+})
+
+it('列表自动刷新失败时保留旧结果并显示列表陈旧和数据时间，同时保留明细', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] })
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+  let listReads = 0
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    const url = endpoint(path)
+    if (url.pathname === '/api/v1/teacher/projects') return json(projects)
+    if (url.pathname === route) {
+      if (++listReads === 1) return page(url, [{ ...student, credits: '16.500' }])
+      return failure('列表暂不可用')
+    }
+    return json(detail)
+  }))
+  const view = widget = mount(TeacherStudentUsage)
+  await flushPromises()
+  await view.get('.student-button').trigger('click')
+  await flushPromises()
+  expect(view.get('.student-row').text()).toContain('16.500')
+  expect(view.get('.key-detail').text()).toContain('历史 Key')
+
+  await vi.advanceTimersByTimeAsync(60_000)
+  await flushPromises()
+  expect(listReads).toBe(2)
+  expect(view.get('.student-row').text()).toContain('16.500')
+  expect(view.get('.key-detail').text()).toContain('历史 Key')
+  const stale = view.get('.report-panel [role="alert"]')
+  expect(stale.text()).toContain('列表刷新失败')
+  expect(stale.text()).toContain('列表暂不可用')
+  expect(stale.text()).toContain('数据时间（北京时间）')
+  expect(stale.text()).toContain('重试刷新列表')
+})
+
+it('展示项目合计、跨 Key 同模型合计和在途积分', async () => {
+  const rollupDetail: TeacherStudentUsageDetail = {
+    ...detail,
+    totals: { ...detail.totals, credits: '16.500', calls: 4 },
+    models: [{ ...model, id: 'shared-model', name: '共享模型', credits: '16.500', calls: 4 }],
+    projects: [
+      { ...detail.projects[0], used: '13.200', in_flight_credits: '2.300', calls: 3 },
+      {
+        ...detail.projects[0], project_id: 'project-b', project_name: '竞赛项目', used: '3.300',
+        in_flight_credits: '0.000', calls: 1, keys: [],
+      },
+    ],
+  }
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    const url = endpoint(path)
+    if (url.pathname === '/api/v1/teacher/projects') return json(projects)
+    if (url.pathname === route) return page(url, [{ ...student, credits: '16.500' }])
+    return json(rollupDetail)
+  }))
+  const view = widget = mount(TeacherStudentUsage)
+  await flushPromises()
+  await view.get('.student-button').trigger('click')
+  await flushPromises()
+  const rollups = view.get('.usage-rollups')
+  expect(rollups.get('[aria-label="项目合计"]').text()).toContain('课程项目')
+  expect(rollups.get('[aria-label="项目合计"]').text()).toContain('13.200 积分 · 3 次 · 在途 2.300 积分')
+  expect(rollups.get('[aria-label="项目合计"]').text()).toContain('竞赛项目')
+  expect(rollups.get('[aria-label="跨 Key 同模型合计"]').text()).toContain('共享模型')
+  expect(rollups.get('[aria-label="跨 Key 同模型合计"]').text()).toContain('16.500 积分 · 4 次')
+})
+
+it('历史只读轮次并列展示提示词、积分、Token 与现存调用数', async () => {
+  const historical: CallTurn[] = [
+    {
+      id: 'turn-pruned', project_id: 'project-a', project_name: '课程项目', user_id: student.user_id,
+      user_name: student.user_name, api_key_id: 'key-1', api_key_name: '历史 Key', model_id: 'model-1',
+      model_name: '模型甲', root_prompt: '历史提示词：无调用证据的旧轮次',
+      root_prompt_preview: '历史提示词：无调用证据的旧轮次', root_prompt_bytes: 42,
+      call_count: 1, linked_call_count: 0, credits: '1.250', prompt_tokens: 3, completion_tokens: 12,
+      total_tokens: 15, outcome: 'succeeded', history_read_only: true, history_scope_unknown: true,
+      started_at: '2025-11-28T02:00:00Z',
+    },
+    {
+      id: 'turn-partial', project_id: 'project-a', project_name: '课程项目', user_id: student.user_id,
+      user_name: student.user_name, api_key_id: 'key-1', api_key_name: '历史 Key', model_id: 'model-1',
+      model_name: '模型甲', root_prompt: '历史提示词：仍有一笔现存调用',
+      root_prompt_preview: '历史提示词：仍有一笔现存调用', root_prompt_bytes: 42,
+      call_count: 2, linked_call_count: 1, credits: '2.500', prompt_tokens: 7, completion_tokens: 23,
+      total_tokens: 30, outcome: 'succeeded', history_read_only: true, history_scope_unknown: true,
+      started_at: '2025-11-28T02:00:00Z',
+    },
+  ]
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    const url = endpoint(path)
+    if (url.pathname === '/api/v1/teacher/projects') return json(projects)
+    if (url.pathname === route) return page(url, [student])
+    return json({ ...detail, historical_turns: historical })
+  }))
+  const view = widget = mount(TeacherStudentUsage)
+  await flushPromises()
+  await view.get('.student-button').trigger('click')
+  await flushPromises()
+  const section = view.get('.historical-turns')
+  expect(section.get('h4').text()).toBe('历史只读轮次')
+  expect(section.text()).toContain('不随账月筛选')
+  const rows = section.findAll('li')
+  expect(rows).toHaveLength(2)
+  expect(rows[0].text()).toContain('1.250 积分')
+  expect(rows[0].text()).toContain('15 Token')
+  expect(rows[0].text()).toContain('历史 1 次 · 现存 0 笔')
+  expect(rows[0].text()).toContain('历史只读 / 归属待核')
+  expect(rows[0].get('pre').text()).toBe(historical[0].root_prompt)
+  expect(rows[1].text()).toContain('2.500 积分')
+  expect(rows[1].text()).toContain('30 Token')
+  expect(rows[1].text()).toContain('历史 2 次 · 现存 1 笔')
+  expect(rows[1].text()).toContain('历史只读 / 归属待核')
+  expect(rows[1].get('pre').text()).toBe(historical[1].root_prompt)
 })

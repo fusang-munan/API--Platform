@@ -4,15 +4,40 @@ set -Eeuo pipefail
 repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 env_file="${repository_root}/.env.local"
 dry_run=false
-for arg in "$@"; do
-  case "$arg" in
-    --dry-run) dry_run=true ;;
-    -h|--help)
-      printf 'Usage: %s [--dry-run]\n' "$(basename "$0")"
-      exit 0
-      ;;
-  esac
-done
+
+usage() {
+  printf 'Usage: %s [--dry-run]\n' "$(basename "$0")"
+}
+
+case $# in
+  0) ;;
+  1)
+    case "$1" in
+      --dry-run) dry_run=true ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        printf 'Unknown argument: %s\n' "$1" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+    ;;
+  *)
+    case "$1" in
+      --dry-run|-h|--help)
+        printf 'Arguments cannot be combined: %s\n' "$*" >&2
+        ;;
+      *)
+        printf 'Unknown argument: %s\n' "$1" >&2
+        ;;
+    esac
+    usage >&2
+    exit 2
+    ;;
+esac
 
 if [[ ! -f "$env_file" ]]; then
   printf 'Missing %s\n' "$env_file" >&2

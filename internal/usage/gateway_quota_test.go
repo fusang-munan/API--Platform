@@ -27,6 +27,7 @@ func TestGatewayQuotaPostgres(t *testing.T) {
 	project, otherProject, key, otherKey := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	exec(`INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at)
 		VALUES($1,'Quota student','quota-student@example.test','fixture','student',now(),now())`, student)
+	exec(`INSERT INTO student_profiles(id,user_id,created_at,updated_at) VALUES(gen_random_uuid(),$1,now(),now())`, student)
 	exec(`INSERT INTO organizations(id,name,created_at,updated_at)
 		VALUES($1,'Quota organization',now(),now())`, org)
 	exec(`INSERT INTO projects(id,organization_id,name,monthly_credit_quota_milli,created_at,updated_at)
@@ -69,6 +70,7 @@ func TestGatewayQuotaPostgres(t *testing.T) {
 			{"key", "UPDATE api_keys SET status='inactive',revoked_at=now() WHERE id=$1", "UPDATE api_keys SET status='active',revoked_at=NULL WHERE id=$1", key},
 			{"model", "UPDATE models SET status='inactive' WHERE id=$1", "UPDATE models SET status='active' WHERE id=$1", model},
 			{"student", "UPDATE users SET status='disabled' WHERE id=$1", "UPDATE users SET status='active' WHERE id=$1", student},
+			{"student profile", "UPDATE student_profiles SET status='disabled' WHERE user_id=$1", "UPDATE student_profiles SET status='active' WHERE user_id=$1", student},
 			{"project", "UPDATE projects SET status='inactive' WHERE id=$1", "UPDATE projects SET status='active' WHERE id=$1", project},
 			{"organization", "UPDATE organizations SET status='inactive' WHERE id=$1", "UPDATE organizations SET status='active' WHERE id=$1", org},
 		} {
@@ -257,6 +259,7 @@ func TestGatewayQuotaPostgres(t *testing.T) {
 		student2, key2 := uuid.New(), uuid.New()
 		exec(`INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at)
 			VALUES($1,'Student 2','quota-student-2@example.test','fixture','student',now(),now())`, student2)
+		exec(`INSERT INTO student_profiles(id,user_id,created_at,updated_at) VALUES(gen_random_uuid(),$1,now(),now())`, student2)
 		exec(`INSERT INTO project_members(id,project_id,user_id,monthly_credit_quota_milli,created_at)
 			VALUES(gen_random_uuid(),$1,$2,100,now())`, project, student2)
 		exec(`INSERT INTO api_keys(id,project_id,owner_user_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at)

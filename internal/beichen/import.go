@@ -65,7 +65,7 @@ func (s *Service) Import(ctx context.Context, providerID, credentialID, actorID 
 				return err
 			}
 			for _, row := range prices {
-				if err := savePrice(ctx, tx, credentialID, row.Model, "upstream", basis, "csv", &actorID, row.Rates, effectiveAt); err != nil {
+				if _, err := savePrice(ctx, tx, credentialID, row.Model, "upstream", basis, "csv", &actorID, row.Rates, effectiveAt); err != nil {
 					return err
 				}
 			}
@@ -126,11 +126,16 @@ func (s *Service) saveImportedUsage(ctx context.Context, tx *sql.Tx, providerID,
 		err = tx.QueryRowContext(ctx, `
 SELECT EXISTS (
   SELECT 1 FROM beichen_key_usage_days d JOIN provider_credentials c ON c.id=d.credential_id
-  JOIN beichen_key_observations o ON o.credential_id=d.credential_id AND o.key_digest=d.key_digest
-    AND o.website_key_id=d.website_key_id
   WHERE c.provider_id = $1 AND d.credential_id = $2 AND d.day = $3::text::date
-    AND d.key_digest=sha256(c.credential_ciphertext)
+    AND d.website_key_id IS NOT NULL
     AND d.fetched_at >= (d.day+1)::timestamp AT TIME ZONE 'Asia/Shanghai'
+) OR EXISTS (
+  SELECT 1 FROM beichen_upstream_usage_rows u JOIN beichen_usage_checkpoints cp
+    ON cp.credential_id=u.credential_id AND cp.upstream_key_id=u.upstream_key_id AND cp.upstream_user_id=u.upstream_user_id
+  WHERE u.provider_id=$1 AND u.credential_id=$2
+    AND u.occurred_at >= ($3::text::date::timestamp AT TIME ZONE 'Asia/Shanghai')
+    AND u.occurred_at < (($3::text::date+1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+    AND cp.confirmed_through >= (($3::text::date+1)::timestamp AT TIME ZONE 'Asia/Shanghai')
 )`, providerID, credentialID, day).Scan(&confirmed)
 		if err != nil {
 			return err
@@ -240,14 +245,11 @@ func saveUsage(ctx context.Context, tx *sql.Tx, providerID, credentialID uuid.UU
 INSERT INTO beichen_daily_usage(provider_id, credential_id, day, model, requests, input_tokens, output_tokens,
   cache_read_tokens, cache_write_tokens, billed_upstream_micros, source, actor_id)
 VALUES ($1, $2, $3::text::date, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-ON CONFLICT (credential_id, day, model) DO UPDATE
+ON CONFLICT (credential_id, day, model, source) DO UPDATE
 SET requests = EXCLUDED.requests, input_tokens = EXCLUDED.input_tokens, output_tokens = EXCLUDED.output_tokens,
   cache_read_tokens = EXCLUDED.cache_read_tokens, cache_write_tokens = EXCLUDED.cache_write_tokens,
-  billed_upstream_micros = EXCLUDED.billed_upstream_micros, source = EXCLUDED.source, actor_id = EXCLUDED.actor_id,
+  billed_upstream_micros = EXCLUDED.billed_upstream_micros, actor_id = EXCLUDED.actor_id,
   updated_at = clock_timestamp()
-WHERE EXCLUDED.source = 'csv'
-   OR EXCLUDED.source = beichen_daily_usage.source
-   OR (EXCLUDED.source = 'export' AND beichen_daily_usage.source = 'usage')
 `, providerID, credentialID, row.date, row.model, row.requests, row.input, row.output, row.cacheRead, row.cacheWrite, row.billed, source, actor)
 	return err
 }

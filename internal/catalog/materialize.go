@@ -6,11 +6,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
-	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/apikeymodel"
-	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/gatewaycall"
 	entmodel "github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/model"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
-	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelmultiplieraudit"
 )
 
 // MaterializeProviderModels upserts platform models from upstream catalog entries.
@@ -29,7 +26,11 @@ func MaterializeCredentialModels(ctx context.Context, client *ent.Client, provid
 }
 
 func materializeProviderEntries(ctx context.Context, client *ent.Client, providerID, credentialID uuid.UUID, entries []ProviderEntry, resetGovernance, touchBindings bool) error {
-	defaultMultiplier := int64(0)
+	if resetGovernance && touchBindings {
+		if err := deactivateRemovedCatalogModels(ctx, client, providerID, credentialID, entries); err != nil {
+			return err
+		}
+	}
 	candidateOnly := !touchBindings && !resetGovernance
 	for _, entry := range entries {
 		modelID := strings.TrimSpace(entry.ID)
@@ -46,10 +47,14 @@ func materializeProviderEntries(ctx context.Context, client *ent.Client, provide
 				SetModelID(modelID).
 				SetDisplayName(displayName).
 				SetUpstreamMetadata(upstream).
-				SetStatus(entmodel.StatusPendingConfiguration).
-				SetCreditMultiplierMilli(defaultMultiplier)
+				SetStatus(entmodel.StatusPendingConfiguration)
 			applyExplicitMetadataCreate(builder, explicit, description)
 			row, queryErr = builder.Save(ctx)
+			if candidateOnly && ent.IsConstraintError(queryErr) {
+				if exists, err := client.Model.Query().Where(entmodel.ModelIDEQ(modelID)).Exist(ctx); err == nil && exists {
+					continue
+				}
+			}
 		} else if queryErr != nil {
 			return queryErr
 		} else {
@@ -63,13 +68,10 @@ func materializeProviderEntries(ctx context.Context, client *ent.Client, provide
 				update.Where(entmodel.StatusEQ(entmodel.StatusPendingConfiguration))
 			}
 			if resetGovernance {
-				update.SetCreditMultiplierMilli(defaultMultiplier).SetIsCommon(false).SetStatus(entmodel.StatusPendingConfiguration)
+				update.ClearCreditMultiplierMilli().SetIsCommon(false).SetStatus(entmodel.StatusPendingConfiguration)
 			}
 			if row.Status == entmodel.StatusPendingConfiguration {
 				applyExplicitMetadataUpdate(update, explicit, description)
-				if row.CreditMultiplierMilli == nil && !resetGovernance {
-					update.SetCreditMultiplierMilli(defaultMultiplier)
-				}
 			} else if description != "" {
 				update.SetDescription(description)
 			}
@@ -87,19 +89,7 @@ func materializeProviderEntries(ctx context.Context, client *ent.Client, provide
 			}
 		}
 	}
-	if !touchBindings {
-		return nil
-	}
-	if resetGovernance {
-		if credentialID != uuid.Nil {
-			return purgeRemovedCredentialModels(ctx, client, providerID, credentialID, entries)
-		}
-		return purgeRemovedProviderModels(ctx, client, providerID, entries)
-	}
-	if credentialID != uuid.Nil {
-		return deactivateRemovedCredentialBindings(ctx, client, providerID, credentialID, entries)
-	}
-	return deactivateRemovedProviderBindings(ctx, client, providerID, entries)
+	return nil
 }
 
 func upstreamNameSet(entries []ProviderEntry) map[string]struct{} {
@@ -114,139 +104,58 @@ func upstreamNameSet(entries []ProviderEntry) map[string]struct{} {
 	return activeNames
 }
 
-func deactivateRemovedProviderBindings(ctx context.Context, client *ent.Client, providerID uuid.UUID, entries []ProviderEntry) error {
-	activeNames := upstreamNameSet(entries)
-	bindings, err := client.ModelBinding.Query().Where(modelbinding.ProviderIDEQ(providerID)).All(ctx)
+// Reset retires missing routes without changing their IDs, permissions or
+// accounting history. Call with the new directory snapshot in the same transaction.
+func deactivateRemovedCatalogModels(ctx context.Context, client *ent.Client, providerID, credentialID uuid.UUID, entries []ProviderEntry) error {
+	scope := modelbinding.ProviderIDEQ(providerID)
+	if credentialID != uuid.Nil {
+		scope = modelbinding.And(scope, modelbinding.Or(modelbinding.CredentialIDEQ(credentialID), modelbinding.CredentialIDIsNil()))
+	}
+	models, err := client.Model.Query().Where(entmodel.HasBindingsWith(scope)).
+		Order(ent.Asc(entmodel.FieldID)).ForUpdate().All(ctx)
 	if err != nil {
 		return err
 	}
-	for _, binding := range bindings {
-		name := strings.ToLower(strings.TrimSpace(binding.UpstreamModelName))
-		if _, ok := activeNames[name]; ok || binding.Status != modelbinding.StatusActive {
-			continue
-		}
-		if err := client.ModelBinding.UpdateOne(binding).SetStatus(modelbinding.StatusInactive).Exec(ctx); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func purgeRemovedProviderModels(ctx context.Context, client *ent.Client, providerID uuid.UUID, entries []ProviderEntry) error {
-	activeNames := upstreamNameSet(entries)
-	bindings, err := client.ModelBinding.Query().Where(modelbinding.ProviderIDEQ(providerID)).All(ctx)
+	bindings, err := client.ModelBinding.Query().Where(scope).All(ctx)
 	if err != nil {
 		return err
 	}
+	activeNames := upstreamNameSet(entries)
+	affected := make(map[uuid.UUID]bool)
 	for _, binding := range bindings {
-		name := strings.ToLower(strings.TrimSpace(binding.UpstreamModelName))
+		name := normalizeUpstreamModelID(binding.UpstreamModelName)
 		if _, ok := activeNames[name]; ok {
 			continue
 		}
-		modelUUID := binding.ModelID
-		if err := client.ModelBinding.DeleteOneID(binding.ID).Exec(ctx); err != nil {
-			return err
+		if credentialID != uuid.Nil && binding.CredentialID == nil {
+			// A floating legacy binding can still belong to a different Key.
+			_, found, err := FindActiveCatalogCredential(ctx, client, providerID, name, uuid.Nil)
+			if err != nil {
+				return err
+			}
+			if found {
+				continue
+			}
 		}
-		if err := purgeModelIfOrphaned(ctx, client, modelUUID); err != nil {
-			return err
+		affected[binding.ModelID] = true
+		if binding.Status == modelbinding.StatusActive {
+			if err := binding.Update().SetStatus(modelbinding.StatusInactive).Exec(ctx); err != nil {
+				return err
+			}
 		}
 	}
-	orphaned, err := client.Model.Query().Where(entmodel.Not(entmodel.HasBindings())).All(ctx)
-	if err != nil {
-		return err
-	}
-	for _, row := range orphaned {
-		if _, ok := activeNames[strings.ToLower(strings.TrimSpace(row.ModelID))]; ok {
+	for _, row := range models {
+		if !affected[row.ID] || row.Status == entmodel.StatusInactive {
 			continue
 		}
-		if err := purgeModelIfOrphaned(ctx, client, row.ID); err != nil {
+		ready, err := ModelHasActiveRoute(ctx, client, row.ID)
+		if err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-func purgeModelIfOrphaned(ctx context.Context, client *ent.Client, modelUUID uuid.UUID) error {
-	hasBindings, err := client.ModelBinding.Query().Where(modelbinding.ModelIDEQ(modelUUID)).Exist(ctx)
-	if err != nil {
-		return err
-	}
-	if hasBindings {
-		return nil
-	}
-	if _, err := client.APIKeyModel.Delete().Where(apikeymodel.ModelIDEQ(modelUUID)).Exec(ctx); err != nil {
-		return err
-	}
-	hasCalls, err := client.GatewayCall.Query().Where(gatewaycall.ModelIDEQ(modelUUID)).Exist(ctx)
-	if err != nil {
-		return err
-	}
-	if hasCalls {
-		return deactivateOrphanModel(ctx, client, modelUUID)
-	}
-	if _, err := client.ModelMultiplierAudit.Delete().Where(modelmultiplieraudit.ModelIDEQ(modelUUID)).Exec(ctx); err != nil {
-		return err
-	}
-	return client.Model.DeleteOneID(modelUUID).Exec(ctx)
-}
-
-func deactivateOrphanModel(ctx context.Context, client *ent.Client, modelUUID uuid.UUID) error {
-	row, err := client.Model.Query().Where(entmodel.IDEQ(modelUUID)).Only(ctx)
-	if err != nil {
-		return err
-	}
-	if row.Status == entmodel.StatusInactive && !row.IsCommon {
-		return nil
-	}
-	_, err = row.Update().SetStatus(entmodel.StatusInactive).SetIsCommon(false).Save(ctx)
-	return err
-}
-
-func deactivateRemovedCredentialBindings(ctx context.Context, client *ent.Client, providerID, credentialID uuid.UUID, entries []ProviderEntry) error {
-	activeNames := upstreamNameSet(entries)
-	bindings, err := client.ModelBinding.Query().
-		Where(
-			modelbinding.ProviderIDEQ(providerID),
-			modelbinding.CredentialIDEQ(credentialID),
-		).
-		All(ctx)
-	if err != nil {
-		return err
-	}
-	for _, binding := range bindings {
-		name := strings.ToLower(strings.TrimSpace(binding.UpstreamModelName))
-		if _, ok := activeNames[name]; ok || binding.Status != modelbinding.StatusActive {
-			continue
-		}
-		if err := client.ModelBinding.UpdateOne(binding).SetStatus(modelbinding.StatusInactive).Exec(ctx); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func purgeRemovedCredentialModels(ctx context.Context, client *ent.Client, providerID, credentialID uuid.UUID, entries []ProviderEntry) error {
-	activeNames := upstreamNameSet(entries)
-	bindings, err := client.ModelBinding.Query().
-		Where(
-			modelbinding.ProviderIDEQ(providerID),
-			modelbinding.CredentialIDEQ(credentialID),
-		).
-		All(ctx)
-	if err != nil {
-		return err
-	}
-	for _, binding := range bindings {
-		name := strings.ToLower(strings.TrimSpace(binding.UpstreamModelName))
-		if _, ok := activeNames[name]; ok {
-			continue
-		}
-		modelUUID := binding.ModelID
-		if err := client.ModelBinding.DeleteOneID(binding.ID).Exec(ctx); err != nil {
-			return err
-		}
-		if err := purgeModelIfOrphaned(ctx, client, modelUUID); err != nil {
-			return err
+		if !ready {
+			if err := row.Update().SetStatus(entmodel.StatusInactive).Exec(ctx); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -289,18 +198,6 @@ func syncCredentialBindings(
 				return err
 			}
 			continue
-		}
-		update := client.ModelBinding.Update().
-			Where(
-				modelbinding.ModelIDEQ(modelUUID),
-				modelbinding.ProviderIDEQ(providerID),
-				modelbinding.AdapterEQ(adapter),
-			).
-			SetUpstreamModelName(upstreamModelID).
-			SetCredentialID(credentialID).
-			SetStatus(modelbinding.StatusActive)
-		if _, err := update.Save(ctx); err != nil {
-			return err
 		}
 	}
 	existing, err := client.ModelBinding.Query().Where(
@@ -350,20 +247,6 @@ func syncProviderBindings(
 			}
 			continue
 		}
-		update := client.ModelBinding.Update().
-			Where(
-				modelbinding.ModelIDEQ(modelUUID),
-				modelbinding.ProviderIDEQ(providerID),
-				modelbinding.AdapterEQ(adapter),
-			).
-			SetUpstreamModelName(upstreamModelID).
-			SetStatus(modelbinding.StatusActive)
-		if credentialID := lookupCatalogCredential(ctx, client, providerID, upstreamModelID); credentialID != nil {
-			update.SetCredentialID(*credentialID)
-		}
-		if _, err := update.Save(ctx); err != nil {
-			return err
-		}
 	}
 	existing, err := client.ModelBinding.Query().Where(
 		modelbinding.ModelIDEQ(modelUUID),
@@ -379,7 +262,8 @@ func deactivateUnsupportedBindings(ctx context.Context, client *ent.Client, exis
 	expected map[modelbinding.Adapter]struct{}, upstreamModelID string) error {
 	_, hasNativeGemini := expected[modelbinding.AdapterGoogleGeminiV1beta]
 	for _, binding := range existing {
-		if _, ok := expected[binding.Adapter]; ok || binding.Status != modelbinding.StatusActive {
+		if _, ok := expected[binding.Adapter]; ok || binding.Status != modelbinding.StatusActive ||
+			!strings.EqualFold(strings.TrimSpace(binding.UpstreamModelName), upstreamModelID) {
 			continue
 		}
 		// Native Gemini evidence adds a route alongside existing Chat/Responses.

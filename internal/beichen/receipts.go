@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/big"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/lifecycle"
 	"github.com/starprince1234/Nebula-api/internal/usage"
 )
 
@@ -64,11 +66,22 @@ type receiptCursor struct {
 }
 
 type receiptProgress struct {
-	cursor receiptCursor
-	scan   *receiptScan
+	cursor   receiptCursor
+	scan     *receiptScan
+	retry    map[uuid.UUID]*receiptRetry
+	rejected bool
 }
 
+// A receipt that failed to post is retried from the checkpoint before the next read.
+type receiptRetry struct {
+	Receipt  usage.BeichenReceipt `json:"receipt"`
+	Attempts int                  `json:"attempts"`
+}
+
+const receiptRetryLimit = 3
+
 type receiptScan struct {
+	credential uuid.UUID
 	next       receiptCursor
 	keyID      int64
 	revision   time.Time
@@ -81,6 +94,8 @@ type receiptScan struct {
 	lastID     int64
 	account    int64
 	anchor     [sha256.Size]byte
+	session    string
+	rejected   bool
 }
 
 type receiptPage struct {
@@ -93,6 +108,23 @@ type receiptPage struct {
 		PageSize int          `json:"page_size"`
 		Pages    int          `json:"pages"`
 	} `json:"data"`
+	PageRows   []receiptPageRow
+	Rejections []receiptPageRejection
+}
+
+type receiptPageRow struct {
+	Index  int
+	Row    receiptRow
+	Valid  bool
+	Reason string
+	Digest [sha256.Size]byte
+}
+
+type receiptPageRejection struct {
+	Index      int
+	ReasonCode string
+	Digest     [sha256.Size]byte
+	Row        receiptRow
 }
 
 type receiptRow struct {
@@ -173,10 +205,9 @@ func (s *Service) RunReceipts(ctx context.Context, ledger *usage.Store) {
 	}()
 	defer func() { <-archiveDone }()
 	var keyCursor uuid.UUID
-	progress := make(map[uuid.UUID]*receiptProgress)
-	for ctx.Err() == nil {
+	for ctx.Err() == nil && lifecycle.Draining(ctx).Err() == nil {
 		sweep, cancel := context.WithTimeout(ctx, receiptSweepTimeout)
-		err := s.sweepReceipts(sweep, ledger, &keyCursor, progress)
+		err := s.sweepReceipts(sweep, ledger, &keyCursor)
 		cancel()
 		if err != nil && ctx.Err() == nil {
 			slog.Warn("北辰逐笔核账扫描未完成")
@@ -194,17 +225,22 @@ func waitReceiptInterval(ctx context.Context, duration time.Duration) bool {
 	select {
 	case <-ctx.Done():
 		return false
+	case <-lifecycle.Draining(ctx).Done():
+		return false
 	case <-timer.C:
 		return true
 	}
 }
 
-func (s *Service) sweepReceipts(ctx context.Context, ledger receiptApplier, keyCursor *uuid.UUID, progress map[uuid.UUID]*receiptProgress) error {
+func (s *Service) sweepReceipts(ctx context.Context, ledger receiptApplier, keyCursor *uuid.UUID) error {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT credential_id FROM (
+SELECT pending.credential_id FROM (
   SELECT DISTINCT c.beichen_dispatch_credential_id AS credential_id `+eligibleReceiptCalls+`
 ) pending
-ORDER BY (credential_id>$1) DESC, credential_id LIMIT $2`, *keyCursor, receiptMaxKeys)
+LEFT JOIN beichen_receipt_scan_progress progress USING (credential_id)
+WHERE (progress.next_attempt IS NULL OR progress.next_attempt<=clock_timestamp())
+  AND (progress.lease_until IS NULL OR progress.lease_until<=clock_timestamp())
+ORDER BY (pending.credential_id>$1) DESC, pending.credential_id LIMIT $2`, *keyCursor, receiptMaxKeys)
 	if err != nil {
 		return err
 	}
@@ -230,12 +266,7 @@ ORDER BY (credential_id>$1) DESC, credential_id LIMIT $2`, *keyCursor, receiptMa
 		}
 		*keyCursor = credential
 		keyCtx, cancel := context.WithTimeout(ctx, receiptKeyTimeout)
-		state := progress[credential]
-		if state == nil {
-			state = &receiptProgress{}
-			progress[credential] = state
-		}
-		err := s.reconcileReceiptKey(keyCtx, ledger, credential, state)
+		err := s.runReceiptKey(keyCtx, ledger, credential)
 		cancel()
 		if err != nil {
 			failed = err
@@ -248,18 +279,18 @@ func (s *Service) pendingReceiptCalls(ctx context.Context, credential uuid.UUID,
 	rows, err := s.db.QueryContext(ctx, `
 WITH eligible AS (
   SELECT c.id, c.beichen_receipt_response_id, c.beichen_receipt_api_key_id, c.beichen_receipt_panel_revision,
-    c.beichen_dispatch_model, c.sent_at, c.finalized_at,
+    COALESCE(NULLIF(c.upstream_model_name,''),c.beichen_dispatch_model) AS upstream_model, c.sent_at, c.finalized_at,
     date_trunc('day', c.sent_at AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai' AS day_start
   `+eligibleReceiptCalls+` AND c.beichen_dispatch_credential_id=$1
 ), next_group AS (
-  SELECT day_start, beichen_dispatch_model,
-    (day_start,beichen_dispatch_model,id)>($2,$3,$4) AS after_cursor
-  FROM eligible ORDER BY after_cursor DESC,day_start,beichen_dispatch_model,id LIMIT 1
+  SELECT day_start, upstream_model,
+    (day_start,upstream_model,id)>($2,$3,$4) AS after_cursor
+  FROM eligible ORDER BY after_cursor DESC,day_start,upstream_model,id LIMIT 1
 )
 SELECT id,beichen_receipt_response_id,beichen_receipt_api_key_id,beichen_receipt_panel_revision,
-       beichen_dispatch_model,sent_at,finalized_at,day_start
-FROM eligible JOIN next_group USING (day_start,beichen_dispatch_model)
-WHERE NOT after_cursor OR (day_start,beichen_dispatch_model,id)>($2,$3,$4)
+       upstream_model,sent_at,finalized_at,day_start
+FROM eligible JOIN next_group USING (day_start,upstream_model)
+WHERE NOT after_cursor OR (day_start,upstream_model,id)>($2,$3,$4)
 ORDER BY id LIMIT $5`, credential, after.day, after.model, after.callID, receiptMaxPages*receiptPageSize)
 	if err != nil {
 		return nil, time.Time{}, err
@@ -278,6 +309,7 @@ ORDER BY id LIMIT $5`, credential, after.day, after.model, after.callID, receipt
 }
 
 func (s *Service) reconcileReceiptKey(ctx context.Context, ledger receiptApplier, credential uuid.UUID, state *receiptProgress) error {
+	retryReceipts(ctx, ledger, credential, state)
 	resuming := state.scan != nil
 	if state.scan == nil {
 		calls, day, err := s.pendingReceiptCalls(ctx, credential, state.cursor)
@@ -286,8 +318,10 @@ func (s *Service) reconcileReceiptKey(ctx context.Context, ledger receiptApplier
 		}
 		first, last := calls[0], calls[len(calls)-1]
 		scan := &receiptScan{
-			next:  receiptCursor{day: day, model: first.model, callID: last.id},
-			keyID: first.keyID, revision: first.revision,
+			credential: credential,
+			rejected:   state.rejected,
+			next:       receiptCursor{day: day, model: first.model, callID: last.id},
+			keyID:      first.keyID, revision: first.revision,
 			start: first.sentAt.Add(-2 * time.Second), end: first.finalized.Add(2 * time.Minute),
 			targets: make(map[string]pendingReceiptCall, len(calls)),
 			matches: make(map[string]receiptRow), seen: make(map[string]bool), page: 1,
@@ -312,6 +346,7 @@ func (s *Service) reconcileReceiptKey(ctx context.Context, ledger receiptApplier
 		state.scan = scan
 	}
 	scan := state.scan
+	scan.credential = credential
 	if resuming {
 		pending, err := s.hasPendingReceiptTargets(ctx, credential, scan)
 		if err != nil {
@@ -331,10 +366,17 @@ func (s *Service) reconcileReceiptKey(ctx context.Context, ledger receiptApplier
 		return nil
 	}
 	complete, err := readPanelUsage(ctx, s, &binding, func(token string) (bool, error) {
+		session := panelBearerDigest(token)
+		if scan.session != "" && scan.session != session {
+			return false, errWebsiteKeySessionChanged
+		}
+		scan.session = session
 		return s.scanReceiptPages(ctx, token, scan)
 	})
 	if errors.Is(err, errReceiptPagination) {
 		state.cursor, state.scan = scan.next, nil
+	} else if errors.Is(err, errWebsiteKeySessionChanged) {
+		state.scan = nil
 	}
 	if err != nil || !complete {
 		return err
@@ -342,19 +384,54 @@ func (s *Service) reconcileReceiptKey(ctx context.Context, ledger receiptApplier
 	// A managed web session can refresh its bearer while the same account/key
 	// binding remains active. Configuration changes invalidate the pinned revision.
 	current, currentKey, currentRevision, err := s.PanelUsageAccess(ctx, credential)
-	state.cursor, state.scan = scan.next, nil
 	if err != nil || current == "" || currentKey != binding.key || !currentRevision.Equal(binding.revision) {
+		state.scan = nil
 		return err
 	}
+	if scan.session != panelBearerDigest(current) {
+		state.scan = nil
+		return errWebsiteKeySessionChanged
+	}
+	applyReceiptBatch(ctx, ledger, credential, scan, state)
+	state.cursor, state.scan = scan.next, nil
+	state.rejected = scan.rejected
+	return nil
+}
+
+// applyReceiptBatch posts every matched receipt. A failing receipt is queued
+// for the next sweep and must not stop the rest of the batch or the cursor.
+func applyReceiptBatch(ctx context.Context, ledger receiptApplier, credential uuid.UUID, scan *receiptScan, state *receiptProgress) {
 	for id, row := range scan.matches {
 		receipt, valid := row.match(scan.targets[id])
-		if valid {
-			if _, err := ledger.ApplyBeichenReceipt(ctx, credential, receipt); err != nil {
-				return err
+		if !valid {
+			continue
+		}
+		if _, err := ledger.ApplyBeichenReceipt(ctx, credential, receipt); err != nil {
+			if state.retry == nil {
+				state.retry = make(map[uuid.UUID]*receiptRetry)
 			}
+			state.retry[receipt.ResponseID] = &receiptRetry{Receipt: receipt}
+			slog.ErrorContext(ctx, "北辰回执补记失败，继续处理本批其余回执", "response_id", receipt.ResponseID, "error", err)
 		}
 	}
-	return nil
+}
+
+func retryReceipts(ctx context.Context, ledger receiptApplier, credential uuid.UUID, state *receiptProgress) {
+	for id, item := range state.retry {
+		if ctx.Err() != nil {
+			return
+		}
+		if _, err := ledger.ApplyBeichenReceipt(ctx, credential, item.Receipt); err == nil {
+			delete(state.retry, id)
+			continue
+		}
+		item.Attempts++
+		if item.Attempts >= receiptRetryLimit {
+			slog.ErrorContext(ctx, "北辰回执补记多次失败，保留待核并留给完整巡检",
+				"response_id", id, "attempts", item.Attempts)
+			delete(state.retry, id)
+		}
+	}
 }
 
 func (s *Service) hasPendingReceiptTargets(ctx context.Context, credential uuid.UUID, scan *receiptScan) (bool, error) {
@@ -406,18 +483,24 @@ func (s *Service) scanReceiptPages(ctx context.Context, token string, scan *rece
 		if err != nil {
 			return false, s.webReadError(token, err)
 		}
+		if len(data.Rejections) > 0 {
+			scan.rejected = true
+		}
+		if scan.credential != uuid.Nil && s.db != nil && scan.rejected {
+			if err := recordPageRows(ctx, s.db, scan.credential, "receipt", page, data); err != nil {
+				return false, err
+			}
+			unresolved, _, err := unresolvedPageRejections(ctx, s.db, scan.credential, "receipt")
+			if err != nil {
+				return false, err
+			}
+			scan.rejected = unresolved > 0
+		}
 		total := *data.Data.Total
 		if total < scan.total {
 			return false, errReceiptPagination
 		}
-		items := data.Data.Items
-		// Hash only the projected fields. Changes in unrelated metadata are
-		// irrelevant to the page boundary and the money evidence.
-		content, err := json.Marshal(items)
-		if err != nil {
-			return false, errReceiptPagination
-		}
-		fingerprint := sha256.Sum256(content)
+		fingerprint := receiptPageFingerprint(data)
 		if page < scan.page {
 			if fingerprint != scan.anchor {
 				return false, errReceiptPagination
@@ -425,17 +508,18 @@ func (s *Service) scanReceiptPages(ctx context.Context, token string, scan *rece
 			continue
 		}
 		lastID, account := scan.lastID, scan.account
-		for _, row := range items {
+		for _, pageRow := range data.PageRows {
+			row := pageRow.Row
 			if account == 0 {
 				account = row.UserID
 			}
 			if row.ID <= lastID || row.UserID <= 0 || row.UserID != account || row.KeyID != scan.keyID ||
-				row.Model != scan.next.model {
+				!strings.EqualFold(row.Model, scan.next.model) {
 				return false, errReceiptPagination
 			}
 			lastID = row.ID
 		}
-		for _, row := range items {
+		for _, row := range data.Data.Items {
 			if _, wanted := scan.targets[row.RequestID]; !wanted {
 				continue
 			}
@@ -471,35 +555,134 @@ func fetchReceiptPage(ctx context.Context, client *http.Client, token string, qu
 	if _, err := panelData(body); panelAuthFailed(err) {
 		return receiptPage{}, err
 	}
-	var envelope receiptPage
-	if err := json.Unmarshal(body, &envelope); err != nil || envelope.Code == nil || *envelope.Code != 0 ||
-		envelope.Data.Total == nil || envelope.Data.Items == nil || envelope.Data.Page != page ||
-		envelope.Data.PageSize != receiptPageSize || *envelope.Data.Total < 0 {
+	var wire struct {
+		Code *int `json:"code"`
+		Data struct {
+			Items    []json.RawMessage `json:"items"`
+			Total    *int              `json:"total"`
+			Page     int               `json:"page"`
+			PageSize int               `json:"page_size"`
+			Pages    int               `json:"pages"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &wire); err != nil || wire.Code == nil || *wire.Code != 0 ||
+		wire.Data.Total == nil || wire.Data.Items == nil || wire.Data.Page != page ||
+		wire.Data.PageSize != receiptPageSize || *wire.Data.Total < 0 {
 		if _, err := panelData(body); panelAuthFailed(err) {
 			return receiptPage{}, upstreamHTTPStatus(http.StatusUnauthorized)
 		}
 		return receiptPage{}, errReceiptPagination
 	}
-	data, total := envelope.Data, *envelope.Data.Total
+	data, total := wire.Data, *wire.Data.Total
 	pages := total / receiptPageSize
 	if total%receiptPageSize != 0 {
 		pages++
 	}
 	pages = max(1, pages)
 	if total == 0 && data.Pages == 0 {
-		envelope.Data.Pages = 1
+		wire.Data.Pages = 1
 	}
-	if envelope.Data.Pages != pages || page > pages ||
+	if wire.Data.Pages != pages || page > pages ||
 		len(data.Items) != min(receiptPageSize, total-(page-1)*receiptPageSize) {
 		return receiptPage{}, errReceiptPagination
+	}
+	envelope := receiptPage{Code: wire.Code}
+	envelope.Data.Total = wire.Data.Total
+	envelope.Data.Page = wire.Data.Page
+	envelope.Data.PageSize = wire.Data.PageSize
+	envelope.Data.Pages = wire.Data.Pages
+	envelope.Data.Items = make([]receiptRow, 0, len(data.Items))
+	envelope.PageRows = make([]receiptPageRow, 0, len(data.Items))
+	for index, raw := range data.Items {
+		pageRow, rejection := decodeReceiptPageRow(index, raw)
+		envelope.PageRows = append(envelope.PageRows, pageRow)
+		if rejection != nil {
+			envelope.Rejections = append(envelope.Rejections, *rejection)
+			continue
+		}
+		envelope.Data.Items = append(envelope.Data.Items, pageRow.Row)
 	}
 	envelope.rawResponse = body
 	return envelope, nil
 }
 
+func decodeReceiptPageRow(index int, raw []byte) (receiptPageRow, *receiptPageRejection) {
+	pageRow := receiptPageRow{Index: index, Digest: sha256.Sum256(raw)}
+	var header struct {
+		ID        int64     `json:"id"`
+		UserID    int64     `json:"user_id"`
+		KeyID     int64     `json:"api_key_id"`
+		Model     string    `json:"model"`
+		CreatedAt time.Time `json:"created_at"`
+	}
+	if err := json.Unmarshal(raw, &header); err != nil || header.ID <= 0 || header.UserID <= 0 || header.KeyID <= 0 ||
+		header.CreatedAt.IsZero() || !validModel(header.Model) {
+		pageRow.Row = receiptRow{ID: header.ID, UserID: header.UserID, KeyID: header.KeyID, Model: header.Model, CreatedAt: header.CreatedAt}
+		pageRow.Reason = "invalid_row_identity"
+		return pageRow, &receiptPageRejection{Index: index, ReasonCode: pageRow.Reason, Digest: pageRow.Digest, Row: pageRow.Row}
+	}
+	pageRow.Row = receiptRow{ID: header.ID, UserID: header.UserID, KeyID: header.KeyID, Model: header.Model, CreatedAt: header.CreatedAt}
+	reason := receiptRowRejectionReason(raw)
+	if reason == "" {
+		var row receiptRow
+		if err := json.Unmarshal(raw, &row); err == nil {
+			pageRow.Row, pageRow.Valid = row, true
+			return pageRow, nil
+		}
+		reason = "invalid_row_field"
+	}
+	pageRow.Reason = reason
+	return pageRow, &receiptPageRejection{Index: index, ReasonCode: reason, Digest: pageRow.Digest, Row: pageRow.Row}
+}
+
+func receiptRowRejectionReason(raw []byte) string {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+		return "invalid_row_json"
+	}
+	if value := fields["actual_cost"]; !websiteMissing(value) {
+		var number json.Number
+		if json.Unmarshal(value, &number) != nil || !receiptNumber.MatchString(strings.TrimPrefix(number.String(), "-")) {
+			return "invalid_actual_cost"
+		}
+	}
+	creation, write := fields["cache_creation_tokens"], fields["cache_write_tokens"]
+	if !websiteMissing(write) && !websiteMissing(creation) && string(creation) != string(write) {
+		return "conflicting_cache_creation"
+	}
+	return ""
+}
+
+func receiptPageFingerprint(page receiptPage) [sha256.Size]byte {
+	hash := sha256.New()
+	for _, row := range page.PageRows {
+		var content any
+		if row.Valid {
+			content = row.Row
+		} else {
+			content = struct {
+				Index     int       `json:"index"`
+				ID        int64     `json:"id"`
+				UserID    int64     `json:"user_id"`
+				KeyID     int64     `json:"key_id"`
+				Model     string    `json:"model"`
+				CreatedAt time.Time `json:"created_at"`
+				Reason    string    `json:"reason"`
+				RowDigest string    `json:"row_digest"`
+			}{row.Index, row.Row.ID, row.Row.UserID, row.Row.KeyID, row.Row.Model, row.Row.CreatedAt, row.Reason, fmt.Sprintf("%x", row.Digest)}
+		}
+		encoded, _ := json.Marshal(content)
+		_, _ = hash.Write(encoded)
+		_, _ = hash.Write([]byte{0})
+	}
+	var sum [sha256.Size]byte
+	copy(sum[:], hash.Sum(nil))
+	return sum
+}
+
 func (row receiptRow) match(call pendingReceiptCall) (usage.BeichenReceipt, bool) {
 	if call.responseID == uuid.Nil || row.RequestID != "client:"+call.responseID.String() ||
-		row.KeyID != call.keyID || row.Model != call.model || !validModel(row.Model) ||
+		row.KeyID != call.keyID || !strings.EqualFold(row.Model, call.model) || !validModel(row.Model) ||
 		row.CreatedAt.IsZero() || row.CreatedAt.Before(call.sentAt.Add(-2*time.Second)) ||
 		row.CreatedAt.After(call.finalized.Add(2*time.Minute)) ||
 		(row.Currency != "" && row.Currency != "USD") ||

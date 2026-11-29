@@ -2,6 +2,7 @@ package dataplane
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"mime"
@@ -14,6 +15,30 @@ import (
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
 )
+
+func TestModelsWithoutKeyReturnsStandardAuthenticationError(t *testing.T) {
+	request := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	response := httptest.NewRecorder()
+	(&Gateway{}).ServeHTTP(response, request)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusUnauthorized)
+	}
+	var payload struct {
+		Error struct {
+			Message string  `json:"message"`
+			Type    string  `json:"type"`
+			Param   *string `json:"param"`
+			Code    string  `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Error.Type != "authentication_error" || payload.Error.Code != "invalid_api_key" ||
+		payload.Error.Param != nil || strings.TrimSpace(payload.Error.Message) == "" {
+		t.Fatalf("unexpected authentication error: %+v", payload.Error)
+	}
+}
 
 func TestSupportedRoutesExcludeLegacyAliases(t *testing.T) {
 	t.Parallel()

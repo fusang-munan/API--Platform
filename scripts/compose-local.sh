@@ -22,6 +22,15 @@ if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 1
 fi
 
+# The plaintext 25555 listener cannot distinguish a loopback browser from a
+# remote client that arrives through a local TCP forward. Refuse that layout
+# before Compose starts a service, while keeping down/logs/ps usable for repair.
+case "${1:-up}" in
+  up|run|create|start|restart)
+    LAB_25555_GUARD_ONLY=1 sh "${repository_root}/frontend/lab-maintenance/start.sh"
+    ;;
+esac
+
 required=(
   JWT_SIGNING_KEY AUTH_STATE_HASH_PEPPER API_KEY_HASH_PEPPER
   PROVIDER_CREDENTIAL_ENCRYPTION_KEY

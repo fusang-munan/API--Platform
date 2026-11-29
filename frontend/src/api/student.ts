@@ -5,9 +5,9 @@ import type {
 } from './types'
 
 export type StudentAvailabilityState = 'available' | 'degraded' | 'maintenance' | 'probe_failed'
-  | 'channel_unavailable' | 'unverified' | 'disabled' | 'not_published'
+  | 'channel_unavailable' | 'unverified' | 'disabled' | 'not_published' | 'price_missing'
 
-type StudentAvailabilityInfo = { availability_state?: StudentAvailabilityState; addable?: boolean }
+type StudentAvailabilityInfo = { availability_state?: StudentAvailabilityState; addable?: boolean; addable_protocols?: string[] }
 export type StudentModel = Model & StudentAvailabilityInfo
 export type StudentModelCandidate = ModelCatalogCandidate & StudentAvailabilityInfo
 export type StudentModelCatalogPage = Omit<ModelCatalogPage, 'items'> & { items: StudentModelCandidate[] }
@@ -47,12 +47,19 @@ export type StudentRecentCall = {
   output_tokens: number | null
   cache_read_tokens: number | null
   cache_write_tokens: number | null
-  credits: string
+  credits: string | null
   status: string
   billing_state: string
   created_at: string
+  tokens: { input: string | null; output: string | null; cache_read: string | null; cache_write: string | null; total: string | null }
 }
-type StudentRecentPage = { items: StudentRecentCall[]; next_cursor: string | null }
+type StudentRecentPage = {
+  items: StudentRecentCall[]
+  next_cursor: string | null
+  range?: StudentRecentRange
+  range_start?: string | null
+  range_end?: string | null
+}
 
 export type StudentCallReceipt = {
   request_id: string
@@ -61,7 +68,17 @@ export type StudentCallReceipt = {
   created_at: string
   channel: string
   billing_state: string
+  base_credits: string | null
+  base_source: string | null
+  school_multiplier: string | null
   charged_credits: string | null
+  pending_credits: string | null
+  settlement_state: string
+  settlement_source: string | null
+  reason_code: string | null
+  recheck_state: string
+  actual_cost: string | null
+  amount_source?: string | null
   receipt_applied: boolean | null
   usage_state?: string
   usage_reason: string | null
@@ -92,14 +109,15 @@ export const studentAPI = {
   ),
   keys: () => get<StudentKey[]>('/api/v1/student/api-keys'),
   key: (id: string) => get<StudentKey>(`/api/v1/student/api-keys/${id}`),
-  addKeyModels: (id: string, modelIDs: string[]) =>
+  addKeyModels: (id: string, modelIDs: string[], protocol: string) =>
     post<{ model_ids: string[]; added_model_ids: string[]; warnings?: { model_id: string; code: string; message: string }[] }>(
-      `/api/v1/student/api-keys/${id}/models`, { model_ids: modelIDs },
+      `/api/v1/student/api-keys/${id}/models`, { model_ids: modelIDs, ...(protocol ? { protocol } : {}) },
     ),
-  removeKeyModels: (id: string, modelIDs: string[]) =>
-    post<{ model_ids: string[]; removed_model_ids: string[] }>(`/api/v1/student/api-keys/${id}/models/remove`, { model_ids: modelIDs }),
+  removeKeyModels: (id: string, modelIDs: string[], onlyHistorical = false) =>
+    post<{ model_ids: string[]; removed_model_ids: string[] }>(`/api/v1/student/api-keys/${id}/models/remove`,
+      { model_ids: modelIDs, ...(onlyHistorical ? { only_historical: true } : {}) }),
   submit: (body: SubmitApiKey) => post<ApiKey>('/api/v1/student/api-keys', body),
   claim: (id: string) => post<{ api_key: string; key_prefix: string; claimed_at: string }>(`/api/v1/student/api-keys/${id}/claim`),
   regenerate: (id: string) => post<{ api_key: string; key_prefix: string; claimed_at: string }>(`/api/v1/student/api-keys/${id}/regenerate`),
-  withdraw: (id: string) => post<{ withdrawn: boolean }>(`/api/v1/student/api-keys/${id}/withdraw`),
+  withdraw: (id: string, reason: string) => post<{ withdrawn: boolean }>(`/api/v1/student/api-keys/${id}/withdraw`, { reason }),
 }

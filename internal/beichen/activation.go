@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"math"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/starprince1234/Nebula-api/internal/catalog"
 	"github.com/starprince1234/Nebula-api/internal/domain"
+	security "github.com/starprince1234/Nebula-api/internal/infrastructure/crypto"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
 	"github.com/starprince1234/Nebula-api/internal/usage"
 )
@@ -28,9 +30,19 @@ type activationModel struct {
 	keys               []uuid.UUID
 	defaults           map[string][]activationCandidate
 	schools            map[uuid.UUID]*activationSchool
+	supportedProtocols map[string]bool
+	probeFailures      map[string]activationProbeFailure
 	multiSchoolTargets bool
 	aliasConflict      bool
 	diagnostics        map[string]int
+}
+
+type activationProbeFailure struct {
+	Protocol    string    `json:"protocol"`
+	StatusCode  int       `json:"status_code"`
+	ErrorCode   string    `json:"error_code,omitempty"`
+	FailureCode string    `json:"failure_code,omitempty"`
+	CheckedAt   time.Time `json:"checked_at"`
 }
 
 type activationCandidate struct {
@@ -90,6 +102,7 @@ const (
 	blockerMultiCandidate = "multi_candidate"
 	blockerAuthFailed     = "auth_failed"
 	blockerPriceMissing   = "price_missing"
+	blockerProbeFailed    = "probe_failed"
 
 	ambiguousProtocolRoutes = "同一个校内模型的同一协议有多个候选线路，请先确认并绑定线路"
 	ambiguousFirstRoutes    = "首次启用有多个候选上游线路，请先确认并绑定线路"
@@ -131,7 +144,7 @@ func (m *activationModel) noCandidateDiagnostics() map[string]int {
 }
 
 func (m *activationModel) blockerDiagnostics(blocker CatalogBlocker, plan activationPlan, school *activationSchool) map[string]any {
-	if blocker.Code != blockerNoCandidate {
+	if blocker.Code != blockerNoCandidate && blocker.Code != blockerProbeFailed {
 		return nil
 	}
 	details := map[string]any{}
@@ -145,7 +158,84 @@ func (m *activationModel) blockerDiagnostics(blocker CatalogBlocker, plan activa
 	details["multiplier_set"] = school != nil && school.multiplier != nil && *school.multiplier > 0
 	details["writes"] = len(plan.writes)
 	details["routes"] = len(plan.routes)
+	if blocker.Code == blockerProbeFailed {
+		failures, codes := m.probeFailureDetails()
+		details["probe_failures"] = failures
+		details["probe_codes"] = codes
+	}
 	return details
+}
+
+func (m *activationModel) probeBlocker() CatalogBlocker {
+	if m == nil || len(m.probeFailures) == 0 || len(m.supportedProtocols) == 0 {
+		return CatalogBlocker{}
+	}
+	rows, listed, current, allowed := m.diagnostics[diagnosticRows], m.diagnostics[diagnosticKeyListed],
+		m.diagnostics[diagnosticCatalogCurrent], m.diagnostics[diagnosticGroupAllowed]
+	if rows == 0 || listed != rows || current != rows || allowed != rows {
+		return CatalogBlocker{}
+	}
+	protocols := slices.Sorted(maps.Keys(m.supportedProtocols))
+	for _, protocol := range protocols {
+		if _, failed := m.probeFailures[protocol]; !failed {
+			return CatalogBlocker{}
+		}
+	}
+	reasons := make([]string, 0, len(protocols))
+	for _, protocol := range protocols {
+		failure := m.probeFailures[protocol]
+		_, reason := catalog.DescribeProbeFailure(catalog.ProbeEvidence{
+			StatusCode: failure.StatusCode, ErrorCode: primaryProbeErrorCode(failure), CheckedAt: failure.CheckedAt,
+		})
+		reasons = append(reasons, catalog.EndpointForProtocol(protocol).Label+"（"+reason+"）")
+	}
+	return CatalogBlocker{blockerProbeFailed,
+		"协议最近一次探活失败：" + strings.Join(reasons, "、") +
+			"。请检查对应 Key 和协议线路后重新探活。"}
+}
+
+func primaryProbeErrorCode(failure activationProbeFailure) string {
+	if failure.FailureCode != "" {
+		return failure.FailureCode
+	}
+	return failure.ErrorCode
+}
+
+func (m *activationModel) probeFailureDetails() ([]map[string]any, []string) {
+	if m == nil || len(m.probeFailures) == 0 {
+		return []map[string]any{}, []string{}
+	}
+	protocols := make([]string, 0, len(m.probeFailures))
+	for protocol := range m.probeFailures {
+		protocols = append(protocols, protocol)
+	}
+	slices.Sort(protocols)
+	failures := make([]map[string]any, 0, len(protocols))
+	codes := make([]string, 0, len(protocols))
+	for _, protocol := range protocols {
+		failure := m.probeFailures[protocol]
+		code := probeFailureCode(failure)
+		failures = append(failures, map[string]any{
+			"protocol": protocol, "probe_code": code, "status_code": failure.StatusCode,
+			"error_code": failure.ErrorCode, "failure_code": failure.FailureCode,
+			"checked_at": failure.CheckedAt,
+		})
+		if !slices.Contains(codes, code) {
+			codes = append(codes, code)
+		}
+	}
+	return failures, codes
+}
+
+func probeFailureCode(failure activationProbeFailure) string {
+	if failure.StatusCode == 404 {
+		return "model_probe_404"
+	}
+	code := strings.TrimSpace(primaryProbeErrorCode(failure))
+	if code != "" {
+		return "model_probe_" + strings.ToLower(code)
+	}
+	return fmt.Sprintf("model_probe_%d", failure.StatusCode)
 }
 
 func (m *activationModel) fallbackSchool() *activationSchool {
@@ -208,7 +298,7 @@ func (m *activationModel) updateCandidateDiagnostics() {
 
 func activationBlockerError(blocker CatalogBlocker, diagnostics map[string]any) error {
 	details := map[string]any{"code": blocker.Code}
-	if blocker.Code == blockerNoCandidate {
+	if blocker.Code == blockerNoCandidate || blocker.Code == blockerProbeFailed {
 		for key, value := range diagnostics {
 			details[key] = value
 		}
@@ -222,13 +312,14 @@ func (p *activationPlan) setBlocker(blocker CatalogBlocker) {
 	}
 	// An explicit rebind takes precedence over candidate selection and pricing.
 	if p.blocker.Code == "" || blocker.Code == blockerAuthFailed ||
-		blocker.Code == blockerMultiCandidate && p.blocker.Code == blockerNoCandidate {
+		blocker.Code == blockerMultiCandidate && p.blocker.Code == blockerNoCandidate ||
+		blocker.Code == blockerProbeFailed && p.blocker.Code == blockerNoCandidate {
 		p.blocker = blocker
 	}
 }
 
-func loadActivationCatalog(ctx context.Context, tx *sql.Tx, provider uuid.UUID, source string) ([]*activationModel, error) {
-	return readActivationCatalog(ctx, tx, provider, source, nil)
+func loadActivationCatalog(ctx context.Context, tx *sql.Tx, provider uuid.UUID, source string, crypto ...*security.Manager) ([]*activationModel, error) {
+	return readActivationCatalog(ctx, tx, provider, source, nil, crypto...)
 }
 
 // Scope a school UUID request by upstream name so each name keeps all of its
@@ -254,20 +345,23 @@ const activationCatalogSourceAllowedSQL = `(k.status='active' AND (
   ))
 ))`
 
-func readActivationCatalog(ctx context.Context, tx *sql.Tx, provider uuid.UUID, source string, schoolID *uuid.UUID) ([]*activationModel, error) {
+func readActivationCatalog(ctx context.Context, tx *sql.Tx, provider uuid.UUID, source string, schoolID *uuid.UUID, crypto ...*security.Manager) ([]*activationModel, error) {
 	query := `
 WITH ` + catalog.BeichenKeyEvidenceCTE + `, ` + activationSchoolSourcesSQL + `
 SELECT k.model_id::text,k.raw_entry,p.name::text,c.id,c.label::text,k.catalog_source IN ` + catalog.BeichenKeyCatalogSourcesSQL + `,
  p.status='active' AND c.status='active' AND k.last_seen_at>=c.updated_at,
  ` + catalog.BeichenKeyListsModelSQL + `,
  ` + catalog.BeichenGroupAllowsRouteSQL + `,
- ` + catalog.BeichenKeyListsModelSQL + ` AND ` + catalog.BeichenGroupAllowsRouteSQL + ` AND octet_length(c.credential_ciphertext)>0,
+ ` + catalog.BeichenKeyListsModelSQL + ` AND ` + catalog.BeichenGroupAllowsRouteSQL + `
+   AND octet_length(c.credential_ciphertext)>0 AND ` + catalog.BeichenCatalogAuthReadySQL + `,
  CASE WHEN billing.last_error IS NULL AND billing.last_success>=c.updated_at
    AND billing.last_success>statement_timestamp()-interval '16 minutes'
    AND billing.last_success>=e.evidence_since AND mv.stale_at IS NULL
    AND (e.group_id IS NULL OR mv.group_id=e.group_id)
  THEN mv.multiplier::text END, to_json(k.supported_protocols),
- alias_target.id, upstream_target.id, alias.school_model IS NOT NULL, COALESCE(to_json(blocked.protocols),'[]'::json)
+ alias_target.id, upstream_target.id, alias.school_model IS NOT NULL,
+ COALESCE(to_json(blocked.protocols),'[]'::json), COALESCE(to_json(blocked.failures),'[]'::json),
+ c.credential_ciphertext
 FROM provider_model_catalog k JOIN provider_credentials c ON c.id=k.credential_id AND c.provider_id=k.provider_id
 JOIN providers p ON p.id=c.provider_id
 JOIN beichen_key_evidence e ON e.credential_id=c.id
@@ -276,9 +370,13 @@ CROSS JOIN LATERAL (SELECT k.credential_id,k.model_id::text AS model) a
 LEFT JOIN models alias_target ON alias_target.model_id=alias.school_model::citext
 LEFT JOIN models upstream_target ON upstream_target.model_id=a.model::citext
 LEFT JOIN LATERAL (
- SELECT array_agg(r.protocol) AS protocols FROM upstream_probes r
+ SELECT array_agg(r.protocol) AS protocols,
+   jsonb_agg(jsonb_build_object('protocol',r.protocol,'status_code',r.status_code,
+     'error_code',COALESCE(r.error_code,''),'failure_code',COALESCE(r.detail->>'failure_code',''),
+     'checked_at',r.checked_at) ORDER BY r.protocol) AS failures
+ FROM upstream_probes r
  WHERE r.provider_id=k.provider_id AND r.credential_id=k.credential_id AND r.model=k.model_id::text
-   AND ` + catalog.BeichenCurrentProbeSQL + ` AND ` + catalog.BeichenProbeBlocksRouteSQL + `
+   AND ` + catalog.BeichenCurrentProbeSQL + ` AND ` + catalog.BeichenProbeDisallowsDispatchSQL + `
 ) blocked ON true
 LEFT JOIN beichen_datasets billing ON billing.credential_id=c.id AND billing.kind='billing'
 LEFT JOIN LATERAL (SELECT multiplier,stale_at,group_id FROM beichen_multiplier_versions WHERE credential_id=c.id
@@ -312,25 +410,41 @@ ORDER BY lower(k.model_id::text),c.id`
 		if m := index[name]; m != nil {
 			return m
 		}
-		m := &activationModel{name: source, provider: provider, defaults: map[string][]activationCandidate{}, schools: map[uuid.UUID]*activationSchool{}, diagnostics: diagnosticsFor(source)}
+		m := &activationModel{name: source, provider: provider, defaults: map[string][]activationCandidate{},
+			schools: map[uuid.UUID]*activationSchool{}, supportedProtocols: map[string]bool{},
+			probeFailures: map[string]activationProbeFailure{}, diagnostics: diagnosticsFor(source)}
 		index[name] = m
 		models = append(models, m)
 		return m
 	}
 	rates := map[uuid.UUID]*json.Number{}
+	isReadable := func(ciphertext []byte) bool {
+		if len(crypto) == 0 || crypto[0] == nil {
+			return len(ciphertext) > 0
+		}
+		clear, err := crypto[0].DecryptCredential(ciphertext)
+		return err == nil && strings.TrimSpace(clear) != ""
+	}
+	readable := map[uuid.UUID]bool{}
 	var legacyPublished bool
 	for rows.Next() {
 		var modelID string
-		var raw, protocols, blocked []byte
+		var raw, protocols, blocked, blockedFailures, ciphertext []byte
 		var providerName, label string
 		var key uuid.UUID
 		var aliasTargetID, upstreamTargetID *uuid.UUID
 		var sourceKey, available, keyListed, groupAllowed, catalogCurrent, aliased bool
 		var rate *string
 		if err := rows.Scan(&modelID, &raw, &providerName, &key, &label, &sourceKey, &available, &keyListed, &groupAllowed, &catalogCurrent, &rate,
-			&protocols, &aliasTargetID, &upstreamTargetID, &aliased, &blocked); err != nil {
+			&protocols, &aliasTargetID, &upstreamTargetID, &aliased, &blocked, &blockedFailures, &ciphertext); err != nil {
 			return nil, err
 		}
+		usable, checked := readable[key]
+		if !checked {
+			usable = isReadable(ciphertext)
+			readable[key] = usable
+		}
+		catalogCurrent = catalogCurrent && usable
 		diagnostic := diagnosticsFor(modelID)
 		diagnostic[diagnosticRows]++
 		if available {
@@ -376,7 +490,15 @@ ORDER BY lower(k.model_id::text),c.id`
 		if err := json.Unmarshal(blocked, &blockedProtocols); err != nil {
 			return nil, err
 		}
+		var failures []activationProbeFailure
+		if err := json.Unmarshal(blockedFailures, &failures); err != nil {
+			return nil, err
+		}
+		for _, failure := range failures {
+			m.probeFailures[failure.Protocol] = failure
+		}
 		for _, protocol := range catalog.RegisteredProtocols(entry) {
+			m.supportedProtocols[protocol] = true
 			if slices.Contains(blockedProtocols, protocol) {
 				continue
 			}
@@ -478,20 +600,21 @@ SELECT n.upstream::text,m.id,m.model_id::text,m.status,m.credit_multiplier_milli
      AND NOT EXISTS (
        SELECT 1 FROM upstream_probes r
        WHERE r.provider_id=k.provider_id AND r.credential_id=k.credential_id AND r.model=k.model_id::text
-         AND r.protocol=b.adapter AND `+catalog.BeichenCurrentProbeSQL+` AND `+catalog.BeichenProbeBlocksRouteSQL+`
+         AND r.protocol=b.adapter AND `+catalog.BeichenCurrentProbeSQL+` AND `+catalog.BeichenProbeDisallowsDispatchSQL+`
      )
  ), false),
  CASE WHEN picked.reachable AND (b.credential_id IS NOT NULL OR b.provider_id=$1 OR picked.count=1) THEN picked.id END,
- CASE WHEN picked.reachable AND (b.credential_id IS NOT NULL OR b.provider_id=$1 OR picked.count=1) THEN picked.label::text END
+ CASE WHEN picked.reachable AND (b.credential_id IS NOT NULL OR b.provider_id=$1 OR picked.count=1) THEN picked.label::text END,
+ picked.ciphertext
 FROM names n JOIN models m ON m.id=n.id
 LEFT JOIN model_bindings b ON b.model_id=m.id LEFT JOIN providers p ON p.id=b.provider_id
 LEFT JOIN provider_credentials bc ON bc.id=b.credential_id AND bc.provider_id=b.provider_id
 LEFT JOIN beichen_key_evidence e ON e.credential_id=b.credential_id
 LEFT JOIN LATERAL (
- SELECT c.id,c.label,count(*) OVER() AS count,
+ SELECT c.id,c.label,c.credential_ciphertext AS ciphertext,count(*) OVER() AS count,
    (b.provider_id<>$1 OR k.last_seen_at>=c.updated_at) AS reachable,
    (`+catalog.BeichenKeyListsModelSQL+` AND `+catalog.BeichenGroupAllowsRouteSQL+`
-     AND octet_length(c.credential_ciphertext)>0 AND NOT EXISTS (
+     AND octet_length(c.credential_ciphertext)>0 AND `+catalog.BeichenCatalogAuthReadySQL+` AND NOT EXISTS (
        SELECT 1 FROM upstream_probes r
        WHERE r.provider_id=k.provider_id AND r.credential_id=k.credential_id AND r.model=k.model_id::text
          AND r.protocol=b.adapter AND `+catalog.BeichenCurrentProbeSQL+` AND `+catalog.BeichenProbeBlocksRouteSQL+`
@@ -516,8 +639,9 @@ ORDER BY n.upstream,m.id,b.priority,b.id`, provider, source, schoolID)
 		var priority *int
 		var active, authFailedActiveKey, reachable, websiteListed, repairable *bool
 		var bindingKey *uuid.UUID
+		var ciphertext []byte
 		if err := bound.Scan(&source, &school.id, &school.name, &school.status, &school.multiplier, &school.hasActivationMapping, &school.websiteOnly, &id, &adapter, &upstream, &owner, &providerName,
-			&priority, &active, &bindingKey, &authFailedActiveKey, &reachable, &websiteListed, &repairable, &key, &label); err != nil {
+			&priority, &active, &bindingKey, &authFailedActiveKey, &reachable, &websiteListed, &repairable, &key, &label, &ciphertext); err != nil {
 			return nil, err
 		}
 		m := modelFor(source)
@@ -527,6 +651,7 @@ ORDER BY n.upstream,m.id,b.priority,b.id`, provider, source, schoolID)
 		if id == nil {
 			continue
 		}
+		readableBinding := isReadable(ciphertext)
 		r := PreferredRoute{SchoolModel: school.name, UpstreamModel: *upstream, Adapter: *adapter, ProviderID: *owner, ProviderName: *providerName,
 			Priority: *priority, CredentialID: key, CredentialLabel: label, State: "candidate"}
 		if key != nil {
@@ -534,8 +659,8 @@ ORDER BY n.upstream,m.id,b.priority,b.id`, provider, source, schoolID)
 		}
 		s := m.schools[school.id]
 		s.bindings = append(s.bindings, activationBinding{
-			id: *id, credential: bindingKey, route: r, active: *active, reachable: *reachable,
-			authFailedActiveKey: *authFailedActiveKey, websiteListed: *websiteListed, repairable: *repairable,
+			id: *id, credential: bindingKey, route: r, active: *active, reachable: *reachable && readableBinding,
+			authFailedActiveKey: *authFailedActiveKey, websiteListed: *websiteListed && readableBinding, repairable: *repairable,
 		})
 	}
 	if err := bound.Err(); err != nil {
@@ -746,7 +871,11 @@ func (m *activationModel) plan(s *activationSchool) activationPlan {
 		plan.setBlocker(CatalogBlocker{blockerNoCandidate, "所选校内模型已停用，请选择同名的当前校内模型"})
 	}
 	if len(plan.northRoutes) == 0 {
-		plan.setBlocker(CatalogBlocker{blockerNoCandidate, noCandidateMessage})
+		blocker := m.probeBlocker()
+		if blocker.Code == "" {
+			blocker = CatalogBlocker{blockerNoCandidate, noCandidateMessage}
+		}
+		plan.setBlocker(blocker)
 	}
 	if plan.foreignActive && (s.multiplier == nil || *s.multiplier <= 0) {
 		plan.setBlocker(CatalogBlocker{blockerPriceMissing, "校内模型的其他供应商线路缺少可计算报价，请先设置校内倍率"})
@@ -925,6 +1054,9 @@ func (p activationPlan) priceReadiness(ctx context.Context, tx *sql.Tx, observed
 	seen := make(map[routeKey]bool)
 	var readiness activationPrice
 	for _, route := range p.northRoutes {
+		if route.CredentialID == nil {
+			return routePriceReadiness(false, nil), nil
+		}
 		key := routeKey{*route.CredentialID, route.UpstreamModel}
 		if seen[key] {
 			continue
@@ -955,20 +1087,30 @@ func (p activationPlan) priceReadiness(ctx context.Context, tx *sql.Tx, observed
 const activationPriceSQL = `
 WITH ` + catalog.BeichenKeyEvidenceCTE + `
 SELECT COALESCE(` + catalog.BeichenFixedPriceSQL + `,false),
-  CASE WHEN version.source IS DISTINCT FROM '` + derivedPriceSource + `'
-       AND ` + catalog.BeichenPanelQuoteCurrentSQL + `
-       THEN snap.model_pricing -> ($3::text) END
+  ` + catalog.BeichenRoutePriceTermsSQL + `
 FROM provider_credentials c
 JOIN beichen_key_evidence e ON e.credential_id=c.id
-CROSS JOIN LATERAL beichen_price_at(c.id,$3,statement_timestamp()) price
-LEFT JOIN beichen_price_versions version ON version.id=price.upstream_version
 LEFT JOIN LATERAL (
-  SELECT effective_at,expires_at,credential_ciphertext_sha256,credential_revision,group_id,model_pricing
-  FROM beichen_panel_snapshots
-  WHERE credential_id=c.id AND effective_at<=statement_timestamp()
-  ORDER BY effective_at DESC LIMIT 1
-) snap ON true
+  SELECT COALESCE((SELECT model_id::text FROM provider_model_catalog
+    WHERE provider_id=$1 AND credential_id=c.id AND model_id=btrim($3)::citext),btrim($3)) AS model_id
+) k ON true
+` + catalog.BeichenRoutePriceJoinsSQL + `
 WHERE c.id=$2`
+
+func (m *activationModel) alreadyPublishedPricePlan(target *activationSchool, plan activationPlan) activationPlan {
+	if len(plan.northRoutes) == 0 {
+		for _, binding := range target.bindings {
+			if binding.active && binding.websiteListed && !binding.repairable && binding.route.ProviderID == m.provider {
+				route := binding.route
+				if route.CredentialID == nil {
+					route.CredentialID = binding.credential
+				}
+				plan.northRoutes = append(plan.northRoutes, route)
+			}
+		}
+	}
+	return plan
+}
 
 func (m *activationModel) overview(target *activationSchool, plan activationPlan) CatalogModel {
 	result := CatalogModel{Model: m.name, CredentialIDs: append([]uuid.UUID{}, m.keys...), SchoolStatus: "not_configured", PreferredRoutes: []PreferredRoute{}}
@@ -1023,7 +1165,7 @@ type BatchEnableResult struct {
 }
 
 // EnableModelsBatch 逐校内模型提交。请求项可以是校内模型 UUID 或可唯一定位的上游名称。
-func (s *Service) EnableModelsBatch(ctx context.Context, provider, actor uuid.UUID, models []string) (BatchEnableResult, error) {
+func (s *Service) EnableModelsBatch(ctx context.Context, provider, actor uuid.UUID, models []string, sources ...map[string]string) (BatchEnableResult, error) {
 	result := BatchEnableResult{Enabled: []BatchEnabledModel{}, Skipped: []BatchSkippedModel{}}
 	if provider == uuid.Nil || actor == uuid.Nil || len(models) == 0 || len(models) > 200 {
 		return result, invalid("需要有效的供应商、教师 ID 和 1 至 200 个模型")
@@ -1049,11 +1191,19 @@ func (s *Service) EnableModelsBatch(ctx context.Context, provider, actor uuid.UU
 	}
 	seenSchools := make(map[uuid.UUID]bool, len(unique))
 	for _, model := range unique {
+		var source string
+		if len(sources) > 0 {
+			source = sources[0][model]
+		}
+		if source != "" && !validModel(source) {
+			result.Skipped = append(result.Skipped, BatchSkippedModel{Model: model, Reason: "not_found", Message: "上游目录名称无效"})
+			continue
+		}
 		var enabled BatchEnabledModel
 		var skipped *BatchSkippedModel
 		var err error
 		for attempt := 0; ; attempt++ {
-			enabled, skipped, err = s.enableBatchModel(ctx, provider, actor, model, seenSchools)
+			enabled, skipped, err = s.enableBatchModel(ctx, provider, actor, model, source, seenSchools)
 			if attempt >= 2 || !activationRetryable(err) {
 				break
 			}
@@ -1078,17 +1228,24 @@ func (s *Service) EnableModelsBatch(ctx context.Context, provider, actor uuid.UU
 	return result, nil
 }
 
-func selectBatchActivation(ctx context.Context, tx *sql.Tx, provider uuid.UUID, selector string) (*activationModel, *activationSchool, error) {
+func (s *Service) selectBatchActivation(ctx context.Context, tx *sql.Tx, provider uuid.UUID, selector, source string) (*activationModel, *activationSchool, error) {
 	schoolID, parseErr := uuid.Parse(selector)
 	if parseErr != nil || !strings.EqualFold(selector, schoolID.String()) {
-		models, err := loadActivationCatalog(ctx, tx, provider, selector)
+		models, err := loadActivationCatalog(ctx, tx, provider, selector, s.crypto)
 		if err != nil || len(models) != 1 {
 			return nil, nil, err
 		}
 		return models[0], models[0].target(""), nil
 	}
 
-	models, err := readActivationCatalog(ctx, tx, provider, "", &schoolID)
+	if source != "" {
+		models, err := readActivationCatalog(ctx, tx, provider, source, &schoolID, s.crypto)
+		if err != nil || len(models) != 1 {
+			return nil, nil, err
+		}
+		return models[0], models[0].schools[schoolID], nil
+	}
+	models, err := readActivationCatalog(ctx, tx, provider, "", &schoolID, s.crypto)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1118,7 +1275,7 @@ func selectBatchActivation(ctx context.Context, tx *sql.Tx, provider uuid.UUID, 
 	return combined, target, nil
 }
 
-func (s *Service) enableBatchModel(ctx context.Context, provider, actor uuid.UUID, source string,
+func (s *Service) enableBatchModel(ctx context.Context, provider, actor uuid.UUID, selector, source string,
 	seenSchools map[uuid.UUID]bool) (BatchEnabledModel, *BatchSkippedModel, error) {
 	var enabled BatchEnabledModel
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
@@ -1126,7 +1283,7 @@ func (s *Service) enableBatchModel(ctx context.Context, provider, actor uuid.UUI
 		return enabled, nil, err
 	}
 	defer tx.Rollback()
-	m, target, err := selectBatchActivation(ctx, tx, provider, source)
+	m, target, err := s.selectBatchActivation(ctx, tx, provider, selector, source)
 	if err != nil {
 		return enabled, nil, err
 	}
@@ -1135,7 +1292,7 @@ func (s *Service) enableBatchModel(ctx context.Context, provider, actor uuid.UUI
 		if len(diagnostic) != 0 {
 			details = diagnostic[0]
 		}
-		return enabled, &BatchSkippedModel{Model: source, Reason: reason, Code: code, Details: details, Message: message}, nil
+		return enabled, &BatchSkippedModel{Model: selector, Reason: reason, Code: code, Details: details, Message: message}, nil
 	}
 	if m == nil {
 		return skip("not_found", "", "当前北辰目录中没有此模型")
@@ -1151,12 +1308,15 @@ func (s *Service) enableBatchModel(ctx context.Context, provider, actor uuid.UUI
 		return skip("duplicate_school_model", "", "本批已处理同一个校内模型 ID")
 	}
 	plan := m.plan(target)
-	if m.alreadyPublished(target, plan) {
-		seenSchools[target.id] = true
-		return skip("already_active", "", "模型已启用")
+	if message := unsafeActivationMultiplier(target.multiplier); message != "" {
+		return skip("invalid_multiplier", "MODEL_NOT_READY", message)
 	}
-	if plan.blocker.Code != "" {
+	already := m.alreadyPublished(target, plan)
+	if plan.blocker.Code != "" && !already {
 		return skip("route_not_ready", plan.blocker.Code, plan.blocker.Message, m.blockerDiagnostics(plan.blocker, plan, target))
+	}
+	if already {
+		plan = m.alreadyPublishedPricePlan(target, plan)
 	}
 	price, err := plan.priceReadiness(ctx, tx, nil)
 	if err != nil {
@@ -1167,6 +1327,10 @@ func (s *Service) enableBatchModel(ctx context.Context, provider, actor uuid.UUI
 		skipped.SuggestedRates = derivedPriceSuggestion(ctx, tx, plan.northRoutes)
 		return enabled, skipped, nil
 	}
+	if already {
+		seenSchools[target.id] = true
+		return skip("already_active", "", "模型已启用")
+	}
 	id, err := applyActivationPlan(ctx, tx, provider, actor, target, plan)
 	if err == nil {
 		err = tx.Commit()
@@ -1175,7 +1339,7 @@ func (s *Service) enableBatchModel(ctx context.Context, provider, actor uuid.UUI
 		return enabled, nil, err
 	}
 	seenSchools[id] = true
-	enabled = BatchEnabledModel{Model: source, ModelID: id}
+	enabled = BatchEnabledModel{Model: selector, ModelID: id}
 	if price.conditional {
 		enabled.Message = "按条件价自动结算"
 	}
@@ -1206,7 +1370,7 @@ func (s *Service) enableModel(ctx context.Context, provider, actor uuid.UUID, so
 		return uuid.Nil, err
 	}
 	defer tx.Rollback()
-	models, err := loadActivationCatalog(ctx, tx, provider, source)
+	models, err := loadActivationCatalog(ctx, tx, provider, source, s.crypto)
 	if err != nil {
 		return uuid.Nil, err
 	}
@@ -1223,11 +1387,15 @@ func (s *Service) enableModel(ctx context.Context, provider, actor uuid.UUID, so
 		return uuid.Nil, activationBlockerError(CatalogBlocker{blockerMultiSchool, multiSchoolMessage}, nil)
 	}
 	plan := m.plan(target)
-	if m.alreadyPublished(target, plan) {
-		return target.id, nil
+	if message := unsafeActivationMultiplier(target.multiplier); message != "" {
+		return uuid.Nil, domain.NewError(domain.CodeModelNotReady, message)
 	}
-	if plan.blocker.Code != "" {
+	already := m.alreadyPublished(target, plan)
+	if plan.blocker.Code != "" && !already {
 		return uuid.Nil, activationBlockerError(plan.blocker, m.blockerDiagnostics(plan.blocker, plan, target))
+	}
+	if already {
+		plan = m.alreadyPublishedPricePlan(target, plan)
 	}
 	price, err := plan.priceReadiness(ctx, tx, nil)
 	if err != nil {
@@ -1235,6 +1403,9 @@ func (s *Service) enableModel(ctx context.Context, provider, actor uuid.UUID, so
 	}
 	if !price.ready() {
 		return uuid.Nil, activationBlockerError(CatalogBlocker{blockerPriceMissing, price.blocker.Message}, nil)
+	}
+	if already {
+		return target.id, nil
 	}
 	id, err := applyActivationPlan(ctx, tx, provider, actor, target, plan)
 	if err == nil {
@@ -1300,4 +1471,17 @@ WHERE id=$1 AND provider_id=$4 AND model_id=$5 AND adapter=$6 AND status=$7
 		return uuid.Nil, err
 	}
 	return target.id, nil
+}
+
+// Zero and missing multipliers are intentionally replaced with the neutral
+// Beichen rate. A positive legacy value still has to satisfy model pricing
+// rules before any path can publish it.
+func unsafeActivationMultiplier(multiplier *int64) string {
+	if multiplier == nil || *multiplier <= 0 {
+		return ""
+	}
+	if err := domain.ValidateConfiguredMultiplier(*multiplier); err != nil {
+		return err.Error()
+	}
+	return ""
 }

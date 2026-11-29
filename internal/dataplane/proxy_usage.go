@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -67,6 +68,7 @@ func (candidate route) callRoute() usage.CallRoute {
 		ProviderID: candidate.Provider.ID, ProviderName: candidate.Provider.Name,
 		CredentialID: candidate.CredentialID, BindingID: candidate.Binding.ID,
 		UpstreamModelName: candidate.Binding.UpstreamModelName,
+		PriceModel:        candidate.PriceModel,
 	}
 }
 
@@ -84,22 +86,55 @@ func beichenReservationRoutes(routes []route) []usage.CallRoute {
 }
 
 func (g *Gateway) finalizeCall(ctx context.Context, reservation usage.Reservation, success bool, category, message string, candidate usage.CallRoute, metrics usage.CallMetrics) error {
-	ctx, cancel := usageFinishContext(ctx)
-	defer cancel()
 	outcome := "upstream_failed"
 	if success {
 		outcome = "succeeded"
 	}
-	return g.usage.Finalize(ctx, reservation, success, outcome, category, message, candidate, metrics)
+	err := retryUsageWrite(ctx, func(writeCtx context.Context) error {
+		return g.usage.Finalize(writeCtx, reservation, success, outcome, category, message, candidate, metrics)
+	})
+	if err == nil {
+		return nil
+	}
+	queueErr := retryUsageWrite(ctx, func(writeCtx context.Context) error {
+		return g.usage.QueueCallFinalization(writeCtx, reservation.CallID, usage.CallFinalization{
+			Success: success, Outcome: outcome, Category: category, Message: message, Route: candidate, Metrics: metrics,
+		})
+	})
+	if queueErr != nil {
+		slog.Error("unable to save gateway terminal usage", "call_id", reservation.CallID, "retry_queued", false, "error", queueErr)
+		return errors.Join(err, queueErr)
+	}
+	slog.Warn("gateway terminal usage queued for retry", "call_id", reservation.CallID)
+	// The durable result is already safe. A transport success must not be
+	// converted into a client-visible billing failure after this point.
+	return nil
+}
+
+func retryUsageWrite(ctx context.Context, write func(context.Context) error) error {
+	ctx, cancel := usageFinishContext(ctx)
+	defer cancel()
+	var err error
+	for attempt := range 3 {
+		if attempt > 0 && !sleepUpstreamRetry(ctx, time.Duration(attempt)*50*time.Millisecond) {
+			break
+		}
+		if err = write(ctx); err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 func (g *Gateway) finishAttempt(ctx context.Context, id uuid.UUID, started time.Time, success bool, status *int, category, message string) {
 	if id == uuid.Nil {
 		return
 	}
-	ctx, cancel := usageFinishContext(ctx)
-	defer cancel()
-	_ = g.usage.FinishAttempt(ctx, id, success, status, category, message, started)
+	if err := retryUsageWrite(ctx, func(writeCtx context.Context) error {
+		return g.usage.FinishAttempt(writeCtx, id, success, status, category, message, started)
+	}); err != nil {
+		slog.Error("unable to close gateway upstream attempt after retry", "attempt_id", id)
+	}
 }
 
 func traceUpstreamWrite(request *http.Request, routed bool) (*http.Request, func() (time.Time, bool)) {
@@ -140,11 +175,37 @@ func (g *Gateway) proxyHTTP(w http.ResponseWriter, original *http.Request, repla
 	attempted := usage.CallRoute{DefinitelyNotSent: routed}
 	var rejection error
 	category, message := "connection", "No upstream provider is available."
-	for attempt := 0; len(routes) != 0 && attempt < upstreamRetryAttempts; attempt++ {
-		if ctx.Err() != nil || !sleepUpstreamRetry(ctx, attempt) {
+	var retryDelay time.Duration
+	var failures []string
+	exhausted := false
+	// Keep a bounded, credential-free summary so a multi-route model can report
+	// why every candidate was rejected. Single-route responses keep their
+	// historical upstream status and body.
+	noteFailure := func(candidate route, reason string) {
+		if len(routes) < 2 {
+			return
+		}
+		name := "upstream"
+		if candidate.Provider != nil && strings.TrimSpace(candidate.Provider.Name) != "" {
+			name = strings.TrimSpace(candidate.Provider.Name)
+		}
+		if candidate.Binding != nil && strings.TrimSpace(candidate.Binding.UpstreamModelName) != "" {
+			name += " (" + strings.TrimSpace(candidate.Binding.UpstreamModelName) + ")"
+		}
+		failures = append(failures, name+": "+reason)
+	}
+	// A single route may be retried for transient transport failures. With
+	// multiple routes, visit every configured candidate once so the final error
+	// can name each rejected line instead of silently leaving one untried.
+	maxAttempts := upstreamRetryAttempts
+	if len(routes) > 1 {
+		maxAttempts = len(routes)
+	}
+	for attempt, index := 0, 0; index < len(routes) && attempt < maxAttempts; attempt, index = attempt+1, index+1 {
+		if ctx.Err() != nil || !sleepUpstreamRetry(ctx, retryDelay) {
 			break
 		}
-		candidate := routes[0]
+		candidate := routes[index]
 		candidateRoute := candidate.callRoute()
 		north := candidateRoute.Beichen
 		review := ""
@@ -198,17 +259,19 @@ func (g *Gateway) proxyHTTP(w http.ResponseWriter, original *http.Request, repla
 					break
 				}
 				request, writeObservation, cancelAttempt = beichenHTTPAttempt(request, g.disconnectGrace)
-			} else {
-				request, writeObservation = traceUpstreamWrite(request, routed)
 			}
 		}
-		client := g.client
-		if north || routed {
-			request.GetBody = nil
-			noRedirects := *client
-			noRedirects.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-			client = &noRedirects
+		if writeObservation == nil {
+			request, writeObservation = traceUpstreamWrite(request, routed)
 		}
+		attemptCtx, cancelBody := context.WithCancel(request.Context())
+		request = request.WithContext(attemptCtx)
+		if reservation != nil && g.leaseInterval > 0 {
+			go g.renewHTTPLease(attemptCtx, reservation.CallID, cancelBody)
+		}
+		request.GetBody = nil
+		client := *g.client
+		client.CheckRedirect = stopUpstreamRedirect
 		response, err := client.Do(request)
 		cleanup()
 		if cancelAttempt != nil && err == nil {
@@ -220,40 +283,97 @@ func (g *Gateway) proxyHTTP(w http.ResponseWriter, original *http.Request, repla
 				defer stop()
 			}
 		}
+		sentAt, connected := writeObservation()
+		attempted.SentAt = sentAt
+		attempted.DefinitelyNotSent = !connected && response == nil && sentAt.IsZero()
 		if reservation != nil && routed {
-			var connected bool
-			attempted.SentAt, connected = writeObservation()
-			attempted.DefinitelyNotSent = !connected && response == nil && attempted.SentAt.IsZero()
 			if response != nil || !attempted.SentAt.IsZero() {
 				g.markCallSent(ctx, reservation.CallID)
 			}
 		}
 		if err != nil {
+			cancelBody()
 			if cancelAttempt != nil {
 				cancelAttempt()
 			}
 			category, message = "connection", "Unable to connect to the upstream provider."
 			g.finishAttempt(ctx, attemptID, started, false, nil, category, message)
-			if routed && !attempted.DefinitelyNotSent {
+			noteFailure(candidate, "connection failure")
+			if !attempted.DefinitelyNotSent {
 				category = "dispatch_interrupted"
 				break
 			}
+			retryDelay = upstreamRetryDelay(attempt+1, "", time.Now())
+			if len(routes) == 1 && reservation != nil {
+				index--
+			}
+			if index+1 >= len(routes) || attempt+1 >= maxAttempts {
+				exhausted = true
+			}
 			continue
 		}
+		idle := g.bodyIdleTimeout
+		if idle <= 0 {
+			idle = 2 * time.Minute
+		}
+		response.Body = &upstreamIdleBody{body: response.Body, timeout: idle, cancel: cancelBody}
 		if reservation != nil && !routed {
-			attempted.SentAt, _ = writeObservation()
 			g.markCallSent(ctx, reservation.CallID)
 		}
 		status := response.StatusCode
 		attempted.UpstreamStatus = status
-		success := status >= 200 && status < 300
-		canRetry := !routed && attempt < upstreamRetryAttempts-1 && ctx.Err() == nil
-		if upstreamHTTPRetryable(status) && canRetry {
+		if status >= 300 && status < 400 && response.Header.Get("Location") != "" {
 			_ = response.Body.Close()
+			cancelBody()
+			const message = "The upstream returned an unsupported redirect."
+			g.finishAttempt(ctx, attemptID, started, false, &status, "http", message)
+			if reservation != nil {
+				if err := g.finalizeCall(ctx, *reservation, false, "http", message, attempted, usage.CallMetrics{State: usage.UsageMissing}); err != nil {
+					writeProtocolError(w, original.URL.Path, http.StatusServiceUnavailable, "server_error", "billing_unavailable", "Unable to finalize model usage.", "")
+					return
+				}
+			}
+			writeProtocolError(w, original.URL.Path, http.StatusBadGateway, "upstream_error", "upstream_redirect", message, "")
+			return
+		}
+		success := status >= 200 && status < 300
+		hasNext := index+1 < len(routes) && attempt+1 < maxAttempts && ctx.Err() == nil
+		// A 429 keeps the existing Retry-After policy. A 401/403 authentication
+		// rejection or 404 model rejection was refused before the model could run,
+		// so it is safe to replay on another route. Other HTTP failures may have
+		// run the model and must stay on this route.
+		retrySingle := len(routes) == 1 && attempt+1 < upstreamRetryAttempts && ctx.Err() == nil
+		retryDelay = upstreamRetryDelay(attempt+1, response.Header.Get("Retry-After"), time.Now())
+		deadline, hasDeadline := ctx.Deadline()
+		waitAllowed := retryDelay <= upstreamRetryMaxDelay && (!hasDeadline || time.Until(deadline) > retryDelay)
+		if upstreamRouteRejection(status) && len(routes) > 1 {
+			_ = response.Body.Close()
+			cancelBody()
+			if cancelAttempt != nil {
+				cancelAttempt()
+			}
+			g.recordRouteRejection(ctx, candidate, status, started)
 			category, message = "http", fmt.Sprintf("HTTP %d", status)
 			g.finishAttempt(ctx, attemptID, started, false, &status, category, message)
+			noteFailure(candidate, message)
+			retryDelay = 0
+			if hasNext {
+				continue
+			}
+			exhausted = true
+			break
+		}
+		if !routed && !north && upstreamHTTPRetryable(status) && (hasNext || retrySingle) && waitAllowed {
+			_ = response.Body.Close()
+			cancelBody()
+			category, message = "http", fmt.Sprintf("HTTP %d", status)
+			g.finishAttempt(ctx, attemptID, started, false, &status, category, message)
+			if retrySingle {
+				index--
+			}
 			continue
 		}
+		defer cancelBody()
 		if north && reservation != nil {
 			// Any response after this point belongs to the final dispatched
 			// attempt. Routed calls never switch or retry once it responds.
@@ -264,42 +384,43 @@ func (g *Gateway) proxyHTTP(w http.ResponseWriter, original *http.Request, repla
 			buffer := make([]byte, 32<<10)
 			n, readErr := response.Body.Read(buffer)
 			observer.observe(buffer[:n])
-			if canRetry && ctx.Err() == nil && !observer.billable() && (observer.retryable || (n == 0 && readErr != nil && readErr != io.EOF)) {
-				_ = response.Body.Close()
-				category, message = "stream", "Upstream stream failed before delivery."
-				g.finishAttempt(ctx, attemptID, started, false, &status, category, message)
-				continue
-			}
-			interrupted := g.proxySSE(w, original, response, *reservation, attempted, &observer, buffer, n, readErr, north)
+			interrupted, abort := g.proxySSE(w, original, response, *reservation, attempted, &observer, buffer, n, readErr, north)
 			if interrupted {
 				g.finishAttempt(ctx, attemptID, started, false, &status, "stream", "Upstream stream did not complete.")
 			} else {
 				g.finishAttempt(ctx, attemptID, started, true, &status, "", "")
 			}
+			if abort {
+				panic(http.ErrAbortHandler)
+			}
 			return
 		}
-		if !north {
-			g.finishAttempt(ctx, attemptID, started, success, &status, "", "")
+		interrupted, abort := g.proxyHTTPBody(request.Context(), w, original, response, candidate.Binding.Adapter, attempted, reservation, success, north, review)
+		switch {
+		case !success:
+			g.finishAttempt(ctx, attemptID, started, false, &status, "http", fmt.Sprintf("HTTP %d", status))
+		case interrupted:
+			g.finishAttempt(ctx, attemptID, started, false, &status, "stream", "Upstream response did not complete.")
+		default:
+			g.finishAttempt(ctx, attemptID, started, true, &status, "", "")
 		}
-		interrupted := g.proxyHTTPBody(request.Context(), w, original, response, candidate.Binding.Adapter, attempted, reservation, success, north, review)
-		if north {
-			switch {
-			case interrupted:
-				g.finishAttempt(ctx, attemptID, started, false, &status, "stream", "Upstream response did not complete.")
-			case !success:
-				g.finishAttempt(ctx, attemptID, started, false, &status, "http", fmt.Sprintf("HTTP %d", status))
-			default:
-				g.finishAttempt(ctx, attemptID, started, true, &status, "", "")
-			}
+		if abort {
+			panic(http.ErrAbortHandler)
 		}
 		return
+	}
+	if exhausted && len(failures) > 0 {
+		message = "All upstream routes failed: " + strings.Join(failures, "; ")
 	}
 	if reservation != nil {
 		state := usage.UsageMissing
 		if ctx.Err() != nil || category == "stream" || category == "dispatch_interrupted" {
 			state = usage.UsageInterrupted
 		}
-		_ = g.finalizeCall(ctx, *reservation, false, category, message, attempted, usage.CallMetrics{State: state})
+		if err := g.finalizeCall(ctx, *reservation, false, category, message, attempted, usage.CallMetrics{State: state}); err != nil && ctx.Err() == nil {
+			writeProtocolError(w, original.URL.Path, http.StatusServiceUnavailable, "server_error", "billing_unavailable", "Unable to finalize model usage.", "")
+			return
+		}
 	}
 	if ctx.Err() != nil {
 		return
@@ -312,9 +433,30 @@ func (g *Gateway) proxyHTTP(w http.ResponseWriter, original *http.Request, repla
 }
 
 func (g *Gateway) markCallSent(ctx context.Context, callID uuid.UUID) {
-	ctx, cancel := usageFinishContext(ctx)
-	defer cancel()
-	_ = g.usage.MarkSent(ctx, callID)
+	if err := retryUsageWrite(ctx, func(writeCtx context.Context) error {
+		return g.usage.MarkSent(writeCtx, callID)
+	}); err != nil {
+		slog.Error("unable to record gateway dispatch time", "call_id", callID)
+	}
+}
+
+func (g *Gateway) renewHTTPLease(ctx context.Context, callID uuid.UUID, stop context.CancelFunc) {
+	ticker := time.NewTicker(g.leaseInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := retryUsageWrite(ctx, func(writeCtx context.Context) error {
+				return g.usage.RenewLease(writeCtx, callID)
+			}); err != nil && ctx.Err() == nil {
+				slog.Error("unable to renew HTTP gateway call lease", "call_id", callID)
+				stop()
+				return
+			}
+		}
+	}
 }
 
 func isSSEResponse(response *http.Response) bool {
@@ -322,15 +464,30 @@ func isSSEResponse(response *http.Response) bool {
 	return strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream")
 }
 
-func (g *Gateway) proxyHTTPBody(attemptCtx context.Context, w http.ResponseWriter, original *http.Request, response *http.Response, adapter modelbinding.Adapter, candidate usage.CallRoute, reservation *usage.Reservation, success, north bool, review string) bool {
-	if reservation == nil {
-		_ = copyUpstreamResponse(original.Context(), w, response)
-		return false
-	}
+func (g *Gateway) proxyHTTPBody(attemptCtx context.Context, w http.ResponseWriter, original *http.Request, response *http.Response, adapter modelbinding.Adapter, candidate usage.CallRoute, reservation *usage.Reservation, success, north bool, review string) (interrupted, abort bool) {
 	ctx := original.Context()
+	writeReadError := func(err error) (bool, bool) {
+		var upstreamErr *upstreamCopyError
+		if !errors.As(err, &upstreamErr) {
+			return false, false
+		}
+		if ctx.Err() != nil {
+			return true, false
+		}
+		if upstreamErr.started {
+			return true, true
+		}
+		writeProtocolError(w, original.URL.Path, http.StatusBadGateway, "server_error", "upstream_response_interrupted", "Unable to read the upstream response.", "")
+		return true, false
+	}
+	if reservation == nil {
+		return writeReadError(copyUpstreamResponse(ctx, w, response))
+	}
 	metrics := usage.CallMetrics{State: usage.UsageMissing, UsageReason: "upstream_http_error"}
 	category, message := "http", fmt.Sprintf("HTTP %d", response.StatusCode)
-	var resourceBody []byte
+	var resourceID string
+	var bodyErr error
+	streamed := false
 	resourceType, isCreation := createdResourceType(original.Method, original.URL.Path)
 	if success {
 		category, message = "", ""
@@ -349,6 +506,7 @@ func (g *Gateway) proxyHTTPBody(attemptCtx context.Context, w http.ResponseWrite
 		switch {
 		case err != nil || (north && attemptCtx.Err() != nil):
 			metrics.State, metrics.UsageReason = usage.UsageInterrupted, "response_interrupted"
+			bodyErr = &upstreamCopyError{}
 		case int64(len(prefix)) <= limit:
 			interrupted := false
 			parsed := parseJSONResponseMetrics(adapter, prefix)
@@ -369,10 +527,24 @@ func (g *Gateway) proxyHTTPBody(attemptCtx context.Context, w http.ResponseWrite
 			}
 			metrics = parsed.finishedJSON(adapter, original.URL.Path, interrupted)
 			if isCreation {
-				resourceBody = prefix
+				resourceID = videoResourceID(prefix)
+				if resourceID != "" {
+					metrics.UpstreamResponseID = resourceID
+				}
 			}
 		default:
 			metrics.UsageReason = "usage_observation_limit"
+			// Observe the entire transfer before recording its result. These
+			// bytes can no longer be replaced with a different upstream.
+			streamed = true
+			transferErr := copyUpstreamResponse(ctx, w, response)
+			var upstreamErr *upstreamCopyError
+			if errors.As(transferErr, &upstreamErr) {
+				bodyErr = upstreamErr
+				metrics.State, metrics.UsageReason = usage.UsageInterrupted, "response_interrupted"
+			} else if transferErr != nil {
+				metrics.State, metrics.UsageReason = usage.UsageInterrupted, "client_disconnected"
+			}
 		}
 	}
 	if north && success {
@@ -394,52 +566,38 @@ func (g *Gateway) proxyHTTPBody(attemptCtx context.Context, w http.ResponseWrite
 	if err := g.finalizeCall(ctx, *reservation, success, category, message, candidate, metrics); err != nil {
 		_ = response.Body.Close()
 		if ctx.Err() == nil {
+			if streamed {
+				return true, true
+			}
 			writeProtocolError(w, original.URL.Path, http.StatusServiceUnavailable, "server_error", "billing_unavailable", "Unable to finalize model usage.", "")
 		}
-		return metrics.State == usage.UsageInterrupted
+		return true, false
 	}
-	if resourceBody != nil {
-		g.rememberResourceRoute(ctx, resourceBody, resourceType, candidate.BindingID)
+	if success && resourceID != "" {
+		g.rememberResourceRoute(ctx, resourceType, resourceID, reservation.APIKeyID, candidate)
 	}
-	if err := copyUpstreamResponse(ctx, w, response); !north && metrics.State != usage.UsageInterrupted && (err != nil || ctx.Err() != nil) {
-		g.completeCallMetrics(ctx, reservation.CallID, usage.CallMetrics{State: usage.UsageInterrupted})
+	if bodyErr != nil {
+		_ = response.Body.Close()
+		return writeReadError(bodyErr)
 	}
-	return metrics.State == usage.UsageInterrupted
-}
-
-func (g *Gateway) rememberResourceRoute(ctx context.Context, body []byte, resourceType string, bindingID uuid.UUID) {
-	var payload map[string]any
-	if json.Unmarshal(body, &payload) == nil {
-		if resourceID := firstString(payload, "id", "task_id"); resourceID != "" {
-			ctx, cancel := usageFinishContext(ctx)
-			defer cancel()
-			_ = g.cache.SetGatewayResourceRoute(ctx, resourceType, resourceID, bindingID.String(), g.config.ResourceRouteTTL)
-		}
+	if !streamed {
+		interrupted, abort = writeReadError(copyUpstreamResponse(ctx, w, response))
 	}
+	return interrupted || metrics.State == usage.UsageInterrupted, abort
 }
 
 // proxySSE consumes the first read already inspected for retry eligibility.
 // Every read is forwarded and flushed before waiting for the next one.
-func (g *Gateway) proxySSE(w http.ResponseWriter, original *http.Request, response *http.Response, reservation usage.Reservation, candidate usage.CallRoute, observer *sseObserver, buffer []byte, n int, readErr error, north bool) (interrupted bool) {
+func (g *Gateway) proxySSE(w http.ResponseWriter, original *http.Request, response *http.Response, reservation usage.Reservation, candidate usage.CallRoute, observer *sseObserver, buffer []byte, n int, readErr error, north bool) (interrupted, abort bool) {
 	ctx := original.Context()
 	controller := http.NewResponseController(w)
-	charged, settlementTried, started, writeFailed := false, false, false, false
+	started, writeFailed := false, false
 	for {
-		if !north && observer.billable() && !settlementTried {
-			settlementTried = true
-			err := g.finalizeCall(ctx, reservation, true, "", "", candidate, usage.CallMetrics{})
-			if err != nil && !started {
-				_ = response.Body.Close()
-				writeProtocolError(w, original.URL.Path, http.StatusServiceUnavailable, "server_error", "billing_unavailable", "Unable to finalize model usage.", "")
-				return true
-			}
-			charged = err == nil
-		}
 		if ctx.Err() != nil {
 			readErr = ctx.Err()
 			break
 		}
-		if !started && (n > 0 || readErr != nil) {
+		if !started && n > 0 {
 			if ctx.Err() != nil {
 				readErr = ctx.Err()
 				break
@@ -455,7 +613,7 @@ func (g *Gateway) proxySSE(w http.ResponseWriter, original *http.Request, respon
 				break
 			}
 		}
-		if north && observer.terminal && observer.adapter != modelbinding.AdapterGoogleGeminiV1beta {
+		if observer.terminal && observer.adapter != modelbinding.AdapterGoogleGeminiV1beta {
 			break
 		}
 		if readErr != nil || observer.failed {
@@ -468,7 +626,19 @@ func (g *Gateway) proxySSE(w http.ResponseWriter, original *http.Request, respon
 		observer.observe(buffer[:n])
 	}
 	_ = response.Body.Close()
-	interrupted = writeFailed || readErr != io.EOF || observer.failed || !observer.terminal
+	interrupted = observer.failed || observer.incomplete || !observer.terminal
+	if observer.adapter == modelbinding.AdapterGoogleGeminiV1beta && readErr != io.EOF {
+		interrupted = true
+	}
+	success := observer.outputSeen || !interrupted
+	category, message := "", ""
+	if interrupted {
+		category, message = "stream", "Upstream stream did not complete."
+		if !success {
+			message = "Stream ended before output or completion."
+		}
+	}
+	metrics := observer.metrics.finished(interrupted)
 	if north {
 		// Once the upstream terminal frame has been observed, a downstream
 		// write error cannot invalidate the final upstream usage.
@@ -482,40 +652,36 @@ func (g *Gateway) proxySSE(w http.ResponseWriter, original *http.Request, respon
 		} else if observer.review == "" && !observer.modelReported {
 			observer.review = beichenModelUnconfirmed
 		}
-		metrics := observer.metrics.finished(interrupted)
-		metrics, review := beichenReviewMetrics(observer.adapter, metrics, observer.review)
+		success = !interrupted
+		var review string
+		metrics, review = beichenReviewMetrics(observer.adapter, observer.metrics.finished(interrupted), observer.review)
 		if interrupted {
-			category, message := "stream", "Upstream stream did not complete."
-			if review != "" {
-				category, message = review, "The response requires billing review."
-			}
-			_ = g.finalizeCall(ctx, reservation, false, category, message, candidate, metrics)
-		} else {
-			message := ""
-			if review != "" {
-				message = "The response requires billing review."
-			}
-			_ = g.finalizeCall(ctx, reservation, true, review, message, candidate, metrics)
+			category, message = "stream", "Upstream stream did not complete."
 		}
-		return interrupted
+		if review != "" {
+			category, message = review, "The response requires billing review."
+		}
 	}
-	metrics := observer.metrics.finished(interrupted)
-	if charged {
-		g.completeCallMetrics(ctx, reservation.CallID, metrics)
-		return interrupted
+	finalizeErr := g.finalizeCall(ctx, reservation, success, category, message, candidate, metrics)
+	if ctx.Err() != nil || writeFailed {
+		return interrupted || finalizeErr != nil, false
 	}
-	if observer.billable() {
-		_ = g.finalizeCall(ctx, reservation, true, "", "", candidate, metrics)
-		return interrupted
+	if finalizeErr != nil {
+		if !started {
+			writeProtocolError(w, original.URL.Path, http.StatusServiceUnavailable, "server_error", "billing_unavailable", "Unable to finalize model usage.", "")
+		}
+		return true, started
 	}
-	_ = g.finalizeCall(ctx, reservation, false, "stream", "Stream ended before output or completion.", candidate, metrics)
-	return interrupted
-}
-
-func (g *Gateway) completeCallMetrics(ctx context.Context, callID uuid.UUID, metrics usage.CallMetrics) {
-	ctx, cancel := usageFinishContext(ctx)
-	defer cancel()
-	_ = g.usage.CompleteCallMetrics(ctx, callID, metrics)
+	if !started {
+		writeProtocolError(w, original.URL.Path, http.StatusBadGateway, "server_error", "upstream_stream_interrupted", "Upstream stream ended before sending an event.", "")
+	}
+	// A terminal error event carries its protocol's failure signal. A
+	// premature EOF without a terminal event must interrupt the transport.
+	terminal := observer.terminal
+	if observer.adapter == modelbinding.AdapterGoogleGeminiV1beta && readErr != io.EOF {
+		terminal = false
+	}
+	return interrupted, started && interrupted && !observer.failed && !terminal
 }
 
 func forwardResponseChunk(w http.ResponseWriter, controller *http.ResponseController, chunk []byte) error {

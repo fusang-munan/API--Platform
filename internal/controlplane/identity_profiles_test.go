@@ -23,7 +23,7 @@ func TestListIdentitiesStudentOnly(t *testing.T) {
 	mock.ExpectQuery(`SELECT .* FROM "mentor_profiles"`).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}))
 
-	identities, err := service.listIdentities(context.Background(), &ent.User{
+	identities, err := listIdentities(context.Background(), service.db, &ent.User{
 		ID: userID, Status: user.StatusActive, Role: user.RoleStudent,
 	})
 	if err != nil {
@@ -47,7 +47,7 @@ func TestListIdentitiesRequiresActiveMentorProfile(t *testing.T) {
 	mock.ExpectQuery(`SELECT .* FROM "mentor_profiles"`).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}))
 
-	identities, err := service.listIdentities(context.Background(), &ent.User{
+	identities, err := listIdentities(context.Background(), service.db, &ent.User{
 		ID: userID, Status: user.StatusActive, Role: user.RoleStudent,
 	})
 	if err != nil {

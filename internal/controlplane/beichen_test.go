@@ -11,6 +11,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/catalog"
 	security "github.com/starprince1234/Nebula-api/internal/infrastructure/crypto"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
 )
@@ -65,7 +66,7 @@ func TestBeichenRefreshStoresOnlyActualCatalog(t *testing.T) {
 	}
 	mock.ExpectCommit()
 	s := &Service{sqlDB: db, security: manager, now: func() time.Time { return syncedAt }}
-	count, err := s.refreshCredentialCatalog(context.Background(), provider, key)
+	count, _, err := s.fetchAndStoreCredentialCatalogEntries(context.Background(), provider, key, syncedAt, &catalog.ProviderCatalogSyncer{DB: db}, false)
 	if err != nil || count != 2 || calls != 1 {
 		t.Fatalf("refresh got %d models, %d HTTP requests: %v", count, calls, err)
 	}

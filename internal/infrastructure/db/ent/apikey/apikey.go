@@ -30,6 +30,12 @@ const (
 	FieldStatus = "status"
 	// FieldKeyHash holds the string denoting the key_hash field in the database.
 	FieldKeyHash = "key_hash"
+	// FieldKeyCiphertext holds the string denoting the key_ciphertext field in the database.
+	FieldKeyCiphertext = "key_ciphertext"
+	// FieldKeyVersion holds the string denoting the key_version field in the database.
+	FieldKeyVersion = "key_version"
+	// FieldLegacyNameDuplicate holds the string denoting the legacy_name_duplicate field in the database.
+	FieldLegacyNameDuplicate = "legacy_name_duplicate"
 	// FieldKeyPrefix holds the string denoting the key_prefix field in the database.
 	FieldKeyPrefix = "key_prefix"
 	// FieldClaimedAt holds the string denoting the claimed_at field in the database.
@@ -101,6 +107,9 @@ var Columns = []string{
 	FieldName,
 	FieldStatus,
 	FieldKeyHash,
+	FieldKeyCiphertext,
+	FieldKeyVersion,
+	FieldLegacyNameDuplicate,
 	FieldKeyPrefix,
 	FieldClaimedAt,
 	FieldRevokedAt,
@@ -128,6 +137,12 @@ var (
 	UpdateDefaultUpdatedAt func() time.Time
 	// NameValidator is a validator for the "name" field. It is called by the builders before save.
 	NameValidator func(string) error
+	// DefaultKeyVersion holds the default value on creation for the "key_version" field.
+	DefaultKeyVersion int64
+	// KeyVersionValidator is a validator for the "key_version" field. It is called by the builders before save.
+	KeyVersionValidator func(int64) error
+	// DefaultLegacyNameDuplicate holds the default value on creation for the "legacy_name_duplicate" field.
+	DefaultLegacyNameDuplicate bool
 	// KeyPrefixValidator is a validator for the "key_prefix" field. It is called by the builders before save.
 	KeyPrefixValidator func(string) error
 	// RequestedMonthlyCreditQuotaMilliValidator is a validator for the "requested_monthly_credit_quota_milli" field. It is called by the builders before save.
@@ -206,6 +221,16 @@ func ByName(opts ...sql.OrderTermOption) OrderOption {
 // ByStatus orders the results by the status field.
 func ByStatus(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldStatus, opts...).ToFunc()
+}
+
+// ByKeyVersion orders the results by the key_version field.
+func ByKeyVersion(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldKeyVersion, opts...).ToFunc()
+}
+
+// ByLegacyNameDuplicate orders the results by the legacy_name_duplicate field.
+func ByLegacyNameDuplicate(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldLegacyNameDuplicate, opts...).ToFunc()
 }
 
 // ByKeyPrefix orders the results by the key_prefix field.

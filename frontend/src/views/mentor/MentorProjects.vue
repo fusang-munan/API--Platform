@@ -3,7 +3,7 @@ import { onMounted, ref } from 'vue'
 import { mentorAPI } from '../../api/mentor'
 import type { Application, Organization, Project, ProjectUsage } from '../../api/types'
 import { APIError } from '../../api/client'
-import { calculateCredits } from '../../utils/format'
+import { schoolMonth } from '../../utils/format'
 import StatusBadge from '../../components/StatusBadge.vue'
 import AppDialog from '../../components/AppDialog.vue'
 import LoadingRegion from '../../components/LoadingRegion.vue'
@@ -18,13 +18,17 @@ const groups = ref<Array<{ org: Organization; projects: Project[] }>>([])
 const applications = ref<Application[]>([])
 const activeProject = ref<Project | null>(null)
 const projectUsage = ref<ProjectUsage | null>(null)
-const quotaKey = ref<{ id: string; name: string; quota: string } | null>(null)
+const quotaKey = ref<{ id: string; name: string; quota: string; month: string } | null>(null)
 const quota = ref('')
-const month = ref(new Date().toISOString().slice(0, 7))
+const month = ref(schoolMonth())
 const error = ref('')
+const usageError = ref('')
+const quotaError = ref('')
+const quotaSaving = ref(false)
 const toast = useToast()
 const loadState = useLoadState()
 const usageLoadState = useLoadState()
+let usageRequest = 0
 
 async function load() {
   await loadState.run(async () => {
@@ -53,30 +57,53 @@ async function apply(project: Project) {
 }
 
 async function showUsage(project: Project) {
+  const request = ++usageRequest
+  const selectedMonth = month.value
+  if (activeProject.value?.id !== project.id || projectUsage.value?.month !== selectedMonth) projectUsage.value = null
   activeProject.value = project
+  usageError.value = ''
   await usageLoadState.run(async () => {
     try {
-      projectUsage.value = await mentorAPI.usage(project.id, month.value)
-      error.value = ''
+      const result = await mentorAPI.usage(project.id, selectedMonth)
+      if (request === usageRequest) projectUsage.value = result
     } catch (e) {
-      error.value = msg(e)
+      if (request === usageRequest) usageError.value = msg(e)
     }
   })
 }
 
+function closeUsage() {
+  activeProject.value = null
+  usageRequest += 1
+}
+
+function openQuota(member: MemberUsage) {
+  const key = firstAdjustableKey(member)
+  if (!key || !projectUsage.value) return
+  quotaKey.value = { id: key.id, name: member.user_name, quota: member.quota, month: projectUsage.value.month }
+  quota.value = member.quota
+  quotaError.value = ''
+}
+
 async function adjustQuota() {
-  if (!quotaKey.value) return
+  const target = quotaKey.value
+  if (!target || quotaSaving.value) return
+  quotaSaving.value = true
+  quotaError.value = ''
   try {
-    await mentorAPI.updateQuota(quotaKey.value.id, quota.value)
+    await mentorAPI.updateQuota(target.id, { monthly_credits: quota.value.trim(), expected_monthly_credits: target.quota, month: target.month })
     toast.success('学生月额度已调整')
     quotaKey.value = null
-    await showUsage(activeProject.value!)
+    if (activeProject.value) await showUsage(activeProject.value)
   } catch (e) {
-    error.value = msg(e)
+    quotaError.value = msg(e)
+  } finally {
+    quotaSaving.value = false
   }
 }
 
 function firstAdjustableKey(member: MemberUsage) {
+  if (!member.is_student || month.value !== schoolMonth() || projectUsage.value?.month !== month.value) return
   return member.keys.find(key => key.status === 'active' || key.status === 'approved')
 }
 
@@ -88,15 +115,16 @@ function allocationSegments(usage: ProjectUsage): CreditSegment[] {
 }
 
 function spendSegments(usage: ProjectUsage): CreditSegment[] {
-  const unspent = calculateCredits(usage.quota, usage.charged, 'subtract')
   return [
     ...usage.members.map(member => ({ name: member.user_name, value: Number(member.credits), displayValue: member.credits })).filter(item => item.value > 0),
-    { name: '未消耗额度', value: Number(unspent), displayValue: unspent, color: '#dfe3ec' },
+    ...(Number(usage.pending) > 0 ? [{ name: '在途及待核预留', value: Number(usage.pending), displayValue: usage.pending, color: '#c79b57' }] : []),
+    { name: '可用额度', value: Number(usage.spendable), displayValue: usage.spendable, color: '#dfe3ec' },
   ]
 }
 
 function msg(e: unknown) {
-  return e instanceof APIError ? e.message : '请求失败'
+  if (!(e instanceof APIError)) return '请求失败'
+  return e.code === 'INVALID_STATE_TRANSITION' ? e.serverMessage : e.message
 }
 
 onMounted(load)
@@ -126,7 +154,7 @@ onMounted(load)
               <strong>{{ project.name }}</strong>
               <StatusBadge :status="project.status" />
             </div>
-            <p>月额度 {{ project.monthly_credit_quota }}</p>
+            <p v-if="project.monthly_credit_quota != null">月额度 {{ project.monthly_credit_quota }}</p>
             <button v-if="project.is_responsible" class="button ghost" @click="showUsage(project)">查看额度与用量</button>
             <button
               v-else
@@ -152,12 +180,14 @@ onMounted(load)
   <AppDialog
     :open="Boolean(activeProject)"
     :title="`${activeProject?.name || ''} · 额度与用量`"
+    description="按北京时间查账。历史月份仅供查看。"
     wide
-    @update:open="activeProject = $event ? activeProject : null"
+    @update:open="open => !open && closeUsage()"
   >
     <div class="row">
       <label>月份<input v-model="month" type="month" @change="activeProject && showUsage(activeProject)"></label>
     </div>
+    <p v-if="usageError" class="error" role="alert">{{ usageError }}</p>
     <LoadingRegion
       :initial-loading="usageLoadState.initialLoading.value"
       :refreshing="usageLoadState.refreshing.value"
@@ -169,7 +199,8 @@ onMounted(load)
           <div class="usage-stat">项目月额度<strong>{{ projectUsage.quota }}</strong></div>
           <div class="usage-stat">已发给学生<strong>{{ projectUsage.allocated }}</strong></div>
           <div class="usage-stat">可再分配<strong>{{ projectUsage.available }}</strong></div>
-          <div class="usage-stat">本月实际消耗<strong>{{ projectUsage.charged }}</strong><small v-if="projectUsage.pending_review">有调用待核账</small></div>
+          <div class="usage-stat">本月实际消耗<strong>{{ projectUsage.charged }}</strong></div>
+          <div class="usage-stat">可用额度<strong>{{ projectUsage.spendable }}</strong><small>在途 {{ projectUsage.in_flight_credits }} · 待核预留 {{ projectUsage.pending_review_credits }}</small></div>
         </div>
         <div class="grid two">
           <section class="usage-chart-card">
@@ -203,12 +234,12 @@ onMounted(load)
                 <span class="member-avatar" aria-hidden="true">{{ member.user_name.slice(0, 1).toUpperCase() }}</span>
                 <div>
                   <h3>{{ member.user_name }}</h3>
-                  <p>月额度 {{ member.quota }} · 已用 {{ member.credits }} · 剩余 {{ member.available }}<template v-if="member.pending_review"> · 有调用待核账</template></p>
+                  <p>月额度 {{ member.quota }} · 已用 {{ member.credits }} · 剩余 {{ member.available }}<template v-if="member.pending_review"> · 待核 {{ member.pending_review_calls }} 笔</template></p>
                 </div>
                 <button
                   v-if="firstAdjustableKey(member)"
                   class="button ghost"
-                  @click="quotaKey = { id: firstAdjustableKey(member)!.id, name: member.user_name, quota: member.quota }; quota = member.quota"
+                  @click="openQuota(member)"
                 >
                   调整月额度
                 </button>
@@ -232,9 +263,11 @@ onMounted(load)
   <AppDialog
     :open="Boolean(quotaKey)"
     :title="`调整 ${quotaKey?.name || ''} 月额度`"
-    @update:open="quotaKey = $event ? quotaKey : null"
+    description="提交时会核对账月和当前额度。出现冲突时请重新读取用量。"
+    @update:open="open => !open && !quotaSaving && (quotaKey = null)"
   >
-    <label>新月额度（credits）<input v-model="quota" inputmode="decimal"></label>
-    <button class="button primary" @click="adjustQuota">确认调额</button>
+    <label>新月额度（{{ quotaKey?.month }}）<input v-model="quota" inputmode="decimal" :disabled="quotaSaving"></label>
+    <p v-if="quotaError" class="error" role="alert">{{ quotaError }}</p>
+    <button class="button primary" :disabled="quotaSaving" @click="adjustQuota">确认调额</button>
   </AppDialog>
 </template>

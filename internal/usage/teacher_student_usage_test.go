@@ -36,7 +36,7 @@ func TestTeacherStudentUsagePostgres(t *testing.T) {
 	}
 	for i, id := range models {
 		exec(`INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
-			VALUES($1,$2::text,$2::text,'active',0,now(),now())`, id, fmt.Sprintf("model-%d", i))
+			VALUES($1,$2::text,$2::text,'inactive',0,now(),now())`, id, fmt.Sprintf("model-%d", i))
 	}
 
 	type scope struct {
@@ -118,6 +118,8 @@ func TestTeacherStudentUsagePostgres(t *testing.T) {
 		}
 	}
 	pending := addCall(first, models[2], month, month, "pending", "succeeded", "pending_review", 100, 4, 130, nil, nil, nil, "partial", 7)
+	exec(`INSERT INTO api_key_month_credit_buckets(id,api_key_id,project_id,month,quota_milli,pending_milli,created_at,updated_at)
+		VALUES(gen_random_uuid(),$1,$2,$3,100000,7000,now(),now())`, first.key, first.project, month)
 	addCall(first, models[2], month, late.Add(time.Hour), "pending", "pending", "reserved", 100, 40, 140, 20, 70, 10, "reported", 0)
 	addCall(first, models[2], next, next, "pending", "succeeded", "pending_review", 100, 40, 140, 20, 70, 10, "reported", 30)
 	exec(`UPDATE users SET status='disabled' WHERE id=$1`, students[0])
@@ -199,11 +201,31 @@ func TestTeacherStudentUsagePostgres(t *testing.T) {
 			checkStudentUsageFields(t, projectA, map[string]any{"used": "0.30000000000000003", "zero_cost_calls": 1.0, "pending_review_credits": "7.000"})
 			checkStudentUsageFields(t, projectB, map[string]any{"used": "0.40000000000000004", "zero_cost_calls": 0.0})
 			checkStudentUsageFields(t, keyA, map[string]any{"used": "0.10000000000000001", "status": "inactive"})
+			checkStudentUsageFields(t, keyA, map[string]any{"pending": "7.000", "in_flight_credits": "7.000"})
 			checkStudentUsageFields(t, oldKey, map[string]any{"name": "Key 011", "status": "unknown"})
 			free := studentUsageRow(t, keyA["models"], "id", "model-0")
 			checkStudentUsageFields(t, free, map[string]any{"credits": "0.000", "calls": 1.0, "zero_cost_calls": 1.0, "cache_hit_coverage": map[string]any{"sample_calls": 1.0, "cache_read_tokens": "20", "input_with_cache_read_tokens": "90"}})
 			pendingModel := studentUsageRow(t, keyA["models"], "id", "model-2")
 			checkStudentUsageFields(t, pendingModel, map[string]any{"credits": "0.000", "completeness": "partial", "pending_review_calls": 1.0, "pending_review_credits": "7.000"})
+			calls, err := store.TeacherStudentUsageCalls(ctx, students[0], TeacherStudentUsageCallsQuery{
+				TeacherStudentUsageScope: scopeFilter, APIKeyID: first.key, ModelID: "model-2", Limit: 100,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, call := range calls.Items {
+				if call.RequestID != pending.String() {
+					continue
+				}
+				found = true
+				if call.PendingCredits == nil || *call.PendingCredits != keyA["pending"] || *call.PendingCredits != "7.000" {
+					t.Fatalf("single pending reserve must use the same whole-credit unit as the Key summary: call=%+v key=%+v", call, keyA)
+				}
+			}
+			if !found {
+				t.Fatalf("pending call %s missing from filtered calls: %+v", pending, calls.Items)
+			}
 		}
 	}
 	rowA := page.Items[0]

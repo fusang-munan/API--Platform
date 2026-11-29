@@ -19,6 +19,8 @@ type CachePinger interface {
 type HealthDependencies struct {
 	Database DatabasePinger
 	Cache    CachePinger
+	Schema   func(context.Context) error
+	Release  string
 }
 
 func (s *Server) live(c *gin.Context) {
@@ -26,6 +28,7 @@ func (s *Server) live(c *gin.Context) {
 }
 
 func (s *Server) ready(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	checks := gin.H{"postgres": "unavailable", "redis": "unavailable"}
 	ready := s.health.Database != nil && s.health.Cache != nil
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
@@ -45,6 +48,14 @@ func (s *Server) ready(c *gin.Context) {
 			ready = false
 		}
 	}
+	if s.health.Schema != nil {
+		checks["schema"] = "unavailable"
+		if checks["postgres"] == "ok" && s.health.Schema(ctx) == nil {
+			checks["schema"] = "ok"
+		} else {
+			ready = false
+		}
+	}
 
 	status := http.StatusOK
 	state := "ok"
@@ -52,5 +63,9 @@ func (s *Server) ready(c *gin.Context) {
 		status = http.StatusServiceUnavailable
 		state = "unavailable"
 	}
-	c.JSON(status, gin.H{"status": state, "checks": checks})
+	response := gin.H{"status": state, "checks": checks}
+	if s.health.Release != "" {
+		response["release"] = s.health.Release
+	}
+	c.JSON(status, response)
 }

@@ -4,10 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/domain"
@@ -24,6 +21,11 @@ type StudentCallReceipt struct {
 	BaseSource       *string   `json:"base_source"`
 	SchoolMultiplier *string   `json:"school_multiplier"`
 	ChargedCredits   *string   `json:"charged_credits"`
+	PendingCredits   *string   `json:"pending_credits"`
+	SettlementState  string    `json:"settlement_state"`
+	SettlementSource *string   `json:"settlement_source"`
+	ReasonCode       *string   `json:"reason_code"`
+	RecheckState     string    `json:"recheck_state"`
 	UsageState       *string   `json:"usage_state,omitempty"`
 	UsageReason      *string   `json:"usage_reason"`
 	InputTokens      *string   `json:"input_tokens"`
@@ -40,8 +42,9 @@ type StudentCallReceipt struct {
 // own calls, including collisions with calls using other providers.
 const studentCallReceiptSQL = `
 	WITH candidates AS MATERIALIZED (
-		SELECT c.id, c.request_id, c.model_id, c.model_name, c.created_at, c.beichen_dispatch_kind,
-		       c.beichen_state,c.beichen_credit_exact,c.beichen_base_credits,c.beichen_base_source,c.beichen_school_multiplier,
+		SELECT c.id, c.request_id, c.model_id, c.model_name, c.created_at, c.beichen_dispatch_kind, c.billing_state, c.outcome,
+		       c.beichen_state,c.beichen_credit_exact,c.student_credits,c.unresolved_credit_milli,
+		       c.beichen_review_reason,c.beichen_base_credits,c.beichen_base_source,c.beichen_school_multiplier,c.credit_milli,
 		       c.beichen_receipt_response_id,c.beichen_receipt_conflict,c.pricing_detail,c.usage_state,c.usage_reason,
 		       c.protocol,c.prompt_tokens,c.completion_tokens,c.total_tokens,c.cache_hit_tokens,c.cache_miss_tokens,
 		       c.cache_write_tokens,c.reasoning_tokens,c.tool_prompt_tokens
@@ -52,7 +55,22 @@ const studentCallReceiptSQL = `
 	)
 	SELECT c.request_id, m.model_id,c.model_name,c.created_at,
 	       CASE c.beichen_state WHEN 'reserved' THEN 'pending' ELSE c.beichen_state END,
-	       trim_scale(c.beichen_credit_exact)::text, trim_scale(r.actual_cost)::text, r.applied,
+	       CASE WHEN c.beichen_state='charged'
+	         THEN trim_scale(COALESCE(c.beichen_credit_exact,c.student_credits,c.credit_milli*0.001))::text
+	         WHEN c.beichen_state IS NULL AND c.billing_state='charged' THEN trim_scale(c.credit_milli*0.001)::text END,
+	       CASE WHEN c.beichen_state='pending_review' THEN trim_scale(c.unresolved_credit_milli::numeric)::text END,
+	       trim_scale(r.actual_cost)::text, r.applied,
+	       CASE WHEN c.beichen_state='charged' OR (c.beichen_state IS NULL AND c.billing_state='charged') THEN 'charged'
+	         WHEN c.beichen_state='pending_review' THEN 'pending_review'
+	         WHEN c.beichen_state='reserved' THEN 'pending'
+	         WHEN c.beichen_state='released' THEN 'released'
+	         ELSE c.billing_state END,
+	       CASE WHEN c.beichen_state='charged' OR (c.beichen_state IS NULL AND c.billing_state='charged')
+	         THEN COALESCE(c.beichen_base_source,'legacy') END,
+	       COALESCE(c.beichen_review_reason,c.usage_reason),
+	       CASE WHEN c.beichen_state='charged' OR (c.beichen_state IS NULL AND c.billing_state='charged') THEN 'completed'
+	         WHEN c.beichen_state='pending_review' THEN 'automatic'
+	         ELSE 'none' END,
 	       trim_scale(` + beichenBaseCreditsSQL + `)::text,
 	       coalesce(` + beichenBaseSourceSQL + `,CASE WHEN c.beichen_state='charged' THEN 'legacy' END),
 	       coalesce(c.beichen_school_multiplier,1)::text,c.usage_state,c.pricing_detail->>'amount_source',c.usage_reason,
@@ -71,16 +89,15 @@ func (s *Store) StudentCallReceipt(ctx context.Context, userID uuid.UUID, reques
 	notFound := domain.NewError(domain.CodeNotFound, "call receipt not found")
 	// The gateway accepts caller-supplied IDs up to 128 bytes and otherwise
 	// generates a UUIDv7. The lookup takes one decoded URL path segment.
-	if requestID == "" || len(requestID) > 128 || !utf8.ValidString(requestID) ||
-		strings.TrimSpace(requestID) != requestID || strings.ContainsRune(requestID, '/') ||
-		strings.ContainsFunc(requestID, unicode.IsControl) {
+	if !IsSafeRequestID(requestID) {
 		return StudentCallReceipt{}, notFound
 	}
 
 	receipt := StudentCallReceipt{Channel: "北辰"}
 	err := s.db.QueryRowContext(ctx, studentCallReceiptSQL, userID, requestID).Scan(
 		&receipt.RequestID, &receipt.ModelID, &receipt.ModelName, &receipt.CreatedAt, &receipt.BillingState,
-		&receipt.ChargedCredits, &receipt.ActualCost, &receipt.ReceiptApplied,
+		&receipt.ChargedCredits, &receipt.PendingCredits, &receipt.ActualCost, &receipt.ReceiptApplied,
+		&receipt.SettlementState, &receipt.SettlementSource, &receipt.ReasonCode, &receipt.RecheckState,
 		&receipt.BaseCredits, &receipt.BaseSource, &receipt.SchoolMultiplier, &receipt.UsageState, &receipt.AmountSource, &receipt.UsageReason,
 		&receipt.InputTokens, &receipt.OutputTokens, &receipt.CacheReadTokens, &receipt.CacheWriteTokens, &receipt.TotalTokens,
 	)

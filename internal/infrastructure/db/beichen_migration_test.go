@@ -32,6 +32,88 @@ VALUES ($1, 'legacy-call', now(), $1, $1, $1, $1, $1,
 	verifyBeichenMigrationUpgrade(t, ctx, conn, callID)
 }
 
+func TestBeichenReconciliationEvidenceMigrationPostgres(t *testing.T) {
+	ctx, conn := openMigrationTestDB(t)
+	files, err := embeddedMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := conn.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if _, err := prepareMigrationHistory(ctx, session, files); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		if file.name >= "0086" {
+			break
+		}
+		if err := applyMigration(ctx, session, file); err != nil {
+			t.Fatalf("apply baseline %s: %v", file.name, err)
+		}
+	}
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	provider, credential, actor := uuid.New(), uuid.New(), uuid.New()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := conn.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO providers(id,name,base_url,created_at,updated_at)
+VALUES($1,'Historical fixture','https://api.beichenapi.com',now(),now())`, provider)
+	exec(`INSERT INTO provider_credentials(id,provider_id,label,credential_ciphertext,created_at,updated_at)
+VALUES($1,$2,'Old Key','fixture',now(),now())`, credential, provider)
+	exec(`INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at)
+VALUES($1,'Teacher','teacher-fixture@example.test','fixture','teacher',now(),now())`, actor)
+	exec(`INSERT INTO beichen_daily_usage(provider_id,credential_id,day,model,requests,billed_upstream_micros,source,actor_id)
+VALUES($1,$2,'2026-11-18','exported',1,2000000,'export',$3),($1,$2,'2026-11-18','manual',1,1500000,'csv',$3)`, provider, credential, actor)
+	exec(`INSERT INTO billing_checks(provider_id,credential_id,day,model,local_credits,upstream_credits,diff_credits,status)
+VALUES($1,$2,'2026-11-18','exported',150,200,-50,'anomaly'),($1,$2,'2026-11-18','manual',150,150,0,'ok')`, provider, credential)
+	exec(`INSERT INTO beichen_usage_checkpoints(credential_id,revision,upstream_key_id,upstream_user_id,confirmed_through,page)
+VALUES($1,'2026-11-18 00:00+08',41,13,'2026-11-19 00:00+08',5)`, credential)
+	exec(`INSERT INTO beichen_receipt_scan_progress(credential_id,checkpoint) VALUES($1,'{"page":3}')`, credential)
+	exec(`INSERT INTO beichen_key_usage_days(credential_id,key_digest,day,unit,daily_usage,fetched_at,website_key_id,raw_website_pages)
+VALUES($1,sha256('fixture'::bytea),'2026-11-18','CNY','{"requests":1}',now(),41,'fixture')`, credential)
+	for range 2 {
+		if err := Migrate(ctx, conn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var correct bool
+	if err := conn.QueryRowContext(ctx, `SELECT
+ (SELECT currency='USD' FROM beichen_daily_usage WHERE credential_id=$1 AND model='exported') AND
+ (SELECT currency IS NULL FROM beichen_daily_usage WHERE credential_id=$1 AND model='manual') AND
+ (SELECT upstream_currency='USD' AND upstream_actual_cost=2 AND upstream_credits IS NULL AND diff_credits IS NULL
+    AND status='missing' FROM billing_checks WHERE credential_id=$1 AND model='exported') AND
+ (SELECT upstream_credits=150 AND diff_credits=0 AND status='ok' FROM billing_checks WHERE credential_id=$1 AND model='manual') AND
+ EXISTS (SELECT 1 FROM beichen_usage_checkpoints WHERE credential_id=$1 AND upstream_key_id=41 AND page=5 AND confirmed_through IS NOT NULL) AND
+ EXISTS (SELECT 1 FROM beichen_receipt_scan_progress WHERE credential_id=$1 AND checkpoint->>'page'='3') AND
+ EXISTS (SELECT 1 FROM beichen_key_usage_days WHERE credential_id=$1 AND website_key_id=41) AND
+ (SELECT count(*)=1 AND bool_and(length(checksum_sha256)=64) FROM schema_migrations
+   WHERE version='0091_beichen_page_rejections.sql') AND
+ to_regclass('beichen_page_rejections') IS NOT NULL`, credential).Scan(&correct); err != nil || !correct {
+		t.Fatalf("upgrade misclassified legacy currency or dropped archival state: %t, %v", correct, err)
+	}
+	for _, statement := range []struct {
+		query string
+		id    uuid.UUID
+	}{
+		{"DELETE FROM provider_credentials WHERE id=$1", credential},
+		{"DELETE FROM providers WHERE id=$1", provider},
+	} {
+		_, err := conn.ExecContext(ctx, statement.query, statement.id)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23503" {
+			t.Fatalf("foreign key did not protect financial history: %v", err)
+		}
+	}
+}
+
 func TestBeichenMigrationFrom0051PreservesPriceAndUsage(t *testing.T) {
 	ctx, conn := openMigrationTestDB(t)
 	applyMigrationTestBaseline(t, ctx, conn, "0052")

@@ -23,6 +23,14 @@ const messages: Partial<Record<BeichenWebsiteKeyInventory['status'], string>> = 
   unavailable: '本次未能读取北辰官网 Key，请核对网页登录状态后重试。',
 }
 const message = computed(() => inventory.value ? messages[inventory.value.status] : undefined)
+const matchIssueLabels: Record<string, string> = {
+  insufficient_key_evidence: '凭据证据不足',
+  multiple_school_credentials: '多个校内凭据匹配同一把官网 Key',
+  tied_website_candidates: '存在多个同等可信的官网 Key',
+}
+const matchIssues = computed(() => Object.entries(inventory.value?.match_issues ?? {})
+  .filter(([, count]) => count > 0)
+  .map(([code, count]) => ({ code, label: matchIssueLabels[code] ?? '匹配待核实', count })))
 const dateTime = new Intl.DateTimeFormat('zh-CN', {
   dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Shanghai',
 })
@@ -66,6 +74,11 @@ function toggled(event: Event) {
     </div>
     <p v-if="error" role="alert">{{ error }}</p>
     <p v-if="message" role="status" class="muted">{{ message }}</p>
+    <p v-if="inventory?.last_error" class="muted">{{ inventory.last_error }}</p>
+    <p v-if="inventory?.failed_page" class="muted">失败页码：第 {{ inventory.failed_page }} 页</p>
+    <ul v-if="matchIssues.length" aria-label="官网 Key 匹配问题">
+      <li v-for="issue in matchIssues" :key="issue.code">{{ issue.label }} · {{ issue.count }} 项</li>
+    </ul>
     <p v-if="inventory?.status === 'current' && inventory.keys.length === 0" class="muted">
       此北辰账号的 API 密钥列表为空。
     </p>

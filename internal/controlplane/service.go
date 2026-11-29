@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/access"
 	"github.com/starprince1234/Nebula-api/internal/beichen"
 	"github.com/starprince1234/Nebula-api/internal/catalog"
 	"github.com/starprince1234/Nebula-api/internal/domain"
@@ -19,8 +20,6 @@ import (
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/apikey"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/apikeyaudit"
-	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/project"
-	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/projectmember"
 	inframail "github.com/starprince1234/Nebula-api/internal/infrastructure/mail"
 	"github.com/starprince1234/Nebula-api/internal/usage"
 )
@@ -121,8 +120,8 @@ func UUID(value string) (uuid.UUID, error) {
 	return id, nil
 }
 
-func (s *Service) keyView(ctx context.Context, query *ent.APIKeyQuery) (APIKeyView, error) {
-	key, err := query.
+func withKeyViewEdges(query *ent.APIKeyQuery) *ent.APIKeyQuery {
+	return query.
 		WithOwner().
 		WithProject(func(projectQuery *ent.ProjectQuery) {
 			projectQuery.WithOrganization()
@@ -131,15 +130,30 @@ func (s *Service) keyView(ctx context.Context, query *ent.APIKeyQuery) (APIKeyVi
 			modelLinkQuery.WithModel()
 		}).
 		WithAudits(func(auditQuery *ent.APIKeyAuditQuery) {
-			auditQuery.Order(ent.Asc(apikeyaudit.FieldCreatedAt)).WithActor()
-		}).
-		Only(ctx)
+			auditQuery.Order(ent.Asc(apikeyaudit.FieldCreatedAt), ent.Asc(apikeyaudit.FieldID))
+		})
+}
+
+func readKeyViewRow(ctx context.Context, query *ent.APIKeyQuery) (*ent.APIKey, error) {
+	key, err := withKeyViewEdges(query).Only(ctx)
 	if ent.IsNotFound(err) {
-		return APIKeyView{}, domain.NewError(domain.CodeNotFound, "API key not found")
+		return nil, domain.NewError(domain.CodeNotFound, "API key not found")
 	}
 	if err != nil {
-		return APIKeyView{}, domain.WrapError(domain.CodeDependencyUnavailable, "query API key", err)
+		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "query API key", err)
 	}
+	return key, nil
+}
+
+func (s *Service) keyView(ctx context.Context, query *ent.APIKeyQuery) (APIKeyView, error) {
+	key, err := readKeyViewRow(ctx, query)
+	if err != nil {
+		return APIKeyView{}, err
+	}
+	return s.buildKeyView(ctx, key)
+}
+
+func (s *Service) buildKeyView(ctx context.Context, key *ent.APIKey) (APIKeyView, error) {
 	modelIDs := make([]uuid.UUID, 0, len(key.Edges.Models))
 	for _, link := range key.Edges.Models {
 		if link.Edges.Model != nil {
@@ -190,9 +204,7 @@ func makeAPIKeyView(key *ent.APIKey, protocols map[uuid.UUID][]catalog.ProtocolC
 		item := AuditView{
 			Action: string(audit.Action), Comment: audit.Comment, CreatedAt: audit.CreatedAt,
 		}
-		if audit.Edges.Actor != nil {
-			item.ActorRole = string(audit.Edges.Actor.Role)
-		}
+		item.ActorRole, _, _ = strings.Cut(item.Action, "_")
 		view.Audits = append(view.Audits, item)
 	}
 	view.Progress = progressForStatus(view.Status, view.Audits)
@@ -226,15 +238,19 @@ func progressForStatus(status string, audits []AuditView) ProgressView {
 	}
 }
 
-func (s *Service) publishKeyStatus(ctx context.Context, ownerID uuid.UUID, keyID uuid.UUID, status string, updatedAt time.Time) {
+func (s *Service) publishKeyStatus(ctx context.Context, ownerID uuid.UUID, keyID uuid.UUID, status string, updatedAt time.Time, action ...string) {
 	if s.cache == nil {
 		return
 	}
-	_ = s.cache.PublishUserEvent(ctx, ownerID.String(), "api_key.status_changed", map[string]any{
+	data := map[string]any{
 		"api_key_id": keyID.String(),
 		"status":     status,
 		"updated_at": updatedAt.UTC(),
-	})
+	}
+	if len(action) > 0 {
+		data["action"] = action[0]
+	}
+	_ = s.cache.PublishUserEvent(ctx, ownerID.String(), "api_key.status_changed", data)
 }
 
 func keyStatus(status string) (apikey.Status, error) {
@@ -269,7 +285,24 @@ func (s *Service) StudentRecentCalls(ctx context.Context, userID uuid.UUID, star
 }
 
 func (s *Service) MentorProjectUsage(ctx context.Context, mentorID, projectID uuid.UUID, month time.Time) (usage.ProjectUsage, error) {
-	responsible, err := s.db.ProjectMember.Query().Where(projectmember.ProjectIDEQ(projectID), projectmember.UserIDEQ(mentorID)).Exist(ctx)
+	var organizationID uuid.UUID
+	err := s.sqlDB.QueryRowContext(ctx, `
+		SELECT p.organization_id FROM projects p JOIN organizations o ON o.id=p.organization_id
+		WHERE p.id=$1 AND p.status='active' AND o.status='active'`, projectID).Scan(&organizationID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return usage.ProjectUsage{}, domain.NewError(domain.CodeNotFound, "project not found")
+	}
+	if err != nil {
+		return usage.ProjectUsage{}, domain.WrapError(domain.CodeDependencyUnavailable, "query project organization", err)
+	}
+	allowed, err := s.hasMentorOrganizationAccess(ctx, mentorID, organizationID)
+	if err != nil {
+		return usage.ProjectUsage{}, err
+	}
+	if !allowed {
+		return usage.ProjectUsage{}, domain.NewError(domain.CodeMentorNotInOrganization, "mentor does not belong to the organization")
+	}
+	responsible, err := access.HasProjectMentor(ctx, s.sqlDB, projectID, mentorID)
 	if err != nil {
 		return usage.ProjectUsage{}, domain.WrapError(domain.CodeDependencyUnavailable, "query mentor responsibility", err)
 	}
@@ -298,11 +331,8 @@ func (s *Service) MentorInput(ctx context.Context, mentorID, callID uuid.UUID) (
 	return s.usage.MentorInput(ctx, mentorID, callID)
 }
 
-func (s *Service) UpdateMentorKeyQuota(ctx context.Context, mentorID, keyID uuid.UUID, quota int64, reason string) error {
-	if quota < 0 || quota > domain.MaxCreditMilli {
-		return domain.NewError(domain.CodeValidation, "quota is required")
-	}
-	if err := s.usage.UpdateKeyQuota(ctx, mentorID, keyID, quota, strings.TrimSpace(reason)); err != nil {
+func (s *Service) UpdateMentorKeyQuota(ctx context.Context, mentorID, keyID uuid.UUID, change usage.MemberQuotaChange) error {
+	if err := s.usage.UpdateKeyQuota(ctx, mentorID, keyID, change); err != nil {
 		var appErr *domain.Error
 		if errors.As(err, &appErr) {
 			return err
@@ -313,11 +343,7 @@ func (s *Service) UpdateMentorKeyQuota(ctx context.Context, mentorID, keyID uuid
 }
 
 func (s *Service) populateMemberQuota(ctx context.Context, view *APIKeyView) error {
-	switch view.Status {
-	case domain.KeyPendingMentor, domain.KeyPendingTeacher, domain.KeyRejected:
-		return nil
-	}
-	if view.Applicant.ID == "" || view.Project.ID == "" {
+	if !keyShowsMemberQuota(view.Status) || view.Applicant.ID == "" || view.Project.ID == "" {
 		return nil
 	}
 	ownerID, err := uuid.Parse(view.Applicant.ID)
@@ -328,47 +354,33 @@ func (s *Service) populateMemberQuota(ctx context.Context, view *APIKeyView) err
 	if err != nil {
 		return domain.NewError(domain.CodeValidation, "invalid project ID")
 	}
-	if err := s.usage.EnsureCurrentBuckets(ctx); err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "ensure credit buckets", err)
-	}
-	quota, charged, pending, err := s.usage.MemberMonthCredits(ctx, projectID, ownerID, time.Now())
+	balances, err := s.usage.MemberMonthCredits(ctx, ownerID, []uuid.UUID{projectID}, s.now())
 	if err != nil {
 		return domain.WrapError(domain.CodeDependencyUnavailable, "query member quota", err)
 	}
-	if quota == 0 && charged == 0 && pending == 0 {
-		return nil
+	if balance, found := balances[projectID]; found {
+		setKeyMemberQuota(view, balance)
 	}
-	formattedQuota := domain.FormatCredits(quota)
-	formattedUsed := domain.FormatCredits(charged)
-	formattedPending := domain.FormatCredits(pending)
-	view.MemberMonthlyCredits = &formattedQuota
-	view.MemberUsedCredits = &formattedUsed
-	view.MemberPendingCredits = &formattedPending
 	return nil
+}
+
+func keyShowsMemberQuota(status string) bool {
+	return status == domain.KeyApproved || status == domain.KeyActive || status == domain.KeyInactive
+}
+
+func setKeyMemberQuota(view *APIKeyView, balance usage.MemberMonthBalance) {
+	view.MemberMonthlyCredits = &balance.Quota
+	view.MemberUsedCredits = &balance.Charged
+	view.MemberPendingCredits = &balance.Pending
+	view.AvailableEffective = &balance.Available
 }
 
 func (s *Service) TeacherProjectUsage(ctx context.Context, projectID uuid.UUID, month time.Time) (usage.ProjectUsage, error) {
 	return s.usage.ProjectUsage(ctx, projectID, month)
 }
 
-func (s *Service) TeacherProjectSpend(ctx context.Context, month time.Time, organizationID, query string) ([]usage.ProjectUsage, error) {
-	projects, err := s.db.Project.Query().WithOrganization().Order(ent.Asc(project.FieldName)).All(ctx)
-	if err != nil {
-		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "list project spend", err)
-	}
-	result := make([]usage.ProjectUsage, 0, len(projects))
-	for _, p := range projects {
-		if organizationID != "" && p.OrganizationID.String() != organizationID {
-			continue
-		}
-		if query != "" && !strings.Contains(strings.ToLower(p.Name), strings.ToLower(query)) {
-			continue
-		}
-		item, err := s.usage.ProjectUsage(ctx, p.ID, month)
-		if err != nil {
-			continue
-		}
-		result = append(result, item)
-	}
-	return result, nil
+func (s *Service) TeacherProjectSpend(ctx context.Context, month time.Time, organizationID, query string) (ProjectReadResult[usage.ProjectUsage], error) {
+	return readProjectList(ctx, s.db, month, organizationID, query, func(p *ent.Project) (usage.ProjectUsage, error) {
+		return s.usage.ProjectUsage(ctx, p.ID, month)
+	})
 }

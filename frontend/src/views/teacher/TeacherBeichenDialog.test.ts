@@ -43,6 +43,7 @@ const overview: BeichenOverview = {
     { ...comparisonRow, model: 'manual-model', upstream_usage_source: 'csv' },
     {
       ...comparisonRow, model: 'export-model', upstream_usage_source: 'export',
+      upstream_actual_cost: '0.000002', upstream_currency: 'USD',
       trial_credits: '0.00000043', charged_credits: '0.000000123456789', pending_review_calls: 2,
     },
     {
@@ -134,8 +135,8 @@ describe('兼容旧版北辰维护组件', () => {
     await flushPromises()
     expect(request).toHaveBeenCalledWith(path + '?day=2026-11-16', expect.anything())
     expect(compare.text()).toContain('账期 2026-11-16')
-    expect(compare.text()).toContain('估算 0.00001 单位')
-    expect(compare.text()).toContain('账单 0 单位')
+    expect(compare.text()).toContain('估算 0.00001 北辰余额单位')
+    expect(compare.text()).toContain('账单 0 北辰余额单位')
     expect(compare.text()).toContain('0.003 credit')
     expect(compare.text()).toContain('北辰 —')
     const rows = compare.findAll('tbody tr')
@@ -146,6 +147,7 @@ describe('兼容旧版北辰维护组件', () => {
     expect(rows[3].get('td:last-child').text()).toContain('待核账 0 条')
     const billCells = rows.map(row => row.get('td:nth-last-child(3)'))
     expect(billCells.slice(0, 3).map(cell => cell.get('small').text())).toEqual(['自动同步', '手工汇总', '导入明细（待核对）'])
+    expect(billCells[2].text()).toContain('账单 0.000002 USD')
     expect(billCells[3].text()).toContain('账单 —')
     expect(billCells[3].find('small').exists()).toBe(false)
 
@@ -248,9 +250,8 @@ describe('兼容旧版北辰维护组件', () => {
     await credential.setValue('key-1')
     await kind.setValue('usage_export')
     expect(importer.text()).toContain('已经结束的完整北京时间账日')
-    expect(importer.text()).toContain('整日以自动日账为准')
-    expect(importer.text()).toContain('已有手工日汇总也优先')
-    expect(importer.text()).toContain('后续同步到的自动日账可替代补账')
+    expect(importer.text()).toContain('Billed Cost 保留美元金额，人民币差额留空')
+    expect(importer.text()).toContain('使用官网日账和对应模型的手工更正')
     const form = importer.get('form')
     const file = importer.get('input[type="file"]')
     const confirm = importer.get('input[type="checkbox"]')

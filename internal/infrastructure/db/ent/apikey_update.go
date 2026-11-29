@@ -78,6 +78,53 @@ func (_u *APIKeyUpdate) ClearKeyHash() *APIKeyUpdate {
 	return _u
 }
 
+// SetKeyCiphertext sets the "key_ciphertext" field.
+func (_u *APIKeyUpdate) SetKeyCiphertext(v []byte) *APIKeyUpdate {
+	_u.mutation.SetKeyCiphertext(v)
+	return _u
+}
+
+// ClearKeyCiphertext clears the value of the "key_ciphertext" field.
+func (_u *APIKeyUpdate) ClearKeyCiphertext() *APIKeyUpdate {
+	_u.mutation.ClearKeyCiphertext()
+	return _u
+}
+
+// SetKeyVersion sets the "key_version" field.
+func (_u *APIKeyUpdate) SetKeyVersion(v int64) *APIKeyUpdate {
+	_u.mutation.ResetKeyVersion()
+	_u.mutation.SetKeyVersion(v)
+	return _u
+}
+
+// SetNillableKeyVersion sets the "key_version" field if the given value is not nil.
+func (_u *APIKeyUpdate) SetNillableKeyVersion(v *int64) *APIKeyUpdate {
+	if v != nil {
+		_u.SetKeyVersion(*v)
+	}
+	return _u
+}
+
+// AddKeyVersion adds value to the "key_version" field.
+func (_u *APIKeyUpdate) AddKeyVersion(v int64) *APIKeyUpdate {
+	_u.mutation.AddKeyVersion(v)
+	return _u
+}
+
+// SetLegacyNameDuplicate sets the "legacy_name_duplicate" field.
+func (_u *APIKeyUpdate) SetLegacyNameDuplicate(v bool) *APIKeyUpdate {
+	_u.mutation.SetLegacyNameDuplicate(v)
+	return _u
+}
+
+// SetNillableLegacyNameDuplicate sets the "legacy_name_duplicate" field if the given value is not nil.
+func (_u *APIKeyUpdate) SetNillableLegacyNameDuplicate(v *bool) *APIKeyUpdate {
+	if v != nil {
+		_u.SetLegacyNameDuplicate(*v)
+	}
+	return _u
+}
+
 // SetKeyPrefix sets the "key_prefix" field.
 func (_u *APIKeyUpdate) SetKeyPrefix(v string) *APIKeyUpdate {
 	_u.mutation.SetKeyPrefix(v)
@@ -374,6 +421,11 @@ func (_u *APIKeyUpdate) check() error {
 			return &ValidationError{Name: "status", err: fmt.Errorf(`ent: validator failed for field "APIKey.status": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.KeyVersion(); ok {
+		if err := apikey.KeyVersionValidator(v); err != nil {
+			return &ValidationError{Name: "key_version", err: fmt.Errorf(`ent: validator failed for field "APIKey.key_version": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.KeyPrefix(); ok {
 		if err := apikey.KeyPrefixValidator(v); err != nil {
 			return &ValidationError{Name: "key_prefix", err: fmt.Errorf(`ent: validator failed for field "APIKey.key_prefix": %w`, err)}
@@ -429,6 +481,21 @@ func (_u *APIKeyUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if _u.mutation.KeyHashCleared() {
 		_spec.ClearField(apikey.FieldKeyHash, field.TypeBytes)
+	}
+	if value, ok := _u.mutation.KeyCiphertext(); ok {
+		_spec.SetField(apikey.FieldKeyCiphertext, field.TypeBytes, value)
+	}
+	if _u.mutation.KeyCiphertextCleared() {
+		_spec.ClearField(apikey.FieldKeyCiphertext, field.TypeBytes)
+	}
+	if value, ok := _u.mutation.KeyVersion(); ok {
+		_spec.SetField(apikey.FieldKeyVersion, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedKeyVersion(); ok {
+		_spec.AddField(apikey.FieldKeyVersion, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.LegacyNameDuplicate(); ok {
+		_spec.SetField(apikey.FieldLegacyNameDuplicate, field.TypeBool, value)
 	}
 	if value, ok := _u.mutation.KeyPrefix(); ok {
 		_spec.SetField(apikey.FieldKeyPrefix, field.TypeString, value)
@@ -670,6 +737,53 @@ func (_u *APIKeyUpdateOne) SetKeyHash(v []byte) *APIKeyUpdateOne {
 // ClearKeyHash clears the value of the "key_hash" field.
 func (_u *APIKeyUpdateOne) ClearKeyHash() *APIKeyUpdateOne {
 	_u.mutation.ClearKeyHash()
+	return _u
+}
+
+// SetKeyCiphertext sets the "key_ciphertext" field.
+func (_u *APIKeyUpdateOne) SetKeyCiphertext(v []byte) *APIKeyUpdateOne {
+	_u.mutation.SetKeyCiphertext(v)
+	return _u
+}
+
+// ClearKeyCiphertext clears the value of the "key_ciphertext" field.
+func (_u *APIKeyUpdateOne) ClearKeyCiphertext() *APIKeyUpdateOne {
+	_u.mutation.ClearKeyCiphertext()
+	return _u
+}
+
+// SetKeyVersion sets the "key_version" field.
+func (_u *APIKeyUpdateOne) SetKeyVersion(v int64) *APIKeyUpdateOne {
+	_u.mutation.ResetKeyVersion()
+	_u.mutation.SetKeyVersion(v)
+	return _u
+}
+
+// SetNillableKeyVersion sets the "key_version" field if the given value is not nil.
+func (_u *APIKeyUpdateOne) SetNillableKeyVersion(v *int64) *APIKeyUpdateOne {
+	if v != nil {
+		_u.SetKeyVersion(*v)
+	}
+	return _u
+}
+
+// AddKeyVersion adds value to the "key_version" field.
+func (_u *APIKeyUpdateOne) AddKeyVersion(v int64) *APIKeyUpdateOne {
+	_u.mutation.AddKeyVersion(v)
+	return _u
+}
+
+// SetLegacyNameDuplicate sets the "legacy_name_duplicate" field.
+func (_u *APIKeyUpdateOne) SetLegacyNameDuplicate(v bool) *APIKeyUpdateOne {
+	_u.mutation.SetLegacyNameDuplicate(v)
+	return _u
+}
+
+// SetNillableLegacyNameDuplicate sets the "legacy_name_duplicate" field if the given value is not nil.
+func (_u *APIKeyUpdateOne) SetNillableLegacyNameDuplicate(v *bool) *APIKeyUpdateOne {
+	if v != nil {
+		_u.SetLegacyNameDuplicate(*v)
+	}
 	return _u
 }
 
@@ -982,6 +1096,11 @@ func (_u *APIKeyUpdateOne) check() error {
 			return &ValidationError{Name: "status", err: fmt.Errorf(`ent: validator failed for field "APIKey.status": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.KeyVersion(); ok {
+		if err := apikey.KeyVersionValidator(v); err != nil {
+			return &ValidationError{Name: "key_version", err: fmt.Errorf(`ent: validator failed for field "APIKey.key_version": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.KeyPrefix(); ok {
 		if err := apikey.KeyPrefixValidator(v); err != nil {
 			return &ValidationError{Name: "key_prefix", err: fmt.Errorf(`ent: validator failed for field "APIKey.key_prefix": %w`, err)}
@@ -1054,6 +1173,21 @@ func (_u *APIKeyUpdateOne) sqlSave(ctx context.Context) (_node *APIKey, err erro
 	}
 	if _u.mutation.KeyHashCleared() {
 		_spec.ClearField(apikey.FieldKeyHash, field.TypeBytes)
+	}
+	if value, ok := _u.mutation.KeyCiphertext(); ok {
+		_spec.SetField(apikey.FieldKeyCiphertext, field.TypeBytes, value)
+	}
+	if _u.mutation.KeyCiphertextCleared() {
+		_spec.ClearField(apikey.FieldKeyCiphertext, field.TypeBytes)
+	}
+	if value, ok := _u.mutation.KeyVersion(); ok {
+		_spec.SetField(apikey.FieldKeyVersion, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedKeyVersion(); ok {
+		_spec.AddField(apikey.FieldKeyVersion, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.LegacyNameDuplicate(); ok {
+		_spec.SetField(apikey.FieldLegacyNameDuplicate, field.TypeBool, value)
 	}
 	if value, ok := _u.mutation.KeyPrefix(); ok {
 		_spec.SetField(apikey.FieldKeyPrefix, field.TypeString, value)

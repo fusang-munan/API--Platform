@@ -155,7 +155,7 @@ func TestStudentCallReceiptRequiresAuthentication(t *testing.T) {
 	server := NewServer(nil, nil, nil, nil, HealthDependencies{}, Config{})
 	w := httptest.NewRecorder()
 	server.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet,
-		"/api/v1/student/usage/calls/018a0000-0000-7000-8000-000000000001", nil))
+		"https://school.example/api/v1/student/usage/calls/018a0000-0000-7000-8000-000000000001", nil))
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("status %d, want 401", w.Code)
 	}
@@ -184,7 +184,7 @@ func TestBeichenTeacherRoutesRequireLogin(t *testing.T) {
 		{http.MethodPost, base + "/import"},
 	} {
 		response := httptest.NewRecorder()
-		server.Handler().ServeHTTP(response, httptest.NewRequest(route.method, route.path, nil))
+		server.Handler().ServeHTTP(response, httptest.NewRequest(route.method, "https://school.example"+route.path, nil))
 		if response.Code != http.StatusUnauthorized {
 			t.Errorf("%s %s = %d, want 401", route.method, route.path, response.Code)
 		}

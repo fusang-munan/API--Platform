@@ -5,10 +5,10 @@ import (
 	"errors"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/access"
 	"github.com/starprince1234/Nebula-api/internal/domain"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/apikey"
-	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/projectmember"
 )
 
 // FinalizeKeyApproval allocates project quota and moves a key from
@@ -27,10 +27,7 @@ func (s *Service) FinalizeKeyApproval(ctx context.Context, mentorID, keyID uuid.
 	if err != nil {
 		return uuid.Nil, domain.WrapError(domain.CodeDependencyUnavailable, "query API key", err)
 	}
-	responsible, err := s.db.ProjectMember.Query().Where(
-		projectmember.ProjectIDEQ(key.ProjectID),
-		projectmember.UserIDEQ(mentorID),
-	).Exist(ctx)
+	responsible, err := access.HasProjectMentor(ctx, s.sqlDB, key.ProjectID, mentorID)
 	if err != nil {
 		return uuid.Nil, domain.WrapError(domain.CodeDependencyUnavailable, "query mentor responsibility", err)
 	}

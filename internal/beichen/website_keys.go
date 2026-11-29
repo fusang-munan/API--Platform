@@ -45,13 +45,13 @@ type WebsiteKeyInventory struct {
 
 type websiteKeyObservation struct {
 	keys         []listedKey
-	tokenVersion []byte
+	session      websiteSessionVersion
 }
 
 func (s *Service) readWebsiteKeys(ctx context.Context, provider uuid.UUID) (websiteKeyObservation, error) {
 	return readWithWebsiteKeySession(ctx, s, provider, s.panelToken, func(session panelAuthorization) (websiteKeyObservation, error) {
 		keys, err := s.fetchWebsiteKeys(ctx, session.bearer)
-		return websiteKeyObservation{keys: keys, tokenVersion: session.tokenVersion}, err
+		return websiteKeyObservation{keys: keys}, err
 	})
 }
 
@@ -68,9 +68,8 @@ func readWithWebsiteKeySession[T any](ctx context.Context, s *Service, provider 
 	if !s.WebSessionConfigured() {
 		return zero, errPanelAccountMissing
 	}
-	return readWithCapturedWebSession(ctx, s, func(bearer string) (T, error) {
-		return read(panelAuthorization{bearer: bearer})
-	})
+	authorization.delivered = true
+	return readWithPanelSession(ctx, s, provider, authorization, true, read)
 }
 
 func (s *Service) fetchWebsiteKeys(ctx context.Context, bearer string) ([]listedKey, error) {

@@ -52,7 +52,7 @@ func TestBillingSyncReadsKeyCatalogPostgres(t *testing.T) {
 			for _, name := range tc.actual {
 				entries = append(entries, fmt.Sprintf(`{"id":%q}`, name))
 			}
-			return reply(http.StatusOK, `{"data":[`+strings.Join(entries, ",")+`]}`)
+			return reply(http.StatusOK, fmt.Sprintf(`{"data":[%s],"total":%d}`, strings.Join(entries, ","), len(entries)))
 		}
 		if req.URL.Host == publicKeyHost && token == "Bearer "+bearer {
 			switch req.URL.Path {

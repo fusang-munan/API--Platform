@@ -51,7 +51,7 @@ export function studentSpend(projects: ProjectUsage[]) {
   const students = new Map<string, Array<{ project: ProjectUsage; member: MemberUsage }>>()
   for (const project of projects) {
     for (const member of project.members) {
-      if (member.is_student === false) continue
+      if (!member.is_student && member.student_status !== 'disabled') continue
       const entry = { project, member }
       const group = students.get(member.user_id)
       if (group) group.push(entry)

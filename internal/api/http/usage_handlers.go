@@ -18,6 +18,28 @@ func monthQuery(c *gin.Context) (time.Time, error) {
 	return usage.ParseMonth(strings.TrimSpace(c.Query("month")), time.Now())
 }
 
+func quotaMonthInput(value string) (time.Time, error) {
+	if strings.TrimSpace(value) == "" {
+		return time.Time{}, domain.NewError(domain.CodeValidation, "month is required")
+	}
+	now := time.Now()
+	month, err := usage.ParseMonth(strings.TrimSpace(value), now)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !month.Equal(usage.Month(now)) {
+		return time.Time{}, domain.NewError(domain.CodeInvalidTransition, "账月已变化，请读取本月额度后重试")
+	}
+	return month, nil
+}
+
+func respondProjectList[T any](c *gin.Context, rows controlplane.ProjectReadResult[T]) {
+	c.JSON(http.StatusOK, gin.H{
+		"data": rows.Items, "request_id": requestID(c),
+		"meta": gin.H{"next_cursor": nil, "partial": len(rows.Errors) > 0, "errors": rows.Errors},
+	})
+}
+
 func reportRangeQuery(c *gin.Context) (string, bool) {
 	value := c.DefaultQuery("range", "all")
 	if value == "" {
@@ -61,6 +83,7 @@ func (s *Server) teacherModelUsage(c *gin.Context) {
 }
 
 func (s *Server) studentUsage(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	month, err := monthQuery(c)
 	if err != nil {
 		writeError(c, err)
@@ -98,11 +121,6 @@ func (s *Server) studentRecentCalls(c *gin.Context) {
 	if !ok {
 		return
 	}
-	start, err := usage.StudentRecentStart(value, time.Now())
-	if err != nil {
-		writeError(c, err)
-		return
-	}
 	limit := 20
 	if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
 		parsed, parseErr := strconv.Atoi(raw)
@@ -112,12 +130,29 @@ func (s *Server) studentRecentCalls(c *gin.Context) {
 		}
 		limit = parsed
 	}
-	cursor, err := usage.DecodeCursor(c.Query("cursor"))
+	cursor, err := usage.DecodeStudentRecentCursor(c.Query("cursor"))
 	if err != nil {
 		writeError(c, err)
 		return
 	}
-	v, err := s.service.StudentRecentCalls(c.Request.Context(), identity(c).UserID, start, cursor, limit)
+	windowRange := value
+	var start, end *time.Time
+	if cursor != nil && cursor.Range != "" {
+		windowRange, start, end = cursor.Range, cursor.RangeStart, cursor.RangeEnd
+	} else {
+		anchor := time.Now()
+		if cursor != nil {
+			// Legacy cursors identify a call from the first page. Rebuild that
+			// page's Beijing day/month so upgrades during pagination stay stable.
+			anchor = cursor.CreatedAt
+		}
+		start, end, err = usage.StudentRecentBounds(value, anchor)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+	}
+	v, err := s.service.StudentRecentCallsWindow(c.Request.Context(), identity(c).UserID, windowRange, start, end, cursor, limit)
 	if err != nil {
 		writeError(c, err)
 		return
@@ -126,6 +161,7 @@ func (s *Server) studentRecentCalls(c *gin.Context) {
 }
 
 func (s *Server) studentCallReceipt(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	v, err := s.service.StudentCallReceipt(c.Request.Context(), identity(c).UserID, c.Param("request_id"))
 	if err != nil {
 		writeError(c, err)
@@ -157,19 +193,11 @@ func (s *Server) updateMentorKeyQuota(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var input struct {
-		MonthlyCredits    string `json:"monthly_credits" binding:"required"`
-		QuotaChangeReason string `json:"quota_change_reason"`
-	}
-	if !bindJSON(c, &input) {
+	change, ok := bindMemberQuotaChange(c)
+	if !ok {
 		return
 	}
-	quota, err := domain.ParseCredits(input.MonthlyCredits)
-	if err != nil {
-		writeError(c, err)
-		return
-	}
-	if err := s.service.UpdateMentorKeyQuota(c.Request.Context(), identity(c).UserID, id, quota, input.QuotaChangeReason); err != nil {
+	if err := s.service.UpdateMentorKeyQuota(c.Request.Context(), identity(c).UserID, id, change); err != nil {
 		writeError(c, err)
 		return
 	}
@@ -185,23 +213,43 @@ func (s *Server) updateTeacherMemberQuota(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var input struct {
-		MonthlyCredits string `json:"monthly_credits" binding:"required"`
-		Reason         string `json:"quota_change_reason" binding:"max=1000"`
-		IncreaseOnly   bool   `json:"increase_only"`
-	}
-	if !bindJSON(c, &input) {
+	change, ok := bindMemberQuotaChange(c)
+	if !ok {
 		return
 	}
-	quota, err := domain.ParseCredits(input.MonthlyCredits)
-	if err == nil {
-		err = s.service.UpdateTeacherMemberQuota(c.Request.Context(), identity(c).UserID, projectID, userID, quota, input.Reason, input.IncreaseOnly)
-	}
-	if err != nil {
+	if err := s.service.UpdateTeacherMemberQuota(c.Request.Context(), identity(c).UserID, projectID, userID, change); err != nil {
 		writeError(c, err)
 		return
 	}
 	c.Status(http.StatusNoContent)
+}
+
+func bindMemberQuotaChange(c *gin.Context) (usage.MemberQuotaChange, bool) {
+	var input struct {
+		MonthlyCredits string `json:"monthly_credits" binding:"required"`
+		Expected       string `json:"expected_monthly_credits" binding:"required"`
+		Month          string `json:"month" binding:"required"`
+		Reason         string `json:"quota_change_reason" binding:"max=1000"`
+		IncreaseOnly   bool   `json:"increase_only"`
+	}
+	var change usage.MemberQuotaChange
+	if !bindJSON(c, &input) {
+		return change, false
+	}
+	var err error
+	change.Quota, err = domain.ParseCredits(input.MonthlyCredits)
+	if err == nil {
+		change.Expected, err = domain.ParseCredits(input.Expected)
+	}
+	if err == nil {
+		change.Month, err = quotaMonthInput(input.Month)
+	}
+	if err != nil {
+		writeError(c, err)
+		return change, false
+	}
+	change.Reason, change.IncreaseOnly = input.Reason, input.IncreaseOnly
+	return change, true
 }
 func parseLogFilter(c *gin.Context) (usage.LogFilter, error) {
 	f := usage.LogFilter{Status: strings.TrimSpace(c.Query("status")), Limit: 50}
@@ -346,5 +394,5 @@ func (s *Server) teacherProjectSpend(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	respondList(c, rows)
+	respondProjectList(c, rows)
 }

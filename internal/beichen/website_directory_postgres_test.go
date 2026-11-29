@@ -148,7 +148,7 @@ WHERE d.provider_id=$1 GROUP BY d.platforms`, provider).Scan(&platformCount, &oc
 		t.Fatal(err)
 	}
 	both := overview()
-	if len(both.ModelCatalog) != 22 || len(both.WebsiteOnlyModels) != 14 || both.WebsiteOnlyStatus != "compared" {
+	if len(both.ModelCatalog) != 22 || len(both.WebsiteOnlyModels) != 14 || both.WebsiteOnlyStatus != "unverified" {
 		t.Fatalf("官网与 Key 合并计数不符: %d 个模型，%d 个仅官网，状态 %s", len(both.ModelCatalog), len(both.WebsiteOnlyModels), both.WebsiteOnlyStatus)
 	}
 	if row := findModel(both, "gpt-6.1-sol"); row.Source != "both" || row.KeyCount != 2 ||

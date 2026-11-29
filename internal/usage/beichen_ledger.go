@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -29,11 +30,13 @@ func (s *Store) PrepareDispatch(ctx context.Context, callID uuid.UUID, route Cal
 		) THEN 1.10 ELSE 1 END END,
 		beichen_dispatch_kind=$2,beichen_dispatch_at=$5,
 		beichen_dispatch_credential_id=$3,beichen_dispatch_model=NULLIF($4,''),
+		beichen_dispatch_quote=CASE WHEN $2='beichen' THEN beichen_dispatch_quote_at($3,$4,$5) END,
+		upstream_model_name=COALESCE(NULLIF($9,''),upstream_model_name),
 		reasoning_effort=CASE WHEN $2='beichen' THEN $7::text ELSE reasoning_effort END,
 		cache_ttl=CASE WHEN $2='beichen' THEN NULLIF($8,'') ELSE cache_ttl END,
 		lease_expires_at=clock_timestamp()+interval '15 minutes'
-		WHERE id=$1 AND billing_state='pending'`, callID, kind, nullableUUID(route.CredentialID), route.UpstreamModelName,
-		time.Now().UTC().Truncate(time.Microsecond), nullableUUID(route.ProviderID), route.ReasoningEffort, route.CacheTTL)
+		WHERE id=$1 AND billing_state='pending'`, callID, kind, nullableUUID(route.CredentialID), route.priceModel(),
+		time.Now().UTC().Truncate(time.Microsecond), nullableUUID(route.ProviderID), route.ReasoningEffort, route.CacheTTL, route.UpstreamModelName)
 	return requireLedgerRow(result, err)
 }
 
@@ -107,9 +110,16 @@ func finishRoutedCall(ctx context.Context, tx *sql.Tx, callID uuid.UUID, success
 	if legacyCharge {
 		next, billing, reason = "released", "charged", ""
 	}
+	// A reservation that included a Beichen candidate but actually dispatched
+	// through a legacy route never consumed Beichen balance. Its terminal
+	// failure must release the hold instead of consuming the student's manual
+	// review quota as unconfirmed dispatch.
+	if kind == "legacy" && route.ProviderID != uuid.Nil && !route.Beichen && !legacyCharge {
+		next, billing, reason = "released", "failed", ""
+	}
 	var priceAt sql.NullTime
 	if route.Beichen && kind == "beichen" && credential.Valid && credential.UUID == route.CredentialID &&
-		model != "" && model == route.UpstreamModelName && dispatchAt.Valid &&
+		model != "" && strings.EqualFold(model, route.priceModel()) && dispatchAt.Valid &&
 		!route.SentAt.Before(dispatchAt.Time) {
 		priceAt = sql.NullTime{Time: route.SentAt, Valid: true}
 		if next == "pending_review" {
@@ -206,30 +216,20 @@ func pendingHeadroom(ctx context.Context, tx *sql.Tx, callID uuid.UUID) (int64, 
 	return headroom, err
 }
 
-// Use the same dispatch-time snapshot and credential validation as beichen_price_at.
-// Applying the validity checks after LIMIT prevents a fallback to a superseded quote.
-const beichenConditionQuoteJoin = `
-	LEFT JOIN LATERAL (
-		SELECT NULLIF(s.model_pricing -> c.beichen_dispatch_model,'null'::jsonb) AS terms,
-			m.id AS multiplier_version,m.multiplier
-		FROM (
-			SELECT * FROM beichen_panel_snapshots
-			WHERE credential_id=c.beichen_dispatch_credential_id
-				AND effective_at<=COALESCE(c.beichen_price_at,c.sent_at)
-			ORDER BY effective_at DESC LIMIT 1
-		) s
-		LEFT JOIN beichen_multiplier_versions m ON m.id=s.multiplier_version
-			AND m.credential_id=s.credential_id AND m.effective_at<=s.effective_at
-		WHERE COALESCE(c.beichen_price_at,c.sent_at)<s.expires_at AND NOT EXISTS (
-			SELECT 1 FROM provider_credentials credential WHERE credential.id=s.credential_id
-				AND credential.updated_at<=COALESCE(c.beichen_price_at,c.sent_at)
-				AND NOT COALESCE(s.credential_ciphertext_sha256=sha256(credential.credential_ciphertext),
-					s.credential_revision=credential.updated_at)
-		)
-	) quote ON true`
+// Only calls recorded before dispatch snapshots were introduced need a
+// historical lookup. A saved snapshot with missing rates stays unpriced.
+const beichenDispatchQuoteJoin = `
+	CROSS JOIN LATERAL jsonb_to_record(COALESCE(c.beichen_dispatch_quote,beichen_dispatch_quote_at(
+		COALESCE(c.beichen_dispatch_credential_id,c.provider_credential_id),
+		COALESCE(c.beichen_dispatch_model,c.upstream_model_name),
+		COALESCE(c.beichen_price_at,c.sent_at)))) p(
+		mode text,upstream_version bigint,multiplier_version bigint,upstream_source text,
+		upstream_input numeric,upstream_output numeric,upstream_cache_read numeric,upstream_cache_write numeric,
+		school_input numeric,school_output numeric,school_cache_read numeric,school_cache_write numeric,
+		terms jsonb,condition_multiplier_version bigint,condition_multiplier numeric)`
 
 type beichenCharge struct {
-	base, source      string
+	base, source      string // Base includes any channel multiplier and excludes the school multiplier.
 	upstreamVersion   sql.NullInt64
 	multiplierVersion sql.NullInt64
 	quoteMultiplier   sql.NullString
@@ -278,51 +278,76 @@ func settleBeichenReport(ctx context.Context, tx *sql.Tx, callID uuid.UUID, metr
 
 // quoteBeichenReport evaluates the same dispatch-time evidence for preview and booking.
 func quoteBeichenReport(ctx context.Context, tx *sql.Tx, callID uuid.UUID, metrics CallMetrics) (beichenCharge, string, string, error) {
+	return quoteBeichenCall(ctx, tx, callID, metrics, true)
+}
+
+// quoteBeichenCall is the single quote evaluator used by settlement, receipts
+// and teacher previews. pendingOnly selects the settlement state.
+func quoteBeichenCall(ctx context.Context, tx *sql.Tx, callID uuid.UUID, metrics CallMetrics, pendingOnly bool) (beichenCharge, string, string, error) {
 	var charge beichenCharge
 	var school, upstream, effort sql.NullString
-	var mode, protocol, ttl, missingRate, upstreamSource string
-	var terms, fixedRates []byte
+	var protocolValue sql.NullString
+	var mode, protocol, ttl, missingRate, upstreamSource, bookedSource string
+	var terms, fixedRates, upstreamRates []byte
 	var quoteVersion sql.NullInt64
 	var quoteMultiplier sql.NullString
-	var noFixedSchool bool
+	var noFixedSchool, noFixedUpstream bool
+	stateFilter := ""
+	priceAt := "c.beichen_price_at"
+	if pendingOnly {
+		stateFilter = " AND c.beichen_state='pending_review'"
+	} else {
+		priceAt = "COALESCE(c.beichen_price_at,c.sent_at)"
+	}
 
 	// 0042 的跟随费率仍是上游余额单位；仅手动费率已换成积分，须除以 100，避免多扣。
 	err := tx.QueryRowContext(ctx, `SELECT cost.school::text,cost.upstream::text,
-		p.mode,p.upstream_version,p.multiplier_version,COALESCE(version.source,''),
+		COALESCE(p.mode,''),p.upstream_version,p.multiplier_version,COALESCE(p.upstream_source,''),
 		num_nonnulls(p.school_input,p.school_output,p.school_cache_read,p.school_cache_write)=0,
+		num_nonnulls(p.upstream_input,p.upstream_output,p.upstream_cache_read,p.upstream_cache_write)=0,
 		jsonb_build_array(p.school_input,p.school_output,p.school_cache_read,p.school_cache_write),
+		jsonb_build_array(p.upstream_input,p.upstream_output,p.upstream_cache_read,p.upstream_cache_write),
 		c.protocol,c.reasoning_effort,COALESCE(NULLIF($7,''),c.cache_ttl,''),
-		quote.terms,quote.multiplier_version,trim_scale(quote.multiplier)::text,
+		p.terms,p.condition_multiplier_version,trim_scale(p.condition_multiplier)::text,
+		COALESCE(c.beichen_base_source,c.pricing_detail->>'base_source',''),
 		CASE
 		  WHEN COALESCE($4::bigint,0)>0 AND p.upstream_cache_read IS NULL THEN 'missing_cache_read_price'
 		  WHEN COALESCE($6::bigint,0)>0 AND p.upstream_cache_write IS NULL THEN 'missing_cache_write_price'
 		  ELSE 'missing_price_or_token_breakdown' END
-		FROM gateway_calls c
-		CROSS JOIN LATERAL beichen_price_at(c.beichen_dispatch_credential_id,c.beichen_dispatch_model,c.beichen_price_at) p
-		LEFT JOIN beichen_price_versions version ON version.id=p.upstream_version
+		FROM gateway_calls c`+beichenDispatchQuoteJoin+`
 		CROSS JOIN LATERAL (SELECT
 			beichen_token_credits(c.protocol,$2,$3,$4,$5,$6,
 				p.school_input,p.school_output,p.school_cache_read,p.school_cache_write)
 				/CASE WHEN p.mode='manual' THEN 100 ELSE 1 END AS school,
 			beichen_token_credits(c.protocol,$2,$3,$4,$5,$6,
 				p.upstream_input,p.upstream_output,p.upstream_cache_read,p.upstream_cache_write) AS upstream
-		) cost`+beichenConditionQuoteJoin+`
-		WHERE c.id=$1 AND c.beichen_state='pending_review'
-		  AND c.beichen_price_at IS NOT NULL`, callID, metrics.PromptTokens, metrics.CompletionTokens,
+		) cost
+		WHERE c.id=$1`+stateFilter+` AND `+priceAt+` IS NOT NULL`, callID, metrics.PromptTokens, metrics.CompletionTokens,
 		metrics.CacheHitTokens, metrics.CacheMissTokens, metrics.CacheWriteTokens, metrics.CacheTTL).Scan(
-		&school, &upstream, &mode, &charge.upstreamVersion, &charge.multiplierVersion, &upstreamSource, &noFixedSchool,
-		&fixedRates, &protocol, &effort, &ttl, &terms, &quoteVersion, &quoteMultiplier, &missingRate)
+		&school, &upstream, &mode, &charge.upstreamVersion, &charge.multiplierVersion, &upstreamSource,
+		&noFixedSchool, &noFixedUpstream, &fixedRates, &upstreamRates, &protocolValue, &effort, &ttl,
+		&terms, &quoteVersion, &quoteMultiplier, &bookedSource, &missingRate)
 
 	if err != nil {
 		return charge, "", "", err
+	}
+	protocol = protocolValue.String
+	// When the first booking already fell back to the official quote, the
+	// receipt must keep using it even if the receipt split fits the manual rates.
+	if mode == "manual" && bookedSource == "gateway_usage_price" {
+		mode, school, fixedRates, noFixedSchool = "follow", upstream, upstreamRates, noFixedUpstream
 	}
 	charge.source = "gateway_usage_price"
 	if mode == "manual" {
 		charge.source = "teacher_manual_price"
 	}
 	base := school
+	followFallback := false
 	if !base.Valid {
 		base = upstream
+		// The teacher quote cannot price this usage, so the complete follow
+		// quote supplies the amount. Do not keep the manual price label.
+		followFallback = mode == "manual" && upstream.Valid
 	}
 	reason := ""
 	metrics = metrics.ClassifyBeichenUsage(protocol)
@@ -330,6 +355,7 @@ func quoteBeichenReport(ctx context.Context, tx *sql.Tx, callID uuid.UUID, metri
 	manualPriced := mode == "manual" && (school.Valid || (priceSplitInGo && !noFixedSchool))
 	anthropicWrite := protocol == "anthropic" && metrics.CacheWriteTokens != nil && *metrics.CacheWriteTokens > 0
 	cacheDuration := beichenCacheTTL(ttl)
+	useConditionalFollow := len(terms) != 0 && (noFixedUpstream || isBeichenConditional(terms) || anthropicWrite)
 	switch {
 	case upstreamSource == derivedPriceSource && !manualPriced:
 		base = sql.NullString{}
@@ -341,22 +367,11 @@ func quoteBeichenReport(ctx context.Context, tx *sql.Tx, callID uuid.UUID, metri
 	case anthropicWrite && cacheDuration == "" && !manualPriced:
 		base = sql.NullString{}
 		reason = "unknown_cache_ttl"
-	case len(terms) != 0 && !manualPriced && (noFixedSchool || isBeichenConditional(terms) || anthropicWrite):
-		var observedEffort *string
-		if effort.Valid {
-			observedEffort = &effort.String
-		}
-		var evaluated beichenConditionalPrice
-		evaluated, reason = evaluateBeichenConditional(terms, metrics, observedEffort, ttl, protocol, quoteMultiplier.String == "0")
-		if reason == "" && !quoteMultiplier.Valid {
-			reason = "missing_upstream_multiplier"
-		}
-		base = sql.NullString{String: evaluated.Credits, Valid: reason == ""}
-		charge = beichenCharge{
-			source: "gateway_usage_price", multiplierVersion: quoteVersion, quoteMultiplier: quoteMultiplier,
-			tier: evaluated.Tier, snapshot: terms, detail: evaluated.Detail,
-		}
+	case !manualPriced && useConditionalFollow:
+		charge, reason = quoteBeichenConditional(terms, metrics, effort, ttl, protocol, quoteVersion, quoteMultiplier)
+		base = sql.NullString{String: charge.base, Valid: reason == ""}
 	case priceSplitInGo:
+		followFallback = false
 		// Fixed school rates already include any upstream group multiplier.
 		// Apply the same conversion as beichen_token_credits and the manual
 		// school adjustment above, then book through the ordinary ledger.
@@ -381,6 +396,29 @@ func quoteBeichenReport(ctx context.Context, tx *sql.Tx, callID uuid.UUID, metri
 			break
 		}
 		credits, prices, blocker := priceBeichenTokenParts(tokens, rates[0], rates[1], rates[2], rates[3], scale)
+		if blocker != "" && mode == "manual" {
+			// Price the entire split with the official quote if the manual
+			// quote lacks a required rate.
+			if upstreamSource == derivedPriceSource {
+				reason = "derived_price_requires_review"
+				break
+			}
+			if useConditionalFollow {
+				charge, reason = quoteBeichenConditional(terms, metrics, effort, ttl, protocol, quoteVersion, quoteMultiplier)
+				base = sql.NullString{String: charge.base, Valid: reason == ""}
+				manualPriced = false
+				break
+			}
+			var upstream [4]*json.Number
+			if err := json.Unmarshal(upstreamRates, &upstream); err != nil {
+				return charge, "", "", err
+			}
+			scale = big.NewRat(1, 10_000_000_000)
+			credits, prices, blocker = priceBeichenTokenParts(tokens, upstream[0], upstream[1], upstream[2], upstream[3], scale)
+			if blocker == "" {
+				charge.source = "gateway_usage_price"
+			}
+		}
 		if blocker != "" {
 			reason = blocker
 			break
@@ -399,6 +437,9 @@ func quoteBeichenReport(ctx context.Context, tx *sql.Tx, callID uuid.UUID, metri
 		base = sql.NullString{}
 		reason = "missing_cache_write_price"
 	}
+	if followFallback {
+		charge.source = "gateway_usage_price"
+	}
 	if !base.Valid {
 		return charge, reason, missingRate, nil
 	}
@@ -412,8 +453,31 @@ func quoteBeichenReport(ctx context.Context, tx *sql.Tx, callID uuid.UUID, metri
 	return charge, "", "", nil
 }
 
+func quoteBeichenConditional(terms json.RawMessage, metrics CallMetrics, effort sql.NullString, ttl, protocol string,
+	version sql.NullInt64, group sql.NullString) (beichenCharge, string) {
+	var observedEffort *string
+	if effort.Valid {
+		observedEffort = &effort.String
+	}
+	evaluated, reason := evaluateBeichenConditional(terms, metrics, observedEffort, ttl, protocol, group.String == "0")
+	charge := beichenCharge{
+		source: "gateway_usage_price", multiplierVersion: version, quoteMultiplier: group,
+		tier: evaluated.Tier, snapshot: terms, detail: evaluated.Detail,
+	}
+	if reason != "" {
+		return charge, reason
+	}
+	multiplier, ok := new(big.Rat).SetString(group.String)
+	if !ok {
+		return charge, "missing_upstream_multiplier"
+	}
+	base, _ := new(big.Rat).SetString(evaluated.Credits)
+	charge.base = beichenDecimalString(base.Mul(base, multiplier))
+	return charge, ""
+}
+
 const beichenChargeAmountSQL = `WITH price AS (
-		SELECT $2::numeric * COALESCE($3::numeric,1) AS base,
+		SELECT $2::numeric AS base,
 			COALESCE(beichen_school_multiplier,1) AS school_multiplier,
 			CASE WHEN student_cap_milli IS NOT NULL
 				THEN GREATEST(student_cap_milli,0)*0.001::numeric END AS cap
@@ -421,9 +485,9 @@ const beichenChargeAmountSQL = `WITH price AS (
 	), full_price AS (
 		SELECT *,base*school_multiplier AS actual FROM price
 	), amount AS (
-		SELECT *,LEAST(actual,cap,$4::numeric) AS student FROM full_price
+		SELECT *,LEAST(actual,cap,$3::numeric) AS student FROM full_price
 	)`
-const auditBoundPredicate = `($4::numeric IS NULL OR LEAST(amount.actual,amount.cap) <= $4::numeric + 0.000000001)`
+const auditBoundPredicate = `($3::numeric IS NULL OR LEAST(amount.actual,amount.cap) <= $3::numeric + 0.000000001)`
 
 // Terminal usage and verified receipts both book the full amount once.
 // Calls reserved under the previous policy retain their stored student cap
@@ -442,23 +506,24 @@ func bookBeichenCharge(ctx context.Context, tx *sql.Tx, callID uuid.UUID, charge
 		beichen_credit_exact=amount.student,credit_milli=trunc(amount.student*1000)::bigint,
 		actual_credits=amount.actual,student_credits=amount.student,school_absorbed_credits=amount.actual-amount.student,
 		beichen_base_credits=CASE WHEN amount.actual=amount.student THEN amount.base END,
-		beichen_base_source=CASE WHEN amount.actual=amount.student THEN $5::text END,
-		beichen_review_reason=NULL,beichen_upstream_price_version=$6,beichen_multiplier_version=$7,
-		price_tier=COALESCE(NULLIF($8,''),c.price_tier),
-		price_snapshot=COALESCE(NULLIF($9,'')::jsonb,c.price_snapshot),
-		pricing_detail=(CASE WHEN $10<>'' OR amount.actual>amount.student OR $11::jsonb IS NOT NULL THEN
-			CASE WHEN $11::jsonb IS NOT NULL THEN COALESCE(c.pricing_detail,'{}'::jsonb) ELSE '{}'::jsonb END ||
-			COALESCE(NULLIF($10,'')::jsonb,c.pricing_detail,'{}'::jsonb) ||
-			jsonb_build_object('base_credits',trim_scale(amount.base)::text,'base_source',$5::text,
+		beichen_base_source=CASE WHEN amount.actual=amount.student THEN $4::text END,
+		beichen_review_reason=NULL,beichen_upstream_price_version=$5,beichen_multiplier_version=$6,
+		price_tier=COALESCE(NULLIF($7,''),c.price_tier),
+		price_snapshot=COALESCE(NULLIF($8,'')::jsonb,c.price_snapshot),
+		pricing_detail=(CASE WHEN $9<>'' OR amount.actual>amount.student OR $10::jsonb IS NOT NULL THEN
+			CASE WHEN $10::jsonb IS NOT NULL THEN COALESCE(c.pricing_detail,'{}'::jsonb) ELSE '{}'::jsonb END ||
+			COALESCE(NULLIF($9,'')::jsonb,c.pricing_detail,'{}'::jsonb) ||
+			jsonb_build_object('base_credits',trim_scale(amount.base)::text,'base_source',$4::text,
 				'school_multiplier',trim_scale(amount.school_multiplier)::text) ||
-			CASE WHEN $3::numeric IS NOT NULL
-				THEN jsonb_build_object('upstream_multiplier',trim_scale($3::numeric)::text)
-				ELSE '{}'::jsonb END || COALESCE($11::jsonb,'{}'::jsonb)
+			CASE WHEN $11::numeric IS NOT NULL
+				THEN jsonb_build_object('upstream_multiplier',trim_scale($11::numeric)::text)
+				ELSE '{}'::jsonb END || COALESCE($10::jsonb,'{}'::jsonb)
 			ELSE c.pricing_detail END) - 'terminal_retry_epoch' - 'terminal_blocked'
 	FROM amount WHERE c.id=$1 AND c.beichen_state='pending_review'
 		AND `+auditBoundPredicate+`
-	RETURNING (amount.student*1000)::text`, callID, charge.base, charge.quoteMultiplier, maxCredits, charge.source,
-		charge.upstreamVersion, charge.multiplierVersion, charge.tier, string(charge.snapshot), string(charge.detail), auditDetail).Scan(&milli)
+	RETURNING (amount.student*1000)::text`, callID, charge.base, maxCredits, charge.source,
+		charge.upstreamVersion, charge.multiplierVersion, charge.tier, string(charge.snapshot), string(charge.detail),
+		auditDetail, charge.quoteMultiplier).Scan(&milli)
 	if charge.audit != nil && errors.Is(err, sql.ErrNoRows) {
 		// The caller holds the pending row lock. The exact student debit exceeded the bound.
 		return refreshLedgerTurn(ctx, tx, callID, "0", false)
@@ -522,7 +587,7 @@ func refreshLedgerTurn(ctx context.Context, tx *sql.Tx, callID uuid.UUID, milli 
 	if err != nil || !turn.Valid {
 		return err
 	}
-	if err = applyTurnBilling(ctx, tx, turn.UUID, index, charged, "", 0); err != nil {
+	if err = applyTurnBilling(ctx, tx, turn.UUID, index, charged, 0); err != nil {
 		return err
 	}
 	if !charged {
