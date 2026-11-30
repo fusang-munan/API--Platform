@@ -3,7 +3,7 @@
 ## 硬性规则
 
 - `25555` 只允许宿主机和本机浏览器的回环地址访问，默认地址是 `http://127.0.0.1:25555/`。
-- 禁止用 FRP、frpc、frps、ngrok、路由器端口转发、DMZ 或云安全组把 `25555/TCP` 暴露到公网。也不要映射到公网服务器的同名端口。
+- 除下文的「实验室部署例外」外，禁止用 FRP、frpc、frps、ngrok、路由器端口转发、DMZ 或云安全组把 `25555/TCP` 暴露到公网。
 - 公网访问必须走生产 HTTPS 入口：`compose.production.yaml`、Doppler 和 Cloudflare Tunnel。具体主机名以生产部署配置为准。
 - 本机浏览器书签 `http://127.0.0.1:25555/teacher/...` 继续可用。不要强制改成 HTTPS，也不要改成本机以外的地址。
 
@@ -18,6 +18,8 @@
 - 检测到本机有 `frpc` 进程，但找不到任何可读的 frpc 配置时，拒绝启动。
 - 环境变量 `LAB_25555_FRP_EXPOSED` 显式声明暴露（值为 `1`、`true`、`yes`、`frp`、`public` 或 `tcp`）。
 - 显式提供 `LAB_FRPC_CONFIG` 或 `FRPC_CONFIG`，但路径不存在、文件不可读或目录为空。
+
+唯一例外是实验室部署本身：`compose.local.yaml` 给 `frontend` 设置了 `LAB_25555_ALLOW_PUBLIC=1`，启动脚本会跳过 frpc 扫描并打印一行提示。这个开关只应出现在实验室编排里；本机开发不要设置。宿主机入口 `scripts/compose-local.sh` 默认把护栏结果当作警告继续启动，只有设置 `LAB_25555_STRICT=1` 时才按拒绝处理。
 
 默认会检查常见的 `/etc/frp/frpc.toml`、`/etc/frpc.toml`、`/run/frp/frpc.toml`、`/data/home/lab_proj/frp_0.62.0_linux_amd64/frpc.toml` 和用户配置目录。容器内看不到宿主机的 frpc 配置时，启动脚本不会误报；标准本机启动入口 `scripts/compose-local.sh` 会先在宿主机做同一项检查。也可以单独运行：
 

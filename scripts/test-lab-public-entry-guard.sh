@@ -149,6 +149,10 @@ expect_reject 'direct public TOML' "$work/direct.log" 'remote/TLS' \
     env LAB_25555_GUARD_ONLY=1 LAB_FRPC_CONFIG="$work/public.toml" \
     sh "$repo/frontend/lab-maintenance/start.sh"
 
+expect_pass 'lab deployment explicitly allowed' "$work/allowed.log" \
+    env LAB_25555_GUARD_ONLY=1 LAB_25555_ALLOW_PUBLIC=1 LAB_FRPC_CONFIG="$work/public.toml" \
+    sh "$repo/frontend/lab-maintenance/start.sh"
+
 expect_reject 'numeric separator and hex forms' "$work/numeric.log" 'remote/TLS' \
     env LAB_25555_GUARD_ONLY=1 LAB_FRPC_CONFIG="$work/numeric.toml" \
     sh "$repo/frontend/lab-maintenance/start.sh"
