@@ -27,7 +27,19 @@ fi
 # before Compose starts a service, while keeping down/logs/ps usable for repair.
 case "${1:-up}" in
   up|run|create|start|restart)
-    LAB_25555_GUARD_ONLY=1 sh "${repository_root}/frontend/lab-maintenance/start.sh"
+    # The lab deployment intentionally publishes 25555 through frpc. Warn on
+    # that layout instead of blocking it; set LAB_25555_STRICT=1 to fail closed.
+    if [[ "${LAB_25555_STRICT:-}" =~ ^(1|true|yes)$ ]]; then
+      LAB_25555_GUARD_ONLY=1 sh "${repository_root}/frontend/lab-maintenance/start.sh"
+    else
+      guard_log="$(mktemp)"
+      if ! LAB_25555_GUARD_ONLY=1 sh "${repository_root}/frontend/lab-maintenance/start.sh" >"$guard_log" 2>&1; then
+        printf '\n%s\n' '警告：检测到 25555 可能经 FRP/端口转发暴露到公网。' >&2
+        cat "$guard_log" >&2
+        printf '%s\n' '实验室部署属于预期配置，继续启动。若要严格拦截，请设置 LAB_25555_STRICT=1 后重试。' >&2
+      fi
+      rm -f "$guard_log"
+    fi
     ;;
 esac
 

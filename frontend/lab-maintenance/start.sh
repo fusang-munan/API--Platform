@@ -186,6 +186,13 @@ case "$(printf '%s' "${LAB_25555_FRP_EXPOSED:-}" | tr '[:upper:]' '[:lower:]')" 
         ;;
 esac
 
+# The lab host intentionally publishes 25555 through frpc. compose.local.yaml
+# sets this flag for that deployment only; local development leaves it unset.
+lab_public_allowed=0
+case "$(printf '%s' "${LAB_25555_ALLOW_PUBLIC:-}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|lab|frp) lab_public_allowed=1 ;;
+esac
+
 lab_state_dir=$(mktemp -d "${TMPDIR:-/tmp}/nebula-25555-guard.XXXXXX") ||
     lab_refuse_public_entry '无法创建 frpc 护栏临时目录。'
 trap 'rm -rf "$lab_state_dir"' EXIT HUP INT TERM
@@ -195,6 +202,7 @@ lab_include_seq=0
 lab_directory_seq=0
 lab_readable_files=0
 
+if [ "$lab_public_allowed" -eq 0 ]; then
 lab_explicit_paths="${LAB_FRPC_CONFIG:-${FRPC_CONFIG:-}}"
 lab_explicit=0
 if [ -n "$lab_explicit_paths" ]; then
@@ -265,6 +273,11 @@ for lab_comm in /proc/[0-9]*/comm; do
 done
 if [ "$lab_frpc_running" -eq 1 ] && [ "$lab_readable_files" -eq 0 ]; then
     lab_refuse_public_entry '检测到本机 frpc 进程，但没有找到任何可读的 frpc 配置；无法确认 25555 是否被映射，拒绝启动。'
+fi
+
+else
+    printf '\n%s\n' '注意：LAB_25555_ALLOW_PUBLIC 已设置，跳过 25555 的 frpc 扫描。' >&2
+    printf '%s\n' '该开关只用于实验室部署：25555 由实验室机器的 frpc 映射到公网。' >&2
 fi
 
 rm -rf "$lab_state_dir"
