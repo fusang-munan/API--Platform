@@ -65,7 +65,6 @@ async function mountPage() {
       stubs: {
         LoadingRegion: { template: '<div><slot /></div>' },
         AppDialog: { props: ['open', 'title'], template: '<section v-if="open" :data-title="title"><slot /></section>' },
-        StatusProgress: true,
         StudentHarnessConfig: { template: '<div data-testid="harness-config">配置内容</div>' },
       },
     },
@@ -105,6 +104,9 @@ describe('学生 Key 申请与领取', () => {
       body: { organization_id: 'org', project_id: 'project', name: '新申请', requested_monthly_credits: '150.500' },
     }])
     expect(requests.some(request => request.path.startsWith(`${studentPath}/models`))).toBe(false)
+    expect(wrapper.findAll('.status-progress li').map(step => step.text())).toEqual(['已提交', '导师审核', '领取生效'])
+    expect(wrapper.get('.status-progress .done').text()).toBe('已提交')
+    expect(wrapper.get('.status-progress .current').text()).toBe('导师审核')
     const link = wrapper.get('[data-testid="submitted-key-models"]')
     expect(link.text()).toBe('去模型广场选择模型')
     expect(link.attributes('href')).toBe('/student/models?key=new-key')
@@ -139,6 +141,8 @@ describe('学生 Key 申请与领取', () => {
       [`POST ${claimPath}`]: claimed,
     })
     const { wrapper } = await mountPage()
+    expect(wrapper.get('.status-progress .current').text()).toBe('领取生效')
+    expect(wrapper.get('.key-card').text()).toContain('审核已通过，领取后即可启用密钥')
     const claimButton = wrapper.findAll('button').find(button => button.text() === '领取并启用')!
     await claimButton.trigger('click')
     // 列表刷新失败时，领取响应仍须提供密钥和入口。
@@ -148,6 +152,7 @@ describe('学生 Key 申请与领取', () => {
 
     expect(requests).toContainEqual({ method: 'POST', path: claimPath, body: undefined })
     const detail = wrapper.get('[data-title="申请详情"]')
+    expect(detail.findAll('.status-progress .done').map(step => step.text())).toEqual(['已提交', '导师审核', '领取生效'])
     expect(detail.get('[data-testid="api-key-detail"]').text()).toBe(claimed.api_key)
     expect(detail.get('[data-testid="detail-key-models"]').attributes('href')).toBe('/student/models?key=approved-key')
     expect(detail.get('[data-testid="detail-key-models"]').text()).toBe('去模型广场选择模型')
@@ -240,9 +245,38 @@ describe('学生 Key 申请与领取', () => {
     await dialog.get('button').trigger('click')
     await flushPromises()
     expect(requests).toContainEqual({ method: 'POST', path: `${path}/withdraw`, body: { reason: '改选项目' } })
+    expect(wrapper.get('.status-badge.withdrawn').text()).toBe('已撤回')
+    expect(wrapper.get('.key-card').text()).toContain('你已撤回这次申请')
     await wrapper.findAll('button').find(button => button.text() === '审核状态')!.trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-title="申请详情"]').text()).toContain('撤回原因 改选项目')
+  })
+
+  it('以一行说明保留驳回和停用状态，并在审核详情显示已记录的驳回原因', async () => {
+    const rejected = makeKey({
+      status: 'rejected', models: [], key_prefix: null,
+      progress: { current: 'rejected', completed_steps: ['submitted'] },
+      audits: [{ action: 'mentor_rejected', actor_role: 'mentor', comment: '请补充用途', created_at: timestamp }],
+    })
+    const inactive = makeKey({
+      id: 'inactive-key', status: 'inactive',
+      progress: { current: 'inactive', completed_steps: ['submitted', 'mentor_review', 'claimed'] },
+    })
+    mockStudentRequests({ [`GET ${keysPath}`]: [rejected, inactive], [`GET ${keysPath}/${rejected.id}`]: rejected })
+    const { wrapper } = await mountPage()
+    const [rejectedCard, inactiveCard] = wrapper.findAll('.key-card')
+    expect(rejectedCard.get('.status-badge').text()).toBe('已驳回')
+    expect(rejectedCard.get('.status-progress .terminal').text()).toBe('导师审核')
+    expect(rejectedCard.text()).toContain('申请未通过审核')
+    expect(inactiveCard.get('.status-badge').text()).toBe('已停用')
+    expect(inactiveCard.text()).toContain('密钥已停用，历史记录仍可查看')
+    expect(inactiveCard.get('[data-testid="key-whitelist-summary"]').text()).toBe('已登记 1 · 可调用 0 · 需处理 1')
+
+    await rejectedCard.get('.key-card-actions button').trigger('click')
+    await flushPromises()
+    const detail = wrapper.get('[data-title="申请详情"]')
+    expect(detail.findAll('.status-progress li').map(step => step.text())).toEqual(['已提交', '导师审核', '领取生效'])
+    expect(detail.text()).toContain('驳回原因 请补充用途')
   })
 })
 
@@ -326,8 +360,6 @@ describe('Key 白名单', () => {
 
     expect(wrapper.get('[data-testid="key-whitelist"] h3').text()).toBe('Key 白名单')
     expect(wrapper.get('[data-testid="key-whitelist-summary"]').text()).toBe('已登记 9 · 可调用 2 · 需处理 7')
-    expect(wrapper.get('[data-health="catalog"]').text()).toContain('已登记 9 个模型')
-    expect(wrapper.get('[data-health="probe"]').text()).toContain('已确认可调用 2 个模型')
     const rows = wrapper.findAll('[data-testid="key-model-row"]')
     expect(rows.map(row => row.attributes('data-model'))).toEqual(models.map(model => model.model_id))
     expect(rows.map(row => row.attributes('data-availability'))).toEqual([
@@ -366,7 +398,6 @@ describe('Key 白名单', () => {
     expect(row.text()).toContain('可用 · 探活异常')
     expect(row.text()).not.toContain('维护中')
     expect(row.text()).toContain('请求可能失败')
-    expect(wrapper.get('[data-health="probe"]').text()).toContain('其中 1 个最近探活异常')
   })
 
   it('只从所选 Key 移除指定模型，移除最后一个时显示待选择模型', async () => {
@@ -424,7 +455,6 @@ describe('Key 白名单', () => {
     expect(wrapper.get('.status-badge.active').text()).toBe('已启用')
     expect(wrapper.get('[data-testid="empty-key-whitelist"]').text()).toBe('已生效，待选择模型')
     expect(wrapper.get('.key-models-link').attributes('href')).toBe(`/student/models?key=${key.id}`)
-    expect(wrapper.find('.key-health-item.blocked').exists()).toBe(false)
     expect(wrapper.find('[data-testid="key-protocols"]').exists()).toBe(false)
     await wrapper.findAll('button').find(button => button.text() === '查看密钥')!.trigger('click')
     await flushPromises()
@@ -432,20 +462,17 @@ describe('Key 白名单', () => {
     expect(wrapper.find('[data-testid="configure-api-key"]').exists()).toBe(false)
   })
 
-  it('说明凭据、目录和探活，并展示旧响应里的协议信息', async () => {
+  it('移除换算和三块状态卡，保留旧响应的协议信息与待验证模型', async () => {
     const model = { ...readyModel, availability: undefined, probe_state: undefined, last_probe_at: null }
     mockStudentRequests({ [`GET ${keysPath}`]: [makeKey({ models: [model] })] })
     const { wrapper } = await mountPage()
 
-    const guide = wrapper.get('[data-testid="key-health-guide"]').text()
-    for (const label of ['凭据', '目录', '探活', '不是实时探测']) expect(guide).toContain(label)
-    expect(guide).not.toContain('报价')
-    expect(wrapper.get('[data-health="credential"]').text()).toContain('已签发')
-    expect(wrapper.get('[data-health="catalog"]').text()).toContain('已登记 1 个模型')
-    expect(wrapper.find('[data-health="pricing"]').exists()).toBe(false)
-    expect(wrapper.get('[data-testid="credit-rate-note"]').text()).toBe('100 积分 = 1 元；金额统一用积分显示。')
+    expect(wrapper.find('[data-testid="key-health-guide"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="key-health"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-health]')).toHaveLength(0)
+    expect(wrapper.text()).not.toMatch(/100\s*积分\s*[=＝]\s*1\s*元/)
     expect(wrapper.get('[data-testid="key-credit-summary"]').text()).toContain('本月未使用')
-    expect(wrapper.get('[data-health="probe"]').text()).toContain('待验证')
+    expect(wrapper.get('[data-testid="key-model-row"]').text()).toContain('待验证')
     expect(wrapper.get('[data-testid="key-model-row"]').attributes('data-availability')).toBe('unverified')
     const protocols = wrapper.get('[data-testid="key-protocols"]').text()
     expect(protocols).toContain('Anthropic Messages')
@@ -462,10 +489,10 @@ describe('Key 白名单', () => {
     const { wrapper } = await mountPage()
 
     expect(wrapper.get('.status-badge.active').text()).toBe('已启用')
-    expect(wrapper.get('[data-health="credential"]').text()).toContain('已生效，待生成')
+    expect(wrapper.text()).toContain('当前密钥是旧版记录，重新生成后才能查看')
+    expect(wrapper.findAll('button').some(button => button.text() === '重新生成密钥')).toBe(true)
     expect(wrapper.get('[data-testid="key-model-row"]').text()).toContain('老师已停用该模型')
     expect(wrapper.get('[data-testid="key-model-row"]').text()).toContain('支持协议：暂无')
-    expect(wrapper.find('[data-health="pricing"]').exists()).toBe(false)
-    expect(wrapper.get('[data-health="probe"]').text()).toContain('线路不可用')
+    expect(wrapper.get('[data-testid="key-whitelist-summary"]').text()).toBe('已登记 1 · 可调用 0 · 需处理 1')
   })
 })

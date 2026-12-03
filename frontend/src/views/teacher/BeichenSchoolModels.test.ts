@@ -23,7 +23,7 @@ const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
 vi.mock('../../api/teacher', () => ({ teacherAPI: api }))
 vi.mock('../../composables/useToast', () => ({ useToast: () => toast }))
 const Dialog = defineComponent({ props: ['open', 'title'], template: '<section v-if="open" role="dialog" :aria-label="title"><h2>{{ title }}</h2><slot /></section>' })
-const stubs = { AppDialog: Dialog, BeichenRecentReceipts: true, RouterLink: true }
+const stubs = { AppDialog: Dialog, RouterLink: true }
 enableAutoUnmount(afterEach)
 type Entry = { model: string; active?: boolean; priced?: boolean; canEnable?: boolean; manual?: boolean; catalog?: Partial<TeacherCatalogModel> }
 function overview(entries: Entry[]): TeacherOverview {
@@ -90,7 +90,7 @@ function pricedLocation(id: number, name: string, rate: string, input: string, o
     ...(priceScope ? { price_scope: priceScope } : {}),
   }
 }
-function view(props: { query?: string; commonIds?: Set<string>; retiredOnly?: boolean; providerMaintenance?: boolean } = {}) {
+function view(props: { query?: string; commonIds?: Set<string>; retiredOnly?: boolean } = {}) {
   return mount(BeichenSchoolModels, { props: { providerId: 'north', ...props }, global: { stubs } })
 }
 function button(root: Pick<DOMWrapper<Element>, 'findAll'>, label: string) {
@@ -327,9 +327,9 @@ describe('北辰模型管理', () => {
     await button(wrapper, '全部').trigger('click')
     await wrapper.setProps({ commonIds: new Set(['lab/pending', ...history]) })
     expect(names()).toEqual(['lab/pending'])
-    await wrapper.setProps({ commonIds: undefined, providerMaintenance: true })
+    await wrapper.setProps({ commonIds: undefined })
     expect(names()).toEqual(['lab/pending'])
-    await wrapper.setProps({ providerMaintenance: false, retiredOnly: true })
+    await wrapper.setProps({ retiredOnly: true })
     expect(wrapper.findAll('[data-retired-model]').map(row => row.attributes('data-retired-model'))).toEqual(history)
     expect(wrapper.find('[aria-label="模型概况"]').exists()).toBe(false)
     expect(wrapper.get('[data-retired-model="gemini-4-argon"]').text()).toContain('本月无校内调用')
@@ -377,7 +377,7 @@ describe('北辰模型管理', () => {
     }
     expect(wrapper.get('.model-summary').text()).toContain('报价覆盖8 / 8')
     expect(wrapper.get('.model-diagnostics').attributes('open')).toBeUndefined()
-    expect(wrapper.get('[aria-label="官网 Key 清单"]').text()).toContain('官网仍启用、未匹配校内 Key')
+    expect(wrapper.get('[aria-label="官网 Key 清单"]').text()).toContain('未匹配校内 Key（官网仍启用）')
     expect(wrapper.get('[aria-label="官网 Key 清单"]').text()).not.toContain('待刷新')
     await button(wrapper, '异常').trigger('click')
     expect(wrapper.findAll('[data-model]')).toHaveLength(0)
@@ -1778,14 +1778,22 @@ describe('北辰模型管理', () => {
     expect(row.get('.model-state-summary').text()).toContain('Key 覆盖 2/2 · 已发布线路 2')
   })
 
-  it('供应商维护入口可从已作废页签打开历史型号', async () => {
-    api.beichenOverview.mockResolvedValue(overview([{ model: 'fixture-retired', catalog: { retired: true } }]))
-    const wrapper = view({ providerMaintenance: true })
+  it('官网 Key 清单读取失败时保留已读模型，重新读取只发读请求', async () => {
+    api.beichenWebsiteKeys.mockRejectedValueOnce(new Error('清单暂不可用')).mockResolvedValueOnce(websiteKeys({
+      credential_id: 'key-lab/a', group_id: 2, group_name: '测试分组', rate: '0.6',
+    }))
+    const wrapper = view()
     await flushPromises()
-    await button(wrapper, '已作废（1）').trigger('click')
-    expect(wrapper.get('[aria-label="已作废型号"]').text()).toContain('fixture-retired')
-    await button(wrapper, '当前型号').trigger('click')
-    expect(wrapper.find('[aria-label="已作废型号"]').exists()).toBe(false)
+    const inventory = wrapper.get('[aria-label="官网 Key 清单"]')
+    expect(inventory.get('[role="alert"]').text()).toContain('读取学校已保存的官网 Key 清单失败')
+    expect(wrapper.find('[data-model="lab/a"]').exists()).toBe(true)
+    await button(inventory, '重新读取').trigger('click')
+    await flushPromises()
+    expect(inventory.find('[role="alert"]').exists()).toBe(false)
+    expect(inventory.get('table').text()).toContain('测试分组')
+    expect(api.beichenWebsiteKeys).toHaveBeenCalledTimes(2)
+    expect(api.refreshBeichenWebsiteKeys).not.toHaveBeenCalled()
+    expect(api.syncBeichen).not.toHaveBeenCalled()
   })
 
   it('绑定 Key 的明确分组拒绝显示为维护，重扫成功后清除提示', async () => {
@@ -2923,10 +2931,23 @@ describe('北辰模型管理', () => {
         ],
       },
     }
+    data.catalog_differences = [
+      { credential_id: 'first', label: '渠道一', state: 'compared', group_id: 7,
+        checked_at: '2026-11-20T00:00:00Z', website_only: ['only-on-website'], key_only: ['only-on-key'] },
+      { credential_id: 'second', label: '渠道二', state: 'unverified', group_id: null,
+        checked_at: null, website_only: [], key_only: [] },
+    ]
     api.beichenOverview.mockResolvedValue(data)
     const wrapper = view()
     await flushPromises()
-    const compare = wrapper.get('[aria-label="官网目录"] details')
+    const [current, compare] = wrapper.findAll('[aria-label="官网目录"] details')
+    expect(current.get('summary').text()).toBe('目录差异')
+    expect(current.text()).toContain('核对时间')
+    expect(current.text()).toContain('08:00')
+    expect(current.text()).toContain('待核对')
+    expect(current.findAll('li').map(item => item.text())).toEqual(['only-on-website', 'only-on-key'])
+    expect(compare.get('summary').text()).toBe('Key 实际型号核对')
+    expect(wrapper.get('[aria-label="官网目录"]').text()).toContain('上次抓取')
     expect(compare.text()).toContain('CLAUDE-FABLE-5 → claude-fable-5')
     expect(compare.text()).toContain('仅 Key · local-key-model')
     expect(compare.text()).toContain('仅官网 · site-model')

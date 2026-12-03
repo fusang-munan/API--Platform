@@ -48,6 +48,12 @@ const terminalBlockedUsageSQL = `('invalid_usage_payload','invalid_token_count',
 const terminalRetryEpochSQL = `CASE WHEN COALESCE(pricing_detail->>'terminal_retry_epoch','') ~ '^[0-9]+$'
 	THEN (pricing_detail->>'terminal_retry_epoch')::bigint END`
 
+const terminalPendingRetryDelay = 55 * time.Second
+
+func terminalPendingGraceSeconds() int {
+	return max(60, terminalSetting("NEBULA_TERMINAL_PENDING_GRACE_SECONDS", 300))
+}
+
 const staleTerminalFilter = `beichen_state='pending_review' AND beichen_review_reason='missing_terminal_usage'
 	AND COALESCE(usage_reason,'') NOT IN ` + terminalBlockedUsageSQL + `
 	AND (` + terminalRetryEpochSQL + ` IS NULL OR ` + terminalRetryEpochSQL + ` <= $3)
@@ -138,8 +144,8 @@ func resolveTerminalPending(ctx context.Context, db *sql.DB, provider *uuid.UUID
 	// wider candidate window and count only successful settlements toward the
 	// batch limit; errors stay in the queue for the next scan.
 	window := min(500, max(200, limit*8))
-	grace := max(60, terminalSetting("NEBULA_TERMINAL_PENDING_GRACE_SECONDS", 300))
-	retryBefore := time.Now().Add(-55 * time.Second).Unix()
+	grace := terminalPendingGraceSeconds()
+	retryBefore := time.Now().Add(-terminalPendingRetryDelay).Unix()
 	rows, err := db.QueryContext(ctx, `SELECT id FROM gateway_calls WHERE `+staleTerminalFilter+
 		` ORDER BY (`+terminalRetryEpochSQL+` IS NOT NULL),COALESCE(finalized_at,created_at),id LIMIT $4`,
 		grace, provider, retryBefore, window)

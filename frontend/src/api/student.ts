@@ -1,6 +1,6 @@
 import { get, post, request } from './client'
 import type {
-  ApiKey, KeyUsage, Model, ModelCatalogCandidate, ModelCatalogPage, Organization, StudentProject,
+  ApiKey, BeichenStudentOffers, KeyUsage, Model, ModelCatalogCandidate, ModelCatalogPage, Organization, StudentProject,
   StudentProjectUsage, StudentUsage, StudentUsageMetrics, SubmitApiKey,
 } from './types'
 
@@ -9,7 +9,9 @@ export type StudentAvailabilityState = 'available' | 'degraded' | 'maintenance' 
 
 type StudentAvailabilityInfo = { availability_state?: StudentAvailabilityState; addable?: boolean; addable_protocols?: string[] }
 export type StudentModel = Model & StudentAvailabilityInfo
-export type StudentModelCandidate = ModelCatalogCandidate & StudentAvailabilityInfo
+export type StudentModelCandidate = ModelCatalogCandidate & StudentAvailabilityInfo & {
+  raw_entry: ModelCatalogCandidate['raw_entry'] & { student_offers?: BeichenStudentOffers }
+}
 export type StudentModelCatalogPage = Omit<ModelCatalogPage, 'items'> & { items: StudentModelCandidate[] }
 type StudentModelPlaza = { common_models: StudentModel[]; library_models: StudentModel[] }
 type StudentKey = Omit<ApiKey, 'models'> & { models: StudentModel[] }

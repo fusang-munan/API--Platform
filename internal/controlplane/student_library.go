@@ -71,6 +71,9 @@ func modelCatalogCandidateFromPlatformModel(view ModelView) ModelCatalogCandidat
 			"route_ready": view.RouteReady, "addable": studentModelAddable(view),
 		},
 	}
+	if view.ModelAvailability != nil && view.StudentOffers != nil {
+		item.RawEntry["student_offers"] = view.StudentOffers
+	}
 	if view.DisplayName != "" {
 		displayName := view.DisplayName
 		item.DisplayName = &displayName
@@ -106,7 +109,7 @@ func (s *Service) enrichStudentModelView(ctx context.Context, item ModelView, pl
 	}
 	setStudentModelPrimaryBinding(&item, binding)
 	if item.ModelAvailability == nil {
-		protocols, err := catalog.LoadPublishedProtocols(ctx, s.db, []uuid.UUID{platformModelID}, s.security)
+		protocols, err := catalog.LoadPublishedProtocolsWithStudentOffers(ctx, s.db, []uuid.UUID{platformModelID}, s.security)
 		if err != nil {
 			return item, domain.WrapError(domain.CodeDependencyUnavailable, "query model availability", err)
 		}
@@ -359,7 +362,7 @@ func (s *Service) StudentCatalogSearch(ctx context.Context, query string, page, 
 		for _, row := range batch {
 			ids = append(ids, row.ID)
 		}
-		protocols, err := catalog.LoadPublishedProtocols(ctx, s.db, ids, s.security)
+		protocols, err := catalog.LoadPublishedProtocolsWithStudentOffers(ctx, s.db, ids, s.security)
 		if err != nil {
 			return StudentCatalogPage{}, domain.WrapError(domain.CodeDependencyUnavailable, "query model availability", err)
 		}

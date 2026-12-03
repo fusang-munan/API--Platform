@@ -201,7 +201,7 @@ func (s *Service) StudentAPIKeys(ctx context.Context, studentID uuid.UUID) ([]AP
 	result := make([]APIKeyView, 0, len(rows))
 	models := make([][]ModelView, 0, len(rows))
 	for _, row := range rows {
-		view, err := s.buildKeyView(ctx, row)
+		view, err := s.buildKeyView(ctx, row, true)
 		if err != nil {
 			return nil, err
 		}
@@ -232,7 +232,7 @@ func (s *Service) StudentAPIKey(ctx context.Context, studentID, keyID uuid.UUID)
 	if err != nil {
 		return APIKeyView{}, err
 	}
-	view, err := s.buildKeyView(ctx, key)
+	view, err := s.buildKeyView(ctx, key, true)
 	if err != nil {
 		return APIKeyView{}, err
 	}

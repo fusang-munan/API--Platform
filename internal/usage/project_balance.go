@@ -32,10 +32,12 @@ type ProjectBalance struct {
 
 // Pending review is a ledger state. Receipt matching is independent of it.
 // The project and member buckets already hold in-flight reservations.
+// Despite its name, unresolved_credit_milli stores whole credits. sum(bigint)
+// returns numeric, so converting to milli-credits here preserves exact totals.
 // An empty old bucket cannot backdate a membership that started later.
 const projectMonthMembersSQL = `
 WITH reviews AS (
-	SELECT user_id, sum(unresolved_credit_milli) AS milli, count(*) AS calls,
+	SELECT user_id, sum(unresolved_credit_milli) * 1000 AS review_milli, count(*) AS calls,
 	       CASE WHEN count(total_tokens)=count(*) THEN sum(total_tokens) END AS tokens
 	FROM gateway_calls WHERE project_id=$1 AND month=$2 AND beichen_state='pending_review'
 	GROUP BY user_id
@@ -56,7 +58,7 @@ WITH reviews AS (
 	SELECT i.user_id,m.user_id IS NOT NULL AS is_member,
 	       CASE WHEN $3 THEN COALESCE(m.monthly_credit_quota_milli,0) ELSE COALESCE(b.quota_milli,0) END AS quota,
 	       COALESCE(b.charged,0) AS charged, COALESCE(b.pending_milli,0) AS inflight,
-	       COALESCE(r.milli,0) AS review, COALESCE(r.calls,0) AS review_calls, r.tokens AS review_tokens
+	       COALESCE(r.review_milli,0) AS review, COALESCE(r.calls,0) AS review_calls, r.tokens AS review_tokens
 	FROM member_ids i LEFT JOIN memberships m USING(user_id)
 	LEFT JOIN member_buckets b USING(user_id) LEFT JOIN reviews r USING(user_id)
 )`

@@ -21,10 +21,12 @@ func main() {
 	switch {
 	case len(os.Args) == 2 && os.Args[1] == "healthcheck":
 		err = checkHealth()
+	case len(os.Args) >= 2 && os.Args[1] == "pending-trial":
+		err = runPendingTrialCommand(os.Args[2:])
 	case len(os.Args) == 1:
 		err = runMaintenance()
 	default:
-		err = errors.New("usage: nebula-maintenance [healthcheck]")
+		err = errors.New("usage: nebula-maintenance [healthcheck | pending-trial [--once]]")
 	}
 	if err != nil {
 		slog.Error("maintenance failed", "error", err)

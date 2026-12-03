@@ -198,6 +198,9 @@ type CatalogModel struct {
 	ModelAvailability    catalog.ModelAvailability `json:"route_availability"`
 	ActionHint           string                    `json:"action_hint,omitempty"`
 	HistoricalChannels   []string                  `json:"historical_channels,omitempty"`
+
+	StudentOffers      catalog.StudentOffers            `json:"student_offers"`
+	StudentOfferRoutes []catalog.StudentRouteDiagnostic `json:"student_offer_routes"`
 }
 
 type CatalogBoundRoute struct {
@@ -299,6 +302,9 @@ func (s *Service) Overview(ctx context.Context, providerID uuid.UUID, day string
 			}
 		}
 		view.projectPriceRefreshErrors()
+	}
+	if err == nil {
+		err = s.readStudentOffers(ctx, tx, view.ModelCatalog)
 	}
 	if err == nil {
 		view.ProbeRun, err = readProbeRun(ctx, tx, providerID)
@@ -661,6 +667,35 @@ func stringifyPriceNumbers(value any) any {
 
 func (s *Service) readPreferredRoutes(ctx context.Context, tx *sql.Tx, providerID uuid.UUID, view *Overview) error {
 	return readPreferredRoutes(ctx, tx, providerID, view, s.crypto)
+}
+
+func (s *Service) readStudentOffers(ctx context.Context, tx *sql.Tx, models []CatalogModel) error {
+	ids := make([]uuid.UUID, 0, len(models))
+	for _, model := range models {
+		if model.SchoolModelID != nil && !model.Retired {
+			ids = append(ids, *model.SchoolModelID)
+		}
+	}
+	routes, err := catalog.ReadBeichenStudentOffers(ctx, tx, ids, s.crypto)
+	if err != nil {
+		return err
+	}
+	for i := range models {
+		model := &models[i]
+		model.StudentOfferRoutes = []catalog.StudentRouteDiagnostic{}
+		reason := "not_published"
+		switch {
+		case model.Retired:
+			reason = "retired"
+		case model.SchoolModelID != nil:
+			model.StudentOfferRoutes = append(model.StudentOfferRoutes, routes[*model.SchoolModelID]...)
+			if model.Published && model.SchoolStatus == "active" {
+				reason = "route_unavailable"
+			}
+		}
+		model.StudentOffers = catalog.SummarizeBeichenStudentOffers(model.SchoolModel, model.StudentOfferRoutes, reason)
+	}
+	return nil
 }
 
 func readPreferredRoutes(ctx context.Context, tx *sql.Tx, providerID uuid.UUID, view *Overview, crypto ...*security.Manager) error {

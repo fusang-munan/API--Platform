@@ -1,18 +1,17 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { beichenSchoolChannels, teacherAPI } from '../../api/teacher'
 import type { BeichenSchoolChannel } from '../../api/teacher'
-import type { BeichenCatalogDifference, BeichenCredentialSummary, BeichenModelAlias, BeichenModelAliasUpdate, BeichenRebindPlan, BindingAdapter, Provider, ProviderCredential } from '../../api/types'
+import type { BeichenModelAlias, BeichenModelAliasUpdate, BeichenOverview, BeichenRebindPlan, BindingAdapter, Provider, ProviderCredential } from '../../api/types'
 import { APIError, get, post } from '../../api/client'
 import StatusBadge from '../../components/StatusBadge.vue'
 import AppDialog from '../../components/AppDialog.vue'
 import LoadingRegion from '../../components/LoadingRegion.vue'
 import { useLoadState } from '../../composables/useLoadState'
 import { useToast } from '../../composables/useToast'
-import BeichenSchoolModels from './BeichenSchoolModels.vue'
 import BeichenReconcile from './BeichenReconcile.vue'
 import BeichenLoginPanel from './BeichenLoginPanel.vue'
-import BeichenWebsiteKeys from './BeichenWebsiteKeys.vue'
 import { isBeichenProvider } from '../../utils/beichenModels'
 import { bindingAdapterMeta } from '../../utils/bindingAdapters'
 import { schoolDay } from '../../utils/format'
@@ -52,7 +51,22 @@ type HealthAction = 'sync' | 'probe' | 'replace'
 type ChannelCreation = 'independent' | 'replacement'
 
 const rows = ref<Provider[]>([])
-const schoolProvider = ref<Provider>()
+const route = useRoute()
+const selectedProviderId = ref('')
+const selectedProvider = computed(() => rows.value.find(provider => provider.id === selectedProviderId.value))
+const beichenProvider = computed(() => {
+  const provider = selectedProvider.value
+  return provider && isBeichenProvider(provider.base_url) ? provider : undefined
+})
+const settingsOpen = ref(route?.query.settings === '1')
+const settingsToggle = ref<HTMLButtonElement>()
+const settingsHeading = ref<HTMLElement>()
+const overview = shallowRef<BeichenOverview>()
+const overviewLoading = ref(false)
+const overviewError = ref('')
+const providerLoadError = ref('')
+let overviewRequest = 0
+let dialogTrigger: HTMLElement | null = null
 const aliasProvider = ref<Provider>()
 const aliases = ref<BeichenModelAlias[]>([])
 const aliasDraft = reactive<BeichenModelAlias>({ credential_id: null, upstream_model: '', school_model: '' })
@@ -61,11 +75,8 @@ const readingAliases = ref(false)
 const savingAlias = ref(false)
 const aliasError = ref('')
 let aliasRequest = 0
-const reconcileProviderIds = ref<string[]>([])
-const anomalies = ref<Record<string, { pendingCalls?: number; missingModels?: number; differences?: BeichenCatalogDifference[]; health?: BeichenCredentialSummary[] }>>({})
 const channelProvider = ref<Provider>()
 const channel = ref<ChannelSwitch>()
-const channelCounts = ref<Record<string, ChannelSwitch['counts']>>({})
 const channelFrom = ref('')
 const channelTo = ref('')
 const channelError = ref('')
@@ -102,7 +113,7 @@ const keyRows = ref<KeyDraft[]>([])
 const deletedCredentialIds = ref<string[]>([])
 let loadVersion = 0
 
-const filtered = computed(() => rows.value.filter(p =>
+const filtered = computed(() => rows.value.filter(p => !isBeichenProvider(p.base_url) &&
   (!query.value || `${p.name} ${p.base_url}`.toLowerCase().includes(query.value.toLowerCase()))
   && (!status.value || p.status === status.value),
 ))
@@ -111,24 +122,41 @@ const activeKey = computed(() => keyRows.value[activeKeyIndex.value] ?? null)
 const originalChannel = computed(() => channel.value?.credentials.find(key => key.credential_id === channelFrom.value))
 const replacementChannel = computed(() => channel.value?.credentials.find(key => key.credential_id === channelTo.value))
 const retirementImpact = computed(() => channel.value?.models.filter(model => model.losing_route_count > 0) ?? [])
-const channelHealth = computed(() => (anomalies.value[channelProvider.value?.id ?? '']?.health ?? [])
+const channelHealth = computed(() => (overview.value?.credentials ?? [])
   .filter(key => key.status === 'active' && key.health))
 const healthyKeys = computed(() => channelHealth.value.filter(key => key.health?.available_dimensions === healthDimensions.length).length)
+const workspaceUrl = computed(() => {
+  const raw = overview.value?.maintenance_workspace?.launch_url
+  if (typeof raw !== 'string' || !/^https:\/\/[^/@]+(?:\/|$)/i.test(raw)) return null
+  // 只接受原始的主机和路径，拒绝参数、片段及浏览器会自动修正的分隔符。
+  if (/[?#\\\s\u0000-\u001f\u007f]/u.test(raw)) return null
+  try {
+    const target = new URL(raw)
+    // 同一主机即使端口不同，也可能收到学校的会话 Cookie。
+    return target.hostname === window.location.hostname ? null : target.href
+  } catch {
+    return null
+  }
+})
 
 function activeKeyCount(provider: Provider) {
   return (provider.credentials ?? []).filter(item => item.status === 'active').length
 }
 
-function toggleReconciliation(providerId: string) {
-  reconcileProviderIds.value = reconcileProviderIds.value.includes(providerId)
-    ? reconcileProviderIds.value.filter(id => id !== providerId)
-    : [...reconcileProviderIds.value, providerId]
+function modelManagement(providerId: string) {
+  return { name: 'teacher-models', query: { provider_id: providerId } }
 }
 
-async function jumpToReconciliation(providerId: string) {
-  if (!reconcileProviderIds.value.includes(providerId)) toggleReconciliation(providerId)
-  await nextTick()
-  document.getElementById(`beichen-reconcile-${providerId}`)?.focus()
+function rememberDialogTrigger(event: MouseEvent) {
+  dialogTrigger = event.currentTarget as HTMLElement
+}
+
+function restoreDialogFocus(event: Event) {
+  const target = dialogTrigger?.isConnected ? dialogTrigger : settingsToggle.value
+  dialogTrigger = null
+  if (!target) return
+  event.preventDefault()
+  target.focus()
 }
 
 function catalogSyncTime(provider: Provider) {
@@ -164,31 +192,21 @@ function keyRowsFromProvider(credentials: ProviderCredential[] = []): KeyDraft[]
   }))
 }
 
-async function loadAnomalies(providerId: string, day: string, version: number) {
+async function refreshProviderOverview(providerId = beichenProvider.value?.id) {
+  if (!providerId || providerId !== beichenProvider.value?.id) return
+  const request = ++overviewRequest
+  overviewLoading.value = true
+  overviewError.value = ''
   try {
-    const overview = await teacherAPI.beichenOverview(providerId, day)
-    if (version !== loadVersion) return
-    const counts = overview.comparison?.flatMap(row => row.pending_review_calls == null ? [] : [row.pending_review_calls]) ?? []
-    const catalog = overview.model_catalog ?? []
-    const listed = catalog.filter(model => !model.retired && model.credential_ids?.length !== 0)
-    const missing = new Set(listed.filter(model => model.price_covered === false || (model.price_covered == null &&
-      (model.price_state === 'missing' || model.blockers?.some(blocker => blocker.code === 'missing_price'))))
-      .map(model => model.model.trim().toLowerCase()))
-    const mixedModels = new Set(listed.filter(model => model.price_covered == null && model.price_state === 'mixed')
-      .map(model => model.model.trim().toLowerCase()))
-    for (const row of overview.models ?? []) {
-      const name = row.model.trim().toLowerCase()
-      if (mixedModels.has(name) && row.mode === 'follow' && row.price_status != null &&
-        row.price_status !== 'confirmed' && row.price_status !== 'conditional') missing.add(name)
+    const result = await teacherAPI.beichenOverview(providerId, schoolDay())
+    if (request === overviewRequest) overview.value = result
+  } catch (e) {
+    if (request === overviewRequest) {
+      overview.value = undefined
+      overviewError.value = msg(e)
     }
-    anomalies.value[providerId] = {
-      pendingCalls: counts.length ? counts.reduce((sum, count) => sum + count, 0) : undefined,
-      missingModels: missing.size || (listed.length && listed.every(model => model.price_state != null) ? 0 : undefined),
-      differences: overview.catalog_differences ?? undefined,
-      health: overview.credentials ?? undefined,
-    }
-  } catch {
-    // 异常摘要可独立缺省，供应商操作和对账入口仍可用。
+  } finally {
+    if (request === overviewRequest) overviewLoading.value = false
   }
 }
 
@@ -209,7 +227,8 @@ function closeChannelSwitch() {
   channelNotice.value = ''
 }
 
-function openChannelSwitch(provider: Provider) {
+function openChannelSwitch(provider: Provider, event: MouseEvent) {
+  rememberDialogTrigger(event)
   closeChannelSwitch()
   channelProvider.value = provider
   void readChannelSwitch(true)
@@ -229,8 +248,7 @@ async function readChannelSwitch(chooseChannels = false): Promise<ChannelSwitch 
     if (version !== channelReadVersion) return
     const newPreview = view.preview && view.preview.preview_token !== channel.value?.preview?.preview_token
     channel.value = view
-    channelCounts.value[provider.id] = view.counts
-    if (newPreview) void loadAnomalies(provider.id, schoolDay(), loadVersion)
+    if (newPreview) void refreshProviderOverview(provider.id)
     if (chooseChannels) {
       const staleKeys = new Set(view.models.flatMap(model => model.routes.flatMap(route =>
         route.stale && route.credential_id ? [route.credential_id] : [])))
@@ -285,7 +303,7 @@ async function runChannelAction(action: (providerID: string) => Promise<void>) {
     channelError.value = msg(e)
   } finally {
     await readChannelSwitch()
-    void loadAnomalies(provider.id, schoolDay(), loadVersion)
+    void refreshProviderOverview(provider.id)
     channelBusy.value = false
   }
 }
@@ -382,16 +400,6 @@ function runHealthAction(key: string, action: HealthAction) {
   selectChannel('from')
 }
 
-function openChannelModels() {
-  const provider = channelProvider.value
-  closeChannelSwitch()
-  schoolProvider.value = provider
-}
-
-function refreshSchoolCatalog() {
-  if (schoolProvider.value) void loadAnomalies(schoolProvider.value.id, schoolDay(), loadVersion)
-}
-
 function resetAliasDraft() {
   aliasDraft.credential_id = aliasProvider.value?.credentials?.find(key => key.status === 'active')?.id ?? null
   aliasDraft.upstream_model = ''
@@ -413,7 +421,8 @@ async function loadAliases(providerId: string) {
   }
 }
 
-function openAliases(provider: Provider) {
+function openAliases(provider: Provider, event: MouseEvent) {
+  rememberDialogTrigger(event)
   aliasProvider.value = provider
   aliases.value = []
   resetAliasDraft()
@@ -467,24 +476,28 @@ function removeAlias(row: BeichenModelAlias) {
 
 async function load() {
   const version = ++loadVersion
+  providerLoadError.value = ''
   await loadState.run(async () => {
     try {
       const providers = await teacherAPI.providers()
       if (version !== loadVersion) return
       rows.value = providers
-      anomalies.value = {}
-      const day = schoolDay()
-      for (const provider of providers) {
-        if (isBeichenProvider(provider.base_url)) void loadAnomalies(provider.id, day, version)
+      if (!selectedProvider.value) {
+        const beichen = providers.filter(provider => isBeichenProvider(provider.base_url))
+        const preferred = providers.find(provider => provider.id === route?.query.provider_id)
+        selectedProviderId.value = (preferred ?? beichen.find(provider => provider.status === 'active') ??
+          beichen[0] ?? providers[0])?.id ?? ''
       }
     } catch (e) {
-      if (version === loadVersion) error.value = msg(e)
+      if (version === loadVersion) providerLoadError.value = msg(e)
     }
   })
 }
 
-function open(p?: Provider) {
+function open(event: MouseEvent, p?: Provider) {
+  rememberDialogTrigger(event)
   editing.value = p ?? null
+  error.value = ''
   deletedCredentialIds.value = []
   Object.assign(form, { name: p?.name ?? '', base_url: p?.base_url ?? '', status: p?.status ?? 'active' })
   keyRows.value = p ? keyRowsFromProvider(p.credentials) : [emptyKeyRow()]
@@ -633,100 +646,125 @@ async function remove(p: Provider) {
 
 function msg(e: unknown) { return e instanceof APIError ? e.message : '请求失败' }
 
+watch(() => route?.query, query => {
+  if (route?.name !== 'teacher-providers') return
+  const target = rows.value.find(provider => provider.id === query?.provider_id)
+  if (target) selectedProviderId.value = target.id
+  settingsOpen.value = query?.settings === '1'
+})
+watch(settingsHeading, heading => {
+  if (route?.query.settings === '1') heading?.focus()
+}, { flush: 'post' })
+watch([() => beichenProvider.value?.id, settingsOpen], ([id, open], [previousId]) => {
+  if (id !== previousId) {
+    overviewRequest++
+    overview.value = undefined
+    overviewLoading.value = false
+    overviewError.value = ''
+  }
+  if (open && id) void refreshProviderOverview(id)
+})
 onMounted(load)
-onBeforeUnmount(() => { loadVersion++; closeChannelSwitch() })
+onBeforeUnmount(() => { loadVersion++; overviewRequest++; closeChannelSwitch() })
 </script>
 
 <template>
   <section class="page">
-    <div class="page-heading">
-      <div>
-        <p class="eyebrow">TEACHER</p>
-        <h1>供应商管理</h1>
-        <p class="muted">可同时启用多个供应商；每个供应商按 Key 独立同步上游目录。</p>
+    <LoadingRegion :initial-loading="loadState.initialLoading.value" :refreshing="loadState.refreshing.value"
+      variant="list" label="正在加载供应商" :rows="2">
+      <div v-if="providerLoadError" class="error banner provider-load-error" role="alert">
+        <span>读取供应商失败。{{ providerLoadError }}</span>
+        <button type="button" class="button secondary" @click="load">重试供应商</button>
       </div>
-      <button class="button primary" @click="open()">添加供应商</button>
-    </div>
-    <p v-if="error" class="error banner">{{ error }}</p>
-    <LoadingRegion :initial-loading="loadState.initialLoading.value" :refreshing="loadState.refreshing.value" variant="list" label="正在加载供应商">
-      <section class="panel">
-        <div class="grid two">
-          <label>搜索<input v-model="query" placeholder="名称或 Base URL"></label>
-          <label>状态<select v-model="status"><option value="">全部状态</option><option value="active">启用</option><option value="inactive">停用</option></select></label>
+      <div class="provider-toolbar">
+        <div class="provider-picker">
+          <label for="teacher-provider">供应商</label>
+          <select id="teacher-provider" v-model="selectedProviderId" :disabled="!rows.length">
+            <option v-if="!rows.length" value="">暂无供应商</option>
+            <option v-for="p in rows" :key="p.id" :value="p.id">
+              {{ p.name }}{{ p.status === 'inactive' ? '（已停用）' : '' }}
+            </option>
+          </select>
         </div>
-        <article v-for="p in filtered" :key="p.id" class="list-row provider-row">
-          <div class="provider-row-head">
-            <div>
-              <strong>{{ p.name }}</strong>
-              <p v-if="!isBeichenProvider(p.base_url)" class="muted">{{ p.base_url }} · {{ activeKeyCount(p) }} 个启用 Key / {{ (p.credentials ?? []).length }} 个 Key</p>
-              <div v-if="!isBeichenProvider(p.base_url) && p.credentials?.length" class="chip-list">
-                <span v-for="key in p.credentials" :key="key.id" class="chip">
-                  {{ key.label }} · {{ key.status === 'active' ? '启用' : '停用' }}
-                </span>
-              </div>
-              <div v-if="isBeichenProvider(p.base_url)" class="chip-list provider-overview" aria-label="北辰供应商概览">
-                <span class="chip">Key 数 {{ p.credentials ? p.credentials.length : '—' }}</span>
-                <span class="chip">启用 Key {{ p.credentials ? activeKeyCount(p) : '—' }}</span>
-                <span class="chip">最近目录同步 {{ catalogSyncTime(p) }}<template v-if="catalogSyncTime(p) !== '—'">（北京时间）</template></span>
-                <span v-if="anomalies[p.id]?.pendingCalls != null" class="chip">今日待核 {{ anomalies[p.id].pendingCalls }} 笔</span>
-                <span v-if="anomalies[p.id]?.missingModels != null" class="chip">缺价模型 {{ anomalies[p.id].missingModels }} 个</span>
-                <span v-if="channelCounts[p.id]?.maintenance_models" class="chip">维护中 {{ channelCounts[p.id].maintenance_models }} 个模型</span>
-                <a :href="`#beichen-reconcile-${p.id}`" class="provider-compare" @click.prevent="jumpToReconciliation(p.id)">对账对比</a>
-              </div>
-            </div>
-            <div class="actions">
-              <StatusBadge :status="p.status" />
-              <button v-if="isBeichenProvider(p.base_url)" type="button" class="button secondary" :aria-expanded="reconcileProviderIds.includes(p.id)" :aria-controls="`beichen-reconcile-${p.id}`" @click="toggleReconciliation(p.id)">北辰对账</button>
-              <button v-if="isBeichenProvider(p.base_url)" class="button secondary" @click="schoolProvider = p">查看模型</button>
-              <button v-if="isBeichenProvider(p.base_url)" type="button" class="button secondary" @click="openChannelSwitch(p)">渠道切换向导</button>
-              <button v-if="isBeichenProvider(p.base_url)" type="button" class="button secondary" @click="openAliases(p)">模型别名</button>
-              <BeichenLoginPanel v-if="isBeichenProvider(p.base_url)" :provider="p" />
-              <template v-else>
-                <button class="button secondary" :disabled="resetting === p.id" @click="resetCatalog(p)">{{ resetting === p.id ? '重置中…' : '配置重置' }}</button>
-                <button class="button ghost" @click="open(p)">编辑</button>
-                <button class="button danger" :disabled="deleting === p.id" @click="remove(p)">
-                  {{ isBeichenProvider(p.base_url) ? '停用全部 Key' : (deleting === p.id ? '删除中…' : '删除') }}
-                </button>
-                <button class="button" :class="p.status === 'active' ? 'danger' : 'secondary'" @click="toggle(p)">{{ p.status === 'active' ? '停用' : '启用' }}</button>
-              </template>
-            </div>
+        <button ref="settingsToggle" type="button" class="button secondary"
+          :aria-expanded="settingsOpen" aria-controls="provider-settings" @click="settingsOpen = !settingsOpen">供应商设置</button>
+      </div>
+
+      <section v-show="settingsOpen" id="provider-settings" class="panel provider-settings" aria-labelledby="provider-settings-title">
+        <template v-if="settingsOpen">
+          <div class="provider-settings-head">
+            <h2 id="provider-settings-title" ref="settingsHeading" tabindex="-1">供应商设置</h2>
+            <button type="button" class="button secondary" @click="open($event)">添加供应商</button>
           </div>
-          <BeichenWebsiteKeys v-if="isBeichenProvider(p.base_url)" :provider="p" />
-          <details v-if="isBeichenProvider(p.base_url) && anomalies[p.id]?.differences" class="catalog-differences">
-            <summary>目录差异</summary>
-            <p v-if="!anomalies[p.id].differences?.length" class="muted">当前没有启用的渠道 Key。</p>
-            <section v-for="channel in anomalies[p.id].differences" :key="channel.credential_id">
-              <h3>{{ channel.label }}<template v-if="channel.group_id != null"> · 分组 {{ channel.group_id }}</template></h3>
-              <p v-if="channel.state === 'unverified'" class="muted">待核对。请检查官网授权和分组，再同步目录。</p>
-              <template v-else>
-                <p v-if="channel.state === 'stale'" class="muted">官网目录待更新，以下为保留的分组清单。</p>
-                <p class="muted">核对时间 {{ beijingTime(channel.checked_at) }}（北京时间）</p>
-                <p v-if="!channel.website_only.length && !channel.key_only.length">网页和 Key 目录一致。</p>
-                <div v-else class="catalog-difference-groups">
-                  <div>
-                    <h4>网页有 Key 无（{{ channel.website_only.length }}）</h4>
-                    <p v-if="channel.website_only.length" class="muted">确认这把 Key 是否归属该分组，或更换为能访问这些模型的 Key。</p>
-                    <ul><li v-for="model in channel.website_only" :key="model">{{ model }}</li></ul>
-                  </div>
-                  <div>
-                    <h4>Key 有 网页无（{{ channel.key_only.length }}）</h4>
-                    <p v-if="channel.key_only.length" class="muted">核对分组映射，并在官网补齐分组或模型配置后同步。</p>
-                    <ul><li v-for="model in channel.key_only" :key="model">{{ model }}</li></ul>
+          <p v-if="error && !drawer" class="error" role="alert">{{ error }}</p>
+
+          <section v-if="beichenProvider" :key="beichenProvider.id" aria-label="北辰供应商设置">
+            <div class="provider-settings-head">
+              <h3>{{ beichenProvider.name }}</h3>
+              <StatusBadge :status="beichenProvider.status" />
+            </div>
+            <p class="muted provider-settings-meta">
+              Key 数 {{ beichenProvider.credentials?.length ?? '—' }} ·
+              启用 Key {{ beichenProvider.credentials ? activeKeyCount(beichenProvider) : '—' }} ·
+              最近目录同步 {{ catalogSyncTime(beichenProvider) }}<template v-if="beichenProvider.last_catalog_sync?.synced_at">（北京时间）</template>
+            </p>
+            <div class="actions provider-settings-actions">
+              <BeichenLoginPanel :provider="beichenProvider" />
+              <button type="button" class="button secondary" @click="openChannelSwitch(beichenProvider, $event)">渠道切换向导</button>
+              <button type="button" class="button secondary" @click="openAliases(beichenProvider, $event)">模型别名</button>
+              <RouterLink class="button ghost" :to="modelManagement(beichenProvider.id)">查看模型</RouterLink>
+            </div>
+            <section v-if="overview?.maintenance_workspace" class="workspace-entry" aria-label="校方北辰工作区">
+              <a v-if="workspaceUrl" class="button secondary" :href="workspaceUrl" target="_blank"
+                rel="noopener noreferrer" referrerpolicy="no-referrer">打开校方北辰工作区</a>
+              <p v-else class="muted">校方尚未配置远程应用地址</p>
+            </section>
+            <p v-if="overviewLoading" class="muted" role="status">正在读取供应商设置状态…</p>
+            <p v-else-if="overviewError" class="error" role="alert">
+              读取供应商设置状态失败。{{ overviewError }}
+              <button type="button" class="button ghost" @click="refreshProviderOverview()">重试设置状态</button>
+            </p>
+          </section>
+
+          <section v-else-if="rows.length" aria-label="普通供应商设置">
+            <div class="grid two">
+              <label>搜索<input v-model="query" placeholder="名称或 Base URL"></label>
+              <label>状态<select v-model="status"><option value="">全部状态</option><option value="active">启用</option><option value="inactive">停用</option></select></label>
+            </div>
+            <article v-for="p in filtered" :key="p.id" class="list-row provider-row">
+              <div class="provider-row-head">
+                <div>
+                  <strong>{{ p.name }}</strong>
+                  <p class="muted">{{ p.base_url }} · {{ activeKeyCount(p) }} 个启用 Key / {{ (p.credentials ?? []).length }} 个 Key</p>
+                  <div v-if="p.credentials?.length" class="chip-list">
+                    <span v-for="key in p.credentials" :key="key.id" class="chip">
+                      {{ key.label }} · {{ key.status === 'active' ? '启用' : '停用' }}
+                    </span>
                   </div>
                 </div>
-              </template>
-            </section>
-          </details>
-          <div v-if="isBeichenProvider(p.base_url)" :id="`beichen-reconcile-${p.id}`" class="provider-reconciliation"
-            role="region" aria-label="北辰对账" tabindex="-1">
-            <BeichenReconcile v-if="reconcileProviderIds.includes(p.id)" :provider-id="p.id" />
-          </div>
-        </article>
+                <div class="actions">
+                  <StatusBadge :status="p.status" />
+                  <button type="button" class="button secondary" :disabled="resetting === p.id" @click="resetCatalog(p)">{{ resetting === p.id ? '重置中…' : '配置重置' }}</button>
+                  <button type="button" class="button ghost" @click="open($event, p)">编辑</button>
+                  <button type="button" class="button danger" :disabled="deleting === p.id" @click="remove(p)">{{ deleting === p.id ? '删除中…' : '删除' }}</button>
+                  <button type="button" class="button" :class="p.status === 'active' ? 'danger' : 'secondary'" @click="toggle(p)">{{ p.status === 'active' ? '停用' : '启用' }}</button>
+                </div>
+              </div>
+            </article>
+            <p v-if="!filtered.length" class="muted" role="status">没有符合筛选条件的供应商。</p>
+          </section>
+        </template>
       </section>
+
+      <BeichenReconcile v-if="beichenProvider" :key="beichenProvider.id" :provider-id="beichenProvider.id"
+        :website-sync="overview?.website_sync" :website-sync-loading="overviewLoading"
+        @refresh-overview="refreshProviderOverview()" />
+      <p v-else-if="selectedProvider" class="beichen-empty" role="status">当前供应商没有北辰对账，可在「供应商设置」维护配置。</p>
+      <p v-else-if="!providerLoadError" class="beichen-empty" role="status">还没有供应商。可在「供应商设置」添加。</p>
     </LoadingRegion>
 
     <AppDialog :open="Boolean(channelProvider)" title="渠道切换向导" description="登记学校渠道，或为已有线路准备接替 Key。" wide
-      @update:open="open => { if (!open && !channelBusy) closeChannelSwitch() }">
+      @update:open="open => { if (!open && !channelBusy) closeChannelSwitch() }" @close-auto-focus="restoreDialogFocus">
       <section v-if="channelProvider" class="switch-panel" :aria-busy="channelBusy || channelReading">
         <p v-if="channelError" class="error" role="alert">{{ channelError }}</p>
         <p v-if="channelNotice" role="status">{{ channelNotice }}</p>
@@ -800,7 +838,8 @@ onBeforeUnmount(() => { loadVersion++; closeChannelSwitch() })
           </ul>
           <div class="actions">
             <button type="button" class="button primary" :disabled="channelBusy || channelReading || !channel.preview.changes.length" @click="confirmChannel">确认重绑</button>
-            <button v-if="channel.preview.blockers.some(item => item.code === 'missing_price')" type="button" class="button secondary" @click="openChannelModels">查看模型定价</button>
+            <RouterLink v-if="channel.preview.blockers.some(item => item.code === 'missing_price')" class="button secondary"
+              :to="modelManagement(channelProvider.id)">查看模型定价</RouterLink>
             <button v-if="channel.preview.blockers.some(item => item.code === 'missing_protocol')" type="button" class="button secondary" :disabled="channelBusy || channelReading" @click="probeChannels">重新探活</button>
           </div>
         </section>
@@ -847,13 +886,10 @@ onBeforeUnmount(() => { loadVersion++; closeChannelSwitch() })
         </details>
       </section>
     </AppDialog>
-    <AppDialog :open="Boolean(schoolProvider)" title="北辰模型" description="查看学校首选倍率并管理模型启用状态。" wide @update:open="open => { if (!open) schoolProvider = undefined }">
-      <BeichenSchoolModels v-if="schoolProvider" :key="schoolProvider.id" :provider-id="schoolProvider.id" provider-maintenance @catalog-synced="refreshSchoolCatalog" />
-    </AppDialog>
     <AppDialog :open="Boolean(aliasProvider)" title="北辰模型别名" description="把指定渠道的上游模型归到已有校内模型。" wide
-      @update:open="open => { if (!open) closeAliases() }">
+      @update:open="open => { if (!open) closeAliases() }" @close-auto-focus="restoreDialogFocus">
       <section v-if="aliasProvider" class="alias-panel" :aria-busy="readingAliases || savingAlias">
-        <p class="muted">保存后，对账按校内名称汇总。要更新调用线路，请在「查看模型」中预览并确认重建绑定。</p>
+        <p class="muted">保存后，对账按校内名称汇总。要更新调用线路，请在「模型管理」预览并确认重建绑定。</p>
         <ul v-if="aliases.length" class="alias-list" aria-label="模型别名">
           <li v-for="row in aliases" :key="(row.credential_id ?? '') + '/' + row.upstream_model">
             <div><small>{{ aliasChannel(row.credential_id) }}</small><div>{{ row.upstream_model }} → <strong>{{ row.school_model }}</strong></div></div>
@@ -881,7 +917,8 @@ onBeforeUnmount(() => { loadVersion++; closeChannelSwitch() })
         </form>
       </section>
     </AppDialog>
-    <AppDialog :open="drawer" :title="editing ? '编辑供应商' : '创建供应商'" description="维护供应商地址、渠道凭据与启用状态。" @update:open="drawer = $event">
+    <AppDialog :open="drawer" :title="editing ? '编辑供应商' : '创建供应商'" description="维护供应商地址、渠道凭据与启用状态。"
+      @update:open="drawer = $event" @close-auto-focus="restoreDialogFocus">
       <form class="provider-form" @submit.prevent="save">
         <p v-if="error" class="error" role="alert">{{ error }}</p>
         <div class="grid two">
@@ -939,26 +976,31 @@ onBeforeUnmount(() => { loadVersion++; closeChannelSwitch() })
 </template>
 
 <style scoped>
+.provider-toolbar { display: flex; flex-wrap: wrap; align-items: end; gap: 10px 16px; margin-bottom: 16px; }
+.provider-picker { flex: 0 1 24rem; min-width: 0; }
+.provider-toolbar select { text-overflow: ellipsis; }
+.provider-load-error, .provider-settings-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+.provider-settings { display: grid; gap: 16px; margin-bottom: 16px; overflow-wrap: anywhere; }
+.provider-settings-head h2, .provider-settings-head h3 { margin: 0; }
+.provider-settings-head h3 { font-size: .95rem; }
+.provider-settings-meta { margin: 6px 0 0; }
+.provider-settings-actions { justify-content: flex-start; margin-top: 12px; }
+.workspace-entry { margin-top: 12px; }
+.provider-toolbar button:focus-visible, .provider-settings :is(button, a):focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 3px;
+}
 .provider-row { display: block; min-width: 0; }
 .provider-row-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; min-width: 0; }
 .provider-row-head > div:first-child { min-width: 0; overflow-wrap: anywhere; }
-.provider-row-head > .actions { flex-shrink: 0; flex-wrap: wrap; }
-.provider-overview { margin-top: 10px; gap: 6px; }
-.provider-overview .chip { white-space: normal; overflow-wrap: anywhere; }
-.provider-compare { align-self: center; padding: 4px 6px; color: var(--primary); text-decoration: underline; }
-.catalog-differences { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
-.catalog-differences summary { width: fit-content; cursor: pointer; font-weight: 600; }
-.catalog-differences section { padding: 10px 0; }
-.catalog-differences section + section { border-top: 1px solid var(--line); }
-.catalog-differences h3, .catalog-differences h4 { margin: 0; font-size: 13px; }
-.catalog-differences p, .catalog-differences ul { margin: 4px 0 0; font-size: 12px; }
-.catalog-differences ul { padding-inline-start: 18px; }
-.catalog-difference-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; margin-top: 8px; }
-.provider-reconciliation { width: 100%; min-width: 0; }
-.provider-reconciliation:has(> *) { margin-top: 16px; border-top: 1px solid var(--line); }
+.provider-row-head > .actions { margin-top: 0; }
 @media (max-width: 900px) {
   .provider-row-head { flex-direction: column; }
   .provider-row-head > .actions { width: 100%; }
+}
+@media (max-width: 480px) {
+  .provider-picker { flex-basis: 100%; }
+  .provider-settings { padding: 14px; }
 }
 .provider-form { display: grid; gap: 1rem; }
 .switch-panel { display: grid; gap: 12px; overflow-wrap: anywhere; }

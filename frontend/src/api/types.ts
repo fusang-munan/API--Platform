@@ -59,6 +59,51 @@ export type Organization = { id: string; name: string; description?: string | nu
 export type MentorSummary = { id: string; name: string; email: string }
 export type StudentProject = { id: string; organization_id: string; name: string; description?: string | null; status: ResourceStatus; has_mentor: boolean }
 export type Project = { id: string; organization_id: string; name: string; description?: string | null; status: ResourceStatus; has_mentor: boolean; mentors?: MentorSummary[]; is_responsible?: boolean; application_status?: ApplicationStatus; monthly_credit_quota?: string; updated_at?: string }
+type BeichenQuoteRate = 'input' | 'output' | 'cache_read' | 'cache_write' | 'cache_write_5m' | 'cache_write_1h' | 'cache_write_12h'
+type BeichenStudentQuoteBand = {
+  min_input_tokens: number
+  max_input_tokens: number | null
+  reasoning_effort?: string
+  rates: Record<BeichenQuoteRate, string | null>
+  not_applicable?: BeichenQuoteRate[]
+}
+type BeichenStudentQuote = {
+  protocol: BindingAdapter
+  route_ref: string
+  quote_version: string
+  quoted_at: string
+  effective_at: string
+  valid_until: string | null
+  unit: 'credits_per_million_tokens'
+  source: 'manual' | 'follow'
+  price_status: 'quoted' | 'limited'
+  bands: BeichenStudentQuoteBand[]
+  follow_fallback?: { when_usage_includes: BeichenQuoteRate[]; bands: BeichenStudentQuoteBand[] }
+}
+export type BeichenStudentOffers = {
+  model_id: string
+  scope: 'school_reference'
+  status: 'stable' | 'temporarily_unavailable'
+  reason_code?: string
+  recommended_protocol?: BindingAdapter
+  quotes: BeichenStudentQuote[]
+}
+type BeichenStudentRouteDiagnostic = {
+  binding_id: string
+  credential_id: string
+  credential_revision: string
+  evidence_since: string
+  group_id: number | null
+  priority: number
+  protocol: BindingAdapter
+  route_ref?: string
+  dispatch_eligible: boolean
+  probe_state: 'passed' | 'failed' | 'unprobed' | 'stale'
+  probe_checked_at: string | null
+  stable: boolean
+  reason_codes: string[]
+  quote?: BeichenStudentQuote
+}
 export type ModelProtocolInfo = {
   /** 网关实际发布的接入协议；与 /v1/models 的 protocols 一致。 */
   protocols?: string[]
@@ -71,7 +116,7 @@ export type ModelProtocolInfo = {
   availability?: 'available' | 'degraded' | 'maintenance' | 'unverified' | 'unavailable' | 'not_published' | string
   availability_reason?: string
 }
-export type Model = { model_id: string; display_name: string; description?: string | null; category: ModelCategory; capabilities: ModelCapability[]; input_modalities: string[]; output_modalities: string[]; context_window?: number | null; max_input_tokens?: number | null; max_output_tokens?: number | null; is_common: boolean; status: ModelStatus; route_ready: boolean; credit_multiplier: string | null; binding_revisions?: BindingRevisions; upstream_metadata?: Record<string, unknown>; provider_id?: string; provider_name?: string; primary_adapter?: BindingAdapter | null; anthropic_ready?: boolean; responses_ready?: boolean; credential_id?: string; credential_label?: string } & ModelProtocolInfo
+export type Model = { model_id: string; display_name: string; description?: string | null; category: ModelCategory; capabilities: ModelCapability[]; input_modalities: string[]; output_modalities: string[]; context_window?: number | null; max_input_tokens?: number | null; max_output_tokens?: number | null; is_common: boolean; status: ModelStatus; route_ready: boolean; credit_multiplier: string | null; binding_revisions?: BindingRevisions; upstream_metadata?: Record<string, unknown>; provider_id?: string; provider_name?: string; primary_adapter?: BindingAdapter | null; anthropic_ready?: boolean; responses_ready?: boolean; credential_id?: string; credential_label?: string; student_offers?: BeichenStudentOffers } & ModelProtocolInfo
 export type StudentModelPlaza = { common_models: Model[]; library_models: Model[] }
 export type BeichenReceiptSpend = {
   beichen_base_credits?: string | null
@@ -600,16 +645,19 @@ export type BeichenModelUsage = {
 }
 export type BeichenReconcileSide = {
   credits?: string
+  /** 本侧观察到的已知 Token。partial 时为已知小计，missing 时的 0 是占位。 */
   tokens: number
   input_tokens: number
   output_tokens: number
   cache_read_tokens: number
   cache_write_tokens: number
   calls?: number
+  /** 本地为网关调用行，上游为入选账单证据的调用笔数。 */
   requests: number
   completeness: 'complete' | 'partial' | 'missing'
   billed_micros?: number | null
   estimated_micros?: number | null
+  /** 上游入选来源，多个来源以逗号分隔。本地来源为学校网关调用记录。 */
   source?: string | null
   actual_cost?: string | null
   unit?: string | null
@@ -624,7 +672,12 @@ export type BeichenReconcileSide = {
   stale?: boolean
   sources?: string[]
 }
-export type BeichenReconcileLocal = BeichenReconcileSide & { tokens_missing: number; charged_tokens_missing_calls: number }
+export type BeichenReconcileLocal = BeichenReconcileSide & {
+  /** 已含在本地 tokens 中的已知待归类 Token。 */
+  tokens_missing: number
+  /** 已扣款且 Token 回报不完整的调用笔数。 */
+  charged_tokens_missing_calls: number
+}
 export type BeichenReconcileMoney = {
   student_yuan: string
   base_yuan: string
@@ -634,10 +687,16 @@ export type BeichenReconcileMoney = {
   margin_available: boolean
 }
 export type BeichenReconcileCoverage = {
+  /** 与 money.margin_available 同义，仅用于金额。 */
   comparable: boolean
+  /** 所有应同步渠道均已同步的北京时间日期，旧响应可能省略。 */
+  covered_dates?: string[]
+  /** 关账、同步和实扣均符合严格视图条件的日期。 */
   eligible_dates: string[]
   excluded_days: Array<{ date: string; reasons: string[] }>
+  /** 已同步齐全的自然日数，对应 covered_dates.length。 */
   comparable_days: number
+  /** 已验证关联中本地 Token 四项完整的调用笔数。 */
   verified_matched_complete_token_calls: number
   days_expected: number
   days_present: number
@@ -648,6 +707,7 @@ export type BeichenReconcileCoverage = {
   pending_calls: number
   unpriced_calls: number
   multiplier_mixed: boolean
+  /** 按本地归属日期统计的已验证回执关联，包含只作证据的回执。 */
   verified_matched_calls?: number | null
   coverage_kind?: 'full' | 'partial' | 'none' | null
   rejected_rows?: number
@@ -657,6 +717,7 @@ export type BeichenReconcileModel = {
   model: string
   credential_id: string
   label: string | null
+  /** 分组两侧是否有记录。逐笔关联覆盖见 coverage。 */
   match_status: 'matched' | 'local_only' | 'upstream_only'
   local: BeichenReconcileLocal
   upstream: BeichenReconcileSide
@@ -696,7 +757,9 @@ export type BeichenReconcile = BeichenReconcileView & {
   start: string | null
   end: string
   timezone: string
+  /** 严格入选日期内两侧各自汇总。顶层的数据为全部已观察。 */
   comparable_only: BeichenReconcileView | null
+  /** 当前范围尚未关联到已验证本地扣款的归档流水总数。 */
   unmatched_total: number
   unmatched_next_cursor: string | null
   unmatched_scope: 'observed' | 'comparable'
@@ -780,6 +843,8 @@ export type BeichenCatalogModel = {
   probe_state?: 'unprobed' | 'passed' | 'failed'
   last_probe_at?: string | null
   binding_issue?: { code: string; message: string }
+  student_offers?: BeichenStudentOffers
+  student_offer_routes?: BeichenStudentRouteDiagnostic[]
 }
 export type BeichenPreferredRoute = {
   school_model: string; upstream_model?: string; adapter: string; provider_id: string; credential_id?: string | null; credential_label?: string | null

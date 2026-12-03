@@ -18,15 +18,6 @@ import { harnessDialogTitle, keyCanWithdraw, keyHarnessSupport } from '../../uti
 import { BINDING_ADAPTER_OPTIONS, bindingAdapterMeta } from '../../utils/bindingAdapters'
 
 type KeyModelAvailability = 'available' | 'degraded' | 'unverified' | 'maintenance'
-type KeyHealthState = 'ok' | 'pending' | 'blocked'
-type KeyHealthItem = {
-  id: 'credential' | 'catalog' | 'probe'
-  title: string
-  state: KeyHealthState
-  value: string
-  detail: string
-  action: string
-}
 
 const orgs = ref<Organization[]>([])
 const projects = ref<StudentProject[]>([])
@@ -61,6 +52,12 @@ const keyDisplayStatus = (key: ApiKey) => {
   return key.status
 }
 const keyCanCall = (key: ApiKey) => key.status === 'active' && key.access_active !== false
+const detailStatusNote = computed(() => detail.value ? applicationStatusNote(detail.value) : '')
+const rejectionComment = computed(() => {
+  const key = detail.value
+  if (!key || keyDisplayStatus(key) !== 'rejected') return
+  return key.audits?.filter(item => item.action === 'mentor_rejected' || item.action === 'teacher_rejected').at(-1)?.comment
+})
 const liveKeyStatuses = new Set<ApiKey['status']>(['pending_mentor', 'pending_teacher', 'approved', 'active', 'inactive'])
 const blockedProjectIds = computed(() => new Set(keys.value.filter(key => liveKeyStatuses.has(key.status)).map(key => key.project.id)))
 const selectableProjects = computed(() => projects.value.filter(project =>
@@ -79,14 +76,14 @@ const keyUsageByID = computed(() => {
 })
 const keyCards = computed(() => keys.value.map(key => {
   const rows = keyModelList(key).map(model => ({ model, availability: keyModelAvailability(model) }))
-  const availableModels = rows.filter(row => row.availability === 'available' || row.availability === 'degraded').map(row => row.model)
-  const hasUnverified = rows.some(row => row.availability === 'unverified')
-  const degradedCount = keyCanCall(key) ? rows.filter(row => row.availability === 'degraded').length : 0
+  const callable = keyCanCall(key)
+  const availableCount = callable ? rows.filter(row => row.availability === 'available' || row.availability === 'degraded').length : 0
+  const degradedCount = callable ? rows.filter(row => row.availability === 'degraded').length : 0
   const measured = keyUsageByID.value.get(key.id)
   return {
-    key, rows, availableCount: keyCanCall(key) ? availableModels.length : 0, degradedCount,
+    key, rows, availableCount, degradedCount,
     protocols: keyProtocols(key),
-    health: keyHealth(key, availableModels, hasUnverified, degradedCount),
+    statusNote: applicationStatusNote(key),
     used: measured?.used ?? key.member_used_credits,
     available: key.available_effective ?? measured?.available,
   }
@@ -107,12 +104,6 @@ const protocolLabels: Record<string, string> = {
   openai_responses: 'OpenAI Responses',
   anthropic: 'Anthropic Messages',
   google_gemini_v1beta: 'Gemini 原生',
-}
-
-const keyHealthStateLabels: Record<KeyHealthState, string> = {
-  ok: '正常',
-  pending: '等一等',
-  blocked: '需处理',
 }
 
 const modelAvailabilityLabels: Record<KeyModelAvailability, string> = {
@@ -187,101 +178,21 @@ function keyModelReason(model: Model, availability: KeyModelAvailability) {
   return '当前没有可接入的线路。'
 }
 
-function credentialHealth(key: ApiKey): KeyHealthItem {
-  if (key.status === 'active') {
-    if (!keyCanCall(key)) {
-      return {
-        id: 'credential', title: '凭据', state: 'blocked', value: '项目访问已失效',
-        detail: '当前 Key 暂停调用，已授权模型和历史记录仍可查看。', action: '',
-      }
-    }
-    if (key.key_prefix) {
-      return {
-        id: 'credential', title: '凭据', state: 'ok', value: '已签发',
-        detail: `密钥前缀 ${key.key_prefix}，可以用于调用。`, action: '',
-      }
-    }
-    return {
-      id: 'credential', title: '凭据', state: 'pending', value: '已生效，待生成',
-      detail: 'Key 已审批生效，但平台没有可查看的密钥前缀。',
-      action: '先点「重新生成密钥」；失败时找老师重新签发。',
-    }
+function applicationStatusNote(key: ApiKey) {
+  switch (keyDisplayStatus(key)) {
+    case 'active':
+      return keyCanCall(key) ? '' : '项目访问已失效。当前密钥暂停调用，历史记录仍可查看。'
+    case 'inactive':
+      return '密钥已停用，历史记录仍可查看。'
+    case 'approved':
+      return '审核已通过，领取后即可启用密钥。'
+    case 'withdrawn':
+      return '你已撤回这次申请。'
+    case 'rejected':
+      return '申请未通过审核。'
+    default:
+      return ''
   }
-  if (key.status === 'approved') {
-    return {
-      id: 'credential', title: '凭据', state: 'pending', value: '待领取',
-      detail: '老师已审批通过，需要你点「领取并启用」后才会签发 Key。',
-      action: '点「领取并启用」；按钮不可用就找老师。',
-    }
-  }
-  if (key.status === 'pending_mentor') {
-    return {
-      id: 'credential', title: '凭据', state: 'pending', value: '导师审核中',
-      detail: '申请还在导师审核，尚未签发 Key。',
-      action: '等待导师审核；超过一天找导师或老师询问。',
-    }
-  }
-  if (key.status === 'pending_teacher') {
-    return {
-      id: 'credential', title: '凭据', state: 'pending', value: '老师终审中',
-      detail: '导师已通过，等待老师终审。',
-      action: '等待老师终审；超过一天找老师询问。',
-    }
-  }
-  if (key.status === 'inactive') {
-    return {
-      id: 'credential', title: '凭据', state: 'blocked', value: '已停用',
-      detail: '老师已停用这把 Key，继续调用会被拒绝。',
-      action: '找老师确认是否恢复。',
-    }
-  }
-  if (key.audits?.some(audit => audit.action === 'student_withdrawn')) {
-    return {
-      id: 'credential', title: '凭据', state: 'blocked', value: '已撤回',
-      detail: '你已撤回这次申请，这把 Key 不再生效。',
-      action: '如需确认撤回记录，请联系老师。',
-    }
-  }
-  return {
-    id: 'credential', title: '凭据', state: 'blocked', value: '已驳回',
-    detail: '申请被驳回，这把 Key 不能调用。',
-    action: '查看审核意见，有疑问请联系老师。',
-  }
-}
-
-function keyHealth(key: ApiKey, availableModels: Model[], hasUnverified: boolean, degradedCount = 0): KeyHealthItem[] {
-  const models = keyModelList(key)
-  if (!models.length) return [credentialHealth(key)]
-
-  const catalog: KeyHealthItem = {
-    id: 'catalog', title: '目录', state: 'ok', value: `已登记 ${models.length} 个模型`,
-    detail: '每个模型的可用状态见下方 Key 白名单。', action: '',
-  }
-
-  const probe: KeyHealthItem = !keyCanCall(key)
-    ? {
-        id: 'probe', title: '探活', state: 'pending', value: 'Key 当前未启用',
-        detail: '已登记模型的探活记录见下方白名单。', action: '',
-      }
-    : availableModels.length > 0
-      ? {
-          id: 'probe', title: '探活', state: 'ok', value: '线路已打通',
-          detail: degradedCount > 0
-            ? `已确认可调用 ${availableModels.length} 个模型，其中 ${degradedCount} 个最近探活异常。`
-            : `已确认可调用 ${availableModels.length} 个模型。`, action: '',
-        }
-      : hasUnverified
-        ? {
-            id: 'probe', title: '探活', state: 'pending', value: '待验证',
-            detail: '可以尝试调用待验证的模型。', action: '',
-          }
-        : {
-            id: 'probe', title: '探活', state: 'blocked', value: '线路不可用',
-            detail: '当前白名单里的模型都在维护中。',
-            action: '如需恢复线路，请联系老师并提供 Key 名称和模型名。',
-          }
-
-  return [credentialHealth(key), catalog, probe]
 }
 
 function openHarness(key: ApiKey) {
@@ -492,16 +403,7 @@ onBeforeUnmount(() => window.removeEventListener('nebula:refresh', refresh))
       </div>
       <button class="button secondary" @click="load">刷新</button>
     </div>
-    <p class="muted" data-testid="credit-rate-note">100 积分 = 1 元；金额统一用积分显示。</p>
     <p v-if="error" class="error banner">{{ error }}</p>
-    <section class="panel key-health-guide" data-testid="key-health-guide">
-      <h2>Key 可用状态怎么看</h2>
-      <div class="key-health-guide-grid">
-        <div><strong>凭据</strong><p>学校发给你的那串 Key 是否已签发、能证明你的身份。</p></div>
-        <div><strong>目录</strong><p>这个 Key 的白名单里有哪些模型；模型不在目录里，调用会被拒绝。</p></div>
-        <div><strong>探活</strong><p>网关确认请求能不能真正发到上游模型。学生端显示老师同步的线路状态，不是实时探测。</p></div>
-      </div>
-    </section>
     <LoadingRegion :initial-loading="loadState.initialLoading.value" :refreshing="loadState.refreshing.value" variant="split" label="正在加载申请">
       <div class="grid two">
         <section class="panel">
@@ -527,7 +429,7 @@ onBeforeUnmount(() => window.removeEventListener('nebula:refresh', refresh))
         <section class="panel">
           <h2>我的申请</h2>
           <p v-if="!keys.length" class="muted">暂无进行中的申请，可在左侧提交新申请。</p>
-          <article v-for="{ key, rows, availableCount, degradedCount, protocols, health, used, available } in keyCards" :key="key.id" class="key-card">
+          <article v-for="{ key, rows, availableCount, degradedCount, protocols, statusNote, used, available } in keyCards" :key="key.id" class="key-card">
             <div class="row">
               <div>
                 <strong>{{ key.name }}</strong>
@@ -544,22 +446,13 @@ onBeforeUnmount(() => window.removeEventListener('nebula:refresh', refresh))
               <template v-else>余额 —</template>
             </p>
             <StatusProgress :current="key.progress.current" :completed="key.progress.completed_steps" />
+            <p v-if="statusNote" class="muted">{{ statusNote }}</p>
             <div v-if="rows.length" class="key-protocols" data-testid="key-protocols">
               <span class="muted">支持协议：</span>
               <span v-for="value in protocols" :key="value" class="chip protocol-chip">{{ keyProtocolLabel(value) }}</span>
               <span v-if="!protocols.length" class="muted">暂无协议信息。</span>
             </div>
             <p v-if="protocols.length" class="protocol-note">网关不做协议转换，客户端需使用对应模型支持的协议。</p>
-            <dl class="key-health" data-testid="key-health">
-              <div v-for="item in health" :key="item.id" class="key-health-item" :class="item.state" :data-health="item.id">
-                <dt>{{ item.title }}<span class="key-health-state">{{ keyHealthStateLabels[item.state] }}</span></dt>
-                <dd>
-                  <strong>{{ item.value }}</strong>
-                  <span>{{ item.detail }}</span>
-                  <span v-if="item.action" class="key-health-action">{{ item.action }}</span>
-                </dd>
-              </div>
-            </dl>
             <section v-if="key.status === 'active' || rows.length" class="key-whitelist" data-testid="key-whitelist">
               <h3>Key 白名单</h3>
               <p class="muted" role="status" data-testid="key-whitelist-summary">
@@ -592,7 +485,7 @@ onBeforeUnmount(() => window.removeEventListener('nebula:refresh', refresh))
                   >从当前 Key 移除</button>
                 </li>
               </ul>
-              <p v-else class="muted" data-testid="empty-key-whitelist">已生效，待选择模型</p>
+              <p v-else class="muted" data-testid="empty-key-whitelist">{{ keyCanCall(key) ? '已生效，待选择模型' : '暂无已登记模型' }}</p>
               <RouterLink
                 v-if="keyCanCall(key)"
                 class="button secondary key-models-link"
@@ -634,6 +527,8 @@ onBeforeUnmount(() => window.removeEventListener('nebula:refresh', refresh))
     <AppDialog :open="Boolean(detail)" title="申请详情" @update:open="detail = $event ? detail : null">
       <template v-if="detail">
         <StatusProgress :current="detail.progress.current" :completed="detail.progress.completed_steps" />
+        <p v-if="detailStatusNote" class="muted">{{ detailStatusNote }}</p>
+        <p v-if="rejectionComment">驳回原因 {{ rejectionComment }}</p>
         <div v-if="keyModelList(detail).length" class="key-protocols" data-testid="key-detail-protocols">
           <span class="muted">支持协议：</span>
           <span v-for="value in keyProtocols(detail)" :key="value" class="chip protocol-chip">{{ keyProtocolLabel(value) }}</span>
@@ -656,8 +551,7 @@ onBeforeUnmount(() => window.removeEventListener('nebula:refresh', refresh))
             <button v-if="keySupportsHarness(detail)" class="button secondary" data-testid="configure-api-key" @click="openHarness(detail)">一键配置</button>
           </div>
         </div>
-        <p v-else-if="detail.status === 'active' && !keyCanCall(detail)" class="muted">项目访问资格已失效，历史记录仍可查看。</p>
-        <p v-else-if="['active', 'inactive'].includes(detail.status)" class="muted">
+        <p v-else-if="keyCanCall(detail) || detail.status === 'inactive'" class="muted">
           密钥暂不可读，请点击下方按钮重新生成。
         </p>
         <button v-if="keyCanCall(detail) || detail.status === 'inactive'" class="button ghost"
@@ -686,12 +580,6 @@ onBeforeUnmount(() => window.removeEventListener('nebula:refresh', refresh))
 </template>
 
 <style scoped>
-.key-health-guide { display: grid; gap: 10px; margin-bottom: 16px; }
-.key-health-guide h2 { margin: 0; font-size: 18px; }
-.key-health-guide-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
-.key-health-guide-grid div { padding: 10px 12px; border-radius: 10px; background: #f8f9fc; }
-.key-health-guide-grid strong { display: block; margin-bottom: 4px; }
-.key-health-guide-grid p { margin: 0; color: var(--ink-soft); font-size: 12px; line-height: 1.6; }
 .key-protocols { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
 .key-protocols .protocol-chip { background: #eef7f2; color: #1d6b52; }
 .key-whitelist, .key-models-next { display: grid; gap: 8px; margin-top: 12px; }
@@ -709,23 +597,4 @@ onBeforeUnmount(() => window.removeEventListener('nebula:refresh', refresh))
 .key-model-remove, .key-models-link, .key-models-next .button { justify-self: start; }
 .key-model-remove { margin-top: 3px; padding: 5px 8px; font-size: 12px; }
 .protocol-note { margin: 6px 0 0; color: var(--ink-soft); font-size: 12px; line-height: 1.6; }
-.key-health { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 12px 0 0; }
-.key-health-item { padding: 10px 12px; border-left: 3px solid #cbd5e1; border-radius: 10px; background: #f8f9fc; }
-.key-health-item:only-child { grid-column: 1 / -1; }
-.key-health-item.ok { border-left-color: #2f9e5f; }
-.key-health-item.pending { border-left-color: #d4931a; background: #fffaf0; }
-.key-health-item.blocked { border-left-color: #c0392b; background: #fff5f4; }
-.key-health-item dt { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 650; }
-.key-health-state { padding: 2px 7px; border-radius: 999px; background: #e8edf5; color: #475569; font-size: 11px; font-weight: 600; }
-.key-health-item.ok .key-health-state { background: #e8f7ee; color: #1d6b3a; }
-.key-health-item.pending .key-health-state { background: #fff1d6; color: #8a4b00; }
-.key-health-item.blocked .key-health-state { background: #fdecec; color: #a12828; }
-.key-health-item dd { display: grid; gap: 4px; margin: 6px 0 0; }
-.key-health-item dd strong { font-size: 13px; }
-.key-health-item dd span { color: var(--ink-soft); font-size: 12px; line-height: 1.6; }
-.key-health-item .key-health-action { color: #8a4b00; }
-@media (max-width: 960px) {
-  .key-health-guide-grid,
-  .key-health { grid-template-columns: 1fr; }
-}
 </style>

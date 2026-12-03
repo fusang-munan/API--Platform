@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import App from '../App.vue'
 import router from '../router'
 import { token } from '../api/client'
+import type { StudentCallReceipt } from '../api/student'
 import { useAuthStore } from '../store/auth'
 import type { BeichenModel, BeichenModelUsage, BeichenPriceConditions, ProjectUsage, Role } from '../api/types'
 import { indexWebsiteKeyGroups, schoolCatalog, type TeacherOverview } from '../utils/beichenModels'
@@ -20,11 +21,13 @@ const school = { id: 'north', name: '北辰', base_url: 'https://api.beichenapi.
   { id: 'chosen', label: '隐藏的首选渠道', credential_configured: true, status: 'active' },
 ] }
 const other = { ...school, id: 'other', name: '其他供应商', base_url: 'https://provider.example', credentials: [{ id: 'other-key', label: '备用线路', status: 'active', credential_configured: true }] }
+const backup = { ...school, id: 'north-backup', name: '北辰历史供应商', status: 'inactive', credentials: [] }
 const project = { id: 'p', organization_id: 'org', name: '虚构项目', status: 'active', monthly_credit_quota: '500', mentors: [] }
 let quota: string
 let enabled: boolean
 let discoveredEnabled: boolean
 let discoveredPriced: boolean
+let includeBackup: boolean
 let failQuota: boolean
 let keyRate = '2.125000000000000000000001'
 let role: Role
@@ -85,7 +88,18 @@ async function fetchFixture(url: string, init?: RequestInit) {
     if (path === '/api/v1/teacher/providers/north/beichen/models/price') return reply({ saved: true, credentials: [{ credential_id: 'chosen', label: '教学 Key' }] })
     throw Error('未预期的写入 ' + path)
   }
-  if (path.endsWith('/providers')) return reply([school, other])
+  if (path.endsWith('/providers')) return reply([school, other, ...(includeBackup ? [backup] : [])])
+  if (path.endsWith('/beichen/reconciliation')) {
+    const side = { tokens: 0, requests: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, completeness: 'missing' }
+    return reply({
+      start: null, end: '2026-11-20T16:00:00Z', timezone: 'Asia/Shanghai', comparable_only: null,
+      models: [], keys: [], unmatched_upstream: [], unmatched_total: 0, unmatched_next_cursor: null,
+      coverage: { comparable: false, eligible_dates: [], excluded_days: [], days_expected: 0, days_present: 0, missing_days: [],
+        comparable_days: 0, coverage_kind: 'none', pending_calls: 0, unpriced_calls: 0, verified_matched_calls: 0, verified_matched_complete_token_calls: 0 },
+      totals: { local: { ...side, tokens_missing: 0, charged_tokens_missing_calls: 0 }, upstream: side,
+        money: { student_yuan: '0', base_yuan: '0', actual_yuan: null, margin_yuan: null, margin_rate: null, margin_available: false } },
+    })
+  }
   if (path === '/api/v1/teacher/model-usage') return reply({ ...modelUsage(), range: new URL(url, 'https://school.test').searchParams.get('range') })
   if (path === '/api/v1/teacher/providers/north/beichen/receipts') return reply({ items: [], next_cursor: null })
   if (path === '/api/v1/teacher/providers/north/beichen/keys') return reply({
@@ -165,13 +179,20 @@ async function fetchFixture(url: string, init?: RequestInit) {
   if (path.endsWith('/teacher/projects/p/usage')) return reply(projectUsage())
   if (path.endsWith('/project-spend')) return reply([projectUsage()])
   if (path.endsWith('/organizations') || path.endsWith('/mentor-project-applications') || path.endsWith('/project-budgets') || path.endsWith('/api-keys')) return reply([])
-  if (path.endsWith('/student/usage')) return reply({ month, projects: [{ project_id: 'p', project_name: project.name, quota, used: '11',
-    available: quota === '100' ? '89' : '0', pending: '0', keys: [] }] })
+  if (path.endsWith('/student/usage')) return reply({
+    month, projects: [{
+      project_id: 'p', project_name: project.name, quota, used: '11', available: quota === '100' ? '89' : '0', pending: '0',
+      keys: [{
+        id: 'student-key', name: '历史 Key', status: 'inactive', used: '11', calls: 1,
+        available: '0', pending: '0', models: [{ id: 'shared', name: 'shared', credits: '11', calls: 1 }],
+      }],
+    }],
+  })
   throw Error('未预期的请求 ' + path)
 }
 const request = vi.fn(fetchFixture)
 beforeEach(() => {
-  quota = '10'; enabled = true; discoveredEnabled = false; discoveredPriced = false; failQuota = false
+  quota = '10'; enabled = true; discoveredEnabled = false; discoveredPriced = false; failQuota = false; includeBackup = false
   keyRate = '2.125000000000000000000001'
   writes.mockClear(); request.mockClear()
   vi.stubGlobal('fetch', request)
@@ -206,17 +227,37 @@ function visiblePrices(row: Pick<DOMWrapper<Element>, 'findAll'>) {
   })
 }
 
-it('教师在两个入口看到同一份按模型合并的首选报价，可启停已有校内别名，其他供应商仍能维护', async () => {
+it('供应商设置链接到所选北辰的模型管理并保留启停，普通供应商仍能编辑', async () => {
+  includeBackup = true
   await enter('teacher', '/teacher/providers')
-  const [north, relay] = widget.findAll('article')
-  expect(north.text()).toContain('Key 数 2')
-  expect(north.text()).not.toMatch(/隐藏的|编辑|授权/)
+  expect(widget.text()).toContain('北辰对账')
+  expect(widget.find('[aria-label="北辰模型目录"]').exists()).toBe(false)
+  expect(request.mock.calls.some(([url]) => url.includes('/beichen/keys'))).toBe(false)
+  expect(writes).not.toHaveBeenCalled()
+  await button('供应商设置').trigger('click')
+  await widget.get('.provider-toolbar select').setValue('other')
+  const relay = widget.get('article.provider-row')
   expect(relay.text()).toContain('备用线路')
-  await button('编辑', relay).trigger('click')
+  const edit = button('编辑', relay)
+  edit.element.focus()
+  await edit.trigger('click')
   expect(page().get('[role="dialog"]').text()).toContain('替换 Key')
   await page().get('button[aria-label="关闭"]').trigger('click')
-  await button('查看模型', north).trigger('click')
+  await vi.waitFor(() => expect(document.activeElement).toBe(edit.element))
+  const selector = widget.get('.provider-toolbar select')
+  await selector.setValue('north-backup')
+  expect(widget.get('[aria-label="北辰供应商设置"] a').attributes('href')).toBe('/teacher/models?provider_id=north-backup')
+  await selector.setValue('north')
+  const north = widget.get('[aria-label="北辰供应商设置"]')
+  expect(north.text()).toContain('Key 数 2')
+  expect(north.text()).not.toContain('隐藏的首选渠道')
+  await north.get('a[href="/teacher/models?provider_id=north"]').trigger('click')
   await flushPromises()
+  expect(router.currentRoute.value.query.provider_id).toBe('north')
+  expect(widget.findAll('[aria-label="北辰模型目录"]')).toHaveLength(1)
+  expect(widget.find('[aria-label="近期逐笔对账"]').exists()).toBe(false)
+  expect(widget.find(workspaceSection).exists()).toBe(false)
+  expect(document.activeElement).toBe(widget.get('.model-provider-scope h2').element)
   const table = page().get('[aria-label="北辰模型目录"]')
   expect(table.findAll('.model-table > tbody > tr > th').map(item => item.text())).toEqual(['shared', 'lab/new-model', 'paused', 'no-price'])
   const [shared, , paused, historical] = table.findAll('.model-table > tbody > tr')
@@ -229,7 +270,7 @@ it('教师在两个入口看到同一份按模型合并的首选报价，可启�
   expect(pausedEnable.attributes('disabled')).toBeDefined()
   expect(button('手动定价', paused).exists()).toBe(true)
   expect(historical.text()).toContain('启用条件待同步')
-  expect(table.text()).toContain('北辰官网需要学校后台重新授权')
+  expect(table.get('a[href="/teacher/providers?provider_id=north&settings=1"]').text()).toBe('前往供应商设置恢复网页登录')
   expect(shared.findAll('[data-testid="model-price-table"]')).toHaveLength(1)
   expect(visiblePrices(shared)).toEqual([
     ['上游基础价', '0.1', '0.2', '未列', '未列', '0'],
@@ -255,7 +296,7 @@ it('教师在两个入口看到同一份按模型合并的首选报价，可启�
   ].join('\n'))
   await conditions.get('button[aria-label="关闭"]').trigger('click')
   expect(shared.find('details.catalog-evidence').exists()).toBe(true)
-  expect(table.text()).not.toMatch(/隐藏的|chosen|cheap|school-alias|OpenAI|Anthropic|路由|渠道/i)
+  expect(shared.text()).not.toMatch(/隐藏的|chosen|cheap|school-alias/i)
   expect(writes).not.toHaveBeenCalled()
   await button('禁用', shared).trigger('click')
   await flushPromises()
@@ -265,15 +306,12 @@ it('教师在两个入口看到同一份按模型合并的首选报价，可启�
   await flushPromises()
   expect(writes).toHaveBeenLastCalledWith('/api/v1/teacher/providers/north/beichen/models/enable', { model: 'shared', school_model: 'school-alias' })
   expect(shared.text()).toContain('已启用')
-  await page().get('button[aria-label="关闭"]').trigger('click')
-  await widget.get('a[href="/teacher/models"]').trigger('click')
+  await table.get('a[href="/teacher/providers?provider_id=north&settings=1"]').trigger('click')
   await flushPromises()
-  const models = widget.get('[aria-label="北辰模型目录"]')
-  expect(models.findAll('.model-table > tbody > tr')).toHaveLength(4)
-  const modelsRow = models.get('[data-model="shared"]')
-  expect(visiblePrices(modelsRow)).toEqual(visiblePrices(shared))
-  expect(widget.find('[aria-label="近期逐笔对账"]').exists()).toBe(false)
-  expect(widget.find('article.panel').exists()).toBe(false)
+  expect(widget.get('.provider-toolbar').get('select').element.value).toBe('north')
+  expect(button('供应商设置').attributes('aria-expanded')).toBe('true')
+  expect(document.activeElement).toBe(widget.get('#provider-settings-title').element)
+  expect(button('网页登录').exists()).toBe(true)
 })
 
 it('教师从目录直接启用未配置模型，失败后可重试，后台成功并重读目录后才显示已启用', async () => {
@@ -534,18 +572,18 @@ it('分档边界未知时保留条件和标准价，只有适用范围已知的�
   expect(quote.actual).toBe('上下文分档（Token 下限 300，上限 无上限）\n每百万 Token 的积分 · 输入 100')
 })
 
-it('教师从维护抽屉打开校方工作区，授权提示和网页时间仍来自概览，模型主目录隐藏维护入口', async () => {
+it('从设置打开校方工作区，从对账内按日读取归档流水，两处只发读取请求', async () => {
   await enter('teacher', '/teacher/providers?from=list#north')
   expect(page().find(workspaceSection).exists()).toBe(false)
   const before = request.mock.calls.length
-  await button('查看模型', widget.get('article')).trigger('click')
+  await button('供应商设置').trigger('click')
   await flushPromises()
-  const dialog = page().get('[role="dialog"]')
-  const link = dialog.get(`${workspaceSection} a`)
+  const link = page().get(`${workspaceSection} a`)
   expect(link.text()).toBe('打开校方北辰工作区')
   expect(link.attributes()).toMatchObject({ href: workspaceUrl, target: '_blank', rel: 'noopener noreferrer', referrerpolicy: 'no-referrer' })
-  const panel = dialog.get('[aria-label="近期逐笔对账"]')
-  expect(panel.text()).not.toContain('渠道')
+  expect(widget.get('#provider-settings').find('[aria-label="近期逐笔对账"]').exists()).toBe(false)
+  const panel = widget.get('[aria-label="近期逐笔对账"]')
+  expect(button('近期逐笔对账', panel).attributes('aria-expanded')).toBe('false')
   const row = { occurred_at: '2026-11-01T16:02:03Z', model: '假数据模型', student_name: '测试学生',
     base_credits: '0', school_multiplier: '1.10', charged_credits: '0', actual_cost: '0.0000', difference_credits: '0', matched: true }
   request.mockResolvedValueOnce(reply({ items: [row, { ...row, student_name: null, actual_cost: null, difference_credits: null, matched: false }], next_cursor: null }))
@@ -553,15 +591,9 @@ it('教师从维护抽屉打开校方工作区，授权提示和网页时间仍�
   await flushPromises()
   const overviewPath = '/api/v1/teacher/providers/north/beichen'
   const readPaths = () => request.mock.calls.slice(before).map(([url, init]) => [init?.method ?? 'GET', url.split('?')[0]])
-  // 触发点击处理，但让测试浏览器留在本地。
   link.element.addEventListener('click', event => event.preventDefault(), { once: true })
   await link.trigger('click')
-  await flushPromises()
-  expect(dialog.text()).toContain('北辰官网需要学校后台重新授权。')
-  expect(readPaths()).toEqual([
-    ['GET', overviewPath], ['GET', overviewPath + '/keys'], ['GET', '/api/v1/teacher/model-usage'],
-    ['GET', overviewPath + '/receipts'],
-  ])
+  expect(readPaths()).toEqual([['GET', overviewPath], ['GET', overviewPath + '/receipts'], ['GET', overviewPath]])
   expect(panel.findAll('dl > div').map(field => [field.get('dt').text(), field.get('dd').text()])).toEqual([
     ['当前有有效网页报价', '3 / 4 个渠道'], ['成功读取过流水页', '4 / 4 个渠道'], ['最近一次扫描已到末页', '1 / 4 个渠道'],
     ['最近记录报价时间', '2026-11-01 23:30:00'], ['最近一页流水读取成功时间', '2026-11-02 00:02:03'],
@@ -573,22 +605,10 @@ it('教师从维护抽屉打开校方工作区，授权提示和网页时间仍�
   await panel.get('input').setValue('2026-11-02')
   await flushPromises()
   expect(panel.text()).toContain('学校尚未归档所选日期的北辰流水')
-  expect(readPaths().slice(4)).toEqual([['GET', overviewPath + '/receipts']])
-  await button('刷新对账', panel).trigger('click')
+  expect(readPaths().slice(3)).toEqual([['GET', overviewPath + '/receipts']])
+  await button('刷新逐笔', panel).trigger('click')
   await flushPromises()
-  expect(readPaths().slice(5)).toEqual([
-    ['GET', overviewPath], ['GET', overviewPath + '/keys'], ['GET', overviewPath + '/receipts'],
-  ])
-  await page().get('button[aria-label="关闭"]').trigger('click')
-  const beforeCatalog = request.mock.calls.length
-  await widget.get('a[href="/teacher/models"]').trigger('click')
-  await flushPromises()
-  expect(router.currentRoute.value.path).toBe('/teacher/models')
-  expect(widget.get('[aria-label="北辰模型目录"]').text()).toContain('2.125000000000000000000001×')
-  expect(widget.text()).not.toMatch(/近期逐笔对账|当前有有效网页报价|最近一次扫描已到末页|隐藏的首选渠道|北辰官网需要学校后台重新授权/)
-  expect(widget.find(workspaceSection).exists()).toBe(false)
-  expect(widget.find(`a[href="${workspaceUrl}"]`).exists()).toBe(false)
-  expect(request.mock.calls.slice(beforeCatalog).some(([url]) => url.includes('/beichen/receipts'))).toBe(false)
+  expect(readPaths().slice(4)).toEqual([['GET', overviewPath], ['GET', overviewPath + '/receipts']])
   expect(writes).not.toHaveBeenCalled()
 })
 
@@ -605,17 +625,18 @@ it.each([
   ['带查询参数', { launch_url: workspaceUrl + '?from=school' }],
   ['带片段', { launch_url: workspaceUrl + '#school' }],
   ['学校同主机', { launch_url: `https://${window.location.hostname}:9443/apps/beichen` }],
-] as const)('维护抽屉刷新概览后撤下原工作区链接（%s）', async (_label, workspace) => {
+] as const)('重新展开设置后撤下原工作区链接（%s）', async (_label, workspace) => {
   await enter('teacher', '/teacher/providers')
-  await button('查看模型', widget.get('article')).trigger('click')
+  const settings = button('供应商设置')
+  await settings.trigger('click')
   await flushPromises()
-  const dialog = page().get('[role="dialog"]')
-  expect(dialog.get(`${workspaceSection} a`).attributes('href')).toBe(workspaceUrl)
+  expect(widget.get(`${workspaceSection} a`).attributes('href')).toBe(workspaceUrl)
+  await settings.trigger('click')
   request.mockResolvedValueOnce(reply({ datasets: [], models: [], comparison: [], maintenance_workspace: workspace }))
-  await button('刷新模型', dialog).trigger('click')
+  await settings.trigger('click')
   await flushPromises()
-  expect(dialog.find(`${workspaceSection} a`).exists()).toBe(false)
-  expect(dialog.findAll(workspaceSection).map(section => section.text())).toEqual(workspace === null ? [] : ['校方尚未配置远程应用地址'])
+  expect(widget.find(`${workspaceSection} a`).exists()).toBe(false)
+  expect(widget.findAll(workspaceSection).map(section => section.text())).toEqual(workspace === null ? [] : ['校方尚未配置远程应用地址'])
 })
 
 it.each(['student', 'mentor'] as const)('%s 身份打开教师供应商地址时无法进入对账区或发起教师请求', async identity => {
@@ -626,7 +647,7 @@ it.each(['student', 'mentor'] as const)('%s 身份打开教师供应商地址时
   expect(request.mock.calls.some(([url]) => url.includes('/api/v1/teacher/'))).toBe(false)
 })
 
-it('普通教师用学校邮箱密码登录后回到原供应商页面，首次查看北辰只读取目录', async () => {
+it('普通教师用学校邮箱密码登录后直接进入对账，旧概览也能查看归档空态', async () => {
   role = 'teacher'
   const pinia = createPinia()
   setActivePinia(pinia)
@@ -650,26 +671,23 @@ it('普通教师用学校邮箱密码登录后回到原供应商页面，首次�
   ])
   expect(JSON.parse(String(request.mock.calls[2][1]?.body))).toEqual({ identity: role })
   expect(router.currentRoute.value.path).toBe('/teacher/providers')
-  const before = request.mock.calls.length
-  // 旧版学校后台的概览不含官网同步状态和校方工作区。
-  request.mockResolvedValueOnce(reply({ datasets: [], models: [], comparison: [] }))
-  await button('查看模型', widget.get('article')).trigger('click')
-  await flushPromises()
-  expect(request.mock.calls.slice(before).map(([url, init]) => [init?.method ?? 'GET', url.split('?')[0]])).toEqual([
-    ['GET', '/api/v1/teacher/providers/north/beichen'],
-    ['GET', '/api/v1/teacher/providers/north/beichen/keys'],
-    ['GET', '/api/v1/teacher/model-usage'],
+  expect(request.mock.calls.slice(4).map(([url, init]) => [init?.method ?? 'GET', url])).toEqual([
+    ['GET', '/api/v1/teacher/providers'],
+    ['GET', '/api/v1/teacher/providers/north/beichen/reconciliation?range=all&unmatched_scope=observed'],
   ])
-  expect(page().get('[aria-label="北辰模型目录"]').find('input').exists()).toBe(false)
-  expect(page().get('[role="dialog"]').find(workspaceSection).exists()).toBe(false)
+  expect(page().find(workspaceSection).exists()).toBe(false)
+  expect(widget.find('[aria-label="北辰模型目录"]').exists()).toBe(false)
   const receipts = page().get('[aria-label="近期逐笔对账"]')
   expect(button('近期逐笔对账', receipts).attributes('aria-expanded')).toBe('false')
   expect(receipts.text()).not.toContain('渠道')
+  const before = request.mock.calls.length
   request.mockResolvedValueOnce(reply({ items: [], next_cursor: null }))
+    .mockResolvedValueOnce(reply({ datasets: [], models: [], comparison: [] }))
   await button('近期逐笔对账', receipts).trigger('click')
   await flushPromises()
-  expect(request.mock.calls.slice(before + 3).map(([url, init]) => [init?.method ?? 'GET', url])).toEqual([
+  expect(request.mock.calls.slice(before).map(([url, init]) => [init?.method ?? 'GET', url])).toEqual([
     ['GET', '/api/v1/teacher/providers/north/beichen/receipts?day=' + schoolDay()],
+    ['GET', '/api/v1/teacher/providers/north/beichen?day=' + schoolDay()],
   ])
   expect(receipts.text()).toContain('官网同步状态未知')
   expect(receipts.text()).toContain('学校尚未归档所选日期的北辰流水')
@@ -772,11 +790,41 @@ it('导师从原项目入口读取扣除预留后的可用额并带账月调额'
 it('学生从个人用量读取 100、11、89，超额时展示精确超用，北辰回执不重算学校余额', async () => {
   quota = '100'
   await enter('student', '/student/usage')
-  expect(widget.get('.usage-summary').text()).toContain('剩余89')
+  const monthlySummary = widget.get('.usage-summary').text()
+  expect(monthlySummary).toContain('剩余89')
   expect(widget.text()).toContain('学校已用 11')
-  expect(widget.get('[data-testid="credit-rate-note"]').text()).toBe('100 积分 = 1 元；金额统一用积分显示。')
+  expect(widget.text()).not.toMatch(/100\s*积分\s*[=＝]\s*1\s*元/)
   expect(widget.text()).not.toContain('基础积分')
   expect(widget.text()).not.toContain('学校倍率')
+
+  await widget.get('[data-testid="open-receipt"]').trigger('click')
+  await flushPromises()
+  const dialog = page().get('[role="dialog"]')
+  request.mockResolvedValueOnce(reply({
+    request_id: 'billing-receipt', model_id: 'shared', model_name: 'shared', channel: '北辰',
+    created_at: `${month}-01T00:00:00+08:00`, billing_state: 'charged', settlement_state: 'charged',
+    charged_credits: '11', pending_credits: null, base_credits: '10', school_multiplier: '1.10',
+    actual_cost: '0.10', base_source: 'receipt_actual_cost', settlement_source: 'receipt_actual_cost',
+    receipt_applied: true, recheck_state: 'completed', reason_code: null, usage_reason: null,
+    input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_write_tokens: null, total_tokens: null,
+  } satisfies StudentCallReceipt))
+  await dialog.get('input').setValue('billing-receipt')
+  await dialog.get('form').trigger('submit')
+  await flushPromises()
+  expect(request.mock.lastCall?.[0]).toBe('/api/v1/student/usage/calls/billing-receipt')
+  const receipt = dialog.get('[data-testid="receipt-result"]')
+  expect(receipt.text()).toContain('11 积分')
+  expect(receipt.text()).not.toMatch(/0\.10|余额单位|人民币/)
+  await dialog.get('[aria-label="关闭"]').trigger('click')
+  await flushPromises()
+
+  expect(widget.get('.usage-summary').text()).toBe(monthlySummary)
+  const historicalKeys = widget.findAll('[data-testid="usage-key-row"]')
+  expect(historicalKeys).toHaveLength(1)
+  expect(historicalKeys[0].text()).toContain('历史 Key')
+  expect(historicalKeys[0].get('.status-badge').text()).toBe('已停用')
+  expect(historicalKeys[0].findAll('.usage-key-totals dd').map(cell => cell.text())).toEqual(['虚构项目', '11', '1'])
+
   quota = '10.999'
   await widget.get('input[type="month"]').setValue('2021-01')
   await flushPromises()

@@ -23,11 +23,11 @@ import AppDialog from '../../components/AppDialog.vue'
 import BeichenGroupPrices from '../../components/BeichenGroupPrices.vue'
 import BeichenPriceDrawer from '../../components/BeichenPriceDrawer.vue'
 import BeichenModelUsageDrawer from '../../components/BeichenModelUsageDrawer.vue'
-import BeichenRecentReceipts from './BeichenRecentReceipts.vue'
 import BeichenKeyCapabilities from './BeichenKeyCapabilities.vue'
+import BeichenWebsiteKeys from './BeichenWebsiteKeys.vue'
 
-const props = defineProps<{ providerId: string; query?: string; commonIds?: Set<string>; providerMaintenance?: boolean; retiredOnly?: boolean }>()
-const emit = defineEmits<{ 'catalog-synced': []; 'retired-change': [info: { total: number; matches: number }] }>()
+const props = defineProps<{ providerId: string; query?: string; commonIds?: Set<string>; retiredOnly?: boolean }>()
+const emit = defineEmits<{ 'retired-change': [info: { total: number; matches: number }] }>()
 type UsageState = { data?: BeichenModelUsage; loading?: boolean; error?: string }
 type PriceState = NonNullable<TeacherCatalogModel['price_state']>
 type BatchOutcome = { selector: string; model: string; status: 'enabled' | 'preview-skipped' | 'server-skipped' | 'failed'; reason: string }
@@ -108,6 +108,7 @@ const range = ref<BeichenUsageRange>('month')
 const loading = ref(false)
 const refreshingWebsiteKeys = ref(false)
 const websiteKeyRefreshError = ref('')
+const websiteKeyReadFailed = ref(false)
 const updating = ref('')
 const syncing = ref(false)
 const rescanKey = ref('')
@@ -128,8 +129,6 @@ const convertibleUnits = new Set(['每百万 Token 的积分', '积分/次', '�
 const filters = [{ id: 'all', label: '全部' }, { id: 'active', label: '已启用' }, { id: 'pending', label: '待配置' }, { id: 'unpriced', label: '无报价' }, { id: 'manual', label: '手动价' }, { id: 'anomaly', label: '异常' }] as const
 function adapterLabel(value: string) { return bindingAdapterMeta(value as BindingAdapter).label }
 const filter = ref<typeof filters[number]['id']>('all')
-const showRetired = ref(false)
-const retiredView = computed(() => props.retiredOnly || showRetired.value)
 const priceRow = ref<SchoolCatalogRow>()
 const conditionsModel = ref<string>()
 const usageOpen = ref(false)
@@ -178,8 +177,6 @@ const websiteKeyGroups = computed(() => indexWebsiteKeyGroups(websiteKeyInventor
 function confirmedWebsiteKey(credentialId?: string | null) {
   return credentialId && websiteKeyGroups.value.current ? websiteKeyGroups.value.matched.get(credentialId) : undefined
 }
-const unmatchedWebsiteKeys = computed(() => (websiteKeyInventory.value?.keys ?? [])
-  .filter(key => key.enabled === true && (key.match_status !== 'matched' || !key.credential_id)))
 const websiteKeysNeedRefresh = computed(() => {
   return !websiteKeyGroups.value.current || rescanKeys.value.some(key => !confirmedWebsiteKey(key.credential_id))
 })
@@ -189,6 +186,8 @@ const websiteKeysRefreshHint = computed(() => {
     return '北辰网页会话已过期。请在北辰网页登录重新授权，再刷新清单。'
   }
   if (status === 'stale') return '这里显示上次读取的清单。刷新后可重新核对学校 Key 的分组和倍率。'
+  if (status === 'unavailable') return '本次未能取得最新清单，保留已读取的记录。'
+  if (websiteKeyReadFailed.value) return '官网 Key 清单状态未知。'
   if (status !== 'current') return '请从北辰官网刷新 Key 清单，以确认学校 Key 的分组和倍率。'
   if (websiteKeysNeedRefresh.value) {
     return '有 Key 缺少匹配记录。刷新清单可重新核对分组和倍率。'
@@ -736,7 +735,7 @@ const retiredRows = computed(() => historicalModels.value.filter(matchesSearch))
 watch([historicalModels, retiredRows], ([all, matching]) => {
   emit('retired-change', { total: all.length, matches: matching.length })
 }, { immediate: true })
-const rows = computed(() => retiredView.value ? [] : currentModels.value.filter(row => {
+const rows = computed(() => props.retiredOnly ? [] : currentModels.value.filter(row => {
   if (!matchesSearch(row) || props.commonIds && !props.commonIds.has(row.model.toLowerCase()) &&
       !props.commonIds.has(row.school.toLowerCase())) return false
   if (filter.value === 'anomaly') return row.anomaly
@@ -831,19 +830,6 @@ const priceErrors = computed(() => [...new Set((overview.value?.datasets ?? [])
   .filter(row => row.kind === 'prices' && row.last_error && !row.official_price_missing &&
     !keyGroupIssue(billingByKey.value.get(row.credential_id)))
   .map(row => row.last_error as string))])
-const workspaceUrl = computed(() => {
-  const raw = overview.value?.maintenance_workspace?.launch_url
-  if (typeof raw !== 'string' || !/^https:\/\/[^/@]+(?:\/|$)/i.test(raw)) return null
-  // 只接受原始的主机和路径，拒绝参数、片段及浏览器会自动修正的分隔符。
-  if (/[?#\\\s\u0000-\u001f\u007f]/u.test(raw)) return null
-  try {
-    const target = new URL(raw)
-    // 同一主机即使端口不同，也可能收到学校的会话 Cookie。
-    return target.hostname === window.location.hostname ? null : target.href
-  } catch {
-    return null
-  }
-})
 
 let overviewRequest = 0
 let websiteKeysRefreshRequest = 0
@@ -855,14 +841,16 @@ async function load(refreshedInventory?: BeichenWebsiteKeyInventory) {
   loading.value = true
   error.value = ''
   try {
-    const [result, keyInventory] = await Promise.all([
+    const [result, keyInventory] = await Promise.allSettled([
       teacherAPI.beichenOverview(providerId, schoolDay()),
-      refreshedInventory ?? teacherAPI.beichenWebsiteKeys?.(providerId).catch(() => undefined),
+      refreshedInventory ?? teacherAPI.beichenWebsiteKeys?.(providerId),
     ])
     if (disposed || request !== overviewRequest) return
-    if (keyInventory) websiteKeyInventory.value = keyInventory
+    websiteKeyReadFailed.value = keyInventory.status === 'rejected'
+    if (keyInventory.status === 'fulfilled' && keyInventory.value) websiteKeyInventory.value = keyInventory.value
     else if (websiteKeyInventory.value) websiteKeyInventory.value = { ...websiteKeyInventory.value, status: 'unavailable' }
-    overview.value = result
+    if (result.status === 'rejected') throw result.reason
+    overview.value = result.value
     if (priceRow.value && catalogById.value.get((priceRow.value.catalogKey ?? priceRow.value.model).toLowerCase())?.retired) priceRow.value = undefined
     if (conditionsModel.value) {
       const key = conditionsModel.value.trim().toLowerCase()
@@ -1045,7 +1033,6 @@ async function syncPrices() {
     error.value = apiErrorMessage(e, '立即同步失败，请稍后重试')
   } finally {
     syncing.value = false
-    emit('catalog-synced')
   }
 }
 
@@ -1064,10 +1051,7 @@ async function rescanCatalog() {
   } finally {
     if (current()) {
       await load()
-      if (current()) {
-        rescanning.value = false
-        emit('catalog-synced')
-      }
+      if (current()) rescanning.value = false
     }
   }
 }
@@ -1102,7 +1086,6 @@ async function confirmRebind() {
     rebindOpen.value = false
     toast.success(`已重建 ${result.changes.length} 条北辰线路`)
     await load()
-    if (current()) emit('catalog-synced')
   } catch (e) {
     if (current()) {
       rebindPlan.value = undefined
@@ -1329,6 +1312,7 @@ watch(() => props.providerId, () => {
   websiteKeysRefreshRequest++
   refreshingWebsiteKeys.value = false
   websiteKeyRefreshError.value = ''
+  websiteKeyReadFailed.value = false
   probeOverride.value = undefined
   probeError.value = ''
   probeSubmitting.value = false
@@ -1341,7 +1325,6 @@ watch(() => props.providerId, () => {
   rebindError.value = ''
   usageStates.value = {}
   priceRow.value = undefined
-  showRetired.value = false
   conditionsModel.value = undefined
   usageOpen.value = false
   initialUsageSharedUpstream.value = false
@@ -1352,7 +1335,7 @@ watch(() => props.providerId, () => {
   initialized = true
   void Promise.all([load(), loadUsage('month')])
 })
-watch(retiredView, retired => {
+watch(() => props.retiredOnly, retired => {
   if (!retired) return
   priceRow.value = undefined
   conditionsModel.value = undefined
@@ -1371,18 +1354,7 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
 </script>
 
 <template>
-  <section v-if="providerMaintenance && overview?.maintenance_workspace" aria-label="校方北辰工作区">
-    <a v-if="workspaceUrl" class="button secondary" :href="workspaceUrl" target="_blank"
-      rel="noopener noreferrer" referrerpolicy="no-referrer">打开校方北辰工作区</a>
-    <p v-else class="muted">校方尚未配置远程应用地址</p>
-  </section>
-  <BeichenRecentReceipts v-if="providerMaintenance" :provider-id="providerId" :website-sync="overview?.website_sync"
-    @refresh-overview="refreshOverview" />
-  <div v-if="providerMaintenance && !retiredOnly" class="model-filters" role="group" aria-label="型号目录页签">
-    <button type="button" :aria-pressed="!showRetired" @click="showRetired = false">当前型号</button>
-    <button type="button" :aria-pressed="showRetired" @click="showRetired = true">已作废（{{ historicalModels.length }}）</button>
-  </div>
-  <section v-if="retiredView" class="beichen-stack beichen-models" aria-label="已作废型号" :aria-busy="loading">
+  <section v-if="retiredOnly" class="beichen-stack beichen-models" aria-label="已作废型号" :aria-busy="loading">
     <p v-if="error" class="error" role="alert">{{ error }} <button class="button ghost" type="button" @click="refreshOverview">重试</button></p>
     <p v-else-if="loading && !overview" role="status">正在读取已作废型号…</p>
     <div v-if="retiredRows.length" class="model-list">
@@ -1454,20 +1426,16 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
         </dl>
       </details>
     </section>
-    <section v-if="overview" class="beichen-card" aria-label="官网 Key 清单">
-      <div class="beichen-section-head">
-        <h3 aria-live="polite">{{ websiteKeysNeedRefresh ? '官网 Key 清单待刷新' : '官网 Key 清单' }}</h3>
-        <button type="button" class="button secondary" :disabled="busy" @click="refreshWebsiteKeys">
-          {{ refreshingWebsiteKeys ? '刷新中…' : '刷新官网 Key' }}
-        </button>
-      </div>
-      <p class="beichen-note">{{ websiteKeysRefreshHint }}</p>
-      <p v-if="websiteKeyRefreshError" class="error" role="alert">{{ websiteKeyRefreshError }}</p>
-      <div v-if="unmatchedWebsiteKeys.length" class="beichen-note">
-        <strong>官网仍启用、未匹配校内 Key</strong>
-        <ul><li v-for="key in unmatchedWebsiteKeys" :key="key.id">{{ key.name }}<template v-if="key.group_id != null"> · 分组 {{ key.group_id }}</template></li></ul>
-      </div>
-    </section>
+    <BeichenWebsiteKeys v-if="overview || websiteKeyInventory || websiteKeyReadFailed"
+      :inventory="websiteKeyInventory" :credentials="overview?.credentials" :needs-refresh="websiteKeysNeedRefresh"
+      :hint="websiteKeysRefreshHint" :busy="busy" :refreshing="refreshingWebsiteKeys"
+      :read-failed="websiteKeyReadFailed" :refresh-error="websiteKeyRefreshError"
+      @refresh="refreshWebsiteKeys" @retry="refreshOverview">
+      <RouterLink v-if="loginNeeded || websiteKeyInventory?.status === 'session_expired'"
+        :to="{ name: 'teacher-providers', query: { provider_id: providerId, settings: '1' } }" class="button ghost">
+        前往供应商设置恢复网页登录
+      </RouterLink>
+    </BeichenWebsiteKeys>
     <section v-if="billingRows.length" class="beichen-card" aria-label="北辰 Key 计费倍率">
       <h3>Key 分组与倍率</h3>
       <p v-for="billing in billingRows" :key="billing.credential_id" :role="billing.alert ? 'alert' : undefined" class="beichen-note">
@@ -1504,7 +1472,8 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
     </section>
     <BeichenKeyCapabilities v-if="keyCapabilities.length" :key="providerId"
       :provider-id="providerId" :capabilities="keyCapabilities" :disabled="busy" @refresh="refreshOverview" />
-    <section v-if="overview?.website_only_status" class="beichen-card website-catalog" aria-label="官网目录">
+    <section v-if="overview && (overview.website_only_status || overview.catalog_differences != null)"
+      class="beichen-card website-catalog" aria-label="官网目录">
       <div class="beichen-section-head">
         <h3>官网目录</h3>
         <form v-if="rescanKeys.length" class="actions" @submit.prevent="rescanCatalog()">
@@ -1521,6 +1490,32 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
       </p>
       <p v-else-if="websiteDirectory?.state === 'unverified'" class="beichen-note">官网完整目录待同步<template v-if="websiteDirectory.last_error"> · {{ websiteDirectory.last_error }}</template></p>
       <p v-if="websiteDirectory?.last_success" class="beichen-note">最近完整读取 {{ syncTime(websiteDirectory.last_success) }}（北京时间）</p>
+      <details v-if="overview.catalog_differences != null" class="beichen-note catalog-differences">
+        <summary>目录差异</summary>
+        <p>按当前渠道和已核实的官网分组查看。</p>
+        <p v-if="!overview.catalog_differences.length">当前没有启用的渠道 Key。</p>
+        <section v-for="channel in overview.catalog_differences" :key="channel.credential_id">
+          <h4>{{ channel.label }}<template v-if="channel.group_id != null"> · 分组 {{ channel.group_id }}</template></h4>
+          <p v-if="channel.state === 'unverified'">待核对。请检查官网授权和分组，再同步目录。</p>
+          <template v-else>
+            <p v-if="channel.state === 'stale'">官网目录待更新，以下为保留的分组清单。</p>
+            <p>核对时间 {{ syncTime(channel.checked_at) }}（北京时间）</p>
+            <p v-if="!channel.website_only.length && !channel.key_only.length">网页和 Key 目录一致。</p>
+            <div v-else class="catalog-difference-groups">
+              <div>
+                <h5>网页有 Key 无（{{ channel.website_only.length }}）</h5>
+                <p v-if="channel.website_only.length">确认这把 Key 是否归属该分组，或更换为能访问这些模型的 Key。</p>
+                <ul v-if="channel.website_only.length"><li v-for="model in channel.website_only" :key="model">{{ model }}</li></ul>
+              </div>
+              <div>
+                <h5>Key 有 网页无（{{ channel.key_only.length }}）</h5>
+                <p v-if="channel.key_only.length">核对分组映射，并在官网补齐分组或模型配置后同步。</p>
+                <ul v-if="channel.key_only.length"><li v-for="model in channel.key_only" :key="model">{{ model }}</li></ul>
+              </div>
+            </div>
+          </template>
+        </section>
+      </details>
       <template v-if="lastCrawl">
         <p class="beichen-note">
           上次抓取 {{ syncTime(lastCrawl.started_at) }}（北京时间），读到 {{ lastCrawl.model_count }} 个模型、{{ lastCrawl.platform_count }} 个平台、{{ lastCrawl.group_count }} 个分组，耗时 {{ lastCrawl.duration_ms }} 毫秒
@@ -1582,7 +1577,6 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
     <p class="beichen-note">学生扣费 = 结算价 × 线路的学校系数。100 积分 = 1 元。</p>
     <p class="beichen-note">官网报价单位为{{ websiteDirectory?.price_unit ?? '元（北辰余额单位）' }}。</p>
     <p v-if="error && !batchSelection" class="error" role="alert">{{ error }}</p>
-    <p v-if="providerMaintenance && loginNeeded" role="status">北辰官网需要学校后台重新授权。</p>
     <p v-if="priceErrors.length" class="error" role="alert">价格同步失败：{{ priceErrors.join('；') }}</p>
     <div v-if="loading && !overview" class="model-skeleton" role="status"><span class="sr-only">正在读取模型…</span><i v-for="index in 3" :key="index" aria-hidden="true" /></div>
     <div v-if="rows.length" class="model-list" data-layout="responsive-cards">
@@ -1866,6 +1860,9 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
 .website-catalog h3, .website-catalog p, .website-catalog ul, .rebind-changes { margin: 0; }
 .website-catalog summary { margin: 8px 0; cursor: pointer; }
 .website-catalog ul, .rebind-changes { overflow-wrap: anywhere; }
+.catalog-differences section { margin-top: 10px; padding: 10px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.catalog-differences h4, .catalog-differences h5 { margin: 0; font-size: inherit; }
+.catalog-difference-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: 12px; margin-top: 8px; }
 .rebind-changes { padding: 0; list-style: none; }
 .rebind-changes li { display: grid; gap: 4px; padding: 8px 0; border-bottom: 1px solid var(--line); }
 .beichen-models, .model-list { min-width: 0; max-width: 100%; }

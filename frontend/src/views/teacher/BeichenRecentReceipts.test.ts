@@ -98,7 +98,7 @@ it('按原游标追加同一时刻的不同流水，刷新回到当日第一页'
   await flushPromises()
   expect(view.findAll('tbody th').map(node => node.text())).toEqual(['示例模型学生 学生甲', '示例模型学生 学生乙'])
   expect(view.text()).not.toContain('加载更多')
-  await button(view, '刷新对账').trigger('click')
+  await button(view, '刷新逐笔').trigger('click')
   await flushPromises()
   const urls = fetchPage.mock.calls.map(([url]) => new URL(url, 'https://school.test'))
   expect(urls.map(url => url.searchParams.get('cursor'))).toEqual([null, cursor, null])
@@ -128,7 +128,7 @@ it('换日和折叠使在途响应失效，旧页或旧错误不会覆盖新日�
   newDay.finish(reply([{ ...record, model: '新日期模型' }]))
   await flushPromises()
   expect(view.get('tbody').text()).toContain('新日期模型')
-  await button(view, '刷新对账').trigger('click')
+  await button(view, '刷新逐笔').trigger('click')
   await button(view, '近期逐笔对账').trigger('click')
   expect(fetchPage.mock.calls[3][1].signal?.aborted).toBe(true)
   lateRefresh.finish(reply([{ ...record, model: '过时流水' }]))
@@ -141,7 +141,7 @@ it('换日和折叠使在途响应失效，旧页或旧错误不会覆盖新日�
   expect(view.text()).toContain('学校尚未归档所选日期的北辰流水')
   await view.get('input').setValue('')
   expect(fetchPage).toHaveBeenCalledTimes(5)
-  expect(button(view, '刷新对账').element.disabled).toBe(true)
+  expect(button(view, '刷新逐笔').element.disabled).toBe(true)
 })
 
 it('更换供应商后只接受新供应商的页面，即使旧请求更晚成功', async () => {

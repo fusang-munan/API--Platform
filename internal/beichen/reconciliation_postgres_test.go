@@ -117,6 +117,8 @@ func TestReconciliationClosedComparableDaysPostgres(t *testing.T) {
 			unit, daily = "USD", `{"requests":1,"actual_cost":1}`
 		case "2026-11-19":
 			unit, daily = "CNY", `{"requests":1}`
+		case "2026-11-20":
+			unit, daily = "CNY", `{"requests":1,"total_tokens":0,"actual_cost":0}`
 		}
 		seedVerifiedKeyDay(t, ctx, tx, second, 42, date, fetched, unit, daily, `[]`)
 	}
@@ -140,17 +142,31 @@ func TestReconciliationClosedComparableDaysPostgres(t *testing.T) {
 	if !reflect.DeepEqual(report.Coverage.ExcludedDays, expectExcluded) {
 		t.Fatalf("排除账日的依据错误: %+v", report.Coverage.ExcludedDays)
 	}
+	wantCovered := []string{"2026-11-15", "2026-11-18", "2026-11-19", "2026-11-20", "2026-11-21"}
+	if !reflect.DeepEqual(report.Coverage.CoveredDates, wantCovered) ||
+		report.Coverage.ComparableDays != int64(len(wantCovered)) || report.Coverage.SyncedDays != 12 || report.Coverage.ExpectedDays != 14 {
+		t.Fatalf("渠道账日、同步齐全的自然日及严格入选条件应分别统计: %+v", report.Coverage)
+	}
 	strict := report.ComparableOnly
 	if report.Coverage.Comparable || !reflect.DeepEqual(report.Coverage.EligibleDates, []string{"2026-11-15", "2026-11-20"}) ||
 		strict == nil || !strict.Coverage.Comparable || strict.Totals.Local.Tokens != 20 || strict.Totals.Upstream.Tokens != 40 ||
 		len(strict.Models) != 2 || len(strict.Keys) != 2 || reportDecimal(strict.Totals.Money.MarginYuan) != "-1.96" {
 		t.Fatalf("严格视图应使用相同已关闭日期汇总两侧: %+v, %+v", report.Coverage, strict)
 	}
+	if !reflect.DeepEqual(strict.Coverage.CoveredDates, report.Coverage.EligibleDates) ||
+		strict.Totals.Local.Requests != 2 || strict.Totals.Upstream.Requests != 3 ||
+		strict.Coverage.VerifiedMatchedCalls != 0 || strict.Coverage.VerifiedMatchedCompleteTokenCalls != 0 {
+		t.Fatalf("同一批账日内两侧各计调用，关联数须有独立逐笔证据: %+v", strict)
+	}
 	strictPage, err := readReconciliationPage(ctx, tx, provider, period, now, unmatchedScopeComparable, "")
 	if err != nil || strictPage.UnmatchedTotal != 2 || len(strictPage.UnmatchedUpstream) != 2 ||
 		strictPage.UnmatchedUpstream[0].OccurredAt.Format(dayLayout) != "2026-11-20" ||
 		strictPage.UnmatchedUpstream[1].OccurredAt.Format(dayLayout) != "2026-11-15" {
 		t.Fatalf("严格视图的未关联流水应由服务端限定在同一组账日: %+v, %v", strictPage, err)
+	}
+	if !reflect.DeepEqual(strictPage.ReconciliationView, report.ReconciliationView) ||
+		!reflect.DeepEqual(strictPage.ComparableOnly, report.ComparableOnly) {
+		t.Fatal("查询未关联流水的口径不应改变任一汇总视图")
 	}
 	period, _ = reportPeriod("day", now)
 	report, err = readReconciliation(ctx, tx, provider, period, now)
@@ -220,7 +236,8 @@ func TestReconciliationUnmatchedCursorPostgres(t *testing.T) {
 	ctx, db, tx := reconciliationTestSetup(t)
 	applyBeichenTestMigrations(t, ctx, tx, credentialRetirementMigration)
 	provider, credential := uuid.New(), uuid.New()
-	day, err := dayStart(time.Now().In(beijing).Format(dayLayout))
+	now := time.Now()
+	day, err := dayStart(now.In(beijing).Format(dayLayout))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,10 +258,6 @@ func TestReconciliationUnmatchedCursorPostgres(t *testing.T) {
 			cursor := ""
 			expectedRowID := int64(201)
 			for page, size := range []int{50, 50, 50, 50, 1} {
-				now := time.Now()
-				if now.In(beijing).Format(dayLayout) != day.Format(dayLayout) {
-					t.Skip("测试正好跨过北京时间零点")
-				}
 				report, err := service.ReconciliationPage(ctx, provider, rangeValue, "", cursor, now)
 				if err != nil {
 					t.Fatalf("第 %d 页读取失败: %v", page+1, err)
@@ -262,6 +275,14 @@ func TestReconciliationUnmatchedCursorPostgres(t *testing.T) {
 				next := report.UnmatchedNextCursor
 				if (next == nil) != (page == 4) {
 					t.Fatalf("第 %d 页的下一页游标错误: %v", page+1, next)
+				}
+				if page == 1 {
+					retry, err := service.ReconciliationPage(ctx, provider, rangeValue, "", cursor, now)
+					if err != nil || retry.UnmatchedTotal != report.UnmatchedTotal ||
+						!reflect.DeepEqual(retry.UnmatchedUpstream, report.UnmatchedUpstream) ||
+						!reflect.DeepEqual(retry.UnmatchedNextCursor, next) {
+						t.Fatalf("用同一有效游标重试应获得同一页与相同下一页游标: %v", err)
+					}
 				}
 				if next != nil {
 					cursor = *next
@@ -413,9 +434,9 @@ func TestReconciliationPostgresStudentAndSchoolChargesAndTokenCompleteness(t *te
  WHERE beichen_dispatch_credential_id=$1`, second)
 	call.model, call.prompt = "partial-local", 10
 	insertReportCall(t, ctx, tx, call)
-	call.usage = "missing"
+	call.usage, call.total = "missing", 18
 	insertReportCall(t, ctx, tx, call)
-	call.model, call.usage = "partial-upstream", "reported"
+	call.model, call.usage, call.total = "partial-upstream", "reported", nil
 	insertReportCall(t, ctx, tx, call)
 	call.model, call.credential, call.usage = "no-tokens", third, "missing"
 	insertReportCall(t, ctx, tx, call)
@@ -454,6 +475,9 @@ func TestReconciliationPostgresStudentAndSchoolChargesAndTokenCompleteness(t *te
 			}
 		} else if row.SchoolAbsorbedCredits != nil || row.StudentYuan == "0" {
 			t.Errorf("历史记录的学校承担或学生已扣错误: %+v", row)
+		}
+		if row.Model == "partial-local" && (row.Local.Tokens != 28 || row.Local.InputTokens != 20 || row.Local.TokensMissing != 8) {
+			t.Errorf("待归类 Token 必须只计入一次且已经包含在本地总量内: %+v", row.Local)
 		}
 		if row.Model == "no-tokens" && (row.Local.ChargedTokensMissingCalls != 1 || row.Local.Completeness != "partial" ||
 			row.Local.Tokens != 10 || row.Local.TokensMissing != 0 || row.Upstream.Completeness != "missing") {

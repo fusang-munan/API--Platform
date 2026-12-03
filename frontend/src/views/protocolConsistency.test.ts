@@ -68,7 +68,7 @@ describe('协议与可用性三处一致', () => {
 
     const teacher = mount(BeichenSchoolModels, {
       props: { providerId: 'north' },
-      global: { stubs: { AppDialog: true, BeichenRecentReceipts: true } },
+      global: { stubs: { AppDialog: true, RouterLink: true } },
     })
     const student = mount(StudentModels, {
       global: { stubs: {

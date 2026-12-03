@@ -76,7 +76,7 @@ afterEach(() => {
 
 describe('北辰网页登录', () => {
   it.each([
-    ['none', false, '未配置', '还没有保存北辰网页登录凭证'],
+    ['none', false, '未配置', '教师尚未保存北辰网页登录凭证'],
     ['active', true, '正常', '抓取会自动使用这份凭证'],
     ['expired', true, '已过期', '网页会话已过期'],
     ['error', true, '错误', '最近一次登录或验证失败'],
@@ -219,16 +219,18 @@ describe('北辰网页登录', () => {
   it('清除凭证前确认，成功后回到未配置状态', async () => {
     api.beichenAccount.mockResolvedValue(account())
     api.clearBeichenAccount.mockResolvedValue(null)
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
     const wrapper = await opened()
 
     await button(wrapper, '清除凭证').trigger('click')
+    expect(api.clearBeichenAccount).not.toHaveBeenCalled()
+    await button(wrapper, '清除凭证').trigger('click')
     await flushPromises()
 
-    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('清除已保存的北辰网页登录凭证'))
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('清除教师保存的北辰网页登录凭证'))
     expect(api.clearBeichenAccount).toHaveBeenCalledWith('north')
     expect(wrapper.get('[aria-label="网页登录状态"] .status-pill').text()).toBe('未配置')
-    expect(wrapper.get('[role="status"]').text()).toContain('凭证已清除')
+    expect(wrapper.get('[role="status"]').text()).toContain('已清除教师保存的网页登录凭证')
   })
 
   it('登录失败显示后端中文原因，且不保留密码', async () => {

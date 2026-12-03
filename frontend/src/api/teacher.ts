@@ -85,11 +85,11 @@ export const teacherAPI = {
   resolveTerminalPending: (id: string) =>
     post<{ resolved: number; errors: number }>(`/api/v1/teacher/providers/${encodeURIComponent(id)}/beichen/resolve-terminal-pending`, { confirm: true }),
   beichenReconciliation: (id: string, range: BeichenUsageRange,
-    options?: { unmatchedScope?: 'observed' | 'comparable'; unmatchedCursor?: string }) => {
+    options?: { unmatchedScope?: 'observed' | 'comparable'; unmatchedCursor?: string; signal?: AbortSignal }) => {
     const query = new URLSearchParams({ range })
     if (options?.unmatchedScope) query.set('unmatched_scope', options.unmatchedScope)
     if (options?.unmatchedCursor) query.set('unmatched_cursor', options.unmatchedCursor)
-    return get<BeichenReconcile>(`/api/v1/teacher/providers/${encodeURIComponent(id)}/beichen/reconciliation?${query}`)
+    return request<BeichenReconcile>(`/api/v1/teacher/providers/${encodeURIComponent(id)}/beichen/reconciliation?${query}`, { signal: options?.signal })
   },
   syncBeichen: (id: string, credentialId?: string) =>
     post<{ synced: boolean }>(`/api/v1/teacher/providers/${id}/beichen/sync`, credentialId ? { credential_id: credentialId } : undefined),

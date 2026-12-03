@@ -278,6 +278,7 @@ describe('StudentUsage', () => {
 
     expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/v1/student/usage?month=2026-11'])
     expect(wrapper.get('h1').text()).toBe('2026 年 11 月个人用量')
+    expect(wrapper.text()).not.toMatch(/100\s*积分\s*[=＝]\s*1\s*元/)
     expect(wrapper.get('input[type="month"]').attributes('max')).toBe('2026-11')
     expect(wrapper.find('.range-switch').exists()).toBe(false)
     expect(wrapper.find('.usage-recent-list').exists()).toBe(false)
@@ -683,7 +684,7 @@ describe('StudentUsage', () => {
     }
   })
 
-  it('only looks up a receipt when submitted in the dialog and displays its amount, all Token fields and reason', async () => {
+  it('only looks up a submitted receipt and displays credits, settlement details and Token evidence', async () => {
     mountUsage(currentUsage)
     await flushPromises()
     expect(document.querySelector('[role="dialog"]')).toBeNull()
@@ -699,11 +700,24 @@ describe('StudentUsage', () => {
     const detail = modal.get('[data-testid="receipt-result"]')
     expect(detail.get('time').attributes('datetime')).toBe(callReceipt.created_at)
     expect(detail.get('time').text()).toContain('00:08:10')
-    expect(detail.findAll('.usage-receipt-meta dd').map(cell => cell.text()).filter((_, index) => index !== 2)).toEqual([
-      '文本模型', callReceipt.request_id, '1.1 积分 回执补记', '1.000', '1.10', '0.011',
-      'receipt_actual_cost（北辰实扣回执折算）', 'receipt_actual_cost（北辰实扣回执折算）',
-      '已扣费（已结算）', '北辰实扣回执折算', '无', '已完成', '北辰', '已用回执补记',
+    const fields = detail.findAll('.usage-receipt-meta > div').filter(field => !field.find('time').exists())
+    expect(fields.map(field => [field.get('dt').text(), field.get('dd').text()])).toEqual([
+      ['模型', '文本模型'],
+      ['请求编号', callReceipt.request_id],
+      ['已扣积分', '1.1 积分 回执补记'],
+      ['基础积分', '1.000 积分'],
+      ['扣分依据', '北辰回执核对'],
+      ['基础积分依据', '北辰回执核对'],
+      ['结算状态', '已扣费（已结算）'],
+      ['结算依据', '北辰回执核对'],
+      ['原因码', '无'],
+      ['自动重查', '已完成'],
+      ['渠道', '北辰'],
+      ['回执状态', '已用回执补记'],
     ])
+    expect(detail.text()).not.toMatch(/人民币|北辰余额单位|actual_cost|学校倍率/)
+    expect(detail.text()).not.toContain(callReceipt.actual_cost)
+    expect(detail.text()).not.toContain(callReceipt.school_multiplier)
     expect(detail.findAll('.usage-receipt-tokens dd').map(cell => cell.text())).toEqual([
       '9,007,199,254,740,993', '3', '0', '未回报', '9,007,199,254,740,996',
     ])
@@ -770,6 +784,8 @@ describe('StudentUsage', () => {
     expect(detail.get('.usage-evidence').text()).toContain('分项用量不完整')
     expect(detail.get('.usage-receipt-meta').text()).toContain('待核')
     expect(detail.get('.usage-receipt-meta').text()).toContain('预留 10.000 积分')
+    expect(detail.text()).toContain('后台自动重查')
+    expect(detail.text()).not.toContain(callReceipt.actual_cost)
     expect(detail.findAll('.usage-receipt-tokens dd').map(cell => cell.text())).toEqual(['未回报', '4', '未回报', '未回报', '130'])
   })
 })

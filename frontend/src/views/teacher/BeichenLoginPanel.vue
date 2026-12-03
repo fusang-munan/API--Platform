@@ -13,7 +13,7 @@ type Action = 'login' | 'verify' | 'crawl' | 'clear'
 type Mode = BeichenAccount['mode']
 
 const statusMeta: Record<BeichenAccountStatus, { label: string; tone: string; hint: string }> = {
-  none: { label: '未配置', tone: 'neutral', hint: '还没有保存北辰网页登录凭证，自动抓取暂不可用。' },
+  none: { label: '未配置', tone: 'neutral', hint: '教师尚未保存北辰网页登录凭证。后台也可使用校方随版本提供的会话。' },
   active: { label: '正常', tone: 'success', hint: '网页会话可用，抓取会自动使用这份凭证。' },
   pending: { label: '待验证', tone: 'warning', hint: '后台会验证已保存的网页 Token，也可点「验证会话」。' },
   expired: { label: '已过期', tone: 'warning', hint: '网页会话已过期，请重新登录或粘贴新的 Token。' },
@@ -229,7 +229,7 @@ async function runCrawl() {
 
 async function clearAccount() {
   if (busy.value || !account.value?.configured) return
-  if (!window.confirm('清除已保存的北辰网页登录凭证？清除后服务器自动抓取会暂停。')) return
+  if (!window.confirm('清除教师保存的北辰网页登录凭证？校方随版本提供的会话仍可继续使用。')) return
   busy.value = 'clear'
   error.value = ''
   notice.value = ''
@@ -239,7 +239,7 @@ async function clearAccount() {
     account.value = result ?? { ...emptyAccount(), crawl: previousCrawl }
     mode.value = 'password'
     clearSensitive()
-    notice.value = '凭证已清除，网页抓取会暂停。'
+    notice.value = '已清除教师保存的网页登录凭证。'
   } catch (value) {
     error.value = operationError(value, fallbackMessages.clear)
   } finally {
@@ -250,9 +250,9 @@ async function clearAccount() {
 </script>
 
 <template>
-  <button type="button" class="button secondary" @click="show">网页登录</button>
   <AppDialog :open="open" title="北辰网页登录" description="保存北辰网页会话，供服务器抓取目录、报价和用量。"
     wide @update:open="setOpen">
+    <template #trigger><button type="button" class="button secondary" @click="show">网页登录</button></template>
     <section class="beichen-login" :aria-busy="working">
       <p v-if="error" class="error banner" role="alert">{{ error }}</p>
       <p v-else-if="notice" class="success" role="status">{{ notice }}</p>

@@ -346,6 +346,8 @@ Key 列表和详情保留全部模型授权。Key 的授权模型和模型广场
 
 学生模型广场和 Key 的授权模型返回 `availability_state`，目录搜索在 `raw_entry.availability_state` 返回同一状态。`available` 和 `degraded` 表示可用及近期探活异常仍可尝试，`unverified` 表示证据尚未核验，`maintenance` 和 `probe_failed` 分别表示线路维护和已配置线路的探活均失败。`channel_unavailable` 表示可核实的渠道目录均未开放该型号，包含北辰分组明确拒绝、Key 未分组或成功扫描的目录未列出型号的情况。`disabled` 和 `not_published` 来自校内停用和待配置状态。北辰绑定线路和教师能力接口共用分组权限条件。凭据或分组变化后，旧分组的目录记录等待重新核验。历史导入的新鲜 Key 条目可证明该模型已列出，确认未列出需要当前目录的成功快照。
 
+`GET /api/v1/student/models`、`GET /api/v1/student/common-models` 和本人 Key 列表、详情在适用的模型对象上返回 `student_offers`。目录搜索的 `items[]` 和默认首页的 `directory.models[]` 在 `raw_entry.student_offers` 返回同一结构。字段省略时该条目没有北辰学生报价对象。该字段仅描述学校参考价和线路状态，个人可用资格仍以 Key、项目和模型授权为准。学生对象只公开校内模型 ID 和不透明线路引用等报价字段。
+
 `POST /api/v1/student/api-keys/{api_key_id}/models` 接受 `{"model_ids":["gpt-4.1-mini"],"protocol":"openai_responses"}`，每批 1 至 100 个公开模型 ID。可省略 `protocol`，此时任一符合条件的协议均可新增授权。提交协议时，服务端要求该协议在 `callable_protocols` 中且具备当前目录证据，响应中的 `addable_protocols` 列出满足线路条件的协议。目录搜索在 `raw_entry` 返回这两个字段。所选协议不可用或渠道目录待核验时，接口返回 `409 MODEL_NOT_READY`。添加还要求本人的 `active` Key、有效的项目访问权限及模型报价。收藏与授权各自独立。
 
 添加返回 HTTP 200。 `data.model_ids` 是当前完整授权列表，`data.added_model_ids` 是实际新增的模型。每个新加入的待验证模型在 `data.warnings` 中有一项 `{"model_id":"gpt-4.1-mini","code":"MODEL_UNVERIFIED","message":"已有绑定线路，当前还没有通过探活的协议。"}`。
@@ -522,6 +524,10 @@ Key 列表和详情保留全部模型授权。Key 的授权模型和模型广场
 `model_catalog[].bound_routes` 按绑定返回 `school_model`、`upstream_model`、`credential_id`、`credential_label`、`key_enabled`、`protocol`、`priority`、`group_id`、`group_status`、`group_checked_at`、`catalog_state`、`price_state`、`price_covered`、`probe_state` 与最近探活 `probe`。`published` 表示校内模型和绑定已启用。`binding_ready` 还要求当前 Key 和分组的目录可核实。`bound_key_count` 按启用的绑定 Key 去重，`covered_bound_key_count` 只计目录当前确实列出绑定上游名的 Key。`bound_catalog_pending=true` 表示至少一条绑定的目录或分组待复核。`ready_count` 按已发布且就绪的 Key 和协议去重。部分已发布线路失去目录证据也会返回 `binding_issue`。
 
 `model_catalog[].school_model_id` 是校内模型在 `models.id` 中的 UUID，与用量报表的 `school_model_id` 相同。每个有已确认校内身份的目录行都返回该字段，客户端据此精确关联同名上游模型的校内用量。同一上游名有多个当前校内目标时分别成行，各行使用自己的 UUID 和关联线路。当前目标的状态是 `active` 或 `pending_configuration`。有当前目标时，同名的 `inactive` 校内模型退出该上游名的当前目录行。仅官网发现、尚无校内身份的目录行省略该字段。旧响应没有此字段时，客户端可按 `school_model` 匹配，无法唯一确认时显示待确认。
+
+教师概览 `model_catalog[].student_offers` 与学生端共用 `scope=school_reference`、`model_id`、`status`、可选 `reason_code`、`recommended_protocol` 和 `quotes[]`。当至少一条线路同时具备发布、当前 Key／分组目录、派发资格、成功探活及普通档报价时，状态为 `stable`。成功探活已满 6 小时、时间在未来或当前探活失败的证据退出稳定判定。健康线路只有特定输入档位或推理条件有价时可返回 `limited` 报价，通用状态为 `temporarily_unavailable`，除非另有稳定协议。每个协议优先选稳定线路，同档资格按绑定优先级和绑定 ID 排序。只有教师概览另有 `student_offer_routes[]`，列出实际绑定、凭据修订、分组、派发资格、探活、各线报价及原因。
+
+每条报价含 `protocol`、`route_ref`、`quote_version`、本次读取时刻 `quoted_at`、`effective_at`、可空 `valid_until`、`source=manual|follow`、`price_status=quoted|limited` 和 `bands[]`。单位 `credits_per_million_tokens` 用精确十进制字符串表示。费率为 `"0"` 时已确认零价，适用但缺项为 `null`，不适用项目列在 `not_applicable`。每档的 `min_input_tokens` 含端点，`max_input_tokens` 不含端点，空上限表示该档无额外上限。档位可带 `reasoning_effort`，Anthropic 缓存写按 5 分钟、1 小时和 12 小时拆分。旧手动价缺缓存项时，只有该线路有效的跟随报价才提供 `follow_fallback`。命中其中任一 `when_usage_includes` 项时，整笔使用 `follow_fallback.bands`。调用仍按实际派发时保存的快照结算。
 
 同一上游名的目录和官网证据会分发到所有同名校内行。`catalog_keys` 和 `credential_ids` 随后按该行的 `preferred_routes`、`bound_routes` 中出现的渠道过滤，只保留当前校内模型可用的 Key。相同 Key 同时属于两个校内模型时，两行都会显示；不同渠道各自绑定时分别显示。某行只有在自己没有当前目录证据时才进入 `published_unavailable`，不会因为同上游其他校内行的 Key 被误判。
 
@@ -703,6 +709,10 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 结算结果 charged/still_pending/skipped/errors 为本批笔数。仍待核的行计入 still_pending。有可计算上界时按学生剩余额度更新该笔预留，没有可靠上界时保留原值。credits_charged 为实际扣除积分的精确十进制字符串，remaining_pending 为结算后该供应商全部待核数，含无派发价格记录。缺少令牌、跨页使用或确认时快照不符均返回 409 pending_audit_changed；批次外新增待核也会使令牌失效。结算后从首页重新回放。
 
+待核试判通过内部维护命令 `pending-trial` 运行。`usage.ReadBeichenPendingTrial` 按调用 UUID 读取同一份分类依据，无需提供教师预览令牌。输出含原待核原因、复验结果及原因、报价引用、预计积分、可计算上界、原整积分预留和等待信息。`quote_ready` 表示按现行回放规则可以计算预计扣分。`reserve_only` 表示只能计算用于预留的上界。`await_evidence`、`evidence_conflict`、`terminal_policy` 和 `finalization_queued` 分别表示待补证据、证据矛盾、由缺终态策略判断和原终态已进入恢复队列。已结清或不在候选范围时返回 `sql.ErrNoRows`。
+
+内部结果含供应商、调用、派发渠道、可能的报价版本和回执索引，供同笔对账核对。`archive_candidate` 要求响应号、原官网 Key、派发渠道、时间窗、型号、唯一认领、当前映射及完整余额明细符合读取条件。`recorded` 说明存在关联回执行。应用状态和实际扣分继续以现有账本与回执字段为准。归档证据和本地报价各自可查，试判结果不授予写账权限。教师 HTTP 契约仍如上所述。
+
 `GET /api/v1/teacher/model-usage` 与 `GET .../beichen/reconciliation` 仅允许教师，均返回 `Cache-Control: private, no-store`。`range` 省略或为空时为 `all`；只接受 `day`、`month`、`all`，其他值返回 **422 `VALIDATION_ERROR`**（`details.field=range`）。无效 UUID 返回 400；显式指定不存在或非北辰供应商返回 404；未登录 401、角色不符 403、数据库不可用 503。
 
 共同顶层字段为 `range`、`start`、`end`、`timezone`。时区固定 `Asia/Shanghai`，时间以 RFC 3339 UTC 返回，区间左闭右开。`day` 是北京时间当天 00:00 至次日 00:00；`month` 是本月 1 日至次月 1 日；`all` 的 `start=null`、`end` 为查询时刻。总计基于当前数据库中仍保存的业务记录，不补造已经清理的历史 Token。
@@ -754,20 +764,25 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 区间对账的 `end` 固定为北京时间次日 00:00，汇总与未关联流水均排除该时刻及之后的数据。`range=all` 的 `start` 为 `null`，其他范围从对应起点开始。
 
-`unmatched_scope` 默认为 `observed`。传入 `comparable` 时只返回 `coverage.eligible_dates` 内的流水，非法口径返回 422。第一页省略 `unmatched_cursor`，后续页传回 `unmatched_next_cursor`，并沿用供应商、范围及口径。跨北京时间零点或严格视图的入选日期变化后，从第一页重新查询。
+响应顶层的 `totals`、`models`、`keys`、`coverage` 是「全部已观察」。可包含当天、陈旧、部分同步及只有一侧有记录的账日。`comparable_only` 使用严格入选日期重算同样四项。两种视图内均并列展示两侧各自的 Token 和笔数。逐笔比较 Token 需要核实同一批请求及两侧的分项定义和完整性。
+
+`unmatched_scope` 只影响归档未关联列表，默认为 `observed`。传入 `comparable` 时，列表使用顶层 `coverage.eligible_dates` 限定流水发生日。非法口径返回 422。第一页省略 `unmatched_cursor`，后续页传回 `unmatched_next_cursor`，并沿用供应商、范围及口径。临时读取失败可用原游标重试。游标格式、范围、账日截止或严格入选日期不符时返回 400 `VALIDATION_ERROR`，从第一页重新查询。
 
 | 对账字段 | 内容 |
 | --- | --- |
-| `totals.local` | `requests`、`credits`、`pending_calls`、`tokens` 及四项 Token 拆分、可空 `estimated_micros`（本地按调用时有效上游价加权估算的微元） |
-| `totals.upstream` | `requests`、`tokens` 及四项 Token 拆分。`actual_cost` 是实扣十进制字符串，`unit` 为上游原单位，`billed_micros` 兼容旧日账。`website_key_ids` 给出证据保存的官网 Key 编号。`source` 是按字母排序去重的来源，多个来源以逗号连接。`mixed_units` 为真时按 `amounts_by_unit` 返回各单位金额。`stale` 标示所用金额含陈旧观测。 |
-| `totals.money` | `student_yuan`、`base_yuan` 为十进制字符串；`actual_yuan`、`margin_yuan`、`margin_rate` 为十进制字符串或 `null` |
+| `totals.local` | 来源为学校网关调用行。`requests` 按可确认派发归属且已离开网关在途状态的调用行计数，同一调用的多次尝试仍只计一笔。`tokens` 是归一化后的已知总量，另有四项拆分、`completeness`、`credits`、`pending_calls` 及可空的 `estimated_micros`。`tokens_missing` 是已含于总量的待归类 Token。`charged_tokens_missing_calls` 是已扣款但 Token 不完整的调用笔数。 |
+| `totals.upstream` | `requests` 是入选归档行数和快照或导入回报笔数之和。`tokens` 对每份入选证据取显式总量与已知四项和的较大值，再求和，另有四项拆分及 `completeness`。`actual_cost` 是实扣十进制字符串，`unit` 为上游原单位，`billed_micros` 兼容旧日账。`website_key_ids` 给出证据保存的官网 Key 编号。`source` 为按字母排序去重的来源，以逗号连接，无来源时为 `null`。`website_receipts` 为已确认归档，`key_usage` 为单 Key 网页日快照，`csv` 为手工日汇总，`export` 为官网逐笔文件的汇总。`stale` 标识陈旧证据。`mixed_units` 为真时以 `amounts_by_unit` 保留原币实扣。 |
+| `totals.money` | `student_yuan`、`base_yuan` 为十进制字符串，`actual_yuan`、`margin_yuan`、`margin_rate` 为十进制字符串或 `null`。`margin_available` 及其同义字段 `coverage.comparable` 只表示金额差额可用。 |
 | `models[]` | `model`、`local`、`upstream`、上述五个金额字段、`local_share` / `upstream_share`，按模型名排序 |
 | `keys[]` | 按供应商渠道聚合的 `credential_id`、`label`、`local`、`upstream`、金额及占比。渠道复用时，`upstream.website_keys` 返回各原官网 Key 编号、笔数及按原单位列出的金额。旧版已删除渠道的标签可空 |
-| `models[].match_status` / `keys[].match_status` | `matched`、`local_only`、`upstream_only`，表示该分组两侧是否有记录，不表示逐笔账单已全部核对成功 |
-| `coverage` | `days_expected`、`days_present`（按“渠道 × 账日”计数）、去重 `missing_days` 日期数组和逐渠道 `credentials[]`。`key_usage_days`、`key_usage_model_days`、`stale_key_usage_days` 分别记录使用网页 Key 账日数、附有已核对模型实付的账日数、沿用陈旧快照的账日数。另含 `pending_calls`、`unpriced_calls`、`multiplier_mixed`，以及未解决的 `rejected_rows` 和去重 `rejection_reasons`。坏行不计入合法金额，只在页面和此字段提示。 |
-| `coverage.eligible_dates` / `comparable_only` | 已结束、同步完整且有可比较实扣金额的账日，以及这些日期的汇总。没有可比日期时汇总字段为 `null`。 |
-| `unmatched_upstream` | 每页最多 50 条未取得已验证扣款关联的归档流水。`website_key_id` 是流水的原官网 Key。`local_source=unique_claim` 要求响应号、渠道、派发时固定的官网 Key、不区分大小写的型号和时间窗吻合，双方候选唯一且无冲突。时间窗从发送前 2 秒到结束后 2 分钟。没有结算回执时仍可显示核实的认领，`receipt_id` 为空。 |
-| `unmatched_total` / `unmatched_next_cursor` / `unmatched_scope` | 当前口径的流水总数、下一页游标和当前口径。末页游标为 `null`。 |
+| `models[].match_status` / `keys[].match_status` | `matched` 表示该分组两侧都有记录，另外两种状态为 `local_only` 和 `upstream_only`。逐笔核验结果见 `coverage.verified_matched_calls`。 |
+| `coverage` | `days_expected` 和 `days_present` 以「渠道 × 账日」计数。`covered_dates` 列出本视图内所有应同步渠道均已同步的北京时间日期，去重并升序，无日期返回 `[]`。`comparable_days` 是该数组的长度。`missing_days` 列出至少缺一条渠道的日期，`credentials[]` 可定位具体渠道。`key_usage_days`、`key_usage_model_days`、`stale_key_usage_days` 以官网 Key 和日期计所用网页快照数、模型实扣已核对的有效快照数、陈旧快照数。另含 `pending_calls`、`unpriced_calls`、`multiplier_mixed`，以及仍未修复的 `rejected_rows` 和去重 `rejection_reasons`。 |
+| `coverage.eligible_dates` / `comparable_only` | 严格入选日期已经关账、应同步渠道齐全、证据新鲜且实扣已知及单位可比。`excluded_days` 按日期列出 `open_day`、`incomplete_sync`、`stale`、`missing_cost`、`incompatible_unit` 中适用的原因。无入选日期时分别返回 `[]` 和 `null`。日期相同的两侧仍可能纳入不同的调用。 |
+| `coverage.verified_matched_calls` / `verified_matched_complete_token_calls` | 按本地归属日统计已扣款、认领无冲突且本地派发渠道和存储型号与回执一致的调用。只作证据的回执也计入，回执是否实际用于补记须查其应用状态。第二个字段是其中本地四项 Token 完整的笔数。上游逐笔完整性由各自的证据支持，跨零点时同一笔可以落在两侧相邻账日。 |
+| `unmatched_upstream` | 每页最多 50 条尚未关联到已验证本地扣款的归档流水，四项 Token 可逐项为 `null`。`website_key_id` 保留原官网 Key。`local_source=unique_claim` 使用响应号、渠道、派发固定的官网 Key、不区分大小写的原型号和从发送前 2 秒到结束后 2 分钟的时间窗，要求双方候选唯一且无冲突。`local_status` 给出本地状态，包括待核或已扣但尚未通过严格关联。只有回执时可返回 `receipt_without_unique_claim`。 |
+| `unmatched_total` / `unmatched_next_cursor` / `unmatched_scope` | 当前口径的归档未关联流水总数、下一页游标和当前口径。末页游标为 `null`。日快照只进入汇总，尚未被选入上游汇总的归档行也可能进入列表。这两个统计各自取数。 |
+
+汇总侧的 `completeness` 为 `complete`、`partial` 或 `missing`。`partial` 的总量是已知小计，可以为 0。只有显式总量 0 而四项不齐时也属于 `partial`。`missing` 表示没有可用 Token 计数，汇总的数字字段此时用 0 占位，展示为未知。单个分项的确切零或缺项可通过逐笔的可空计数核实。页面使用各侧完整性及来源解释数值，账日同步、金额差额、已验证关联分别有上述独立证据。
 
 本地侧与学校用量使用同一归属、Token 和学生扣分口径。现代账目取记录的精确扣分，已结算的旧账使用 `credit_milli × 0.001`。同一笔只计入一次。历史日账以供应商、官网 Key 和北京时间账日为逻辑范围；同一官网 Key 被另一校内凭据刷新或重复导入时，仍只选一份快照并把能确定 Key 的重复导入归到同一份证据。官网归档回执的 `actual_cost` 沿用北辰余额单位并归为 `CNY`，官网 CSV 的 `Billed Cost` 保持 `USD`。两种来源同时出现时合计为 `null`、`mixed_units=true`，各源金额分别列在 `amounts_by_unit`，不得相加。手工导入只更正该型号，其余官网记录继续参与汇总。快照无法重建更正后的合计时账日标为不完整。明确回报的零提供 `"0"`，缺失或混币合计为 `null`。`estimated_micros` 需要完整报价和用量。
 
@@ -1095,11 +1110,13 @@ Anthropic-compatible 示例：
 
 ### 项目用量与监控
 
-教师使用 `PATCH /api/v1/teacher/projects/{project_id}/members/{user_id}/monthly-credit-quota`，导师使用 `PATCH /api/v1/mentor/api-keys/{api_key_id}/monthly-credit-quota` 调整负责项目内学生的项目月额度。两者要求 `month`、`expected_monthly_credits` 和 `monthly_credits`，支持 `quota_change_reason` 和 `increase_only`，成功返回 204。账月或原额度已变化返回 `409 INVALID_STATE_TRANSITION`。原额度冲突会附带 `error.details.current_monthly_credits`。学生用完当月个人额度后，新网关请求返回 `member_quota_exceeded`。已发出的请求按实际用量结算。
+教师使用 `PATCH /api/v1/teacher/projects/{project_id}/members/{user_id}/monthly-credit-quota`，导师使用 `PATCH /api/v1/mentor/api-keys/{api_key_id}/monthly-credit-quota` 调整负责项目内学生的项目月额度。两者要求 `month`、`expected_monthly_credits` 和 `monthly_credits`，支持 `quota_change_reason` 和 `increase_only`，成功返回 204。账月或原额度已变化返回 `409 INVALID_STATE_TRANSITION`。原额度冲突会附带 `error.details.current_monthly_credits`。成员新额度低于精确已扣、在途和待核预留之和时返回 `400 VALIDATION_ERROR`，项目额度不足以覆盖各成员承诺时返回 `409 PROJECT_QUOTA_ALLOCATION_EXCEEDED`。学生用完当月个人额度后，新网关请求返回 `member_quota_exceeded`。已发出的请求按实际用量结算。
 
-项目及成员报表的 `in_flight_credits` 取月桶在途预留，`pending_review_credits` 汇总正式待核调用的预留，`pending` 为两者之和。`pending_review_calls` 只计 `beichen_state=pending_review`，`pending_review` 表示其笔数大于零。待核调用的总 Token 都有记录时，`pending_review_tokens` 返回整数十进制字符串，缺少记录或无待核时为 `null`。`beichen_unmatched_calls` 单独描述回执匹配状态。
+项目及成员报表的 `in_flight_credits` 和 `pending_review_credits` 都返回以积分计的十进制字符串。在途预留取月桶，待核预留汇总正式待核调用的整积分。`pending` 为两者之和。`pending_review_calls` 只计 `beichen_state=pending_review`，`pending_review` 表示其笔数大于零，预留为零的待核调用也计入笔数。待核调用的总 Token 都有记录时，`pending_review_tokens` 返回整数十进制字符串，缺少记录或无待核时为 `null`。`beichen_unmatched_calls` 单独描述回执匹配状态。
 
 项目 `spendable` 为额度扣减已扣（含小数余数）、在途和待核预留后的余额，最低为零。`available` 表示尚可分配的额度，成员 `available` 表示个人使用余额与项目 `spendable` 的较小值。成员的 `student_status` 为 `active`、`disabled` 或 `historical`，`is_student` 标记目前可调额的学生资格。停用学生仍占用已分配额度。历史月读取该月的月桶和加入时间，保留确有当月账务证据的成员。
+
+例如，某项目额度为 `"20.000"`，精确已扣 `"1.2504"`，在途预留 `"0.200"`，且只有一笔待核预留 10 积分。项目报表返回 `pending_review_credits: "10.000"`、`pending: "10.200"`、`spendable: "8.5496"`。同一笔调用的待核预留也计入所属成员的报表。若已分配额度和成员承诺没有抬高项目下限，项目调额的 `error.details.minimum` 为 `"11.451"`。这笔已扣和两类预留若都属于同一成员，其额度也至少要覆盖这 `"11.451"` 积分。
 
 导师使用 `GET /api/v1/mentor/projects/{project_id}/usage` 查看项目额度分配、成员 Key 进度与实际开销。`GET /api/v1/mentor/call-logs`、`GET /api/v1/mentor/call-turns` 和 `GET /api/v1/mentor/input-monitor` 使用游标分页与项目范围授权。
 
@@ -1113,9 +1130,11 @@ Anthropic-compatible 示例：
 
 教师报表 `project-spend` 与 `project-budgets` 支持 `month`、`organization_id` 和 `q`。成功行仍在 `data` 中。个别项目无法读取时返回 HTTP 200，`meta.partial=true`，`meta.errors` 逐项给出 `project_id`、`project_name`、`code`、`message`。所选月结束后才创建且没有当月账目的项目不纳入该月，已有项目缺账在列表中显式标记，单项目查询返回 404。网关拒绝额度时返回 429。
 
+教师项目监控用 `charged`、`quota` 和 `spendable` 展示同一账月的已扣、总额度和可用积分。学生月度小计只汇总本次成功读取的项目，部分失败时显示覆盖提示。保留字段 `free_models` 提供模型和零额入账次数，逐笔价格及零额原因由逐笔证据确认。
+
 ## 10. 明确排除项
 
-- 不实现余额、RPM、Token 限制、通知中心或模型价格。
+- 不实现账户储值、RPM、Token 限制或通知中心。
 - 不提供资源删除接口。
 - 不代理 Files、Uploads、Batches、Fine-tuning 或 Assistants/Threads 等有状态资源 API；这些接口没有可在每个请求中稳定取得的公开 model，若未来纳入必须新增资源 ID 到 Binding 的完整归属状态与授权契约，不能按默认 Binding 猜测上游。
 - 不提供旧路由兼容层、别名、双写或 internal usage/monitor 路由。

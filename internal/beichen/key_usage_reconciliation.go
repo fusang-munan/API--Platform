@@ -31,6 +31,7 @@ const reconciliationSourcesSQL = `
 ), upstream_group_rows AS (
  SELECT CASE WHEN level <> 3 THEN credential_id END AS credential_id,website_key_id,model,level,
    num_nonnulls(input_tokens,output_tokens,cache_read_tokens,cache_write_tokens) AS token_parts,
+   total_tokens IS NOT NULL AS has_reported_total,
    total_tokens > COALESCE(input_tokens,0)+COALESCE(output_tokens,0)+COALESCE(cache_read_tokens,0)+COALESCE(cache_write_tokens,0) AS unclassified_tokens,
    GREATEST(total_tokens,COALESCE(input_tokens,0)+COALESCE(output_tokens,0)+COALESCE(cache_read_tokens,0)+COALESCE(cache_write_tokens,0)) AS tokens,
    requests,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,source,unit,actual_cost,stale,
@@ -39,7 +40,7 @@ const reconciliationSourcesSQL = `
 ), upstream_summary AS (
  SELECT credential_id,model,level,count(*) AS row_count,
    CASE WHEN min(token_parts) = 4 AND NOT COALESCE(bool_or(unclassified_tokens),false) THEN 'complete'
-        WHEN max(token_parts) > 0 OR max(tokens) > 0 THEN 'partial' ELSE 'missing' END AS token_completeness,
+        WHEN max(token_parts) > 0 OR bool_or(has_reported_total) THEN 'partial' ELSE 'missing' END AS token_completeness,
    sum(tokens) AS tokens,
    COALESCE(sum(requests), 0) AS requests,
    COALESCE(sum(input_tokens), 0) AS input_tokens, COALESCE(sum(output_tokens), 0) AS output_tokens,

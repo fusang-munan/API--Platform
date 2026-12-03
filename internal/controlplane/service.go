@@ -150,17 +150,21 @@ func (s *Service) keyView(ctx context.Context, query *ent.APIKeyQuery) (APIKeyVi
 	if err != nil {
 		return APIKeyView{}, err
 	}
-	return s.buildKeyView(ctx, key)
+	return s.buildKeyView(ctx, key, false)
 }
 
-func (s *Service) buildKeyView(ctx context.Context, key *ent.APIKey) (APIKeyView, error) {
+func (s *Service) buildKeyView(ctx context.Context, key *ent.APIKey, includeStudentOffers bool) (APIKeyView, error) {
 	modelIDs := make([]uuid.UUID, 0, len(key.Edges.Models))
 	for _, link := range key.Edges.Models {
 		if link.Edges.Model != nil {
 			modelIDs = append(modelIDs, link.ModelID)
 		}
 	}
-	protocols, err := catalog.LoadPublishedProtocols(ctx, s.db, modelIDs, s.security)
+	loadProtocols := catalog.LoadPublishedProtocols
+	if includeStudentOffers {
+		loadProtocols = catalog.LoadPublishedProtocolsWithStudentOffers
+	}
+	protocols, err := loadProtocols(ctx, s.db, modelIDs, s.security)
 	if err != nil {
 		return APIKeyView{}, domain.WrapError(domain.CodeDependencyUnavailable, "query API key model availability", err)
 	}

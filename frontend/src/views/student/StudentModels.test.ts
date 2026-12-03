@@ -698,7 +698,7 @@ describe('StudentModels usage without prices', () => {
     expect(card.get('[data-testid="model-used"]').text()).toBe('本月已用 10 积分 · 4 次')
     expect(wrapper.find('[data-testid="key-balance"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="project-balance"]').text()).toBe('各项目个人余额合计 222.49959999999999999')
-    expect(wrapper.get('[data-testid="credit-rate-note"]').text()).toBe('100 积分 = 1 元；金额统一用积分显示。')
+    expect(wrapper.text()).not.toMatch(/100\s*积分\s*[=＝]\s*1\s*元/)
     expect(wrapper.text()).not.toContain('点/次')
     expect(wrapper.text()).not.toContain('基础积分')
     expect(wrapper.text()).not.toContain('消耗点数')

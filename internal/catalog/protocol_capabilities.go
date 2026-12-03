@@ -35,6 +35,7 @@ type ProtocolCapability struct {
 	catalogPending          bool
 	websiteOnly             bool
 	blockState, blockReason string
+	studentOffer            *studentOfferRoute
 }
 
 func protocolCapability(protocol, upstream string, bound bool, probe *ProbeEvidence) ProtocolCapability {

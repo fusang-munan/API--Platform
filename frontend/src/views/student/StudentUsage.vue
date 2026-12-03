@@ -289,11 +289,6 @@ const settlementStateLabels: Record<string, string> = {
 const recheckLabels: Record<string, string> = {
   completed: '已完成', automatic: '后台自动重查', none: '无需重查',
 }
-const receiptSettlementSourceLabels: Record<string, string> = {
-  receipt_actual_cost: '北辰实扣回执折算', receipt_usage_price: '北辰回报用量与报价',
-  gateway_usage_price: '网关用量与报价', teacher_manual_price: '教师手动价', legacy: '历史账目',
-}
-
 function receiptAppliedLabel(applied: boolean | null) {
   if (typeof applied !== 'boolean') return '暂无匹配回执'
   return applied ? '已用回执补记' : '已匹配回执，未用于补记'
@@ -302,14 +297,15 @@ function receiptAppliedLabel(applied: boolean | null) {
 const receiptSourceLabels: Record<string, string> = {
   gateway_usage_price: '网关用量与报价',
   receipt_usage_price: '北辰回报用量与报价',
-  receipt_actual_cost: '北辰实扣回执折算',
+  receipt_actual_cost: '北辰回执核对',
+  teacher_manual_price: '教师手动价',
   confirmed_tokens_only: '仅按已确认 Token 计价',
   estimated_unique_amount: '依据唯一金额自动结算',
   legacy: '历史账目',
 }
 
 function receiptSource(value: string | null | undefined) {
-  return value ? `${value}（${receiptSourceLabels[value] ?? '来源待核'}）` : '未回报'
+  return value ? receiptSourceLabels[value] ?? '来源待核' : '未回报'
 }
 
 function recentAmount(call: StudentRecentCall) {
@@ -401,7 +397,6 @@ onBeforeUnmount(() => recentRequest?.abort())
     <header class="page-heading usage-heading">
       <div>
         <h1>{{ monthTitle }}</h1>
-        <p class="muted" data-testid="credit-rate-note">100 积分 = 1 元；金额统一用积分显示。</p>
       </div>
       <div class="usage-toolbar">
         <label>月份（北京时间）
@@ -498,13 +493,11 @@ onBeforeUnmount(() => recentRequest?.abort())
                 </template>
                 <template v-else>未扣费</template>
               </dd></div>
-              <div><dt>base_credits（基础积分）</dt><dd>{{ receipt.base_credits ?? '未回报' }}</dd></div>
-              <div><dt>school_multiplier（学校倍率）</dt><dd>{{ receipt.school_multiplier ?? '未回报' }}</dd></div>
-              <div><dt>actual_cost（北辰余额单位）</dt><dd>{{ receipt.actual_cost ?? '未回报' }}</dd></div>
-              <div><dt>amount_source</dt><dd>{{ receiptSource(receipt.amount_source) }}</dd></div>
-              <div><dt>base_source（基础积分依据）</dt><dd>{{ receiptSource(receipt.base_source) }}</dd></div>
+              <div><dt>基础积分</dt><dd>{{ receipt.base_credits != null ? `${receipt.base_credits} 积分` : '未回报' }}</dd></div>
+              <div><dt>扣分依据</dt><dd>{{ receiptSource(receipt.amount_source) }}</dd></div>
+              <div><dt>基础积分依据</dt><dd>{{ receiptSource(receipt.base_source) }}</dd></div>
               <div><dt>结算状态</dt><dd>{{ settlementStateLabels[receipt.settlement_state] ?? statusLabel(receipt.settlement_state) }}</dd></div>
-              <div><dt>结算依据</dt><dd>{{ receipt.settlement_source ? receiptSettlementSourceLabels[receipt.settlement_source] ?? receipt.settlement_source : '未扣费' }}</dd></div>
+              <div><dt>结算依据</dt><dd>{{ receipt.settlement_source ? receiptSource(receipt.settlement_source) : '未扣费' }}</dd></div>
               <div><dt>原因码</dt><dd>{{ receipt.reason_code ?? '无' }}<small v-if="receipt.reason_code" class="beichen-note"> · {{ usageReasonLabels[receipt.reason_code] ?? '待人工核对' }}</small></dd></div>
               <div><dt>自动重查</dt><dd>{{ recheckLabels[receipt.recheck_state] ?? receipt.recheck_state }}</dd></div>
               <div><dt>渠道</dt><dd>{{ receipt.channel }}</dd></div>

@@ -418,6 +418,7 @@ function modelFromCatalog(item: StudentModelCandidate): StudentModel {
     is_common: known?.is_common ?? false,
     status: (stringField('status') as ModelStatus | undefined) ?? known?.status ?? 'active',
     credit_multiplier: credit == null ? null : String(credit),
+    student_offers: item.raw_entry?.student_offers,
     provider_name: item.provider_name ?? known?.provider_name,
     route_ready: typeof ready === 'boolean' ? ready : known?.route_ready ?? true,
     protocols: protocolLists.length
@@ -803,7 +804,6 @@ onBeforeUnmount(() => {
         <p class="eyebrow">STUDENT</p>
         <h1>模型广场</h1>
         <p class="muted">挑一个可用模型，直接加入当前 Key；个人模型库不再作为授权门槛。</p>
-        <p class="muted" data-testid="credit-rate-note">100 积分 = 1 元；金额统一用积分显示。</p>
         <p class="muted" data-testid="usage-scope-note">本月模型用量按所选 Key 显示。积分为已结算金额。</p>
       </div>
       <button class="button primary" :disabled="!currentKeyUsable" @click="openAdd">检索添加</button>

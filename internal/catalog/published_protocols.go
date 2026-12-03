@@ -35,7 +35,7 @@ const publishedProtocolRouteSQL = `(
   'catalog_blocked',COALESCE((k.catalog_source<>'website' AND k.last_seen_at<e.evidence_since) OR e.group_status='pending',false),
   'probe_blocked',COALESCE(` + BeichenProbeBlocksRouteSQL + `,false),
   'probe',CASE WHEN r.protocol IS NOT NULL THEN ` + probeEvidenceSQL + ` END,
-  'fixed_price',COALESCE(` + BeichenFixedPriceSQL + `,false),'price_terms',` + BeichenRoutePriceTermsSQL + `)
+  'fixed_price',COALESCE(` + BeichenFixedPriceSQL + `,false),'price_terms',` + BeichenRoutePriceTermsSQL + `%[5]s)
  FROM provider_model_catalog k
  JOIN provider_credentials c ON c.id=k.credential_id AND c.provider_id=k.provider_id AND c.status='active'
  JOIN providers p ON p.id=c.provider_id AND p.status='active'
@@ -65,6 +65,8 @@ type bindingRouteEvidence struct {
 	Probe          *ProbeEvidence  `json:"probe"`
 	FixedPrice     bool            `json:"fixed_price"`
 	PriceTerms     json.RawMessage `json:"price_terms"`
+
+	StudentPrice *studentQuoteEvidence `json:"student_price"`
 }
 
 // ModelRoute is the stored qualification for a single binding.
@@ -123,6 +125,10 @@ func (e bindingRouteEvidence) access(modelID uuid.UUID, adapter, credential stri
 // LoadModelRoutes reads the same evidence for the student catalog, grant
 // transaction, teacher guard and actual gateway dispatch.
 func LoadModelRoutes(ctx context.Context, client *ent.Client, modelIDs []uuid.UUID, manager *security.Manager) (map[uuid.UUID]ModelRoute, error) {
+	return loadModelRoutes(ctx, client, modelIDs, manager, false)
+}
+
+func loadModelRoutes(ctx context.Context, client *ent.Client, modelIDs []uuid.UUID, manager *security.Manager, includeStudentPrice bool) (map[uuid.UUID]ModelRoute, error) {
 	result := make(map[uuid.UUID]ModelRoute)
 	if len(modelIDs) == 0 {
 		return result, nil
@@ -131,15 +137,28 @@ func LoadModelRoutes(ctx context.Context, client *ent.Client, modelIDs []uuid.UU
 		BindingID     uuid.UUID `sql:"id"`
 		ModelID       uuid.UUID `sql:"model_id"`
 		Adapter       string
-		RouteEvidence []byte `sql:"route_evidence"`
+		Priority      int
+		UpdatedAt     time.Time `sql:"updated_at"`
+		RouteEvidence []byte    `sql:"route_evidence"`
+	}
+	fields := []string{modelbinding.FieldID, modelbinding.FieldModelID, modelbinding.FieldAdapter}
+	if includeStudentPrice {
+		fields = append(fields, modelbinding.FieldPriority, modelbinding.FieldUpdatedAt)
 	}
 	err := client.ModelBinding.Query().Where(
 		modelbinding.ModelIDIn(modelIDs...),
 		modelbinding.StatusEQ(modelbinding.StatusActive),
-	).Select(modelbinding.FieldID, modelbinding.FieldModelID, modelbinding.FieldAdapter).
+	).Select(fields...).
 		Aggregate(func(s *entsql.Selector) string {
+			quoteSQL := ""
+			if includeStudentPrice {
+				quoteSQL = fmt.Sprintf(publishedStudentQuoteSQL, `EXISTS (
+					SELECT FROM models WHERE id=`+s.C(modelbinding.FieldModelID)+`
+					AND status='active' AND credit_multiplier_milli>0
+				)`)
+			}
 			return fmt.Sprintf(publishedProtocolRouteSQL, s.C(modelbinding.FieldProviderID), s.C(modelbinding.FieldCredentialID),
-				s.C(modelbinding.FieldAdapter), s.C(modelbinding.FieldUpstreamModelName))
+				s.C(modelbinding.FieldAdapter), s.C(modelbinding.FieldUpstreamModelName), quoteSQL)
 		}).Scan(ctx, &rows)
 	if err != nil {
 		return nil, err
@@ -153,23 +172,28 @@ func LoadModelRoutes(ctx context.Context, client *ent.Client, modelIDs []uuid.UU
 		if err := json.Unmarshal(row.RouteEvidence, &route); err != nil {
 			return nil, err
 		}
-		credential, checked := credentials[route.CredentialID]
-		if !checked {
-			if manager != nil {
-				clear, decryptErr := manager.DecryptCredential(route.Ciphertext)
-				if decryptErr == nil && strings.TrimSpace(clear) != "" {
-					credential = clear
-				}
-			}
-			credentials[route.CredentialID] = credential
+		qualified := route.access(row.ModelID, row.Adapter, route.readCredential(credentials, manager))
+		if route.StudentPrice != nil {
+			route.Ciphertext = nil
+			qualified.option.studentOffer = &studentOfferRoute{route, row.BindingID, row.Priority, row.UpdatedAt}
 		}
-		result[row.BindingID] = route.access(row.ModelID, row.Adapter, credential)
+		result[row.BindingID] = qualified
 	}
 	return result, nil
 }
 
 func LoadPublishedProtocols(ctx context.Context, client *ent.Client, modelIDs []uuid.UUID, manager *security.Manager) (map[uuid.UUID][]ProtocolCapability, error) {
-	routes, err := LoadModelRoutes(ctx, client, modelIDs, manager)
+	return loadPublishedProtocols(ctx, client, modelIDs, manager, false)
+}
+
+// LoadPublishedProtocolsWithStudentOffers adds display quotes to the route
+// evidence used by student read endpoints.
+func LoadPublishedProtocolsWithStudentOffers(ctx context.Context, client *ent.Client, modelIDs []uuid.UUID, manager *security.Manager) (map[uuid.UUID][]ProtocolCapability, error) {
+	return loadPublishedProtocols(ctx, client, modelIDs, manager, true)
+}
+
+func loadPublishedProtocols(ctx context.Context, client *ent.Client, modelIDs []uuid.UUID, manager *security.Manager, includeStudentPrice bool) (map[uuid.UUID][]ProtocolCapability, error) {
+	routes, err := loadModelRoutes(ctx, client, modelIDs, manager, includeStudentPrice)
 	if err != nil {
 		return nil, err
 	}
@@ -178,4 +202,18 @@ func LoadPublishedProtocols(ctx context.Context, client *ent.Client, modelIDs []
 		result[route.ModelID] = append(result[route.ModelID], route.option)
 	}
 	return result, nil
+}
+
+func (e bindingRouteEvidence) readCredential(credentials map[uuid.UUID]string, manager *security.Manager) string {
+	credential, checked := credentials[e.CredentialID]
+	if !checked {
+		if manager != nil {
+			clear, err := manager.DecryptCredential(e.Ciphertext)
+			if err == nil && strings.TrimSpace(clear) != "" {
+				credential = clear
+			}
+		}
+		credentials[e.CredentialID] = credential
+	}
+	return credential
 }
