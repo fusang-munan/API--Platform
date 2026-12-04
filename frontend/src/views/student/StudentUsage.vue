@@ -281,6 +281,7 @@ const usageReasonLabels: Record<string, string> = {
   cache_write_not_in_usage_metadata: '上游未提供缓存写入量',
   inconsistent_token_breakdown: '分项用量不一致',
   inconsistent_token_total: '总量与分项不一致',
+  insufficient_evidence_closed: '证据不足，已关闭并释放预留',
 }
 const settlementStateLabels: Record<string, string> = {
   charged: '已扣费（已结算）', pending_review: '待核账', released: '未扣费（已释放）',
@@ -292,20 +293,6 @@ const recheckLabels: Record<string, string> = {
 function receiptAppliedLabel(applied: boolean | null) {
   if (typeof applied !== 'boolean') return '暂无匹配回执'
   return applied ? '已用回执补记' : '已匹配回执，未用于补记'
-}
-
-const receiptSourceLabels: Record<string, string> = {
-  gateway_usage_price: '网关用量与报价',
-  receipt_usage_price: '北辰回报用量与报价',
-  receipt_actual_cost: '北辰回执核对',
-  teacher_manual_price: '教师手动价',
-  confirmed_tokens_only: '仅按已确认 Token 计价',
-  estimated_unique_amount: '依据唯一金额自动结算',
-  legacy: '历史账目',
-}
-
-function receiptSource(value: string | null | undefined) {
-  return value ? receiptSourceLabels[value] ?? '来源待核' : '未回报'
 }
 
 function recentAmount(call: StudentRecentCall) {
@@ -484,35 +471,40 @@ onBeforeUnmount(() => recentRequest?.abort())
                 <dd><time :datetime="receipt.created_at">{{ callTime.format(new Date(receipt.created_at)) }}</time></dd>
               </div>
               <div><dt>已扣积分</dt><dd>
-                <template v-if="receipt.charged_credits != null">
-                  {{ formatUsageCredits(receipt.charged_credits) }} 积分
-                  <small class="beichen-note">{{ receipt.receipt_applied ? '回执补记' : '已结算' }}</small>
-                </template>
-                <template v-else-if="receipt.settlement_state === 'pending_review'">
-                  待核<template v-if="receipt.pending_credits"> · 预留 {{ receipt.pending_credits }} 积分</template>
-                </template>
+                <template v-if="receipt.charged_credits != null">{{ formatUsageCredits(receipt.charged_credits) }} 积分</template>
                 <template v-else>未扣费</template>
               </dd></div>
-              <div><dt>基础积分</dt><dd>{{ receipt.base_credits != null ? `${receipt.base_credits} 积分` : '未回报' }}</dd></div>
-              <div><dt>扣分依据</dt><dd>{{ receiptSource(receipt.amount_source) }}</dd></div>
-              <div><dt>基础积分依据</dt><dd>{{ receiptSource(receipt.base_source) }}</dd></div>
-              <div><dt>结算状态</dt><dd>{{ settlementStateLabels[receipt.settlement_state] ?? statusLabel(receipt.settlement_state) }}</dd></div>
-              <div><dt>结算依据</dt><dd>{{ receipt.settlement_source ? receiptSource(receipt.settlement_source) : '未扣费' }}</dd></div>
-              <div><dt>原因码</dt><dd>{{ receipt.reason_code ?? '无' }}<small v-if="receipt.reason_code" class="beichen-note"> · {{ usageReasonLabels[receipt.reason_code] ?? '待人工核对' }}</small></dd></div>
-              <div><dt>自动重查</dt><dd>{{ recheckLabels[receipt.recheck_state] ?? receipt.recheck_state }}</dd></div>
-              <div><dt>渠道</dt><dd>{{ receipt.channel }}</dd></div>
-              <div class="usage-receipt-status"><dt>回执状态</dt><dd>{{ receiptAppliedLabel(receipt.receipt_applied) }}</dd></div>
-            </dl>
-            <dl class="usage-receipt-tokens" aria-label="Token 明细">
-              <div v-for="{ field, label } in receiptTokenFields" :key="field">
-                <dt>{{ label }}</dt><dd>{{ tokenSample(receipt[field]) }}</dd>
+              <div v-if="receipt.settlement_state === 'pending_review'">
+                <dt>待核预留</dt>
+                <dd>{{ receipt.pending_credits != null ? `${receipt.pending_credits} 积分` : '未回报' }}</dd>
+              </div>
+              <div>
+                <dt>结算状态</dt>
+                <dd>{{ receipt.reason_code === 'insufficient_evidence_closed' ? '证据不足关闭，扣 0 积分' : settlementStateLabels[receipt.settlement_state] ?? statusLabel(receipt.settlement_state) }}</dd>
               </div>
             </dl>
-            <p v-if="receipt.usage_state || receipt.usage_reason" class="muted usage-evidence">
-              Token 回报
-              <template v-if="receipt.usage_state">{{ usageStateLabels[receipt.usage_state] ?? receipt.usage_state }}</template>
-              <template v-if="receipt.usage_reason"> · {{ usageReasonLabels[receipt.usage_reason] ?? receipt.usage_reason }}</template>
-            </p>
+            <details class="usage-receipt-detail">
+              <summary>调用详情</summary>
+              <dl class="usage-receipt-meta">
+                <div v-if="receipt.reason_code && usageReasonLabels[receipt.reason_code]">
+                  <dt>原因</dt><dd>{{ usageReasonLabels[receipt.reason_code] }}</dd>
+                </div>
+                <div v-if="recheckLabels[receipt.recheck_state] && receipt.recheck_state !== 'none'">
+                  <dt>复核状态</dt><dd>{{ recheckLabels[receipt.recheck_state] }}</dd>
+                </div>
+                <div class="usage-receipt-status"><dt>回执状态</dt><dd>{{ receiptAppliedLabel(receipt.receipt_applied) }}</dd></div>
+              </dl>
+              <dl class="usage-receipt-tokens" aria-label="Token 明细">
+                <div v-for="{ field, label } in receiptTokenFields" :key="field">
+                  <dt>{{ label }}</dt><dd>{{ tokenSample(receipt[field]) }}</dd>
+                </div>
+              </dl>
+              <p v-if="receipt.usage_state || receipt.usage_reason" class="muted usage-evidence">
+                Token 回报
+                <template v-if="receipt.usage_state">{{ usageStateLabels[receipt.usage_state] ?? '状态待核' }}</template>
+                <template v-if="receipt.usage_reason"> · {{ usageReasonLabels[receipt.usage_reason] ?? '需要核对分项用量' }}</template>
+              </p>
+            </details>
           </div>
         </AppDialog>
       </div>
@@ -537,7 +529,7 @@ onBeforeUnmount(() => recentRequest?.abort())
         <section class="panel usage-panel" :aria-labelledby="`${pageId}-keys`">
           <header class="beichen-section-head">
             <h2 :id="`${pageId}-keys`">按 Key 查看</h2>
-            <RouterLink class="usage-model-link" :to="{ name: 'student-models' }">到模型广场添加模型</RouterLink>
+            <RouterLink class="usage-model-link" :to="{ name: 'student-models' }">到模型广场申请模型</RouterLink>
           </header>
           <p class="muted usage-table-note">调用次数含零额结算。待核账记录单列。</p>
           <EmptyState v-if="!keySummaries.length" title="所选月暂无 Key 记录" />
@@ -1094,6 +1086,14 @@ onBeforeUnmount(() => recentRequest?.abort())
 .usage-receipt-meta {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
+
+.usage-receipt-detail > summary {
+  width: fit-content;
+  padding-block: .375rem;
+  cursor: pointer;
+}
+
+.usage-receipt-detail > dl { margin-top: .5rem; }
 
 .usage-receipt-status {
   grid-column: 1 / -1;

@@ -13,8 +13,8 @@ defineProps<{ usage: TeacherUsageMetrics; credits: string }>()
     <span>输出 {{ usage.tokens.output ?? '未回报' }}</span>
     <span>缓存读 {{ usage.tokens.cache_read ?? '未回报' }}</span>
     <span>缓存写 {{ usage.tokens.cache_write ?? '未回报' }}</span>
-    <span v-if="usage.pending_review_calls" class="review">
-      待核 {{ usage.pending_review_calls }} 笔 · {{ usage.pending_review_credits }} 积分
+    <span v-if="usage.pending_review_calls">
+      待核预留 {{ usage.pending_review_credits }} 积分
     </span>
   </span>
 </template>
@@ -23,5 +23,4 @@ defineProps<{ usage: TeacherUsageMetrics; credits: string }>()
 .usage-metrics { display: flex; flex-wrap: wrap; gap: .2rem .9rem; font-size: .82rem; color: var(--ink-soft); }
 .usage-metrics > span { min-width: 0; overflow-wrap: anywhere; }
 strong { color: var(--ink); font-variant-numeric: tabular-nums; }
-.review { color: #825316; }
 </style>

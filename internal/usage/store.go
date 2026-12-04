@@ -939,12 +939,13 @@ type MemberUsage struct {
 	FreeModels          []UsageSlice     `json:"free_models"`
 }
 type KeyMemberUsage struct {
-	PendingReview bool                `json:"pending_review,omitempty"`
-	ID            string              `json:"id"`
-	Name          string              `json:"name"`
-	Status        string              `json:"status"`
-	Used          string              `json:"used"`
-	Models        []ProjectModelUsage `json:"models"`
+	PendingReview        bool                `json:"pending_review,omitempty"`
+	PendingReviewCredits string              `json:"pending_review_credits"`
+	ID                   string              `json:"id"`
+	Name                 string              `json:"name"`
+	Status               string              `json:"status"`
+	Used                 string              `json:"used"`
+	Models               []ProjectModelUsage `json:"models"`
 }
 
 func (s *Store) ProjectUsage(ctx context.Context, projectID uuid.UUID, month time.Time) (ProjectUsage, error) {

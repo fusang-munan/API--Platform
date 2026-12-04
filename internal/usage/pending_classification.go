@@ -16,8 +16,8 @@ import (
 	"github.com/starprince1234/Nebula-api/internal/usage/pendingaudit"
 )
 
-// pendingCallEvidence is the input shared by the read-only inspection and
-// the teacher's recheck under the existing write locks.
+// pendingCallEvidence is shared by the read-only trial and the worker's
+// recheck under the existing write locks.
 type pendingCallEvidence struct {
 	id               uuid.UUID
 	protocol, review string
@@ -85,7 +85,7 @@ func classifyPendingCall(ctx context.Context, tx *sql.Tx, call pendingCallEviden
 		_, _, reason := knownTerminalMetrics(&metrics, call.protocol)
 		c.reason, c.note = call.review, "缺终态，由缺终态策略处理"
 		if terminalEvidenceBlocked(reason) {
-			c.reason, c.note = reason, "缓存或计数证据冲突，保留人工待核"
+			c.reason, c.note = reason, "缓存或计数证据冲突，等待补充证据"
 		}
 		return c, nil
 	}
@@ -147,6 +147,8 @@ func classifyPendingCall(ctx context.Context, tx *sql.Tx, call pendingCallEviden
 	c.class, c.note = d.result.Class, d.result.Note
 	if !d.result.CanAutoSettle {
 		switch c.class {
+		case pendingaudit.ClassNarrow:
+			c.reason = "nonunique_amount"
 		case pendingaudit.ClassWide:
 			c.reason = "wide_amount_range"
 		case pendingaudit.ClassUnknown:
@@ -178,12 +180,19 @@ func classifyPendingCall(ctx context.Context, tx *sql.Tx, call pendingCallEviden
 // stored counters outright. The exact student debit becomes the audit bound.
 func exactPendingQuote(ctx context.Context, tx *sql.Tx, id uuid.UUID, metrics CallMetrics) (pendingDecision, string, string, bool, error) {
 	var d pendingDecision
+	metrics.CacheTTL = observedCacheTTL(metrics)
 	charge, reason, _, err := quoteBeichenReport(ctx, tx, id, metrics)
 	if err != nil {
 		return d, "", reason, false, err
 	}
 	if charge.base == "" {
 		return d, "", reason, false, nil
+	}
+	if metrics.CacheTTL == "min" || provisionalBeichenCharge(charge) {
+		protected, err := pendingSettlementProtected(ctx, tx, id)
+		if err != nil || protected {
+			return d, "", "unconfirmed_billable_usage", false, err
+		}
 	}
 	var student string
 	err = tx.QueryRowContext(ctx, beichenChargeAmountSQL+` SELECT trim_scale(student)::text FROM amount`,

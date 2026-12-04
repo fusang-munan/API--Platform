@@ -13,7 +13,7 @@ import (
 	"github.com/starprince1234/Nebula-api/internal/usage"
 )
 
-func TestBeichenPendingTrialMatchesGatewayAndTeacherPostgres(t *testing.T) {
+func TestBeichenPendingTrialMatchesGatewayPostgres(t *testing.T) {
 	f := newPendingGateway(t)
 	t.Setenv("NEBULA_PENDING_AUTO_SETTLE", "0")
 	for _, name := range []string{"narrow", "wide", "exact", "no-price", "historical", "derived", "conflict"} {
@@ -32,14 +32,6 @@ func TestBeichenPendingTrialMatchesGatewayAndTeacherPostgres(t *testing.T) {
 	assertBeichenGatewayMonth(t, f.ctx, f.db, "live", "0.01562", 1)
 
 	before := pendingTrialLedgerSnapshot(t, f.ctx, f.db)
-	teacher, err := usage.PendingAuditBacklog(f.ctx, f.db, f.provider, false, 200, 0, "")
-	if err != nil || teacher.BacklogTotal != 7 || teacher.PreviewToken == "" {
-		t.Fatalf("teacher preview: %+v, %v", teacher, err)
-	}
-	teacherByID := map[uuid.UUID]usage.PendingBacklogRow{}
-	for _, row := range teacher.Rows {
-		teacherByID[row.ID] = row
-	}
 	for _, item := range []struct {
 		name, class, disposition, amount, upper, reference string
 	}{
@@ -73,15 +65,8 @@ func TestBeichenPendingTrialMatchesGatewayAndTeacherPostgres(t *testing.T) {
 			if item.name == "no-price" && (trial.Reason != "missing_dispatch_price" || trial.ReservedWholeCredits != 7) {
 				t.Fatalf("unpriced evidence=%+v", trial)
 			}
-			if item.name == "derived" {
-				if trial.Reason != "derived_price_requires_review" || teacherByID[id].Auto {
-					t.Fatalf("derived quote was treated as booking evidence: %+v; teacher=%+v", trial, teacherByID[id])
-				}
-			} else {
-				row := teacherByID[id]
-				if row.ID != id || row.Class != trial.Class || row.Auto != !trial.Wait || row.StudentCredits != trial.CandidateCredits {
-					t.Fatalf("teacher=%+v trial=%+v", row, trial)
-				}
+			if item.name == "derived" && trial.Reason != "derived_price_requires_review" {
+				t.Fatalf("derived quote was treated as booking evidence: %+v", trial)
 			}
 		})
 	}
@@ -89,7 +74,7 @@ func TestBeichenPendingTrialMatchesGatewayAndTeacherPostgres(t *testing.T) {
 		t.Fatalf("charged call should leave the trial: %v", err)
 	}
 	if after := pendingTrialLedgerSnapshot(t, f.ctx, f.db); !maps.Equal(before, after) {
-		t.Fatal("teacher preview or single-call trial changed ledger rows")
+		t.Fatal("single-call trial changed ledger rows")
 	}
 }
 

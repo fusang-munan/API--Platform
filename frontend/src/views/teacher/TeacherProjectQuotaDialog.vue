@@ -2,15 +2,16 @@
 import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { APIError } from '../../api/client'
 import { teacherAPI } from '../../api/teacher'
-import type { Project, ProjectPendingBreakdown, ProjectUsage } from '../../api/types'
+import type { Organization, Project, ProjectPendingBreakdown, ProjectUsage } from '../../api/types'
 import AppDialog from '../../components/AppDialog.vue'
 import CreditDonut, { type CreditSegment } from '../../components/CreditDonut.vue'
 import LoadingRegion from '../../components/LoadingRegion.vue'
 import { useToast } from '../../composables/useToast'
 import { formatCredits } from '../../utils/credits'
 import { calculateCredits, quotaBalance, schoolMonth } from '../../utils/format'
+import { accessError, greaterCredits as greater, memberQuotaMinimum, parseQuota, projectAllocationIssue } from '../../utils/projectAccess'
 
-const props = defineProps<{ project: Project; initialMonth: string }>()
+const props = defineProps<{ project: Project; initialMonth: string; organizationStatus?: Organization['status'] }>()
 const emit = defineEmits<{ close: []; saved: [] }>()
 
 type Member = ProjectUsage['members'][number]
@@ -35,7 +36,7 @@ const fieldId = useId()
 let request = 0
 
 const editable = computed(() => !loadError.value && props.project.status === 'active'
-  && quotaMonth.value === schoolMonth() && usage.value?.month === quotaMonth.value)
+  && props.organizationStatus !== 'inactive' && quotaMonth.value === schoolMonth() && usage.value?.month === quotaMonth.value)
 const busy = computed(() => loading.value || saving.value)
 
 const rows = computed(() => {
@@ -43,14 +44,17 @@ const rows = computed(() => {
   if (!current) return []
   return current.members.map(member => {
     const draft = drafts.value[member.user_id]
-    const minimum = calculateCredits(member.credits, member.pending ?? '0', 'add')
-    const value = draft && draft.state !== 'saved' ? draft.value : member.quota
+    const minimum = memberQuotaMinimum(member)
+    const mode = quotaMode(member)
+    const value = draft && draft.state !== 'saved' ? draft.value : member.teacher_quota_ceiling ?? (mode === 'fallback' ? member.quota : '')
     const target = draft ? parseQuota(value) : null
     const dirty = Boolean(draft && draft.state !== 'saved'
-      && (target === null || greater(target, member.quota) || greater(member.quota, target)))
+      && (target === null || differentCredits(target, member.teacher_quota_ceiling ?? null)
+        || (mode === 'fallback' && differentCredits(target, member.quota))))
+    const shrinks = dirty && target !== null && greater(member.quota, target)
     return {
-      member, draft, value, target, minimum, dirty,
-      validation: dirty ? quotaError(target, member, minimum, current.available, draft?.topUp) : '',
+      member, draft, value, target, minimum, dirty, shrinks, mode,
+      validation: dirty ? quotaError(target, member, minimum, current, draft?.topUp) : '',
       pending: pendingDisplay(member),
       balance: quotaBalance(member.quota, member.credits, member.available),
     }
@@ -58,9 +62,10 @@ const rows = computed(() => {
 })
 type QuotaRow = (typeof rows.value)[number]
 
-const showBatch = computed(() => editable.value && rows.value.some(row => row.member.is_student))
-const changedRows = computed(() => rows.value.filter(row => row.member.is_student && row.dirty))
+const showBatch = computed(() => editable.value && rows.value.filter(row => row.member.is_student && row.mode !== 'unknown').length > 1)
+const changedRows = computed(() => rows.value.filter(row => row.member.is_student && row.mode !== 'unknown' && row.dirty))
 const canSaveBatch = computed(() => changedRows.value.some(row => !row.validation))
+const batchShrinks = computed(() => changedRows.value.some(row => row.shrinks && !row.validation))
 const projectPending = computed(() => usage.value ? pendingDisplay(usage.value) : null)
 const allocation = computed<CreditSegment[]>(() => {
   const current = usage.value
@@ -79,8 +84,9 @@ const allocation = computed<CreditSegment[]>(() => {
   return segments
 })
 
-function greater(left: string, right: string) {
-  return calculateCredits(left, right, 'subtract') !== '0.000'
+function differentCredits(left: string | null, right: string | null) {
+  if (left === null || right === null) return left !== right
+  return greater(left, right) || greater(right, left)
 }
 
 function chartMilli(value: string) {
@@ -97,33 +103,20 @@ function pendingDisplay(item: ProjectPendingBreakdown) {
   }
 }
 
-function committedQuota(quota: string, minimum: string) {
-  return greater(minimum, quota) ? roundUpQuota(minimum) : quota
+function quotaMode(member: Member) {
+  const mentors = props.project.mentors
+  if (mentors?.length) return mentors.some(mentor => mentor.id !== member.user_id) ? 'cap' : 'fallback'
+  return props.project.has_mentor ? 'unknown' : 'fallback'
 }
 
-function parseQuota(value: string) {
-  const trimmed = value.trim()
-  return /^\d+(?:\.\d{1,3})?$/.test(trimmed) ? trimmed.replace(/^0+(?=\d)/, '') : null
-}
-
-function quotaError(target: string | null, member: Member, minimum: string, available: string, topUp = false) {
+function quotaError(target: string | null, member: Member, minimum: string, current: ProjectUsage, topUp = false) {
   if (target === null) return '请输入非负积分，最多三位小数。'
   if (topUp && greater(member.quota, target)) return '当前额度已提高，请重新点击「补足已用」。'
-  if (greater(minimum, target)) {
-    return `新额度须覆盖已用、在途及待核预留，至少需 ${formatCredits(roundUpQuota(minimum))} 积分。`
+  if (greater(target, current.quota)) return `上限不能超过项目月预算 ${formatCredits(current.quota)} 积分。`
+  if (quotaMode(member) === 'cap' && !greater(member.quota, target)) {
+    return greater(minimum, target) ? `上限至少需覆盖已扣及预留的 ${formatCredits(minimum)} 积分。` : ''
   }
-  if (greater(calculateCredits(target, committedQuota(member.quota, minimum), 'subtract'), available)) {
-    return `增加的额度超过项目可再分配的 ${formatCredits(available)} 积分。`
-  }
-  return ''
-}
-
-// 月额度最多三位小数，向上取整才能覆盖精度更高的已用积分。
-function roundUpQuota(value: string) {
-  const [whole, fraction = ''] = value.split('.')
-  const milli = BigInt(whole + fraction.slice(0, 3).padEnd(3, '0')) + (/[1-9]/.test(fraction.slice(3)) ? 1n : 0n)
-  const digits = milli.toString().padStart(4, '0')
-  return `${digits.slice(0, -3)}.${digits.slice(-3)}`
+  return projectAllocationIssue(target, member.quota, minimum, current.available)
 }
 
 async function loadUsage(reset = false) {
@@ -146,16 +139,22 @@ async function loadUsage(reset = false) {
   loading.value = true
   try {
     const result = await teacherAPI.projectUsage(projectID, selectedMonth)
-    if (currentRequest === request) usage.value = result
+    if (currentRequest === request) {
+      if (result.project_id !== projectID || result.month !== selectedMonth) {
+        loadError.value = '读取结果与所选项目或账月不一致，请重新加载。'
+      } else {
+        usage.value = result
+      }
+    }
   } catch (error) {
-    if (currentRequest === request) loadError.value = '读取学生额度失败。' + message(error)
+    if (currentRequest === request) loadError.value = '读取学生额度失败。' + accessError(error)
   } finally {
     if (currentRequest === request) loading.value = false
   }
 }
 
 function editQuota(member: Member, value: string, topUp = false) {
-  if (editable.value && !busy.value && member.is_student) {
+  if (editable.value && !busy.value && member.is_student && quotaMode(member) !== 'unknown') {
     drafts.value[member.user_id] = { value, topUp }
   }
 }
@@ -169,15 +168,14 @@ function fillBatch() {
 }
 
 function previewTopUp(row: QuotaRow) {
-  const { member, minimum } = row
-  editQuota(member, greater(minimum, member.quota) ? roundUpQuota(minimum) : member.quota, true)
+  if (row.mode === 'fallback' && greater(row.minimum, row.member.quota)) editQuota(row.member, row.minimum, true)
 }
 
 function saveBatch() {
   const decreases: QuotaRow[] = []
   const remaining: QuotaRow[] = []
   for (const row of changedRows.value) {
-    if (row.target !== null && greater(row.member.quota, row.target)) decreases.push(row)
+    if (row.shrinks) decreases.push(row)
     else remaining.push(row)
   }
   return saveQuotas([...decreases, ...remaining])
@@ -191,64 +189,65 @@ async function saveQuotas(queue: QuotaRow[]) {
     return
   }
   if (!editable.value) return
-  const revision = request
+  let revision = request
   const projectID = props.project.id
   let saved = 0
-  let refresh = false
   saving.value = true
   writeError.value = ''
   try {
-    for (const { member, draft, target, minimum, dirty } of queue) {
+    for (const { member, draft, target, dirty, mode } of queue) {
       if (request !== revision || projectID !== props.project.id || !editable.value) break
       if (current.month !== schoolMonth()) {
         writeError.value = '账月已变化。请切换到本月并核对额度后重试。'
         break
       }
-      if (!member.is_student || !draft || !dirty || target === null
-        || quotaError(target, member, minimum, current.available, draft.topUp)) continue
+      const latest = usage.value
+      const fresh = latest?.members.find(item => item.user_id === member.user_id)
+      if (!latest || !fresh?.is_student || !draft || !dirty || target === null || mode === 'unknown') continue
+      if (differentCredits(member.quota, fresh.quota)
+        || differentCredits(member.teacher_quota_ceiling ?? null, fresh.teacher_quota_ceiling ?? null)) {
+        draft.state = 'failed'
+        draft.error = '该成员的额度或上限已变化，请核对后重试。'
+        continue
+      }
+      if (quotaError(target, fresh, memberQuotaMinimum(fresh), latest, draft.topUp)) continue
       draft.state = 'saving'
       draft.error = ''
       try {
         await teacherAPI.updateMemberQuota(projectID, member.user_id, {
           monthly_credits: target, expected_monthly_credits: member.quota, month: current.month,
+          expected_teacher_quota_ceiling: member.teacher_quota_ceiling ?? null,
           ...(draft.topUp ? { increase_only: true } : {}),
         })
       } catch (error) {
+        if (request !== revision) return
         draft.state = 'failed'
-        const outdated = draft.topUp && error instanceof APIError && error.code === 'INVALID_STATE_TRANSITION'
-          && !error.serverMessage.includes('账月')
-        draft.error = outdated ? '当前额度已提高，请重新点击「补足已用」。' : message(error)
-        if (error instanceof APIError && (error.status === 409 || error.code === 'VALIDATION_ERROR')) refresh = true
+        const outdated = draft.topUp && error instanceof APIError && error.serverMessage === 'member quota is already higher'
+        draft.error = outdated ? '当前额度已提高，请核对最新的分配额度。' : accessError(error)
+        if (error instanceof APIError && (error.status === 409 || error.code === 'VALIDATION_ERROR')) {
+          const refreshed = loadUsage()
+          revision = request
+          await refreshed
+        }
         continue
       }
       if (request !== revision) return
       draft.state = 'saved'
       saved += 1
-      // 下一行按已经保存的结果校验项目余额，整批结束后再读取服务器快照。
-      const otherQuota = calculateCredits(current.allocated, member.quota, 'subtract')
-      current.allocated = calculateCredits(otherQuota, target, 'add')
-      const previousCommitment = committedQuota(member.quota, minimum)
-      const freed = calculateCredits(previousCommitment, target, 'subtract')
-      const consumed = calculateCredits(target, previousCommitment, 'subtract')
-      current.available = calculateCredits(calculateCredits(current.available, freed, 'add'), consumed, 'subtract')
-      member.quota = target
-      const memberBalance = calculateCredits(target, minimum, 'subtract')
-      member.available = greater(memberBalance, current.spendable) ? current.spendable : memberBalance
+      // A ceiling change can leave the actual allocation untouched. Use a fresh
+      // server balance to validate the next row and display the committed result.
+      const refreshed = loadUsage()
+      revision = request
+      await refreshed
     }
     if (request !== revision) return
     if (saved > 0) {
-      toast.success(saved === 1 ? '学生月额度已保存' : `已保存 ${saved} 位学生的月额度`)
+      toast.success(saved === 1 ? '学生额度上限已保存' : `已保存 ${saved} 位学生的额度上限`)
       emit('saved')
     }
-    if (saved > 0 || refresh) await loadUsage()
   } finally {
     saving.value = false
   }
-}
-
-function message(error: unknown) {
-  if (!(error instanceof APIError)) return '请求失败，请稍后重试。'
-  return error.code === 'INVALID_STATE_TRANSITION' ? error.serverMessage : error.message
 }
 
 function closeDialog() {
@@ -263,7 +262,7 @@ onBeforeUnmount(() => { request += 1 })
   <AppDialog
     :open="true"
     :title="`${project.name} · 学生额度`"
-    description="查看项目积分分配和成员用量，在本月调整学生额度。"
+    description="查看项目积分分配和成员用量，在本月设置教师上限。"
     size="xwide"
     @update:open="!$event && closeDialog()"
   >
@@ -276,7 +275,7 @@ onBeforeUnmount(() => { request += 1 })
       </div>
       <div class="quota-scroll" role="region" aria-label="项目额度和成员用量" tabindex="0">
         <p v-if="quotaMonth !== schoolMonth()" class="quota-notice" role="status">{{ quotaMonth < schoolMonth() ? '历史月份只读，不能调整额度。' : '仅可调整本月额度。' }}</p>
-        <p v-else-if="project.status !== 'active'" class="quota-notice" role="status">项目已停用，额度仅供查看。</p>
+        <p v-else-if="project.status !== 'active' || organizationStatus === 'inactive'" class="quota-notice" role="status">{{ project.status !== 'active' ? '项目已停用' : '所属组织已停用' }}，额度仅供查看。</p>
         <p v-if="writeError" class="error" role="alert">{{ writeError }}</p>
         <div v-if="loadError" class="quota-load-error" role="alert">
           <p class="error">{{ loadError }}</p>
@@ -305,8 +304,8 @@ onBeforeUnmount(() => { request += 1 })
                   </dd>
                 </div>
               </dl>
-              <div class="quota-allocation">
-                <h3>成员分配占比</h3>
+              <details class="quota-allocation">
+                <summary>成员分配占比</summary>
                 <CreditDonut
                   v-if="greater(usage.allocated, '0') || usage.members.some(member => greater(member.quota, '0'))"
                   :segments="allocation"
@@ -315,15 +314,14 @@ onBeforeUnmount(() => { request += 1 })
                   unit="积分"
                 />
                 <p v-else-if="!loading && !loadError" class="muted quota-empty">尚未分配</p>
-              </div>
+              </details>
             </section>
             <section class="quota-members" :aria-labelledby="`${fieldId}-members`">
               <div class="quota-members-heading">
                 <h2 :id="`${fieldId}-members`">成员用量</h2>
-                <span class="muted">{{ rows.length }} 位成员</span>
               </div>
               <form v-if="showBatch" class="quota-batch" @submit.prevent="fillBatch">
-                <label :for="`${fieldId}-batch`">批量新额度</label>
+                <label :for="`${fieldId}-batch`">批量设置上限</label>
                 <input
                   :id="`${fieldId}-batch`"
                   v-model="batchAmount"
@@ -344,7 +342,7 @@ onBeforeUnmount(() => { request += 1 })
                     <th role="columnheader" scope="col">已用</th>
                     <th role="columnheader" scope="col">在途与待核</th>
                     <th role="columnheader" scope="col">剩余</th>
-                    <th role="columnheader" scope="col">本月新额度</th>
+                    <th role="columnheader" scope="col">{{ quotaMonth === schoolMonth() ? '教师上限' : '调整' }}</th>
                   </tr>
                 </thead>
                 <tbody role="rowgroup">
@@ -368,36 +366,48 @@ onBeforeUnmount(() => { request += 1 })
                       <small v-if="row.balance.label === '已超用'" class="quota-overused">已超用 {{ formatCredits(row.balance.amount) }}</small>
                     </td>
                     <td role="cell" class="quota-entry">
-                      <span class="quota-cell-label" aria-hidden="true">本月新额度</span>
-                      <form v-if="editable && row.member.is_student" class="quota-row-form" @submit.prevent="saveQuotas([row])">
-                        <div class="quota-row-actions">
-                          <input
-                            :value="row.value"
-                            inputmode="decimal"
-                            :aria-label="`${row.member.user_name}本月新额度`"
-                            :aria-invalid="Boolean(row.validation)"
-                            :aria-describedby="row.validation || row.draft?.error ? `${fieldId}-${row.member.user_id}-feedback` : undefined"
-                            :disabled="busy"
-                            @input="editQuota(row.member, ($event.target as HTMLInputElement).value)"
-                          >
-                          <button type="submit" class="button secondary quota-save-row" :disabled="busy || !row.dirty || Boolean(row.validation)">
-                            {{ row.draft?.state === 'failed' ? '重试' : '保存' }}
-                          </button>
-                        </div>
-                        <button type="button" class="button ghost quota-top-up" :disabled="busy" @click="previewTopUp(row)">补足已用</button>
-                        <p v-if="row.draft?.topUp && row.draft.state !== 'saved' && !greater(row.member.quota, row.value)" class="quota-preview">
-                          补足预览 <strong>{{ formatCredits(row.member.quota) }} → {{ formatCredits(row.value) }} 积分</strong>
-                          <small v-if="!row.dirty">无需补足</small>
+                      <span class="quota-cell-label" aria-hidden="true">{{ quotaMonth === schoolMonth() ? '教师上限' : '调整' }}</span>
+                      <template v-if="editable && row.member.is_student && row.mode !== 'unknown'">
+                        <p class="muted quota-cap">当前 {{ row.member.teacher_quota_ceiling == null ? '未设置' : formatCredits(row.member.teacher_quota_ceiling) }}
+                          · {{ row.mode === 'cap' ? '导师负责分配' : '教师兜底分配' }}
                         </p>
-                        <div v-if="row.validation || row.draft?.error" :id="`${fieldId}-${row.member.user_id}-feedback`">
-                          <p v-if="row.validation" class="quota-feedback error" role="alert">{{ row.validation }}</p>
-                          <p v-if="row.draft?.error && row.draft.error !== row.validation" class="quota-feedback error" role="alert">保存失败。{{ row.draft.error }}</p>
-                        </div>
-                        <p v-else-if="row.draft" class="quota-feedback" role="status">
-                          {{ row.draft.state === 'saved' ? '已保存' : row.draft.state === 'saving' ? '正在保存…' : row.dirty ? '待保存' : '' }}
-                        </p>
-                      </form>
-                      <span v-else class="muted">只读</span>
+                        <form class="quota-row-form" @submit.prevent="saveQuotas([row])">
+                          <div class="quota-row-actions">
+                            <input
+                              :value="row.value"
+                              inputmode="decimal"
+                              :aria-label="`${row.member.user_name}本月教师上限`"
+                              :aria-invalid="Boolean(row.validation)"
+                              :aria-describedby="row.validation || row.draft?.error ? `${fieldId}-${row.member.user_id}-feedback` : undefined"
+                              :disabled="busy"
+                              @input="editQuota(row.member, ($event.target as HTMLInputElement).value)"
+                            >
+                            <button type="submit" class="button secondary quota-save-row" :disabled="busy || !row.dirty || Boolean(row.validation)">
+                              {{ row.shrinks ? '确认收紧' : row.draft?.state === 'failed' ? '重试' : '保存' }}
+                            </button>
+                          </div>
+                          <button v-if="row.mode === 'fallback' && greater(row.minimum, row.member.quota) && !row.draft?.topUp" type="button" class="button ghost quota-top-up" :disabled="busy" @click="previewTopUp(row)">补足已用</button>
+                          <p v-if="row.shrinks && !row.validation" class="quota-preview">
+                            实际分配将从 {{ formatCredits(row.member.quota) }} 收紧至 {{ formatCredits(row.target) }} 积分。
+                          </p>
+                          <p v-else-if="row.draft?.topUp && row.draft.state !== 'saved' && !row.validation" class="quota-preview">
+                            补足预览 <strong>{{ formatCredits(row.member.quota) }} → {{ formatCredits(row.value) }} 积分</strong>
+                          </p>
+                          <div v-if="row.validation || row.draft?.error" :id="`${fieldId}-${row.member.user_id}-feedback`">
+                            <p v-if="row.validation" class="quota-feedback error" role="alert">{{ row.validation }}</p>
+                            <p v-else-if="row.draft?.error" class="quota-feedback error" role="alert">保存失败。{{ row.draft.error }}</p>
+                          </div>
+                          <p v-else-if="row.draft" class="quota-feedback" role="status">
+                            {{ row.draft.state === 'saved' ? '已保存' : row.draft.state === 'saving' ? '正在保存…' : row.dirty ? '待保存' : '' }}
+                          </p>
+                        </form>
+                      </template>
+                      <span v-else class="muted">
+                        <template v-if="row.mode === 'unknown' && editable && row.member.is_student">请重新读取导师指派</template>
+                        <template v-else>
+                          <template v-if="row.member.teacher_quota_ceiling != null">当前 {{ formatCredits(row.member.teacher_quota_ceiling) }} · </template>只读
+                        </template>
+                      </span>
                     </td>
                   </tr>
                 </tbody>
@@ -408,10 +418,10 @@ onBeforeUnmount(() => { request += 1 })
         </LoadingRegion>
       </div>
       <footer class="quota-footer">
-        <span v-if="editable && changedRows.length" class="muted">{{ changedRows.length }} 位学生有未保存的额度</span>
+        <span v-if="editable && changedRows.length" class="muted">{{ changedRows.length }} 位学生的上限待保存</span>
         <div class="quota-footer-actions">
           <button type="button" class="button ghost" :disabled="saving" @click="closeDialog">关闭</button>
-          <button v-if="showBatch" type="button" class="button primary quota-save-batch" :disabled="busy || !canSaveBatch" @click="saveBatch">批量保存</button>
+          <button v-if="showBatch && changedRows.length > 1" type="button" class="button primary quota-save-batch" :disabled="busy || !canSaveBatch" @click="saveBatch">{{ batchShrinks ? '批量确认收紧' : '批量保存' }}</button>
         </div>
       </footer>
     </div>
@@ -453,7 +463,7 @@ onBeforeUnmount(() => { request += 1 })
 .quota-summary dd { margin: 0; text-align: right; font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .quota-available dd { color: var(--primary-strong); }
 .quota-allocation { border-top: 1px solid var(--line); padding-top: 12px; }
-.quota-allocation h3 { margin: 0; font-size: 13px; }
+.quota-allocation summary { font-size: 13px; font-weight: 650; }
 .quota-allocation :deep(.credit-chart) { grid-template-columns: minmax(0, 1fr); justify-items: center; gap: 8px; }
 .quota-allocation :deep(.credit-donut) { width: min(100%, 172px); min-width: 0; height: 144px; }
 .quota-allocation :deep(.credit-legend) { width: 100%; }
@@ -484,6 +494,7 @@ onBeforeUnmount(() => { request += 1 })
 .quota-pending small { font-size: 11px; }
 .quota-row-actions { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; }
 .quota-row-actions input { min-width: 0; }
+.quota-cap { margin: 0 0 4px; font-size: 12px; }
 .quota-row-actions button, .quota-top-up { padding: 7px 8px; }
 .quota-top-up { margin-top: 4px; }
 .quota-preview, .quota-feedback { margin: 4px 0 0; line-height: 1.5; font-size: 12px; overflow-wrap: anywhere; }

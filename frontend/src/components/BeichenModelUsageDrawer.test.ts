@@ -19,8 +19,8 @@ function metrics(credits: string, tokens: number, extra: Partial<BeichenUsageTot
 
 function usage(): BeichenModelUsage {
   const model = 'lab/a'
-  const first = metrics('1.0000000000000000001', 120, { pending_calls: 1, completeness: 'partial', tokens_missing: 40 })
-  const second = metrics('0.2', 110)
+  const first = metrics('1.0000000000000000001', 120, { pending_calls: 1, pending_review_credits: '6.1234', completeness: 'partial', tokens_missing: 40 })
+  const second = metrics('0.2', 110, { pending_review_credits: '0' })
   const missing = metrics('0', 0, { pending_calls: 2, completeness: 'missing', tokens_missing: null })
   const students: Array<BeichenStudentUsageRow & BeichenUsageTotals & { models: Array<BeichenStudentModelUsage & BeichenUsageTotals> }> = [
     { user_id: 's1', user_name: '学生甲', project_id: 'p1', project_name: '教学项目一', ...first, models: [{ model, ...first }] },
@@ -29,9 +29,9 @@ function usage(): BeichenModelUsage {
   ]
   return {
     range: 'month', start: null, end: '2026-11-20T12:00:00+08:00', timezone: 'Asia/Shanghai',
-    totals: metrics('1.2000000000000000001', 230, { pending_calls: 3, completeness: 'partial', tokens_missing: 40 }),
-    models: [{ model, ...metrics('1.2000000000000000001', 230, { pending_calls: 1, completeness: 'partial', tokens_missing: 40 }) },
-      { model: 'lab/b', ...missing }, { model: 'lab/c', ...metrics('0', 0) }],
+    totals: metrics('1.2000000000000000001', 230, { pending_calls: 3, pending_review_credits: '6.1234', completeness: 'partial', tokens_missing: 40 }),
+    models: [{ model, ...metrics('1.2000000000000000001', 230, { pending_calls: 1, pending_review_credits: '6.1234', completeness: 'partial', tokens_missing: 40 }) },
+      { model: 'lab/b', ...missing }, { model: 'lab/c', ...metrics('0', 0, { pending_review_credits: '0' }) }],
     students,
     keys: [{ api_key_id: 'key-1', api_key_name: '学校 Key 甲', user_id: 's1', user_name: '学生甲', project_name: '教学项目一', ...first }],
   }
@@ -60,10 +60,12 @@ describe('北辰模型用量明细', () => {
     expect(wrapper.emitted('retry')).toEqual([[], []])
   })
 
-  it('按模型显示完整性和待核，展开后同一账号的项目用量精确合计', async () => {
+  it('待核预留保留实际金额，区分零与未知，跨项目按学生精确合计', async () => {
     const wrapper = drawer({ usage: usage() })
     expect(wrapper.findAll('tbody tr')).toHaveLength(3)
-    expect(wrapper.get('[aria-label="用量汇总"]').text()).toContain('待核笔数3')
+    expect(wrapper.get('[aria-label="用量汇总"]').text()).toContain('待核预留 6.1234 积分')
+    expect(wrapper.get('[aria-label="用量汇总"]').text()).not.toContain('待核笔数')
+    expect(wrapper.findAll('td[data-label="待核预留"]').map(cell => cell.text())).toEqual(['6.1234 积分', '未知', '0 积分'])
     expect(wrapper.get('td[data-completeness="complete"]').text()).toBe('完整')
     expect(wrapper.get('td[data-completeness="partial"]').text()).toBe('部分缺失')
     const missing = wrapper.get('td[data-completeness="missing"]').element.closest('tr')!
@@ -79,7 +81,7 @@ describe('北辰模型用量明细', () => {
     expect(student.get('th small').text()).toBe('教学项目一 · 教学项目二')
     expect(student.findAll('td').map(cell => cell.text())).toEqual([
       '1.2000000000000000001 派发 4 笔 · 已结算笔数未提供',
-      '230 未归类 Token 40', '部分缺失', '1 笔',
+      '230 未归类 Token 40', '部分缺失', '6.1234 积分',
     ])
     expect(wrapper.get('tbody').text()).not.toContain('学生乙')
     await expand.trigger('click')
@@ -87,21 +89,21 @@ describe('北辰模型用量明细', () => {
     await press(wrapper, '按学生账号')
     expect(wrapper.findAll('tbody tr')).toHaveLength(2)
     expect(wrapper.get('tbody').text()).toContain('学生乙')
-    expect(wrapper.get('tbody').text()).toContain('2 笔')
+    expect(wrapper.findAll('td[data-label="待核预留"]').map(cell => cell.text())).toEqual(['6.1234 积分', '未知'])
   })
 
   it('旧响应缺少 Key 分型号明细时保留当前型号汇总，仍可主动看全部', async () => {
     const wrapper = drawer({ usage: usage(), initialModel: 'LAB/B' })
     expect(wrapper.findAll('tbody tr')).toHaveLength(2)
     expect(wrapper.get('tr.expanded-student').text()).toContain('学生乙')
-    expect(wrapper.get('[aria-label="用量汇总"]').text()).toContain('待核笔数2')
+    expect(wrapper.get('[aria-label="用量汇总"]').text()).toContain('待核预留 未知')
     await press(wrapper, '按 Key')
     expect(wrapper.text()).toContain('部分 Key 的分型号明细未回报')
-    expect(wrapper.get('[aria-label="用量汇总"]').text()).toContain('待核笔数2')
+    expect(wrapper.get('[aria-label="用量汇总"]').text()).toContain('待核预留 未知')
     expect(wrapper.find('tbody').exists()).toBe(false)
     await press(wrapper, '查看全部模型')
     expect(wrapper.get('tbody').text()).toContain('学校 Key 甲')
-    expect(wrapper.get('[aria-label="用量汇总"]').text()).toContain('待核笔数3')
+    expect(wrapper.get('[aria-label="用量汇总"]').text()).toContain('待核预留 6.1234 积分')
     await press(wrapper.get('[aria-label="用量时间范围"]'), '当天')
     expect(wrapper.emitted('update:range')).toEqual([['day']])
   })

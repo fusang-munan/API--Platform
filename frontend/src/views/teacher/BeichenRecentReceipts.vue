@@ -82,7 +82,7 @@ onBeforeUnmount(() => activeRequest?.abort())
 
 <template>
   <section class="receipt-section" aria-label="近期逐笔对账">
-    <button type="button" class="button secondary receipt-toggle" :aria-expanded="expanded" :aria-controls="panelId"
+    <button type="button" class="receipt-toggle" :aria-expanded="expanded" :aria-controls="panelId"
       @click="toggle">
       <ChevronRight :size="16" aria-hidden="true" />近期逐笔对账
     </button>
@@ -139,7 +139,8 @@ onBeforeUnmount(() => activeRequest?.abort())
 
 <style scoped>
 .receipt-section { min-width: 0; }
-.receipt-toggle { display: inline-flex; align-items: center; gap: .4rem; }
+.receipt-toggle { display: flex; align-items: center; gap: .4rem; width: 100%; padding: 10px 12px; border: 0; border-block-end: 1px solid var(--line); background: transparent; color: inherit; font-weight: 650; text-align: start; }
+.receipt-toggle:focus-visible { outline: 2px solid var(--primary, #0071e3); outline-offset: 3px; }
 .receipt-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
 .receipt-body { display: grid; gap: .75rem; min-width: 0; margin-top: .75rem; }
 .receipt-body p, .sync-status h3 { margin: 0; }

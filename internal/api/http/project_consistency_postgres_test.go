@@ -239,27 +239,45 @@ func TestProjectPendingReviewCreditsHTTPPostgres(t *testing.T) {
 	}
 	checkReports := func(reserve, pending, spendable, available, memberAvailable string, calls int64) {
 		t.Helper()
-		for _, source := range reports {
-			view := readUsageHTTPData[usage.ProjectUsage](t, f.get("/api/v1"+source.path+"?month="+month, source.token))
+		checkReport := func(path string, view usage.ProjectUsage) {
+			t.Helper()
 			if view.ProjectID != project.ID || view.Charged != "1.2504" || view.Pending != pending ||
 				view.Spendable != spendable || view.Available != available || len(view.Members) != 1 ||
 				view.PendingReview != (calls > 0) {
-				t.Fatalf("%s project balance: %+v", source.path, view)
+				t.Fatalf("%s project balance: %+v", path, view)
 			}
 			member := view.Members[0]
 			if member.UserID != student.String() || member.Credits != "1.2504" || member.Pending != pending ||
 				member.Available != memberAvailable || member.PendingReview != (calls > 0) {
-				t.Fatalf("%s member balance: %+v", source.path, member)
+				t.Fatalf("%s member balance: %+v", path, member)
 			}
 			for _, breakdown := range []usage.ProjectPendingBreakdown{view.ProjectPendingBreakdown, member.ProjectPendingBreakdown} {
 				tokens := breakdown.PendingReviewTokens
 				if breakdown.InFlightCredits != "0.200" || breakdown.PendingReviewCredits != reserve ||
 					breakdown.PendingReviewCalls != calls || (tokens != nil) != (calls > 0) ||
 					(tokens != nil && *tokens != "1250") {
-					t.Fatalf("%s project/member reserves: %+v", source.path, breakdown)
+					t.Fatalf("%s project/member reserves: %+v", path, breakdown)
 				}
 			}
+			if len(member.Keys) != 1 {
+				t.Fatalf("%s expected the member key: %+v", path, member.Keys)
+			}
+			pendingKey := member.Keys[0]
+			if pendingKey.ID != keyID.String() || pendingKey.Used != "1.2504" ||
+				pendingKey.PendingReviewCredits != reserve || pendingKey.PendingReview != (calls > 0) {
+				t.Fatalf("%s pending key reserve and charge: %+v", path, pendingKey)
+			}
 		}
+		for _, source := range reports {
+			view := readUsageHTTPData[usage.ProjectUsage](t, f.get("/api/v1"+source.path+"?month="+month, source.token))
+			checkReport(source.path, view)
+		}
+		const spendPath = "/api/v1/teacher/project-spend"
+		spend := readUsageHTTPData[[]usage.ProjectUsage](t, f.get(spendPath+"?month="+month, teacher))
+		if len(spend) != 1 {
+			t.Fatalf("%s expected one project: %+v", spendPath, spend)
+		}
+		checkReport(spendPath, spend[0])
 	}
 	checkReports("10.000", "10.200", "8.5496", "5.000", "3.5496", 1)
 	receiptPath := "/api/v1/student/usage/calls/" + review.RequestID
@@ -346,7 +364,7 @@ func TestProjectPendingReviewCreditsHTTPPostgres(t *testing.T) {
 func TestTeacherHistoricalProjectReportsHTTPPostgres(t *testing.T) {
 	oldMonth := usage.Month(time.Now().AddDate(0, -2, 0))
 	beforeMonth := oldMonth.Add(-time.Hour)
-	orgID, completeID, oldCallID := uuid.New(), uuid.New(), uuid.New()
+	orgID, completeID, oldCallID, oldKeyID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	var stopped uuid.UUID
 	f := newUsageHTTPFixture(t, func(f *usageHTTPFixture, migration string) {
 		if migration != "0069_student_unresolved_exposure.sql" {
@@ -361,7 +379,7 @@ func TestTeacherHistoricalProjectReportsHTTPPostgres(t *testing.T) {
 			credit_milli,billing_state,beichen_dispatch_kind,beichen_state,beichen_review_reason,created_at)
 			VALUES($1,'historical-review',$2,$3,$4,$5,$6,$7,'历史组织','完整项目','学生','Key','模型',
 			'openai_responses','/v1/responses',0,0,'failed','beichen','pending_review','missing_terminal_usage',$2)`,
-			oldCallID, oldMonth, orgID, completeID, stopped, uuid.New(), uuid.New())
+			oldCallID, oldMonth, orgID, completeID, stopped, oldKeyID, uuid.New())
 	})
 	var backfilledCredits int64
 	if err := f.db.QueryRowContext(f.ctx, `SELECT unresolved_credit_milli FROM gateway_calls WHERE id=$1`, oldCallID).
@@ -388,6 +406,10 @@ func TestTeacherHistoricalProjectReportsHTTPPostgres(t *testing.T) {
 		organization_name,project_name,user_name,api_key_name,model_name,protocol,request_path,multiplier_milli,
 		credit_milli,billing_state,beichen_dispatch_kind,beichen_state,beichen_review_reason,now() FROM gateway_calls WHERE id=$1`,
 		oldCallID, usage.Month(time.Now()))
+	f.exec(t, `INSERT INTO api_keys(id,project_id,owner_user_id,name,status,key_hash,key_prefix,claimed_at,revoked_at,created_at,updated_at)
+		VALUES($1,$2,$3,'历史 Key','inactive','historical-review-hash','fixture',$4,now(),$4,now())`, oldKeyID, completeID, stopped, beforeMonth)
+	f.exec(t, `INSERT INTO api_key_month_credit_buckets(id,api_key_id,project_id,month,quota_milli,created_at,updated_at)
+		VALUES(gen_random_uuid(),$1,$2,$3,0,now(),now())`, oldKeyID, completeID, oldMonth)
 
 	for _, endpoint := range []string{"project-spend", "project-budgets"} {
 		w := f.get("/api/v1/teacher/"+endpoint+"?month="+beijingMonth(oldMonth), teacher)
@@ -425,6 +447,11 @@ func TestTeacherHistoricalProjectReportsHTTPPostgres(t *testing.T) {
 		view.Members[0].PendingReviewTokens != nil {
 		t.Fatalf("historical student allocations/status/cap: %+v", view)
 	}
+	historicalKeys := view.Members[0].Keys
+	if len(historicalKeys) != 1 || historicalKeys[0].ID != oldKeyID.String() ||
+		!historicalKeys[0].PendingReview || historicalKeys[0].PendingReviewCredits != "10.000" {
+		t.Fatalf("historical key must retain its backfilled reserve: %+v", historicalKeys)
+	}
 	expectAuthStatus(t, f.get(path+missing.ID+"/usage?month="+beijingMonth(oldMonth), teacher), 404)
 	current := projectResponse[usage.ProjectUsage](t, f.get(path+completeID.String()+"/usage", teacher), 200)
 	if len(current.Members) != 2 || current.Allocated != "80.000" {
@@ -441,6 +468,10 @@ func TestTeacherHistoricalProjectReportsHTTPPostgres(t *testing.T) {
 		if !member.PendingReview || member.PendingReviewCalls != 1 || member.PendingReviewCredits != "0.000" ||
 			member.PendingReviewTokens != nil || member.Available != "70.000" {
 			t.Fatalf("current member zero-reserve review: %+v", member)
+		}
+		if len(member.Keys) != 1 || member.Keys[0].ID != oldKeyID.String() ||
+			!member.Keys[0].PendingReview || member.Keys[0].PendingReviewCredits != "0.000" {
+			t.Fatalf("current key must retain its own zero-reserve review: %+v", member.Keys)
 		}
 		return
 	}

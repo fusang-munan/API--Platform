@@ -686,7 +686,7 @@ onBeforeUnmount(() => { loadVersion++; overviewRequest++; closeChannelSwitch() }
             </option>
           </select>
         </div>
-        <button ref="settingsToggle" type="button" class="button secondary"
+        <button ref="settingsToggle" type="button" class="button ghost"
           :aria-expanded="settingsOpen" aria-controls="provider-settings" @click="settingsOpen = !settingsOpen">供应商设置</button>
       </div>
 

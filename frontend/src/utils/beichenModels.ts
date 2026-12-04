@@ -1,4 +1,4 @@
-import type { BeichenCatalogModel, BeichenDataset, BeichenModel, BeichenModelIdentity, BeichenOverview, BeichenPreferredRoute, BeichenPriceConditions, BeichenPriceTier, BeichenProtocolCapability, BeichenUsageTotals, BeichenWebsiteKey, BeichenWebsiteKeyInventory } from '../api/types'
+import type { BeichenCatalogModel, BeichenDataset, BeichenModel, BeichenModelIdentity, BeichenOverview, BeichenPreferredRoute, BeichenPriceConditions, BeichenPriceTier, BeichenProtocolCapability, BeichenStudentQuote, BeichenStudentRouteDiagnostic, BeichenUsageTotals, BeichenWebsiteKey, BeichenWebsiteKeyInventory } from '../api/types'
 import { formatTokens, shiftDecimal } from './credits'
 
 export function isBeichenProvider(baseUrl: string) {
@@ -366,12 +366,6 @@ export function schoolUsageTokenNote(metrics?: SchoolUsageMetrics | null) {
   return parts.join(' · ')
 }
 
-export function schoolUsagePendingNote(metrics?: SchoolUsageMetrics | null) {
-  const pending = usagePendingReviewCalls(metrics)
-  const credits = shiftDecimal(metrics?.pending_review_credits, 0)
-  return pending && credits !== '—' ? `预留 ${credits} 积分` : ''
-}
-
 type WebsiteKeyRateVersion = BeichenWebsiteKey & { observed_at?: string | null }
 type WebsiteKeyGroups = {
   current: boolean
@@ -470,6 +464,7 @@ export function mergeSchoolCatalogEntries(entries: TeacherCatalogModel[]): Teach
     const source = new Set(upstreams.map(item => item.source))
     rows[index] = {
       ...primary, upstreamEntries: upstreams, retired: upstreams.every(item => item.retired),
+      published: upstreams.some(item => !item.retired && item.published === true) ? true : primary.published,
       catalog_state: upstreams.some(item => item.catalog_state === 'key_listed') ? 'key_listed' : primary.catalog_state,
       source: source.has('both') || source.has('key') && source.has('website') ? 'both' : primary.source,
       preferred_routes: upstreams.flatMap(item => item.preferred_routes ?? []),
@@ -500,6 +495,34 @@ export function teacherCatalogUsageKey(entry: TeacherCatalogModel) {
 export function matchingSchoolBinding(routes: TeacherBoundRoute[] | undefined, route: BeichenPreferredRoute) {
   return routes?.find(binding => binding.credential_id === route.credential_id && binding.school_model === route.school_model &&
     binding.upstream_model === route.upstream_model && binding.protocol === route.adapter)
+}
+
+export function studentQuoteBaseBand(quote: BeichenStudentQuote) {
+  return quote.bands.find(band => band.min_input_tokens === 0 &&
+    (!band.reasoning_effort || band.reasoning_effort === 'medium') &&
+    band.rates.input != null && band.rates.output != null)
+}
+
+export function teacherStudentQuotes(entry: TeacherCatalogModel, routes: BeichenStudentRouteDiagnostic[]) {
+  const protocolOrder = new Map(entry.student_offers?.quotes.map((quote, index) => [quote.protocol, index]))
+  const quotes = routes.flatMap(route => {
+    const quote = route.quote
+    if (!route.dispatch_eligible || route.probe_state !== 'passed' || !route.route_ref ||
+      !quote || quote.route_ref !== route.route_ref || quote.protocol !== route.protocol) return []
+    if (route.stable && !route.reason_codes.length && quote.price_status === 'quoted' && studentQuoteBaseBand(quote)) {
+      return [{ route, quote }]
+    }
+    if (quote.price_status === 'limited' && quote.bands.length &&
+      route.reason_codes.length === 1 && route.reason_codes[0] === 'limited_price') return [{ route, quote }]
+    return []
+  }).sort((left, right) => Number(right.route.stable) - Number(left.route.stable) ||
+    (protocolOrder.get(left.route.protocol) ?? protocolOrder.size) - (protocolOrder.get(right.route.protocol) ?? protocolOrder.size) ||
+    left.route.priority - right.route.priority || left.route.binding_id.localeCompare(right.route.binding_id))
+  const firstByProtocol = new Map<BeichenStudentQuote['protocol'], typeof quotes[number]>()
+  for (const offer of quotes) {
+    if (!firstByProtocol.has(offer.quote.protocol)) firstByProtocol.set(offer.quote.protocol, offer)
+  }
+  return [...firstByProtocol.values()]
 }
 
 export function schoolCatalog(overview: TeacherOverview, providerId: string, websiteGroups?: WebsiteKeyGroups): SchoolCatalogRow[] {

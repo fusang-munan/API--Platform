@@ -48,3 +48,8 @@ export function quotaBalance(quota: string, used: string, available?: string | n
   if (over !== '0.000') return { label: '已超用', amount: over }
   return { label: '剩余', amount: available ?? calculateCredits(quota, used, 'subtract') }
 }
+
+export function pendingReviewReserveLabel(credits: string | null | undefined): string {
+  if (typeof credits !== 'string' || !/^\d+(?:\.\d+)?$/.test(credits)) return '待核预留 未知'
+  return `待核预留 ${credits} 积分`
+}

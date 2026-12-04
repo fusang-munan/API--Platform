@@ -122,6 +122,17 @@ func decidePendingReport(ctx context.Context, tx *sql.Tx, callID uuid.UUID, prot
 	if !result.CanAutoSettle {
 		return d, nil
 	}
+	protected, err := pendingSettlementProtected(ctx, tx, callID)
+	if err != nil {
+		return d, err
+	}
+	if protected {
+		// The range estimate is useful for admission. Its recommended split
+		// is not evidence that the dispatch quote matched this call's usage.
+		d.result.CanAutoSettle = false
+		d.result.Note = "按金额上界预留，继续等待可核实的计费用量"
+		return d, nil
+	}
 	if strings.TrimSpace(os.Getenv("NEBULA_PENDING_AUTO_SETTLE")) == "0" {
 		d.result.CanAutoSettle = false
 		d.result.Note = "自动结算已关闭"

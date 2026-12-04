@@ -62,19 +62,30 @@ type PendingTrialReceipt struct {
 // ReadBeichenPendingTrial rechecks a single call without a browser token or a
 // row lock. A call that no longer qualifies returns sql.ErrNoRows.
 func ReadBeichenPendingTrial(ctx context.Context, db *sql.DB, id uuid.UUID) (BeichenPendingTrial, error) {
-	result := BeichenPendingTrial{CallID: id, Class: pendingaudit.ClassUnknown, Disposition: pendingTrialWaiting, Wait: true}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {
-		return result, err
+		return BeichenPendingTrial{CallID: id}, err
 	}
 	defer tx.Rollback()
 	call := pendingCallEvidence{id: id}
+	result, err := readBeichenPendingTrial(ctx, tx, &call)
+	if err == nil {
+		err = tx.Commit()
+	}
+	return result, err
+}
+
+// The automatic writer also uses this trial inside its locked transaction.
+// The caller owns the transaction and must recheck any write prerequisites.
+func readBeichenPendingTrial(ctx context.Context, tx *sql.Tx, call *pendingCallEvidence) (BeichenPendingTrial, error) {
+	id := call.id
+	result := BeichenPendingTrial{CallID: id, Class: pendingaudit.ClassUnknown, Disposition: pendingTrialWaiting, Wait: true}
 	var terminalAt time.Time
 	var terminalBlocked, hasSnapshot bool
 	var retryEpoch string
 	targets := append([]any{&result.ProviderID, &result.CreatedAt, &result.ReservedWholeCredits, &result.FinalizationRetryAt,
 		&terminalAt, &terminalBlocked, &retryEpoch, &hasSnapshot, &result.Quote.CredentialID}, call.scanTargets()...)
-	err = tx.QueryRowContext(ctx, `SELECT COALESCE(c.provider_id,credential.provider_id),c.created_at,c.unresolved_credit_milli,q.retry_at,
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(c.provider_id,credential.provider_id),c.created_at,c.unresolved_credit_milli,q.retry_at,
 		COALESCE(c.finalized_at,c.created_at),COALESCE(c.pricing_detail->>'terminal_blocked','')='true',
 		COALESCE(c.pricing_detail->>'terminal_retry_epoch',''),c.beichen_dispatch_quote IS NOT NULL,
 		COALESCE(c.beichen_dispatch_credential_id,c.provider_credential_id),`+pendingEvidenceColumns+`
@@ -99,7 +110,7 @@ func ReadBeichenPendingTrial(ctx context.Context, db *sql.DB, id uuid.UUID) (Bei
 		// counters can be older than that observation.
 		result.Disposition, result.Reason = pendingTrialFinalization, "gateway_finalization_pending"
 		result.Receipt.State = "finalization_pending"
-		return result, tx.Commit()
+		return result, nil
 	}
 	if call.priceAt != nil {
 		err = tx.QueryRowContext(ctx, `SELECT COALESCE(p.mode,''),COALESCE(p.upstream_source,''),p.upstream_version,
@@ -114,7 +125,7 @@ func ReadBeichenPendingTrial(ctx context.Context, db *sql.DB, id uuid.UUID) (Bei
 	if err != nil {
 		return result, err
 	}
-	classified, err := classifyPendingCall(ctx, tx, call)
+	classified, err := classifyPendingCall(ctx, tx, *call)
 	if err != nil {
 		return result, err
 	}
@@ -150,7 +161,7 @@ func ReadBeichenPendingTrial(ctx context.Context, db *sql.DB, id uuid.UUID) (Bei
 	case classified.decision.booking.maxCredits != "":
 		result.Disposition, result.UpperCredits = pendingTrialReserveOnly, classified.decision.booking.maxCredits
 	}
-	return result, tx.Commit()
+	return result, nil
 }
 
 func pendingTrialEligibleAt(start time.Time, seconds int) *time.Time {

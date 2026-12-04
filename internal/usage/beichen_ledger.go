@@ -78,6 +78,22 @@ func finishRoutedCall(ctx context.Context, tx *sql.Tx, callID uuid.UUID, success
 		if !metrics.HasTokenUsage() {
 			return nil
 		}
+		if route.Beichen && kind == "beichen" && credential.Valid && credential.UUID == route.CredentialID &&
+			strings.EqualFold(model, route.priceModel()) && dispatchAt.Valid && !route.SentAt.Before(dispatchAt.Time) &&
+			!terminalEvidenceBlocked(metrics.UsageReason) {
+			result, err := tx.ExecContext(ctx, `UPDATE beichen_pending_settlements
+				SET late_terminal_at=COALESCE(late_terminal_at,clock_timestamp())
+				WHERE call_id=$1 AND state IN ('settled','insufficient_evidence','resolved_elsewhere')`, callID)
+			if err != nil {
+				return err
+			}
+			if captured, err := result.RowsAffected(); err != nil || captured > 0 {
+				if err != nil {
+					return err
+				}
+				return writeCallMetrics(ctx, tx, callID, metrics)
+			}
+		}
 		var captureLate bool
 		err := tx.QueryRowContext(ctx, `SELECT usage_state IS DISTINCT FROM 'reported' AND EXISTS(
 			SELECT 1 FROM beichen_call_receipts WHERE call_id=$1 AND applied
@@ -239,7 +255,8 @@ type beichenCharge struct {
 	annotation        json.RawMessage
 }
 
-const beichenBaseCreditsSQL = `coalesce(c.beichen_base_credits,(c.pricing_detail->>'base_credits')::numeric,c.beichen_credit_exact)`
+const beichenBaseCreditsSQL = `CASE WHEN c.pricing_detail->>'amount_source' IS DISTINCT FROM '` + insufficientEvidence + `'
+	THEN coalesce(c.beichen_base_credits,(c.pricing_detail->>'base_credits')::numeric,c.beichen_credit_exact) END`
 const beichenBaseSourceSQL = `coalesce(c.beichen_base_source,c.pricing_detail->>'base_source')`
 const derivedPriceSource = "derived_from_usage"
 
@@ -254,6 +271,15 @@ func settleBeichenReport(ctx context.Context, tx *sql.Tx, callID uuid.UUID, metr
 	}
 	if err != nil {
 		return err
+	}
+	if metrics.CacheTTL == "min" || provisionalBeichenCharge(charge) {
+		protected, err := pendingSettlementProtected(ctx, tx, callID)
+		if err != nil {
+			return err
+		}
+		if protected {
+			charge.base, reason = "", "unconfirmed_billable_usage"
+		}
 	}
 	if charge.base == "" {
 		_, err := tx.ExecContext(ctx, `UPDATE gateway_calls SET beichen_review_reason=CASE
@@ -495,6 +521,10 @@ const auditBoundPredicate = `($3::numeric IS NULL OR LEAST(amount.actual,amount.
 func bookBeichenCharge(ctx context.Context, tx *sql.Tx, callID uuid.UUID, charge beichenCharge) error {
 	var milli string
 	var maxCredits, auditDetail any
+	policyVersion := ""
+	if window, _ := pendingSettlementWindow(); window > 0 {
+		policyVersion = pendingSettlementPolicy
+	}
 	if len(charge.annotation) > 0 {
 		auditDetail = string(charge.annotation)
 	}
@@ -510,20 +540,21 @@ func bookBeichenCharge(ctx context.Context, tx *sql.Tx, callID uuid.UUID, charge
 		beichen_review_reason=NULL,beichen_upstream_price_version=$5,beichen_multiplier_version=$6,
 		price_tier=COALESCE(NULLIF($7,''),c.price_tier),
 		price_snapshot=COALESCE(NULLIF($8,'')::jsonb,c.price_snapshot),
-		pricing_detail=(CASE WHEN $9<>'' OR amount.actual>amount.student OR $10::jsonb IS NOT NULL THEN
-			CASE WHEN $10::jsonb IS NOT NULL THEN COALESCE(c.pricing_detail,'{}'::jsonb) ELSE '{}'::jsonb END ||
+		pricing_detail=(CASE WHEN $9<>'' OR amount.actual>amount.student OR $10::jsonb IS NOT NULL OR $12::text<>'' THEN
+			CASE WHEN $10::jsonb IS NOT NULL OR $12<>'' THEN COALESCE(c.pricing_detail,'{}'::jsonb) ELSE '{}'::jsonb END ||
 			COALESCE(NULLIF($9,'')::jsonb,c.pricing_detail,'{}'::jsonb) ||
 			jsonb_build_object('base_credits',trim_scale(amount.base)::text,'base_source',$4::text,
 				'school_multiplier',trim_scale(amount.school_multiplier)::text) ||
 			CASE WHEN $11::numeric IS NOT NULL
 				THEN jsonb_build_object('upstream_multiplier',trim_scale($11::numeric)::text)
-				ELSE '{}'::jsonb END || COALESCE($10::jsonb,'{}'::jsonb)
+				ELSE '{}'::jsonb END || COALESCE($10::jsonb,'{}'::jsonb) ||
+			CASE WHEN $12<>'' THEN jsonb_build_object('settlement_policy',$12::text) ELSE '{}'::jsonb END
 			ELSE c.pricing_detail END) - 'terminal_retry_epoch' - 'terminal_blocked'
 	FROM amount WHERE c.id=$1 AND c.beichen_state='pending_review'
 		AND `+auditBoundPredicate+`
 	RETURNING (amount.student*1000)::text`, callID, charge.base, maxCredits, charge.source,
 		charge.upstreamVersion, charge.multiplierVersion, charge.tier, string(charge.snapshot), string(charge.detail),
-		auditDetail, charge.quoteMultiplier).Scan(&milli)
+		auditDetail, charge.quoteMultiplier, policyVersion).Scan(&milli)
 	if charge.audit != nil && errors.Is(err, sql.ErrNoRows) {
 		// The caller holds the pending row lock. The exact student debit exceeded the bound.
 		return refreshLedgerTurn(ctx, tx, callID, "0", false)

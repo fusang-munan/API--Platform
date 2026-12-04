@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
 import { teacherAPI } from '../../api/teacher'
 import type { Organization, ProjectReadError, ProjectUsage, UsageSlice } from '../../api/types'
 import { APIError } from '../../api/client'
-import { calculateCredits, quotaBalance, schoolMonth } from '../../utils/format'
+import { calculateCredits, pendingReviewReserveLabel, quotaBalance, schoolMonth } from '../../utils/format'
 import CreditDonut from '../../components/CreditDonut.vue'
 import EmptyState from '../../components/EmptyState.vue'
 import LoadingRegion from '../../components/LoadingRegion.vue'
@@ -240,7 +240,7 @@ function modelDisplayLine(model: UsageSlice) {
           <div class="usage-stat">
             可用额度<strong>{{ expanded.spendable }}</strong>
             <small v-if="Number(expanded.in_flight_credits) > 0">在途 {{ expanded.in_flight_credits }}</small>
-            <small v-if="expanded.pending_review">待核 {{ expanded.pending_review_calls }} 笔 · 预留 {{ expanded.pending_review_credits }}</small>
+            <small v-if="expanded.pending_review">{{ pendingReviewReserveLabel(expanded.pending_review_credits) }}</small>
           </div>
           <div class="usage-stat highlight">已扣积分<strong>{{ expanded.charged }}</strong></div>
         </div>
@@ -262,7 +262,7 @@ function modelDisplayLine(model: UsageSlice) {
                     <h3>{{ member.user_name }}<small v-if="member.student_status === 'disabled'" class="muted"> · 已停用</small></h3>
                     <div class="member-metrics">
                       <span>月额度 <strong>{{ member.quota }}</strong></span>
-                      <span>已用 <strong>{{ member.credits }}</strong><template v-if="member.pending_review"> · 待核 {{ member.pending_review_calls }} 笔</template></span>
+                      <span>已用 <strong>{{ member.credits }}</strong></span>
                       <span>{{ quotaBalance(member.quota, member.credits, member.available).label }} <strong>{{ quotaBalance(member.quota, member.credits, member.available).amount }}</strong></span>
                       <BeichenReceiptSpend :spend="member" />
                     </div>
@@ -356,7 +356,8 @@ function modelDisplayLine(model: UsageSlice) {
             <h3>{{ memberDetail.user_name }}</h3>
             <div class="member-hero-stats">
               <span>月额度 <strong>{{ memberDetail.quota }}</strong></span>
-              <span>已用 <strong>{{ memberDetail.credits }}</strong><template v-if="memberDetail.pending_review"> · 有调用待核账</template></span>
+              <span>已用 <strong>{{ memberDetail.credits }}</strong></span>
+              <span v-if="memberDetail.pending_review">有调用待核账 · {{ pendingReviewReserveLabel(memberDetail.pending_review_credits) }}</span>
               <span>{{ quotaBalance(memberDetail.quota, memberDetail.credits, memberDetail.available).label }} <strong>{{ quotaBalance(memberDetail.quota, memberDetail.credits, memberDetail.available).amount }}</strong></span>
               <BeichenReceiptSpend :spend="memberDetail" />
               <span>{{ memberModelRows(memberDetail).length }} 个模型</span>
@@ -405,7 +406,7 @@ function modelDisplayLine(model: UsageSlice) {
             <article v-for="key in memberDetail.keys" :key="key.id" class="member-key-block">
               <div class="member-key-head">
                 <strong>{{ key.name }}</strong>
-                <span class="muted">已用 {{ key.used }} credits<template v-if="key.pending_review"> · 有调用待核账</template></span>
+                <span class="muted">已用 {{ key.used }} credits<template v-if="key.pending_review"> · 有调用待核账 · {{ pendingReviewReserveLabel(key.pending_review_credits) }}</template></span>
               </div>
               <div v-if="key.models.length" class="table-scroll" role="region" :aria-label="`${key.name} 模型用量`" tabindex="0">
                 <table class="usage-table key-model-table">

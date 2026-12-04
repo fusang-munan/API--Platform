@@ -3,6 +3,7 @@ package usage
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"math"
 	"regexp"
@@ -46,7 +47,9 @@ func (s *Store) RecordBeichenReceiptID(ctx context.Context, callID, credentialID
 		FROM gateway_calls WHERE id=$1 AND beichen_dispatch_credential_id=$2
 		AND beichen_dispatch_kind='beichen'
 		AND (beichen_state='reserved' OR (beichen_state IN ('pending_review','charged')
-			AND beichen_receipt_response_id=$3)) FOR UPDATE`, callID, credentialID, responseID).Scan(&previous, &conflicted)
+			AND beichen_receipt_response_id=$3) OR (beichen_state='charged' AND beichen_receipt_response_id IS NULL AND EXISTS (
+				SELECT 1 FROM beichen_pending_settlements t WHERE t.call_id=gateway_calls.id AND t.state='insufficient_evidence'
+			))) FOR UPDATE`, callID, credentialID, responseID).Scan(&previous, &conflicted)
 	if err != nil {
 		return err
 	}
@@ -67,6 +70,12 @@ func (s *Store) RecordBeichenReceiptID(ctx context.Context, callID, credentialID
 		beichen_receipt_conflict=$3 WHERE id=$1`, callID, responseID, conflicted); err != nil {
 		return err
 	}
+	if !conflicted && !previous.Valid {
+		if _, err := tx.ExecContext(ctx, `UPDATE beichen_pending_settlements SET late_recheck_at=statement_timestamp()
+			WHERE call_id=$1 AND state='insufficient_evidence' AND late_receipt_row_id IS NULL`, callID); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -84,12 +93,7 @@ func lockBeichenResponse(ctx context.Context, tx *sql.Tx, responseID uuid.UUID) 
 // ApplyBeichenReceipt posts a verified upstream actual cost once. The upstream
 // cost includes its multiplier already. Original protocol metrics stay intact.
 func (s *Store) ApplyBeichenReceipt(ctx context.Context, credentialID uuid.UUID, receipt BeichenReceipt) (bool, error) {
-	if credentialID == uuid.Nil || receipt.ResponseID == uuid.Nil || receipt.RowID <= 0 || receipt.APIKeyID <= 0 ||
-		strings.TrimSpace(receipt.Model) == "" || len(receipt.Model) > 256 || strings.ContainsRune(receipt.Model, 0) ||
-		receipt.OccurredAt.IsZero() || !beichenReceiptCost.MatchString(receipt.ActualCost) ||
-		receipt.InputTokens < 0 || receipt.OutputTokens < 0 || receipt.CacheReadTokens < 0 || receipt.CacheWriteTokens < 0 ||
-		receipt.InputTokens > math.MaxInt64-receipt.CacheReadTokens ||
-		receipt.InputTokens+receipt.CacheReadTokens > math.MaxInt64-receipt.CacheWriteTokens {
+	if credentialID == uuid.Nil || !validBeichenReceipt(receipt) {
 		return false, errors.New("invalid Beichen receipt")
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -100,24 +104,73 @@ func (s *Store) ApplyBeichenReceipt(ctx context.Context, credentialID uuid.UUID,
 	if err := lockBeichenResponse(ctx, tx, receipt.ResponseID); err != nil {
 		return false, err
 	}
-	// Recheck the mapping while holding the provider, credential, and panel
-	// rows in the same order as configuration writes.
-	var active bool
-	err = tx.QueryRowContext(ctx, `SELECT true FROM providers p
-		JOIN provider_credentials c ON c.provider_id=p.id WHERE c.id=$1 FOR SHARE OF p,c`, credentialID).Scan(&active)
+	if err := lockBeichenReceiptBinding(ctx, tx, credentialID); err != nil {
+		return false, err
+	}
+	callID, state, err := findBeichenReceiptCall(ctx, tx, credentialID, receipt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
+	var taskState string
+	// The gateway can finish an exact charge before a task is enrolled.
+	// Its policy marker keeps the same late-receipt rule after a restart.
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(t.state,CASE WHEN c.beichen_state='charged'
+		AND c.pricing_detail->>'settlement_policy'=$2 THEN 'settled' ELSE '' END)
+		FROM gateway_calls c LEFT JOIN beichen_pending_settlements t ON t.call_id=c.id WHERE c.id=$1`, callID, pendingSettlementPolicy).Scan(&taskState)
+	if err != nil {
+		return false, err
+	}
+	window, _ := pendingSettlementWindow()
+	if state == "pending_review" && (taskState != "" || window > 0) {
+		// Keep verified evidence durable even if the bucket transaction later fails.
+		if window > 0 {
+			if err := enrollPendingSettlement(ctx, tx, callID, window); err != nil {
+				return false, err
+			}
+		}
+		if err := stageBeichenReceipt(ctx, tx, callID, receipt); err != nil {
+			return false, err
+		}
+		return false, tx.Commit()
+	}
+	applied, err := applyVerifiedBeichenReceipt(ctx, tx, callID, state, taskState, credentialID, receipt)
+	if err != nil {
+		return false, err
+	}
+	return applied, tx.Commit()
+}
+
+func validBeichenReceipt(receipt BeichenReceipt) bool {
+	return receipt.ResponseID != uuid.Nil && receipt.RowID > 0 && receipt.APIKeyID > 0 &&
+		strings.TrimSpace(receipt.Model) != "" && len(receipt.Model) <= 256 && !strings.ContainsRune(receipt.Model, 0) &&
+		!receipt.OccurredAt.IsZero() && beichenReceiptCost.MatchString(receipt.ActualCost) &&
+		receipt.InputTokens >= 0 && receipt.OutputTokens >= 0 && receipt.CacheReadTokens >= 0 && receipt.CacheWriteTokens >= 0 &&
+		receipt.InputTokens <= math.MaxInt64-receipt.CacheReadTokens &&
+		receipt.InputTokens+receipt.CacheReadTokens <= math.MaxInt64-receipt.CacheWriteTokens
+}
+
+func lockBeichenReceiptBinding(ctx context.Context, tx *sql.Tx, credentialID uuid.UUID) error {
+	// Recheck the mapping while holding the provider, credential, and panel
+	// rows in the same order as configuration writes.
+	_, err := tx.ExecContext(ctx, `SELECT c.id FROM providers p
+		JOIN provider_credentials c ON c.provider_id=p.id WHERE c.id=$1 FOR SHARE OF p,c`, credentialID)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `SELECT credential_id FROM beichen_panel_access WHERE credential_id=$1 FOR SHARE`, credentialID)
+	return err
+}
+
+func findBeichenReceiptCall(ctx context.Context, tx *sql.Tx, credentialID uuid.UUID, receipt BeichenReceipt) (uuid.UUID, string, error) {
 	var callID uuid.UUID
 	var state string
-	err = tx.QueryRowContext(ctx, `SELECT c.id,c.beichen_state
+	err := tx.QueryRowContext(ctx, `SELECT c.id,c.beichen_state
 		FROM beichen_receipt_response_claims r
 		JOIN gateway_calls c ON c.id=r.first_call_id
 		JOIN beichen_receipt_active_bindings a ON a.credential_id=c.beichen_dispatch_credential_id
-		JOIN beichen_panel_access panel ON panel.credential_id=a.credential_id
 		WHERE r.response_id=$1 AND r.conflicted_at IS NULL
 		  AND c.beichen_receipt_response_id=$1 AND NOT c.beichen_receipt_conflict
 		  AND c.beichen_dispatch_kind='beichen' AND c.beichen_dispatch_credential_id=$2
@@ -132,14 +185,29 @@ func (s *Store) ApplyBeichenReceipt(ctx context.Context, credentialID uuid.UUID,
 		    WHERE u.provider_id=(SELECT pc.provider_id FROM provider_credentials pc WHERE pc.id=$2)
 		      AND u.upstream_key_id=$3 AND u.request_id='client:'||r.response_id::text AND lower(u.model)=lower($4)
 		      AND u.occurred_at BETWEEN c.sent_at-interval '2 seconds' AND c.finalized_at+interval '2 minutes')
-		FOR UPDATE OF c FOR SHARE OF panel`, receipt.ResponseID, credentialID, receipt.APIKeyID, receipt.Model, receipt.OccurredAt, receipt.RowID).
+		FOR UPDATE OF c`, receipt.ResponseID, credentialID, receipt.APIKeyID, receipt.Model, receipt.OccurredAt, receipt.RowID).
 		Scan(&callID, &state)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
+	return callID, state, err
+}
+
+func stageBeichenReceipt(ctx context.Context, tx *sql.Tx, callID uuid.UUID, receipt BeichenReceipt) error {
+	evidence, err := json.Marshal(receipt)
 	if err != nil {
-		return false, err
+		return err
 	}
+	if _, err := tx.ExecContext(ctx, `UPDATE gateway_calls c SET beichen_receipt_conflict=true
+		FROM beichen_pending_settlements t WHERE t.call_id=c.id AND c.id=$1
+		AND (t.receipt_evidence->>'RowID')::bigint<>$2`, callID, receipt.RowID); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE beichen_pending_settlements SET receipt_evidence=$2::jsonb,
+		receipt_observed_at=clock_timestamp(),next_attempt_at=LEAST(next_attempt_at,statement_timestamp())
+		WHERE call_id=$1 AND completed_at IS NULL AND receipt_evidence IS DISTINCT FROM $2::jsonb
+		AND (receipt_evidence IS NULL OR receipt_evidence->>'RowID'=$2::jsonb->>'RowID')`, callID, string(evidence))
+	return err
+}
+
+func applyVerifiedBeichenReceipt(ctx context.Context, tx *sql.Tx, callID uuid.UUID, state, taskState string, credentialID uuid.UUID, receipt BeichenReceipt) (bool, error) {
 	var receiptRecorded bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
 		SELECT 1 FROM beichen_call_receipts WHERE call_id=$1 AND response_id=$2
@@ -154,10 +222,32 @@ func (s *Store) ApplyBeichenReceipt(ctx context.Context, credentialID uuid.UUID,
 	}
 	applied := state == "pending_review"
 	var charge beichenCharge
-	if applied {
+	if applied && taskState != "" {
+		var protocol, review string
+		if err := tx.QueryRowContext(ctx, `SELECT protocol,beichen_review_reason FROM gateway_calls WHERE id=$1`, callID).Scan(&protocol, &review); err != nil {
+			return false, err
+		}
+		if review != "unsupported_text_pricing" {
+			quote, _, _, err := quoteBeichenReport(ctx, tx, callID, receiptMetrics(protocol, receipt))
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return false, err
+			}
+			charge = quote
+		}
+		// Prefer the dispatch quote when the receipt proves all its inputs.
+		// A verified balance debit can settle an otherwise unpriced call.
+		if charge.base == "" || provisionalBeichenCharge(charge) {
+			var base string
+			if err := tx.QueryRowContext(ctx, `SELECT ($1::numeric*100)::text`, receipt.ActualCost).Scan(&base); err != nil {
+				return false, err
+			}
+			charge = beichenCharge{base: base, source: "receipt_actual_cost"}
+		}
+		charge.annotation = json.RawMessage(`{"settlement_policy":"` + pendingSettlementPolicy + `"}`)
+	} else if applied {
 		// A verified balance debit is authoritative for pending follow-price
 		// calls. The dispatch-time teacher price still applies when evaluable.
-		err = tx.QueryRowContext(ctx, `SELECT coalesce(cost.manual,$2::numeric*100)::text,
+		err := tx.QueryRowContext(ctx, `SELECT coalesce(cost.manual,$2::numeric*100)::text,
 			CASE WHEN cost.manual IS NOT NULL THEN 'teacher_manual_price' ELSE 'receipt_actual_cost' END,
 			CASE WHEN cost.manual IS NOT NULL THEN p.upstream_version END,
 			CASE WHEN cost.manual IS NOT NULL THEN p.multiplier_version END
@@ -182,11 +272,11 @@ func (s *Store) ApplyBeichenReceipt(ctx context.Context, credentialID uuid.UUID,
 	result, err := tx.ExecContext(ctx, `INSERT INTO beichen_call_receipts
 		(row_id,call_id,credential_id,response_id,api_key_id,model,occurred_at,actual_cost,
 		 input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,credits_booked,applied)
-		SELECT $2,c.id,$3,$4,$5,$6,$7,$8::numeric,$9,$10,$11,$12,
+		SELECT $2,c.id,$3,$4,$5,CASE WHEN $13 THEN c.beichen_dispatch_model ELSE $6 END,$7,$8::numeric,$9,$10,$11,$12,
 		  COALESCE(c.actual_credits,c.beichen_credit_exact,0),false
 		FROM gateway_calls c WHERE c.id=$1 ON CONFLICT DO NOTHING`, callID, receipt.RowID, credentialID,
 		receipt.ResponseID, receipt.APIKeyID, receipt.Model, receipt.OccurredAt, receipt.ActualCost,
-		receipt.InputTokens, receipt.OutputTokens, receipt.CacheReadTokens, receipt.CacheWriteTokens)
+		receipt.InputTokens, receipt.OutputTokens, receipt.CacheReadTokens, receipt.CacheWriteTokens, taskState != "")
 	if err != nil {
 		return false, err
 	}
@@ -201,7 +291,7 @@ func (s *Store) ApplyBeichenReceipt(ctx context.Context, credentialID uuid.UUID,
 		if err := markReceiptBooking(ctx, tx, callID, charge.base); err != nil {
 			return false, err
 		}
-	} else {
+	} else if taskState == "" {
 		supplemented, base, err := applyReceiptSupplement(ctx, tx, callID, receipt)
 		if err != nil {
 			return false, err
@@ -212,11 +302,60 @@ func (s *Store) ApplyBeichenReceipt(ctx context.Context, credentialID uuid.UUID,
 			}
 			applied = true
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return false, err
+	} else if taskState == "insufficient_evidence" {
+		// Receipt cost is a school expense. The call's student debit and all
+		// quota, usage-count and turn aggregates stay at their closed values.
+		if _, err := tx.ExecContext(ctx, `UPDATE gateway_calls SET actual_credits=$2::numeric*100,
+			school_absorbed_credits=$2::numeric*100 WHERE id=$1`, callID, receipt.ActualCost); err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE beichen_pending_settlements SET late_receipt_row_id=$2,late_recheck_at=NULL WHERE call_id=$1`, callID, receipt.RowID); err != nil {
+			return false, err
+		}
 	}
 	return applied, nil
+}
+
+func settlePendingReceipt(ctx context.Context, tx *sql.Tx, callID uuid.UUID, state, taskState string, credential uuid.UUID, staged []byte, evidence PendingTrialReceipt) (bool, error) {
+	var receipt BeichenReceipt
+	switch {
+	case evidence.State == "archive_candidate" && evidence.RowID != nil:
+		receipt.ResponseID, receipt.RowID = evidence.ResponseID.UUID, *evidence.RowID
+		err := tx.QueryRowContext(ctx, `SELECT u.upstream_key_id,u.model,u.occurred_at,trim_scale(u.actual_cost)::text,
+			u.input_tokens,u.output_tokens,u.cache_read_tokens,u.cache_write_tokens
+			FROM beichen_upstream_usage_rows u JOIN gateway_calls c ON c.id=$1
+			WHERE u.row_id=$2 AND u.credential_id=$3 AND u.request_id='client:'||$4::text
+			AND u.upstream_key_id=c.beichen_receipt_api_key_id AND u.billing_type=0 AND u.subscription_id IS NULL
+			AND COALESCE(NULLIF(u.currency,''),'USD')='USD' AND u.actual_cost>=0 AND u.actual_cost<1000000000000
+			AND scale(trim_scale(u.actual_cost))<=64 AND num_nonnulls(u.input_tokens,u.output_tokens,u.cache_read_tokens,u.cache_write_tokens)=4
+			AND lower(u.model)=lower(c.beichen_dispatch_model)
+			AND u.occurred_at BETWEEN c.sent_at-interval '2 seconds' AND c.finalized_at+interval '2 minutes' FOR SHARE OF u`,
+			callID, receipt.RowID, credential, receipt.ResponseID).Scan(&receipt.APIKeyID, &receipt.Model, &receipt.OccurredAt, &receipt.ActualCost,
+			&receipt.InputTokens, &receipt.OutputTokens, &receipt.CacheReadTokens, &receipt.CacheWriteTokens)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	case len(staged) > 0:
+		if err := json.Unmarshal(staged, &receipt); err != nil || !validBeichenReceipt(receipt) {
+			return false, errPendingEvidence
+		}
+	default:
+		return false, nil
+	}
+	if credential == uuid.Nil || !validBeichenReceipt(receipt) {
+		return false, nil
+	}
+	verified, _, err := findBeichenReceiptCall(ctx, tx, credential, receipt)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && verified != callID) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return applyVerifiedBeichenReceipt(ctx, tx, callID, state, taskState, credential, receipt)
 }
 
 // markReceiptBooking ties the receipt row to the debit the call actually kept.

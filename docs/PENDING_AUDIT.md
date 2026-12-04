@@ -1,6 +1,6 @@
 # 待核账只读审计
 
-`cmd/pending-audit` 对每笔待核账记录输出上游金额区间、推荐的缓存读写量和自动结算判定。该命令通过只读事务生成报告。
+`cmd/pending-audit` 是运维只读抽样工具。它输出历史报价下的金额区间和建议缓存拆分，供排查原始计数。学生实际扣款以账本为准，后台自动收口另行复核派发快照和回执。
 
 ## 运行
 
@@ -32,7 +32,7 @@ DATABASE_URL='postgres://只读用户:密码@主机:5432/数据库?sslmode=requi
 - `wide` 表示区间超过两个阈值。
 - `unknown` 表示证据不足或矛盾，或调用协议缺少适用的纯文本计费口径。检查 `missing` 和 `note`。该分类的金额和推荐 Token 字段以零占位。
 
-`can_auto_settle` 对 `exact` 和 `narrow` 为真。`min_yuan`、`max_yuan` 和 `recommended_yuan` 分别给出下界、上界和推荐金额。`recommended_read` 和 `recommended_write` 给出推荐拆分的最终缓存量。`estimated_yuan` 与推荐金额一致。`unknown_tokens` 是从缺项推导或分配的 Token 余量。
+`can_auto_settle` 是历史估算字段，对 `exact` 和 `narrow` 为真，用于报告筛选。`min_yuan`、`max_yuan` 和 `recommended_yuan` 分别给出下界、上界和推荐金额。`recommended_read` 和 `recommended_write` 给出推荐拆分的最终缓存量。`estimated_yuan` 与推荐金额一致。`unknown_tokens` 是从缺项推导或分配的 Token 余量。
 
 `max_error_yuan` 是上界减下界。`relative_error` 是区间宽度除以下界。下界为零且区间宽度为正时，相对阈值无法通过，报告用浮点上限表示无有限相对误差。
 

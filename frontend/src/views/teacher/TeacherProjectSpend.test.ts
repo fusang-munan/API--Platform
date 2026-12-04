@@ -159,7 +159,7 @@ it('窗口聚焦使用已应用范围，查询后忽略旧响应并标明未读�
   const stats = widget.get('.usage-dialog-summary')
   expect(stats.text()).toContain('可用额度15')
   expect(stats.text()).toContain('在途 1')
-  expect(stats.text()).toContain('待核 1 笔 · 预留 3')
+  expect(stats.text()).toContain('待核预留 3 积分')
   oldResponse?.(Response.json({ data: [firstProject] }))
   await flushPromises()
   expect(widget.get('.project-spend-table').text()).toContain('项目乙')
@@ -173,6 +173,66 @@ it('窗口聚焦使用已应用范围，查询后忽略旧响应并标明未读�
   expect(alerts[0]).toContain('刷新失败')
   expect(alerts[1]).toContain('学生小计仅含已读取项目')
   expect(widget.get('.project-spend-table').text()).toContain('项目乙')
+})
+
+it('成员详情与项目显示同笔预留，切到历史月后能区分零预留和未知金额', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date('2026-03-15T08:00:00Z'))
+  const reserve = {
+    pending: '10.200', in_flight_credits: '0.200', pending_review_credits: '10.000',
+    pending_review_calls: 1, pending_review_tokens: '1250', pending_review: true,
+  }
+  const pendingKey = { ...first.keys[0], used: '1.2504', pending_review: true, pending_review_credits: '10.000' }
+  const current: ProjectUsage = {
+    ...project('甲', [{
+      ...first, ...reserve, quota: '15.000', credits: '1.2504', available: '3.5496', keys: [pendingKey],
+    }]),
+    ...reserve, allocated: '15.000', available: '5.000', charged: '1.2504', spendable: '8.5496',
+  }
+  const zero: Member = {
+    ...legacy, pending_review: true, pending_review_calls: 1, pending_review_credits: '0.000',
+    keys: [{ ...pendingKey, used: '0.000', pending_review_credits: '0.000' }],
+  }
+  const history = {
+    ...project('甲', [zero]), month: '2026-02', pending: '7.000',
+    pending_review_credits: '7.000', pending_review: true, pending_review_calls: 2,
+    members: [zero, {
+      ...first, pending_review: true, pending_review_calls: 1, pending_review_credits: null,
+      keys: [{ ...first.keys[1], pending_review: true }],
+    }],
+  }
+  const requestedMonths: (string | null)[] = []
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    const target = new URL(url, 'http://nebula.test')
+    if (target.pathname.endsWith('/organizations')) return Response.json({ data: [] })
+    const selectedMonth = target.searchParams.get('month')
+    requestedMonths.push(selectedMonth)
+    return Response.json({ data: [selectedMonth === history.month ? history : current] })
+  }))
+  widget = mount(TeacherProjectSpend, { global: { stubs: spendStubs } })
+  await flushPromises()
+  await widget.get('.project-spend-table button').trigger('click')
+  expect(widget.get('.usage-dialog-summary').text()).toContain('待核预留 10.000 积分')
+  await widget.get('.member-detail-btn').trigger('click')
+  const stats = widget.get('.member-hero-stats')
+  expect(stats.text()).toContain('已用 1.2504')
+  expect(stats.text()).toContain('剩余 3.5496')
+  expect(stats.text()).toContain('有调用待核账 · 待核预留 10.000 积分')
+  expect(widget.get('.member-key-head').text()).toContain('待核预留 10.000 积分')
+
+  await widget.get('.filter-toolbar input[type="month"]').setValue(history.month)
+  await flushPromises()
+  expect(widget.find('.member-hero-stats').exists()).toBe(false)
+  expect(requestedMonths).toEqual(['2026-03', history.month])
+  await widget.get('.project-spend-table button').trigger('click')
+  const [zeroMember, unknownMember] = widget.findAll('.member-detail-btn')
+  await zeroMember.trigger('click')
+  expect(widget.get('.member-hero-stats').text()).toContain('有调用待核账 · 待核预留 0.000 积分')
+  expect(widget.get('.member-key-head').text()).toContain('待核预留 0.000 积分')
+  await widget.findAll('[role="dialog"]').at(-1)!.get('[aria-label="关闭"]').trigger('click')
+  await unknownMember.trigger('click')
+  expect(widget.get('.member-hero-stats').text()).toContain('有调用待核账 · 待核预留 未知')
+  expect(widget.get('.member-key-head').text()).toContain('待核预留 未知')
 })
 
 it('使用北京时间账月，应用组织和搜索后按同一范围切月并刷新，超额保留精确值', async () => {

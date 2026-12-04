@@ -7,4 +7,13 @@ const currentMap: Record<ProgressCurrent, ProgressStep> = { mentor_review: 'ment
 const isDone = (key: ProgressStep) => props.completed.includes(key) || (key === 'teacher_review' && props.completed.includes('mentor_review'))
 const isCurrent = (key: ProgressStep) => currentMap[props.current] === key && !isDone(key)
 </script>
-<template><ol class="status-progress" :aria-label="`当前进度：${current}`"><li v-for="step in steps" :key="step.key" :class="{done:isDone(step.key),current:isCurrent(step.key),terminal:['rejected','rejected_teacher','inactive','withdrawn'].includes(current)&&isCurrent(step.key)}"><span class="progress-dot"><Check v-if="isDone(step.key)" :size="13"/><i v-else/></span><small>{{step.label}}</small></li></ol></template>
+<template>
+  <ol class="status-progress" aria-label="密钥申请进度">
+    <li v-for="step in steps" :key="step.key" :aria-current="currentMap[current] === step.key ? 'step' : undefined"
+      :class="{ done: isDone(step.key), current: isCurrent(step.key), terminal: ['rejected', 'rejected_teacher', 'inactive', 'withdrawn'].includes(current) && isCurrent(step.key) }">
+      <span class="progress-dot" aria-hidden="true"><Check v-if="isDone(step.key)" :size="13" /><i v-else /></span>
+      <small>{{ step.label }}</small>
+      <span v-if="isDone(step.key)" class="sr-only">已完成</span>
+    </li>
+  </ol>
+</template>

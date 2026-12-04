@@ -44,9 +44,9 @@ function membership(key: BeichenWebsiteKey) {
 </script>
 
 <template>
-  <section class="beichen-card website-keys" aria-label="官网 Key 清单" :aria-busy="refreshing">
+  <section class="website-keys" aria-label="官网 Key 清单" :aria-busy="refreshing">
     <div class="beichen-section-head">
-      <h3 aria-live="polite">{{ needsRefresh ? '官网 Key 清单待刷新' : '官网 Key 清单' }}</h3>
+      <strong v-if="needsRefresh" class="key-warning">官网 Key 清单待刷新</strong>
       <button type="button" class="button secondary" :disabled="busy" @click="emit('refresh')">
         {{ refreshing ? '刷新中…' : '刷新官网 Key' }}
       </button>
@@ -55,7 +55,7 @@ function membership(key: BeichenWebsiteKey) {
       读取学校已保存的官网 Key 清单失败。
       <button type="button" class="button ghost" :disabled="busy" @click="emit('retry')">重新读取</button>
     </p>
-    <p class="beichen-note" role="status">{{ hint }}</p>
+    <p v-if="!readFailed" class="beichen-note" role="status">{{ hint }}</p>
     <slot />
     <p v-if="refreshError" class="error" role="alert">{{ refreshError }}</p>
     <p v-if="inventory?.last_seen" class="beichen-note">
@@ -92,6 +92,9 @@ function membership(key: BeichenWebsiteKey) {
 </template>
 
 <style scoped>
+.website-keys { min-width: 0; }
+.website-keys .beichen-section-head { gap: 8px; flex-wrap: wrap; }
+.key-warning { font-size: 13px; }
 .key-table { min-width: 0; overflow-x: auto; margin-top: 12px; }
 table { width: 100%; min-width: 34rem; border-collapse: collapse; text-align: left; }
 th, td { padding: 8px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }

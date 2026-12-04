@@ -26,12 +26,14 @@ func reconciliationTestSetup(t *testing.T) (context.Context, *sql.DB, *sql.Tx) {
 	execTestSQL(t, ctx, tx, `
 ALTER TABLE providers ADD COLUMN status text;
 ALTER TABLE provider_credentials ADD COLUMN status text, ADD COLUMN updated_at timestamptz, ADD COLUMN credential_ciphertext bytea;
-ALTER TABLE gateway_calls ADD COLUMN id uuid PRIMARY KEY DEFAULT gen_random_uuid();`)
+ALTER TABLE gateway_calls ADD COLUMN id uuid PRIMARY KEY DEFAULT gen_random_uuid();
+CREATE TABLE maintenance_state(name text PRIMARY KEY,last_error text,updated_at timestamptz NOT NULL);`)
 	applyBeichenTestMigrations(t, ctx, tx, "0031_beichen_usage_export.sql", "0033_beichen_panel_prices.sql",
 		"0034_beichen_panel_access.sql", "0035_beichen_receipts.sql", "0041_beichen_upstream_usage.sql",
 		"0044_beichen_conditional_billing.sql",
 		"0050_beichen_crawl_runs.sql", "0052_beichen_key_usage.sql", "0054_beichen_key_website_evidence.sql")
 	applyReconciliationEvidenceTestMigration(t, ctx, tx)
+	applyBeichenTestMigrations(t, ctx, tx, "0092_beichen_pending_settlements.sql")
 	execTestSQL(t, ctx, tx, "INSERT INTO users(id) VALUES($1)", reportImportActor)
 	return ctx, db, tx
 }
@@ -577,4 +579,56 @@ func TestReconciliationPostgresVerifiedCallsRequireUnconflictedReceipt(t *testin
 			t.Fatalf("%s 逐笔关联数或本地 Token 完整笔数错误: %+v, err=%v", tc.rangeValue, view.Coverage, err)
 		}
 	}
+}
+
+func TestBeichenPendingSettlementReadSidePostgres(t *testing.T) {
+	ctx, tx := reconciliationTestTransaction(t)
+	provider, credential, response := uuid.New(), uuid.New(), uuid.New()
+	execTestSQL(t, ctx, tx, "INSERT INTO providers VALUES($1,$2)", provider, origin)
+	execTestSQL(t, ctx, tx, `INSERT INTO provider_credentials VALUES($1,$2,'测试渠道','2026-11-19 00:00+08')`, credential, provider)
+	execTestSQL(t, ctx, tx, `ALTER TABLE gateway_calls ADD COLUMN request_id text NOT NULL DEFAULT 'evidence-closed',
+		ADD COLUMN error_category text, ADD COLUMN beichen_review_reason text,
+		ADD COLUMN beichen_upstream_price_version bigint, ADD COLUMN beichen_multiplier_version bigint`)
+	insertReportCall(t, ctx, tx, reportCallFixture{provider: provider, credential: credential,
+		project: uuid.New(), user: uuid.New(), key: uuid.New(), model: "evidence-model", protocol: "anthropic",
+		state: "charged", usage: "reported", credits: "0", multiplier: "1", sent: "2026-11-20T10:00:00+08:00",
+		prompt: 10, read: 0, write: 0, total: 10})
+	var callID uuid.UUID
+	err := tx.QueryRowContext(ctx, `UPDATE gateway_calls SET sent_at=beichen_dispatch_at,
+		finalized_at=beichen_dispatch_at+interval '1 second', billing_state='charged',student_credits=0,
+		school_absorbed_credits=NULL, pricing_detail='{"amount_source":"insufficient_evidence_closed","closure_reason":"missing_upstream_price"}'
+		RETURNING id`).Scan(&callID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, _ := dayStart("2026-11-20")
+	check := func(wantCost, wantStatus string) {
+		t.Helper()
+		page, err := readReconciliationCalls(ctx, tx, provider, start, start.AddDate(0, 0, 1), nil)
+		if err != nil || len(page.Items) != 1 {
+			t.Fatalf("closed call page: %+v, %v", page, err)
+		}
+		row := page.Items[0]
+		if row.BaseCredits != nil || row.ExpectedCredits != nil || reportDecimal(row.StudentCredits) != "0" ||
+			reportDecimal(row.ActualCredits) != wantCost || reportDecimal(row.SchoolAbsorbedCredits) != wantCost ||
+			row.ReceiptStatus != wantStatus || reportDecimal(row.ReviewReason) != "missing_upstream_price" {
+			t.Fatalf("unproven base or wrong school/student cost: %+v", row)
+		}
+		asOf := start.Add(12 * time.Hour)
+		period, _ := reportPeriod("day", asOf)
+		view, err := readReconciliation(ctx, tx, provider, period, asOf)
+		if err != nil || view.Coverage.UnpricedCalls != 1 || view.Totals.Local.EstimatedMicros != nil ||
+			view.Totals.Local.Credits != "0" || len(view.Models) != 1 || reportDecimal(view.Models[0].SchoolAbsorbedCredits) != wantCost {
+			t.Fatalf("unexpected closed-call aggregation: %+v, %v", view, err)
+		}
+	}
+	check("<null>", "receipt_id_missing")
+	execTestSQL(t, ctx, tx, `UPDATE gateway_calls SET beichen_receipt_response_id=$2,actual_credits=0.12345,
+		school_absorbed_credits=0.12345 WHERE id=$1`, callID, response)
+	execTestSQL(t, ctx, tx, `INSERT INTO beichen_receipt_response_claims(response_id,first_call_id) VALUES($1,$2)`, response, callID)
+	execTestSQL(t, ctx, tx, `INSERT INTO beichen_call_receipts(row_id,call_id,credential_id,response_id,api_key_id,model,occurred_at,
+		actual_cost,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,credits_booked,applied)
+		SELECT 1,c.id,$2,$3,1,c.beichen_dispatch_model,c.sent_at,0.0012345,10,0,0,0,0,false FROM gateway_calls c WHERE c.id=$1`,
+		callID, credential, response)
+	check("0.12345", "matched")
 }

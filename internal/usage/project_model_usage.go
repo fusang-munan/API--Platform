@@ -26,11 +26,17 @@ type ProjectModelUsage struct {
 type memberKey struct{ userID, keyID uuid.UUID }
 
 func (v *ProjectUsage) loadProjectKeys(ctx context.Context, tx *sql.Tx, projectID uuid.UUID, month time.Time, current bool, members map[uuid.UUID]int) (map[memberKey]int, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT k.owner_user_id,k.id,k.name,k.status,
+	// Unresolved reserves are already in whole credits. Key bucket charges are in milli-credits.
+	rows, err := tx.QueryContext(ctx, `WITH key_reviews AS (
+			SELECT user_id,api_key_id,sum(unresolved_credit_milli) AS credits
+			FROM gateway_calls WHERE project_id=$1 AND month=$2 AND beichen_state='pending_review'
+			GROUP BY user_id,api_key_id
+		)
+		SELECT k.owner_user_id,k.id,k.name,k.status,
 		trim_scale(COALESCE(b.charged_milli+b.charged_milli_remainder,0)*0.001)::text,
-		EXISTS(SELECT 1 FROM gateway_calls review WHERE review.beichen_state='pending_review'
-		       AND review.month=$2 AND review.api_key_id=k.id)
+		r.api_key_id IS NOT NULL,COALESCE(r.credits,0)::text
 		FROM api_keys k LEFT JOIN api_key_month_credit_buckets b ON b.api_key_id=k.id AND b.month=$2
+		LEFT JOIN key_reviews r ON r.api_key_id=k.id AND r.user_id=k.owner_user_id
 		WHERE k.project_id=$1 AND (b.api_key_id IS NOT NULL OR ($3 AND k.status IN ('approved','active','inactive'))
 		  OR EXISTS(SELECT 1 FROM monthly_usage_cube c WHERE c.project_id=$1 AND c.month=$2 AND c.api_key_id=k.id))
 		ORDER BY k.name,k.id`, projectID, month, current)
@@ -42,12 +48,13 @@ func (v *ProjectUsage) loadProjectKeys(ctx context.Context, tx *sql.Tx, projectI
 	for rows.Next() {
 		var userID, keyID uuid.UUID
 		var key KeyMemberUsage
-		if err := rows.Scan(&userID, &keyID, &key.Name, &key.Status, &key.Used, &key.PendingReview); err != nil {
+		if err := rows.Scan(&userID, &keyID, &key.Name, &key.Status, &key.Used, &key.PendingReview, &key.PendingReviewCredits); err != nil {
 			return nil, err
 		}
 		if i, ok := members[userID]; ok {
 			key.ID = keyID.String()
 			key.Used = displayCredits(key.Used)
+			key.PendingReviewCredits = displayCredits(key.PendingReviewCredits)
 			key.Models = []ProjectModelUsage{}
 			keyIndexes[memberKey{userID, keyID}] = len(v.Members[i].Keys)
 			v.Members[i].Keys = append(v.Members[i].Keys, key)

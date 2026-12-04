@@ -28,6 +28,7 @@ const sourceLabels: Record<string, string> = {
   receipt_actual_cost: '北辰实扣回执折算',
   confirmed_tokens_only: '仅按已确认 Token 计价',
   estimated_unique_amount: '已确认唯一金额自动结算',
+  insufficient_evidence_closed: '证据不足关闭',
 }
 const outcomeLabels: Record<string, string> = {
   succeeded: '成功', upstream_failed: '上游失败', quota_rejected: '额度拒绝',
@@ -44,9 +45,6 @@ const settlementLabels: Record<string, string> = {
   charged: '已扣费（已结算）', pending_review: '待核账', released: '未扣费（已释放）',
   failed: '未扣费（结算失败）', pending: '处理中',
 }
-const recheckLabels: Record<string, string> = {
-  completed: '已完成', automatic: '后台自动重查', none: '无需重查',
-}
 const settlementSourceLabels: Record<string, string> = {
   receipt_actual_cost: '北辰实扣回执折算', receipt_usage_price: '北辰回报用量与报价',
   gateway_usage_price: '网关用量与报价', teacher_manual_price: '教师手动价', legacy: '历史账目',
@@ -57,7 +55,16 @@ function sourceLabel(value: string | null | undefined) {
   return sourceLabels[value] ?? value
 }
 
+function settlementSource(call: TeacherStudentUsageCall) {
+  if (call.amount_source === 'insufficient_evidence_closed') return sourceLabel(call.amount_source)
+  const source = call.settlement_source
+  return source ? settlementSourceLabels[source] ?? source : '未记录'
+}
+
 function amountLabel(call: TeacherStudentUsageCall) {
+  if (call.amount_source === 'insufficient_evidence_closed') {
+    return `${call.charged_credits ?? '—'} 积分 · 证据不足关闭`
+  }
   if (call.charged_credits != null) {
     return `${call.charged_credits} 积分 · ${call.receipt_applied ? '回执补记' : '已结算'}`
   }
@@ -135,7 +142,7 @@ onMounted(() => { void loadCalls() })
           </span>
           <span>{{ outcomeLabels[call.outcome] ?? call.outcome }} · {{ billingLabels[call.billing_state] ?? call.billing_state }}</span>
           <strong>{{ amountLabel(call) }}</strong>
-          <span class="call-open">核对</span>
+          <span class="call-open">查看</span>
         </button>
       </li>
     </ul>
@@ -155,16 +162,15 @@ onMounted(() => { void loadCalls() })
             <div><dt>请求编号</dt><dd><code>{{ selected.request_id }}</code></dd></div>
             <div><dt>调用结果</dt><dd>{{ outcomeLabels[selected.outcome] ?? selected.outcome }}</dd></div>
             <div><dt>结算状态</dt><dd>{{ settlementLabels[selected.settlement_state] ?? selected.billing_state }}</dd></div>
-            <div><dt>结算依据</dt><dd>{{ selected.settlement_source ? settlementSourceLabels[selected.settlement_source] ?? selected.settlement_source : '未扣费' }}</dd></div>
-            <div><dt>原因码</dt><dd>{{ selected.reason_code ?? '无' }}</dd></div>
-            <div><dt>自动重查</dt><dd>{{ recheckLabels[selected.recheck_state] ?? selected.recheck_state }}</dd></div>
-            <div><dt>已扣积分</dt><dd>{{ amountLabel(selected) }}</dd></div>
+            <div><dt>结算依据</dt><dd>{{ settlementSource(selected) }}</dd></div>
+            <div v-if="selected.reason_code"><dt>结算原因</dt><dd>{{ selected.reason_code }}</dd></div>
+            <div><dt>已扣积分</dt><dd>{{ selected.charged_credits == null ? '—' : amountLabel(selected) }}</dd></div>
             <div v-if="selected.pending_credits != null"><dt>待核预留</dt><dd>{{ selected.pending_credits }} 积分</dd></div>
-            <div><dt>base_credits</dt><dd>{{ selected.base_credits ?? '未回报' }}</dd></div>
-            <div><dt>school_multiplier</dt><dd>{{ selected.school_multiplier ?? '未回报' }}</dd></div>
-            <div><dt>actual_cost（余额单位）</dt><dd>{{ selected.actual_cost ?? '未回报' }}</dd></div>
-            <div><dt>amount_source</dt><dd>{{ sourceLabel(selected.amount_source) }}</dd></div>
-            <div><dt>base_source</dt><dd>{{ sourceLabel(selected.base_source) }}</dd></div>
+            <div><dt>基础积分</dt><dd>{{ selected.base_credits ?? '未回报' }}</dd></div>
+            <div><dt>学校倍率</dt><dd>{{ selected.school_multiplier ?? '未回报' }}</dd></div>
+            <div><dt>北辰实扣（余额单位）</dt><dd>{{ selected.actual_cost ?? '未回报' }}</dd></div>
+            <div><dt>金额来源</dt><dd>{{ sourceLabel(selected.amount_source) }}</dd></div>
+            <div><dt>基础积分来源</dt><dd>{{ sourceLabel(selected.base_source) }}</dd></div>
             <div><dt>回执是否补记</dt><dd>{{ selected.receipt_applied == null ? '未回报' : selected.receipt_applied ? '是' : '否' }}</dd></div>
             <div><dt>Token 回报</dt><dd>{{ selected.usage_state ? usageStateLabels[selected.usage_state] ?? selected.usage_state : '未回报' }}</dd></div>
             <div v-if="selected.usage_reason"><dt>缺项原因</dt><dd>{{ selected.usage_reason }}</dd></div>

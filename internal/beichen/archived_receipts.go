@@ -86,7 +86,8 @@ func (s *Service) ArchivedReceipts(ctx context.Context, provider uuid.UUID, day,
 
 	rows, err := tx.QueryContext(ctx, `
 SELECT u.occurred_at,u.model,CASE WHEN student.id IS NOT NULL THEN c.user_name END,
-       trim_scale(coalesce(c.beichen_base_credits,c.beichen_credit_exact))::text,
+       CASE WHEN c.pricing_detail->>'amount_source' IS DISTINCT FROM 'insufficient_evidence_closed'
+         THEN trim_scale(coalesce(c.beichen_base_credits,c.beichen_credit_exact))::text END,
        CASE WHEN c.id IS NOT NULL THEN coalesce(c.beichen_school_multiplier,1)::text END,
        trim_scale(c.beichen_credit_exact)::text,trim_scale(debit.actual)::text,
        trim_scale(c.beichen_credit_exact-debit.actual*100)::text,c.id IS NOT NULL,

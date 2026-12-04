@@ -22,7 +22,7 @@ const school = { id: 'north', name: '北辰', base_url: 'https://api.beichenapi.
 ] }
 const other = { ...school, id: 'other', name: '其他供应商', base_url: 'https://provider.example', credentials: [{ id: 'other-key', label: '备用线路', status: 'active', credential_configured: true }] }
 const backup = { ...school, id: 'north-backup', name: '北辰历史供应商', status: 'inactive', credentials: [] }
-const project = { id: 'p', organization_id: 'org', name: '虚构项目', status: 'active', monthly_credit_quota: '500', mentors: [] }
+const project = { id: 'p', organization_id: 'org', name: '虚构项目', status: 'active', monthly_credit_quota: '500', has_mentor: false }
 let quota: string
 let enabled: boolean
 let discoveredEnabled: boolean
@@ -259,7 +259,7 @@ it('供应商设置链接到所选北辰的模型管理并保留启停，普通�
   expect(widget.find(workspaceSection).exists()).toBe(false)
   expect(document.activeElement).toBe(widget.get('.model-provider-scope h2').element)
   const table = page().get('[aria-label="北辰模型目录"]')
-  expect(table.findAll('.model-table > tbody > tr > th').map(item => item.text())).toEqual(['shared', 'lab/new-model', 'paused', 'no-price'])
+  expect(table.findAll('.model-table > tbody > tr > th').map(item => item.text())).toEqual(['school-alias', 'lab/new-model', 'paused', 'no-price'])
   const [shared, , paused, historical] = table.findAll('.model-table > tbody > tr')
   expect(shared.text()).toContain('2.125000000000000000000001×')
   expect(table.text()).not.toContain('0.1×')
@@ -296,7 +296,7 @@ it('供应商设置链接到所选北辰的模型管理并保留启停，普通�
   ].join('\n'))
   await conditions.get('button[aria-label="关闭"]').trigger('click')
   expect(shared.find('details.catalog-evidence').exists()).toBe(true)
-  expect(shared.text()).not.toMatch(/隐藏的|chosen|cheap|school-alias/i)
+  expect(shared.text()).not.toMatch(/隐藏的|chosen|cheap/i)
   expect(writes).not.toHaveBeenCalled()
   await button('禁用', shared).trigger('click')
   await flushPromises()
@@ -324,7 +324,7 @@ it('教师从目录直接启用未配置模型，失败后可重试，后台成�
   expect(button('启用', row).element.disabled).toBe(true)
   // 目录已发现模型但尚无价格时，先等待下一轮补价，再允许启用。
   discoveredPriced = true
-  await button('刷新模型', table).trigger('click')
+  await button('重新读取模型', table).trigger('click')
   await flushPromises()
   expect(button('启用', row).element.disabled).toBe(false)
   expect(writes).not.toHaveBeenCalled()
@@ -463,7 +463,7 @@ it.each([
   expect(schoolCatalog(data, 'north', verifiedGroups('0.125'))[0].quotes[0])
     .toMatchObject({ status: 'confirmed', standard, actual })
   request.mockResolvedValueOnce(reply(data))
-  await button('刷新模型', widget.get('[aria-label="北辰模型目录"]')).trigger('click')
+  await button('重新读取模型', widget.get('[aria-label="北辰模型目录"]')).trigger('click')
   await flushPromises()
   const row = widget.get('[data-model="' + discoveredModel + '"]')
   expect(row.findAll('[data-price-row="official"] td').map(cell => cell.text()))
@@ -695,6 +695,7 @@ it('普通教师用学校邮箱密码登录后直接进入对账，旧概览也�
 
 it('教师查看超用、设置学生额度、从服务器刷新余额，历史月份只读', async () => {
   await enter('teacher', '/teacher/projects')
+  await button('管理项目').trigger('click')
   await button('学生额度').trigger('click')
   await flushPromises()
   let dialog = page().get('.quota-dialog')
@@ -714,7 +715,7 @@ it('教师查看超用、设置学生额度、从服务器刷新余额，历史�
   dialog = page().get('.quota-dialog')
   member = dialog.get('.quota-member[data-member-id="s"]')
   expect(writes).toHaveBeenLastCalledWith('/api/v1/teacher/projects/p/members/s/monthly-credit-quota', {
-    monthly_credits: '100', expected_monthly_credits: '10', month,
+    monthly_credits: '100', expected_monthly_credits: '10', expected_teacher_quota_ceiling: null, month,
   })
   expect(member.text()).toContain('剩余')
   expect(member.text()).toContain('89')
@@ -755,33 +756,60 @@ it('导师从原项目入口读取扣除预留后的可用额并带账月调额'
     ...projectUsage(), quota: '100', allocated: '10', pending: '5', spendable: '84',
     in_flight_credits: '3', pending_review_credits: '2', pending_review: true, pending_review_calls: 1,
   }
+  const historyMonth = '2025-02'
+  const historyReserve = {
+    pending: '10.200', in_flight_credits: '0.200', pending_review_credits: '10.000',
+    pending_review: true, pending_review_calls: 1, pending_review_tokens: null,
+  }
+  const member = view.members[0]
+  const historical: ProjectUsage = {
+    ...view, ...historyReserve, month: historyMonth, quota: '20.000', allocated: '15.000',
+    charged: '1.2504', spendable: '8.5496', available: '5.000',
+    members: [{
+      ...member, ...historyReserve, quota: '15.000', credits: '1.2504', available: '3.5496',
+      keys: [{ ...member.keys[0], used: '1.2504', pending_review: true, pending_review_credits: '10.000' }],
+    }],
+  }
   request.mockImplementation(async (url, init) => {
-    const path = new URL(url, 'https://school.test').pathname
+    const { pathname: path, searchParams } = new URL(url, 'https://school.test')
     if (path === '/api/v1/mentor/organizations') return reply([{ id: 'org', name: '教学组织', status: 'active' }])
     if (path === '/api/v1/mentor/organizations/org/projects') {
       return reply([{ ...project, is_responsible: true }, { id: 'other', name: '申请候选项目', status: 'active' }])
     }
     if (path === '/api/v1/mentor/project-applications') return reply([])
-    if (path === '/api/v1/mentor/projects/p/usage') return reply(view)
+    if (path === '/api/v1/mentor/projects/p/usage') return reply(searchParams.get('month') === historyMonth ? historical : view)
     return fetchFixture(url, init)
   })
   try {
     await enter('mentor', '/mentor/projects')
     const otherProject = page().findAll('article').find(item => item.text().includes('申请候选项目'))!
-    expect(otherProject.text()).not.toContain('月额度')
-    await button('查看额度与用量').trigger('click')
+    expect(otherProject.text()).not.toContain('月预算')
+    await button('查看额度与授权').trigger('click')
     await flushPromises()
-    const summary = page().get('.usage-dialog-summary')
-    expect(summary.text()).toContain('可用额度84')
-    expect(summary.text()).toContain('在途 3 · 待核预留 2')
+    const summary = page().get('.project-quota-summary')
+    expect(summary.text()).toContain('项目可用84')
+    expect(summary.text()).toContain('在途预留3')
+    expect(summary.text()).toContain('待核承诺2')
     await button('调整月额度').trigger('click')
     const modal = page().findAll('[role="dialog"]').find(dialog => dialog.text().includes('确认调额'))!
     await modal.get('input').setValue('40')
-    await button('确认调额', modal).trigger('click')
+    await modal.get('form').trigger('submit')
     await flushPromises()
-    expect(writes).toHaveBeenCalledExactlyOnceWith('/api/v1/mentor/api-keys/student-key/monthly-credit-quota', {
+    expect(writes).toHaveBeenCalledExactlyOnceWith('/api/v1/mentor/projects/p/members/s/monthly-credit-quota', {
       monthly_credits: '40', expected_monthly_credits: '10', month,
     })
+    await page().get('input[type="month"]').setValue(historyMonth)
+    await flushPromises()
+    expect(request.mock.calls.some(([url]) => url === `/api/v1/mentor/projects/p/usage?month=${historyMonth}`)).toBe(true)
+    const historicalSummary = page().get('.project-quota-summary').text()
+    expect(historicalSummary).toContain('项目可用8.5496')
+    expect(historicalSummary).toContain('在途预留0.2')
+    expect(historicalSummary).toContain('待核承诺10 · 1 笔')
+    const card = page().get('.member-usage-card')
+    expect(card.get('.member-card-identity p').text()).toContain('已扣 1.2504 · 剩余 3.5496 · 待核 1 笔 · 待核预留 10.000 积分')
+    expect(card.get('.member-key-label').text()).toContain('待核预留 10.000 积分')
+    expect(card.findAll('button').some(item => item.text() === '调整月额度')).toBe(false)
+    expect(writes).toHaveBeenCalledTimes(1)
   } finally {
     request.mockImplementation(fetchFixture)
   }

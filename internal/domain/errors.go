@@ -40,7 +40,6 @@ func ErrorCode(err error) string {
 }
 
 const (
-	CodePendingAuditChanged        = "pending_audit_changed"
 	CodeValidation                 = "VALIDATION_ERROR"
 	CodeRequestBodyTooLarge        = "REQUEST_BODY_TOO_LARGE"
 	CodeRequestBodyTimeout         = "REQUEST_BODY_TIMEOUT"

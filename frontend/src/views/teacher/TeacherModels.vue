@@ -402,12 +402,11 @@ onMounted(load)
 
 <template>
   <section class="page">
-    <div class="page-heading">
+    <div class="page-heading" :class="{ 'school-page-heading': selectedSchoolProvider }">
       <div>
-        <p class="eyebrow">TEACHER</p>
         <h1>模型管理</h1>
       </div>
-      <button v-if="tab !== 'retired'" class="button primary" @click="reset">新增模型</button>
+      <button v-if="tab !== 'retired'" class="button" :class="selectedSchoolProvider ? 'ghost' : 'primary'" @click="reset">新增模型</button>
     </div>
     <p v-if="error" class="error banner">{{ error }}</p>
     <div v-if="selectedSchoolProvider" class="model-provider-scope">
@@ -415,7 +414,7 @@ onMounted(load)
       <RouterLink class="button ghost" :to="{ name: 'teacher-models' }">查看全部供应商的模型</RouterLink>
     </div>
     <p v-else-if="modelProviderId && loadState.settled.value && !error" class="muted" role="status">找不到指定的北辰供应商。当前显示全部供应商的模型。</p>
-    <section class="panel">
+    <section class="panel" :class="{ 'school-model-filters': selectedSchoolProvider }">
       <div class="segmented">
         <button type="button" :aria-pressed="tab === 'common'" :class="{ active: tab === 'common' }" @click="tab = 'common'">常用模型</button>
         <button type="button" :aria-pressed="tab === 'all'" :class="{ active: tab === 'all' }" @click="tab = 'all'">全部模型</button>
@@ -427,7 +426,7 @@ onMounted(load)
         @click="tab = 'retired'">查看匹配的已作废型号（{{ retiredMatches }}）</button>
     </section>
     <LoadingRegion :initial-loading="loadState.initialLoading.value" :refreshing="loadState.refreshing.value" variant="cards" label="正在加载模型" style="margin-top:20px">
-      <section v-for="provider in visibleSchoolProviders" :key="provider.id" class="panel">
+      <section v-for="provider in visibleSchoolProviders" :key="provider.id" class="panel" :class="{ 'school-model-panel': selectedSchoolProvider }">
         <h2 v-if="!selectedSchoolProvider">{{ provider.name }}</h2>
         <BeichenSchoolModels :provider-id="provider.id" :query="query" :common-ids="tab === 'common' ? commonIds : undefined"
           :retired-only="tab === 'retired'" @retired-change="retiredInfo[provider.id] = $event" />
@@ -585,6 +584,13 @@ onMounted(load)
 </template>
 
 <style scoped>
+.school-page-heading { align-items: center; flex-direction: row; gap: 12px; margin-bottom: 12px; }
+.school-page-heading h1 { margin: 0; }
+.school-page-heading > .button { align-self: center; }
+.school-model-filters { padding: 14px 16px; }
+.school-model-filters .segmented { margin-block: 0 8px; }
+.school-model-filters input { margin-top: 4px; }
+.school-model-panel { padding: 16px; }
 .model-provider-scope { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
 .model-provider-scope h2 { margin: 0; overflow-wrap: anywhere; }
 .route-panel { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border, #e5e7eb); }

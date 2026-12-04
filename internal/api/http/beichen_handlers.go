@@ -52,53 +52,11 @@ func (s *Server) beichenReconciliation(c *gin.Context) {
 	respond(c, http.StatusOK, view)
 }
 
-func (s *Server) beichenPendingAudit(c *gin.Context) {
-	id, ok := pathID(c, "provider_id")
-	if !ok {
-		return
-	}
-	var body struct {
-		Apply  bool   `json:"apply"`
-		Limit  int    `json:"limit" binding:"min=0"`
-		Offset int    `json:"offset"`
-		Token  string `json:"preview_token"`
-	}
-	if !bindJSON(c, &body) {
-		return
-	}
-	if body.Offset < 0 {
-		c.AbortWithStatusJSON(http.StatusUnprocessableEntity, gin.H{
-			"error": gin.H{"code": domain.CodeValidation, "message": "offset 须为非负整数",
-				"details": []gin.H{{"field": "offset", "reason": "out_of_range"}}},
-			"request_id": requestID(c),
-		})
-		return
-	}
-	result, err := s.service.Beichen().PendingAudit(c.Request.Context(), id, body.Apply, body.Limit, body.Offset, body.Token)
-	if err != nil {
-		writeError(c, err)
-		return
-	}
-	respond(c, http.StatusOK, result)
-}
-
-func (s *Server) beichenResolveTerminalPending(c *gin.Context) {
-	id, ok := pathID(c, "provider_id")
-	if !ok {
-		return
-	}
-	var body struct {
-		Confirm bool `json:"confirm" binding:"required"`
-	}
-	if !bindJSON(c, &body) {
-		return
-	}
-	result, err := s.service.Beichen().ResolveTerminalPending(c.Request.Context(), id)
-	if err != nil {
-		writeError(c, err)
-		return
-	}
-	respond(c, http.StatusOK, result)
+func retiredBeichenPendingAction(c *gin.Context) {
+	c.AbortWithStatusJSON(http.StatusGone, gin.H{
+		"error":      gin.H{"code": "BEICHEN_PENDING_ACTION_RETIRED", "message": "人工待核入口已停用，请刷新页面查看自动结算状态"},
+		"request_id": requestID(c),
+	})
 }
 
 func unmatchedScopeQuery(c *gin.Context) (string, bool) {

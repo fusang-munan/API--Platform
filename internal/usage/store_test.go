@@ -77,7 +77,7 @@ func TestProjectUsageIncludesMemberPendingCredits(t *testing.T) {
 	mock.ExpectQuery(`SELECT c.user_id,m.model_id,c.model_name,sum`).WithArgs(project, month).
 		WillReturnRows(sqlmock.NewRows([]string{"user", "model", "name", "calls"}))
 	mock.ExpectQuery(`SELECT k.owner_user_id,k.id,k.name,k.status`).WithArgs(project, month, false).
-		WillReturnRows(sqlmock.NewRows([]string{"user", "key", "name", "status", "used", "review"}))
+		WillReturnRows(sqlmock.NewRows([]string{"user", "key", "name", "status", "used", "review", "review_credits"}))
 	mock.ExpectQuery(regexp.QuoteMeta(projectModelUsageSQL)).WithArgs(project, month).
 		WillReturnRows(sqlmock.NewRows([]string{"user", "key", "model", "name", "credits", "calls", "actual", "unmatched", "base", "booked", "factor", "source"}))
 	mock.ExpectCommit()

@@ -129,7 +129,7 @@ it('按已应用条件分页，并以相同的月份和项目参数加载学生�
   expect(view.get('.key-detail > summary').text()).toContain('历史 Key')
   expect(view.get('.key-detail > summary').text()).toContain('课程项目')
   expect(view.get('.model-list').text()).toContain('模型甲')
-  expect(view.get('.model-list').text()).toContain('待核 2 笔')
+  expect(view.get('.model-list').text()).toContain('待核预留 7.000 积分')
   expect(view.get('.model-list').text()).toContain('缓存读 未回报')
   await expand.trigger('click')
   expect(view.find('.detail-row').exists()).toBe(false)
@@ -262,6 +262,11 @@ it('按学生、Key、模型读取单笔账目，展示金额依据和净输入�
     billing_state: 'pending_review', charged_credits: null, pending_credits: '7.000', receipt_applied: null,
    settlement_state: 'pending_review', settlement_source: null, reason_code: 'missing_terminal_usage', recheck_state: 'automatic',
   }
+  const closed: TeacherStudentUsageCall = {
+    ...successful, id: 'call-closed', request_id: 'req_closed_1', charged_credits: '0',
+    base_credits: null, base_source: null, amount_source: 'insufficient_evidence_closed',
+    receipt_applied: false, settlement_source: 'legacy',
+  }
   vi.stubGlobal('fetch', vi.fn(async (path: string) => {
     const url = endpoint(path)
     if (url.pathname === '/api/v1/teacher/projects') return json(projects)
@@ -271,7 +276,7 @@ it('按学生、Key、模型读取单笔账目，展示金额依据和净输入�
     expect(Object.fromEntries(url.searchParams)).toEqual({
       month: '2025-02', project_id: 'project-a', key_id: 'key-1', model_id: 'model-1', limit: '20',
     })
-    return json({ items: [successful, failed, pending], next_cursor: null })
+    return json({ items: [successful, failed, pending, closed], next_cursor: null })
   }))
   const view = widget = mount(TeacherStudentUsage)
   await flushPromises()
@@ -282,13 +287,14 @@ it('按学生、Key、模型读取单笔账目，展示金额依据和净输入�
   expect(view.get('.call-rows').text()).toContain('1.100 积分')
   expect(view.get('.call-rows').text()).toContain('未扣费')
   expect(view.get('.call-rows').text()).toContain('待核 · 预留 7.000 积分')
+  expect(view.get('.call-rows').text()).toContain('0 积分 · 证据不足关闭')
   await view.get('.call-row').trigger('click')
   await flushPromises()
   const receipt = document.body.querySelector('[data-testid="teacher-call-receipt"]')
-  expect(receipt?.textContent).toContain('base_credits1.000')
-  expect(receipt?.textContent).toContain('school_multiplier1.10')
-  expect(receipt?.textContent).toContain('actual_cost（余额单位）0.011')
-  expect(receipt?.textContent).toContain('amount_source北辰实扣回执折算')
+  expect(receipt?.textContent).toContain('基础积分1.000')
+  expect(receipt?.textContent).toContain('学校倍率1.10')
+  expect(receipt?.textContent).toContain('北辰实扣（余额单位）0.011')
+  expect(receipt?.textContent).toContain('金额来源北辰实扣回执折算')
   expect(receipt?.textContent).toContain('普通输入（净输入）70')
   expect(receipt?.textContent).toContain('缓存写未回报')
 })

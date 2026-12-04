@@ -1,498 +1,397 @@
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import type { ApiKey, Model, Organization, Project } from '../../api/types'
+import { token } from '../../api/client'
+import type { StudentApplicationProject, StudentKey, StudentKeyConnection, StudentModelApplication } from '../../api/student'
+import type { Model, Organization } from '../../api/types'
 import StudentKeys from './StudentKeys.vue'
 
-const studentPath = '/api/v1/student'
-const keysPath = `${studentPath}/api-keys`
-const timestamp = '2026-11-20T01:00:00Z'
-const organization: Organization = { id: 'org', name: 'Org', status: 'active' }
-const project: Project = {
-  id: 'project', organization_id: organization.id, name: 'Project', status: 'active',
-  has_mentor: true, monthly_credit_quota: '200.000',
+const root = '/api/v1/student'
+const keysPath = `${root}/api-keys`
+const applicationsPath = `${root}/model-applications`
+const timestamp = '2026-12-04T01:00:00Z'
+const organization: Organization = { id: 'org', name: '甲研究院', status: 'active' }
+const mentor = { id: 'mentor', name: '王老师' }
+const project: StudentApplicationProject = {
+  id: 'project-1', organization_id: organization.id, name: '研究项目', status: 'active',
+  has_mentor: true, can_apply: true, mentors: [mentor],
 }
-const readyModel: Model = {
-  model_id: 'claude-sonnet-4-5', display_name: 'Claude Sonnet 4.5', category: 'text',
-  capabilities: [], input_modalities: ['text'], output_modalities: ['text'], is_common: false,
-  status: 'active', route_ready: true, credit_multiplier: '1.10', provider_name: '北辰',
-  supported_protocols: ['anthropic', 'openai_compatible'], recommended_protocol: 'openai_compatible',
-  availability: 'available', probe_state: 'passed', last_probe_at: timestamp,
+const unusableProject: StudentApplicationProject = {
+  ...project, id: 'no-mentor', name: '暂无导师的项目', has_mentor: false, can_apply: false, mentors: [],
+  apply_blocked_reason: 'PROJECT_HAS_NO_MENTOR',
+}
+const otherProject = { ...project, id: 'project-2', name: '另一个项目' }
+const keyMaterial = 'TEST_STUDENT_KEY_PLACEHOLDER'
+const rotatedMaterial = 'TEST_ROTATED_KEY_PLACEHOLDER'
+
+const availableModel: Model = {
+  model_id: 'chat-public-id', display_name: '聊天模型', category: 'text', capabilities: [],
+  input_modalities: ['text'], output_modalities: ['text'], is_common: false, status: 'active', route_ready: true,
+  credit_multiplier: '1.00', available_protocols: ['openai_compatible'], callable_protocols: ['openai_compatible'],
+}
+const messagesModel: Model = {
+  ...availableModel, model_id: 'messages-public-id', available_protocols: ['anthropic'], callable_protocols: ['anthropic'],
+}
+const responsesModel: Model = {
+  ...availableModel, model_id: 'responses-public-id', available_protocols: ['openai_responses'],
+}
+const unavailableModel: Model = {
+  ...availableModel, model_id: 'unhealthy-model', available_protocols: [], callable_protocols: ['openai_compatible'],
+}
+const noPriceModel: Model = {
+  ...availableModel, model_id: 'quote-unavailable',
+  student_offers: { model_id: 'quote-unavailable', scope: 'school_reference', status: 'temporarily_unavailable', quotes: [] },
 }
 
-function makeKey(overrides: Partial<ApiKey> = {}): ApiKey {
+function key(changes: Partial<StudentKey> = {}): StudentKey {
   return {
-    id: 'key-1', name: '研究用 Key', status: 'active', route_ready: true, organization, project,
-    progress: { current: 'active', completed_steps: ['submitted', 'mentor_review', 'teacher_review', 'claimed'] },
-    models: [readyModel], key_prefix: 'neb_sk_test', requested_monthly_credits: '200.000',
-    created_at: timestamp, updated_at: timestamp, ...overrides,
+    id: 'key-1', name: '研究用密钥', status: 'active', type: 'key', route_ready: true, access_active: true,
+    organization, project: { id: project.id, name: project.name, organization_id: project.organization_id,
+      status: project.status, has_mentor: project.has_mentor }, review_mentor: mentor, allowed_actions: ['regenerate'],
+    progress: { current: 'active', completed_steps: ['submitted', 'mentor_review', 'claimed'] },
+    models: [availableModel, messagesModel, responsesModel, unavailableModel, noPriceModel],
+    member_used_credits: '0', available_effective: '89', key_prefix: 'test-prefix', claimed_at: timestamp,
+    created_at: timestamp, updated_at: timestamp, ...changes,
   }
 }
 
-function mockStudentRequests(routes: Record<string, unknown> = {}) {
-  const requests: Array<{ method: string; path: string; body: unknown }> = []
-  const responses = new Map(Object.entries({
-    [`GET ${studentPath}/organizations`]: [organization],
-    [`GET ${studentPath}/organizations/${organization.id}/projects`]: [project],
+function pendingKey() {
+  return key({
+    status: 'pending_mentor', progress: { current: 'mentor_review', completed_steps: ['submitted'] },
+    access_active: false, allowed_actions: ['withdraw'], models: [], key_prefix: null, claimed_at: null,
+  })
+}
+
+function connection(source = key(), changes: Partial<StudentKeyConnection> = {}): StudentKeyConnection {
+  return { ...source, api_key: keyMaterial, connection: { can_view_key: true, can_regenerate: true }, ...changes }
+}
+
+function application(changes: Partial<StudentModelApplication> = {}): StudentModelApplication {
+  return {
+    id: 'application-1', type: 'model', project, mentor, school_model_id: 'school-uuid',
+    model_id: 'model-public-id', display_name: '待审模型', status: 'pending_mentor', request_note: '研究用途',
+    decision_note: null, reviewed_at: null, created_at: timestamp, updated_at: timestamp,
+    needs_reassignment: false, allowed_actions: ['withdraw'], ...changes,
+  }
+}
+
+function server(overrides: Record<string, unknown> = {}) {
+  const responses = new Map<string, unknown>(Object.entries({
+    [`GET ${root}/organizations`]: [organization],
+    [`GET ${root}/organizations/org/projects`]: [project, unusableProject, otherProject],
     [`GET ${keysPath}`]: [],
-    [`GET ${studentPath}/usage`]: { month: '2026-11', projects: [] },
-    ...routes,
+    [`GET ${applicationsPath}?limit=21`]: [],
+    ...overrides,
   }))
+  const requests: { method: string; path: string; body: unknown; signal?: AbortSignal | null }[] = []
   vi.stubGlobal('fetch', vi.fn(async (input: string, init?: RequestInit) => {
-    const path = new URL(input, 'https://nebula.test').pathname
+    const url = new URL(input, 'https://school.example')
     const method = init?.method ?? 'GET'
-    const route = `${method} ${path}`
-    requests.push({ method, path, body: init?.body ? JSON.parse(String(init.body)) : undefined })
-    if (!responses.has(route)) throw new Error(`Unexpected request ${route}`)
-    const data = responses.get(route)
-    return data instanceof Response ? data : Response.json({ data })
+    const path = url.pathname + url.search
+    requests.push({ method, path, body: init?.body ? JSON.parse(String(init.body)) : undefined, signal: init?.signal })
+    const target = `${method} ${path}`
+    if (!responses.has(target)) throw new Error(`Unexpected request ${target}`)
+    const reply = responses.get(target)
+    const result = typeof reply === 'function' ? await reply() : reply
+    return result instanceof Response ? result : Response.json({ data: result })
   }))
   return { requests, responses }
 }
 
-async function mountPage() {
+function keyChanged(status: string, action?: string) {
+  window.dispatchEvent(new CustomEvent('nebula:refresh', { detail: {
+    event: 'api_key.status_changed', data: { api_key_id: 'key-1', status, action },
+  } }))
+}
+
+async function render(path = '/student/api-keys') {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
-      { path: '/student/api-keys', component: StudentKeys },
+      { path: '/student/api-keys', name: 'student-api-keys', component: StudentKeys },
       { path: '/student/models', name: 'student-models', component: { template: '<div />' } },
     ],
   })
-  await router.push('/student/api-keys')
-  const wrapper = mount(StudentKeys, {
-    global: {
-      plugins: [router],
-      stubs: {
-        LoadingRegion: { template: '<div><slot /></div>' },
-        AppDialog: { props: ['open', 'title'], template: '<section v-if="open" :data-title="title"><slot /></section>' },
-        StudentHarnessConfig: { template: '<div data-testid="harness-config">配置内容</div>' },
-      },
-    },
-  })
+  await router.push(path)
+  const page = mount(StudentKeys, { global: {
+    plugins: [router],
+    stubs: { AppDialog: { props: ['open', 'title'], emits: ['update:open'], template:
+      '<section v-if="open" role="dialog" :aria-label="title"><button aria-label="关闭" @click="$emit(\'update:open\', false)">关闭</button><slot /></section>' } },
+  } })
   await flushPromises()
-  return { wrapper, router }
+  return { page, router, button: (text: string) => page.findAll('button').find(item => item.text() === text)! }
 }
 
 enableAutoUnmount(afterEach)
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => {
+  token.set(null)
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
 
-describe('学生 Key 申请与领取', () => {
-  it('只提交组织、项目、名称和额度，携带新 Key ID 跳转模型广场', async () => {
-    const created = makeKey({
-      id: 'new-key', status: 'pending_mentor', models: [], key_prefix: null, route_ready: false,
-      progress: { current: 'mentor_review', completed_steps: ['submitted'] },
+describe('密钥申请与手工连接', () => {
+  it('新 Key 申请只提交组织、项目和名称，未配导师的项目禁选', async () => {
+    const { requests, responses } = server({
+      [`POST ${keysPath}`]: () => {
+        responses.set(`GET ${keysPath}`, [pendingKey()])
+        return pendingKey()
+      },
     })
-    const { requests, responses } = mockStudentRequests({ [`POST ${keysPath}`]: created })
-    const { wrapper, router } = await mountPage()
-    const form = wrapper.get('form')
-    expect(form.find('fieldset').exists()).toBe(false)
-    expect(form.findAll('input')).toHaveLength(2)
-    expect(form.get('button').attributes()).toHaveProperty('disabled')
-
-    await form.findAll('select')[0].setValue(organization.id)
+    const { page } = await render()
+    await page.get('select').setValue('org')
     await flushPromises()
-    await form.findAll('select')[1].setValue(project.id)
-    await form.get('input[maxlength]').setValue('新申请')
-    await form.get('input[inputmode="decimal"]').setValue('150.500')
-    expect(form.get('button').attributes()).not.toHaveProperty('disabled')
-    responses.set(`GET ${keysPath}`, [created])
-    await form.trigger('submit')
+    expect(page.get('option[value="no-mentor"]').attributes('disabled')).toBeDefined()
+    await page.findAll('select')[1].setValue('project-1')
+    await page.get('input').setValue(' 研究用密钥 ')
+    await page.get('form').trigger('submit')
     await flushPromises()
-
-    expect(requests.filter(request => request.method === 'POST')).toEqual([{
-      method: 'POST', path: keysPath,
-      body: { organization_id: 'org', project_id: 'project', name: '新申请', requested_monthly_credits: '150.500' },
-    }])
-    expect(requests.some(request => request.path.startsWith(`${studentPath}/models`))).toBe(false)
-    expect(wrapper.findAll('.status-progress li').map(step => step.text())).toEqual(['已提交', '导师审核', '领取生效'])
-    expect(wrapper.get('.status-progress .done').text()).toBe('已提交')
-    expect(wrapper.get('.status-progress .current').text()).toBe('导师审核')
-    const link = wrapper.get('[data-testid="submitted-key-models"]')
-    expect(link.text()).toBe('去模型广场选择模型')
-    expect(link.attributes('href')).toBe('/student/models?key=new-key')
-    await link.trigger('click')
-    await flushPromises()
-    expect(router.currentRoute.value.fullPath).toBe('/student/models?key=new-key')
+    expect(requests.filter(row => row.method === 'POST').map(row => [row.path, row.body])).toEqual([
+      [keysPath, { organization_id: 'org', project_id: 'project-1', name: '研究用密钥' }],
+    ])
+    expect(page.text()).toContain('密钥申请已提交')
+    expect(page.text()).not.toMatch(/申请月额度|人民币|100 积分\s*=|添加模型/)
+    expect(page.findAll('a').some(link => link.attributes('href') === '/student/models')).toBe(true)
+    expect(page.findAll('a').some(link => link.attributes('href')?.includes('?key='))).toBe(false)
   })
 
-  it('保留没有导师的在用项目', async () => {
-    mockStudentRequests({
-      [`GET ${studentPath}/organizations/${organization.id}/projects`]: [
-        { ...project, id: 'no-mentor', name: 'No Mentor Project', has_mentor: false },
-        project,
-      ],
-    })
-    const { wrapper } = await mountPage()
-    await wrapper.findAll('select')[0].setValue(organization.id)
-    await flushPromises()
-    const options = wrapper.findAll('select')[1].findAll('option')
-    expect(options.map(option => option.text())).toEqual(['请选择', 'No Mentor Project', 'Project'])
+  it('只读白名单默认折叠，保留三步并排除当前用不了的模型', async () => {
+    server({ [`GET ${keysPath}`]: [key(), key({ id: 'paused', status: 'inactive', access_active: false })] })
+    const { page } = await render()
+    const card = page.findAll('.key-card')[0]
+    expect(card.text()).toContain('已提交')
+    expect(card.text()).toContain('导师审核')
+    expect(card.text()).toContain('领取生效')
+    const list = card.get('details')
+    expect(list.attributes('open')).toBeUndefined()
+    expect(list.get('summary').text()).toBe('模型白名单（3）')
+    expect(list.findAll('li').map(row => row.text())).toEqual(['chat-public-id', 'messages-public-id', 'responses-public-id'])
+    expect(list.find('button').exists()).toBe(false)
+    expect(page.findAll('.key-card')[1].get('summary').text()).toBe('模型白名单（0）')
+    expect(card.text()).not.toMatch(/探活|历史授权|quote-unavailable|人民币|用量读取/)
   })
 
-  it('领取成功后展示密钥和指向同一把 Key 的模型广场入口', async () => {
-    const approved = makeKey({
-      id: 'approved-key', status: 'approved', models: [], key_prefix: null, route_ready: false,
-      progress: { current: 'claim', completed_steps: ['submitted', 'mentor_review'] },
+  it('审核只走 review，主动查看才读取连接详情和两个协议的公开模型 ID', async () => {
+    const { requests } = server({
+      [`GET ${keysPath}`]: [key()],
+      [`GET ${keysPath}/key-1/review`]: { ...key(), api_key: 'STRAY_REVIEW_VALUE' },
+      [`GET ${keysPath}/key-1`]: connection(),
     })
-    const claimed = { api_key: 'neb_sk_fake_claimed_key', key_prefix: 'neb_sk_fake', claimed_at: timestamp }
-    const claimPath = `${keysPath}/${approved.id}/claim`
-    const { requests, responses } = mockStudentRequests({
-      [`GET ${keysPath}`]: [approved],
-      [`POST ${claimPath}`]: claimed,
-    })
-    const { wrapper } = await mountPage()
-    expect(wrapper.get('.status-progress .current').text()).toBe('领取生效')
-    expect(wrapper.get('.key-card').text()).toContain('审核已通过，领取后即可启用密钥')
-    const claimButton = wrapper.findAll('button').find(button => button.text() === '领取并启用')!
-    await claimButton.trigger('click')
-    // 列表刷新失败时，领取响应仍须提供密钥和入口。
-    responses.set(`GET ${keysPath}`, Response.json({}, { status: 503 }))
-    await wrapper.get('[data-title="确认领取密钥"] button').trigger('click')
+    const { page, button } = await render()
+    await page.get('button[aria-label="审核状态 研究用密钥"]').trigger('click')
     await flushPromises()
-
-    expect(requests).toContainEqual({ method: 'POST', path: claimPath, body: undefined })
-    const detail = wrapper.get('[data-title="申请详情"]')
-    expect(detail.findAll('.status-progress .done').map(step => step.text())).toEqual(['已提交', '导师审核', '领取生效'])
-    expect(detail.get('[data-testid="api-key-detail"]').text()).toBe(claimed.api_key)
-    expect(detail.get('[data-testid="detail-key-models"]').attributes('href')).toBe('/student/models?key=approved-key')
-    expect(detail.get('[data-testid="detail-key-models"]').text()).toBe('去模型广场选择模型')
-    expect(wrapper.get('[data-testid="empty-key-whitelist"]').text()).toBe('已生效，待选择模型')
+    expect(page.get('[role="dialog"]').text()).toContain('审核导师 王老师')
+    expect(page.get('[role="dialog"]').text()).toContain('项目本月已扣 0 积分')
+    expect(page.get('[role="dialog"]').text()).not.toMatch(/STRAY_REVIEW_VALUE|手工连接/)
+    expect(requests.some(request => request.path === `${keysPath}/key-1`)).toBe(false)
+    await page.get('[aria-label="关闭"]').trigger('click')
+    await button('查看密钥').trigger('click')
+    await flushPromises()
+    const dialog = page.get('[role="dialog"]')
+    expect(dialog.get('[data-testid="api-key-detail"]').text()).toBe(keyMaterial)
+    const chat = dialog.get('[aria-label="OpenAI Chat"]')
+    const messages = dialog.get('[aria-label="Anthropic"]')
+    expect(chat.text()).toContain('/v1/chat/completions')
+    expect(chat.text()).toContain('Authorization: Bearer')
+    expect(chat.text()).toContain('chat-public-id')
+    expect(chat.text()).not.toMatch(/messages-public-id|responses-public-id/)
+    expect(messages.text()).toContain('/v1/messages')
+    expect(messages.text()).toContain('x-api-key')
+    expect(messages.text()).toContain('anthropic-version: 2023-06-01')
+    expect(messages.text()).toContain('messages-public-id')
+    expect(dialog.text()).not.toMatch(/安装|一键|导入|审核导师/)
+    expect(dialog.findAll('a').length).toBe(0)
+    expect(requests.some(row => row.path.includes(keyMaterial))).toBe(false)
+    await page.get('[aria-label="关闭"]').trigger('click')
+    expect(page.text()).not.toContain(keyMaterial)
   })
 
-  it('列表遮盖密钥，详情保留复制和一键配置', async () => {
-    const key = makeKey({
-      api_key: 'neb_sk_fake_detail_key',
-      models: [{
-        ...readyModel, model_id: 'gpt-5-codex', display_name: 'GPT-5 Codex',
-        primary_adapter: 'openai_responses', responses_ready: true,
-      }],
+  it('连接读失败可重试，服务端拒绝查看时不展示夹带的明文或重置动作', async () => {
+    const { responses } = server({
+      [`GET ${keysPath}`]: [key({ access_active: false })],
+      [`GET ${keysPath}/key-1`]: Response.json({}, { status: 503 }),
     })
-    mockStudentRequests({ [`GET ${keysPath}`]: [key], [`GET ${keysPath}/${key.id}`]: key })
-    const writeText = vi.fn().mockResolvedValue(undefined)
-    vi.stubGlobal('navigator', { clipboard: { writeText } })
-    const { wrapper } = await mountPage()
-
-    expect(wrapper.get('[data-testid="api-key-mask"]').text()).toBe('neb_sk_test••••••')
-    expect(wrapper.text()).not.toContain(key.api_key)
-    await wrapper.findAll('button').find(button => button.text() === '查看密钥')!.trigger('click')
+    const { page, button } = await render()
+    await button('查看密钥').trigger('click')
     await flushPromises()
-    expect(wrapper.get('[data-testid="api-key-detail"]').text()).toBe(key.api_key)
-    await wrapper.get('[data-testid="copy-api-key"]').trigger('click')
-    await flushPromises()
-    expect(writeText).toHaveBeenCalledWith(key.api_key)
-    await wrapper.get('[data-testid="configure-api-key"]').trigger('click')
-    expect(wrapper.find('[data-testid="harness-config"]').exists()).toBe(true)
-  })
-
-  it('已生效 Key 可重置，只有前缀的列表刷新后仍保留本次返回的明文', async () => {
-    const key = makeKey({ api_key: 'fixture-old-plaintext' })
-    const next = { api_key: 'fixture-new-plaintext', key_prefix: 'fixture-new', claimed_at: timestamp }
-    const path = `${keysPath}/${key.id}`
-    const { responses } = mockStudentRequests({
-      [`GET ${keysPath}`]: [{ ...key, api_key: undefined }],
-      [`GET ${path}`]: key,
-      [`POST ${path}/regenerate`]: next,
-    })
-    vi.stubGlobal('confirm', vi.fn().mockReturnValue(true))
-    const { wrapper } = await mountPage()
-    await wrapper.findAll('button').find(button => button.text() === '查看密钥')!.trigger('click')
-    await flushPromises()
-    const dialog = wrapper.get('[data-title="申请详情"]')
-    expect(dialog.get('[data-testid="api-key-detail"]').text()).toBe(key.api_key)
-    responses.set(`GET ${keysPath}`, [{ ...key, key_prefix: next.key_prefix, api_key: undefined }])
-    await dialog.findAll('button').find(button => button.text() === '重新生成密钥')!.trigger('click')
-    await flushPromises()
-    expect(dialog.get('[data-testid="api-key-detail"]').text()).toBe(next.api_key)
-    expect(wrapper.get('[data-testid="api-key-mask"]').text()).toContain(next.key_prefix)
-  })
-
-  it('其他页面重置后，同状态事件也刷新正在查看的详情', async () => {
-    const key = makeKey({ api_key: 'fixture-old-detail' })
-    const path = `${keysPath}/${key.id}`
-    const { responses } = mockStudentRequests({
-      [`GET ${keysPath}`]: [{ ...key, api_key: undefined }],
-      [`GET ${path}`]: key,
-    })
-    const { wrapper } = await mountPage()
-    await wrapper.findAll('button').find(button => button.text() === '查看密钥')!.trigger('click')
-    await flushPromises()
-    const next = { ...key, api_key: 'fixture-rotated-detail', key_prefix: 'fixture-rotated' }
-    responses.set(`GET ${keysPath}`, [{ ...next, api_key: undefined }])
-    responses.set(`GET ${path}`, next)
-    window.dispatchEvent(new CustomEvent('nebula:refresh', {
-      detail: { event: 'api_key.status_changed', data: { api_key_id: key.id, status: 'active', action: 'student_regenerated' } },
+    expect(page.get('[role="alert"]').text()).toBeTruthy()
+    responses.set(`GET ${keysPath}/key-1`, connection(key({ access_active: false }), {
+      connection: { can_view_key: false, can_regenerate: false, credential_unavailable_reason: 'project_access_inactive' },
     }))
+    await button('重新读取').trigger('click')
     await flushPromises()
-    expect(wrapper.get('[data-testid="api-key-detail"]').text()).toBe(next.api_key)
+    expect(page.get('[role="dialog"]').text()).toContain('项目资格已失效，暂时无法查看密钥')
+    expect(page.get('[role="dialog"]').text()).not.toMatch(/TEST_STUDENT_KEY_PLACEHOLDER|重新生成密钥|chat-public-id/)
   })
 
-  it('撤回必须填写原因，撤回记录仍可在详情查看', async () => {
-    const key = makeKey({ status: 'pending_mentor', progress: { current: 'mentor_review', completed_steps: ['submitted'] } })
-    const withdrawn = makeKey({
-      status: 'rejected', progress: { current: 'withdrawn', completed_steps: ['submitted'] },
-      audits: [{ action: 'student_withdrawn', actor_role: 'student', comment: '改选项目', created_at: timestamp }],
+  it('关窗、会话失效或收到密钥重置事件后，迟到的明文不再出现', async () => {
+    let resolveConnection!: (value: StudentKeyConnection) => void
+    const pending = new Promise<StudentKeyConnection>(resolve => { resolveConnection = resolve })
+    const { responses, requests } = server({
+      [`GET ${keysPath}`]: [key()],
+      [`GET ${keysPath}/key-1`]: () => pending,
+      [`GET ${keysPath}/key-1/review`]: key(),
     })
-    const path = `${keysPath}/${key.id}`
-    const { requests, responses } = mockStudentRequests({
-      [`GET ${keysPath}`]: [key], [`GET ${path}`]: withdrawn, [`POST ${path}/withdraw`]: { withdrawn: true },
-    })
-    const { wrapper } = await mountPage()
-    await wrapper.findAll('button').find(button => button.text() === '撤回申请')!.trigger('click')
-    const dialog = wrapper.get('[data-title="确认撤回申请"]')
-    expect(dialog.get('button').attributes()).toHaveProperty('disabled')
-    await dialog.get('textarea').setValue('  改选项目  ')
-    responses.set(`GET ${keysPath}`, [withdrawn])
-    await dialog.get('button').trigger('click')
+    const { page, button } = await render()
+    await button('查看密钥').trigger('click')
     await flushPromises()
-    expect(requests).toContainEqual({ method: 'POST', path: `${path}/withdraw`, body: { reason: '改选项目' } })
-    expect(wrapper.get('.status-badge.withdrawn').text()).toBe('已撤回')
-    expect(wrapper.get('.key-card').text()).toContain('你已撤回这次申请')
-    await wrapper.findAll('button').find(button => button.text() === '审核状态')!.trigger('click')
+    await page.get('[aria-label="关闭"]').trigger('click')
+    expect(requests.find(row => row.path === `${keysPath}/key-1`)?.signal?.aborted).toBe(true)
+    await page.get('button[aria-label="审核状态 研究用密钥"]').trigger('click')
+    resolveConnection(connection())
     await flushPromises()
-    expect(wrapper.get('[data-title="申请详情"]').text()).toContain('撤回原因 改选项目')
+    expect(page.text()).not.toContain(keyMaterial)
+    await page.get('[aria-label="关闭"]').trigger('click')
+    responses.set(`GET ${keysPath}/key-1`, connection())
+    await button('查看密钥').trigger('click')
+    await flushPromises()
+    expect(page.text()).toContain(keyMaterial)
+    keyChanged('active', 'student_regenerated')
+    await flushPromises()
+    expect(page.text()).not.toContain(keyMaterial)
+    expect(requests.filter(row => row.path === `${keysPath}/key-1`)).toHaveLength(2)
+    await button('重新读取').trigger('click')
+    await flushPromises()
+    expect(page.text()).toContain(keyMaterial)
+    token.set('MOCK_SESSION_TOKEN')
+    await flushPromises()
+    token.set(null)
+    await flushPromises()
+    expect(page.find('[role="dialog"]').exists()).toBe(false)
+    expect(page.text()).not.toContain(keyMaterial)
   })
 
-  it('以一行说明保留驳回和停用状态，并在审核详情显示已记录的驳回原因', async () => {
-    const rejected = makeKey({
-      status: 'rejected', models: [], key_prefix: null,
-      progress: { current: 'rejected', completed_steps: ['submitted'] },
-      audits: [{ action: 'mentor_rejected', actor_role: 'mentor', comment: '请补充用途', created_at: timestamp }],
+  it('领取后列表读取失败仍可手动复制本次取得的值', async () => {
+    const approved = key({ status: 'approved', access_active: false, allowed_actions: ['claim'],
+      progress: { current: 'claim', completed_steps: ['submitted', 'mentor_review'] }, models: [], key_prefix: null })
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    const { responses } = server({
+      [`GET ${keysPath}`]: [approved],
+      [`POST ${keysPath}/key-1/claim`]: () => {
+        responses.set(`GET ${keysPath}`, Response.json({}, { status: 503 }))
+        return { api_key: keyMaterial, key_prefix: 'test-prefix', claimed_at: timestamp }
+      },
     })
-    const inactive = makeKey({
-      id: 'inactive-key', status: 'inactive',
-      progress: { current: 'inactive', completed_steps: ['submitted', 'mentor_review', 'claimed'] },
-    })
-    mockStudentRequests({ [`GET ${keysPath}`]: [rejected, inactive], [`GET ${keysPath}/${rejected.id}`]: rejected })
-    const { wrapper } = await mountPage()
-    const [rejectedCard, inactiveCard] = wrapper.findAll('.key-card')
-    expect(rejectedCard.get('.status-badge').text()).toBe('已驳回')
-    expect(rejectedCard.get('.status-progress .terminal').text()).toBe('导师审核')
-    expect(rejectedCard.text()).toContain('申请未通过审核')
-    expect(inactiveCard.get('.status-badge').text()).toBe('已停用')
-    expect(inactiveCard.text()).toContain('密钥已停用，历史记录仍可查看')
-    expect(inactiveCard.get('[data-testid="key-whitelist-summary"]').text()).toBe('已登记 1 · 可调用 0 · 需处理 1')
+    try {
+      const { page, button } = await render()
+      await button('领取并启用').trigger('click')
+      await button('确认领取').trigger('click')
+      await flushPromises()
+      expect(page.get('[role="dialog"]').attributes('aria-label')).toBe('查看密钥')
+      expect(page.get('[data-testid="api-key-detail"]').text()).toBe(keyMaterial)
+      await button('复制密钥').trigger('click')
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(keyMaterial)
+      await page.get('[aria-label="关闭"]').trigger('click')
+      expect(page.text()).not.toContain(keyMaterial)
+    } finally {
+      Reflect.deleteProperty(navigator, 'clipboard')
+    }
+  })
 
-    await rejectedCard.get('.key-card-actions button').trigger('click')
+  it('按连接能力重置密钥，重置期间清空旧值，确认后只展示新值', async () => {
+    let resolveRotation!: (value: { api_key: string; key_prefix: string; claimed_at: string }) => void
+    const rotation = new Promise(resolve => { resolveRotation = resolve })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const { responses, requests } = server({
+      [`GET ${keysPath}`]: [key()],
+      [`GET ${keysPath}/key-1`]: connection(),
+      [`POST ${keysPath}/key-1/regenerate`]: () => rotation,
+    })
+    const { page, button } = await render()
+    await button('查看密钥').trigger('click')
     await flushPromises()
-    const detail = wrapper.get('[data-title="申请详情"]')
-    expect(detail.findAll('.status-progress li').map(step => step.text())).toEqual(['已提交', '导师审核', '领取生效'])
-    expect(detail.text()).toContain('驳回原因 请补充用途')
+    await button('重新生成密钥').trigger('click')
+    expect(page.text()).not.toContain(keyMaterial)
+    responses.set(`GET ${keysPath}`, [key({ key_prefix: 'rotated-prefix' })])
+    resolveRotation({ api_key: rotatedMaterial, key_prefix: 'rotated-prefix', claimed_at: timestamp })
+    await flushPromises()
+    expect(page.get('[data-testid="api-key-detail"]').text()).toBe(rotatedMaterial)
+    expect(requests.filter(row => row.method === 'POST').map(row => row.path)).toEqual([`${keysPath}/key-1/regenerate`])
+    expect(page.findAll('a').every(link => !link.attributes('href')?.includes(rotatedMaterial))).toBe(true)
+  })
+
+  it('从审核状态撤回密钥申请，提交原因且从未读取连接凭据', async () => {
+    const { requests, responses } = server({
+      [`GET ${keysPath}`]: [pendingKey()],
+      [`GET ${keysPath}/key-1/review`]: pendingKey(),
+      [`POST ${keysPath}/key-1/withdraw`]: () => {
+        responses.set(`GET ${keysPath}`, [key({
+          status: 'rejected', progress: { current: 'withdrawn', completed_steps: ['submitted'] }, allowed_actions: [],
+        })])
+        return Response.json({ data: { withdrawn: true } })
+      },
+    })
+    const { page, button } = await render()
+    await page.get('button[aria-label="审核状态 研究用密钥"]').trigger('click')
+    await flushPromises()
+    await button('撤回申请').trigger('click')
+    await page.get('[role="dialog"] textarea').setValue(' 项目计划有变 ')
+    await page.get('[role="dialog"] form').trigger('submit')
+    await flushPromises()
+    expect(page.get('.key-review-status').text()).toContain('已撤回')
+    expect(requests.filter(row => row.method === 'POST').map(({ path, body }) => [path, body])).toEqual([
+      [`${keysPath}/key-1/withdraw`, { reason: '项目计划有变' }],
+    ])
+    expect(requests.some(row => row.path === `${keysPath}/key-1`)).toBe(false)
   })
 })
 
-describe('Key 白名单', () => {
-  it('只显示本月已用积分和余额，不显示单价表', async () => {
-    const key = makeKey({ api_key: 'neb_sk_fake_credit_key' })
-    mockStudentRequests({
-      [`GET ${keysPath}`]: [key],
-      [`GET ${keysPath}/${key.id}`]: key,
-      [`GET ${studentPath}/usage`]: {
-        month: '2026-11',
-        projects: [{
-          project_id: project.id, project_name: project.name, quota: '200.000', used: '12.500', pending: '0.000', available: '187.500',
-          keys: [{
-            id: key.id, name: key.name, status: 'active', used: '12.500', pending: '0.000', available: '187.500',
-            models: [{ id: readyModel.model_id, name: readyModel.display_name, credits: '12.500', calls: 3 }],
-          }],
-        }],
+describe('独立模型申请记录', () => {
+  it('成功读取空列表后单独显示模型申请空态', async () => {
+    server()
+    const { page } = await render('/student/api-keys?tab=models')
+    expect(page.text()).toContain('暂无模型申请')
+    expect(page.find('[role="alert"]').exists()).toBe(false)
+    expect(page.find('.key-card').exists()).toBe(false)
+  })
+
+  it('显示服务端状态和审核意见，按允许动作撤回，模型页不查询密钥', async () => {
+    const submitted = application({ needs_reassignment: true, approval_blocked_reason: 'STUDENT_PROJECT_ACCESS_INACTIVE' })
+    const approved = application({ id: 'application-2', status: 'approved', display_name: '已批模型', decision_note: '同意使用', allowed_actions: [] })
+    const { requests, responses } = server({
+      [`GET ${applicationsPath}?limit=21`]: [submitted, approved],
+      [`POST ${applicationsPath}/application-1/withdraw`]: () => {
+        responses.set(`GET ${applicationsPath}?limit=21`, [
+          { ...submitted, status: 'withdrawn', allowed_actions: [], needs_reassignment: false, approval_blocked_reason: undefined }, approved,
+        ])
+        return new Response(null, { status: 204 })
       },
     })
-    const { wrapper } = await mountPage()
-
-    const card = wrapper.get('.key-card')
-    const summary = card.get('[data-testid="key-credit-summary"]').text()
-    expect(summary).toContain('本月已用 12.5 积分')
-    expect(summary).toContain('余额 187.5 积分')
-    expect(card.text()).not.toContain('点/次')
-    expect(card.text()).not.toContain('基础积分')
-    expect(card.text()).not.toContain('报价')
-
-    await card.findAll('button').find(button => button.text() === '查看密钥')!.trigger('click')
+    const { page, button } = await render('/student/api-keys?tab=models')
+    expect(page.text()).toContain('我的模型申请')
+    expect(page.text()).toContain('待导师审核')
+    expect(page.text()).toContain('已批准')
+    expect(page.text()).toContain('需要重新指派审核导师')
+    expect(page.text()).toContain('批准前需要有效的项目成员资格')
+    expect(page.text()).toContain('同意使用')
+    expect(page.findAll('details').every(details => details.attributes('open') === undefined)).toBe(true)
+    await button('撤回模型申请').trigger('click')
+    await page.get('[role="dialog"] textarea').setValue('无需继续申请')
+    await page.get('[role="dialog"] form').trigger('submit')
     await flushPromises()
-    const detail = wrapper.get('[data-title="申请详情"]')
-    expect(detail.text()).toContain('推荐 OpenAI Chat')
-    expect(detail.text()).not.toContain('点/次')
-  })
-
-  it('用量查询失败时使用列表额度，保留真实的零余额', async () => {
-    const key = makeKey({
-      member_monthly_credits: '10.000', member_used_credits: '1.2345',
-      member_pending_credits: '0.000', available_effective: '0.000',
-    })
-    mockStudentRequests({
-      [`GET ${keysPath}`]: [key],
-      [`GET ${studentPath}/usage`]: Response.json({}, { status: 503 }),
-    })
-    const { wrapper } = await mountPage()
-    const summary = wrapper.get('[data-testid="key-credit-summary"]').text()
-    expect(summary).toContain('本月已用 1.2345 积分')
-    expect(summary).toContain('余额 0 积分')
-  })
-
-  it('项目访问失效只标记对应 Key，并保留已授权模型', async () => {
-    const blocked = makeKey({ access_active: false })
-    const normal = makeKey({ id: 'key-2', access_active: true })
-    mockStudentRequests({ [`GET ${keysPath}`]: [blocked, normal] })
-    const { wrapper } = await mountPage()
-    const [unavailable, enabled] = wrapper.findAll('.key-card')
-    expect(unavailable.text()).toContain('项目访问已失效')
-    expect(unavailable.get('[data-testid="key-whitelist-summary"]').text()).toContain('可调用 0')
-    expect(unavailable.find('[data-model="claude-sonnet-4-5"]').exists()).toBe(true)
-    expect(enabled.get('[data-testid="key-whitelist-summary"]').text()).toContain('可调用 1')
-  })
-
-  it('保留九条旧授权，显示两条可调用和七条需处理并说明每一行', async () => {
-    const models: Model[] = [
-      readyModel,
-      { ...readyModel, model_id: 'gemini-available' },
-      {
-        ...readyModel, model_id: 'gpt-unverified', availability: 'unverified',
-        availability_reason: '尚未通过探活。', probe_state: 'unprobed', last_probe_at: null,
-      },
-      ...Array.from({ length: 6 }, (_, index): Model => ({
-        ...readyModel, model_id: `maintenance-${index + 1}`, availability: 'maintenance',
-        availability_reason: `维护原因 ${index + 1}，最近一次探活失败。`, probe_state: 'failed',
-        recommended_protocol: null,
-      })),
-    ]
-    const { requests } = mockStudentRequests({ [`GET ${keysPath}`]: [makeKey({ models })] })
-    const { wrapper } = await mountPage()
-
-    expect(wrapper.get('[data-testid="key-whitelist"] h3').text()).toBe('Key 白名单')
-    expect(wrapper.get('[data-testid="key-whitelist-summary"]').text()).toBe('已登记 9 · 可调用 2 · 需处理 7')
-    const rows = wrapper.findAll('[data-testid="key-model-row"]')
-    expect(rows.map(row => row.attributes('data-model'))).toEqual(models.map(model => model.model_id))
-    expect(rows.map(row => row.attributes('data-availability'))).toEqual([
-      'available', 'available', 'unverified', ...Array(6).fill('maintenance'),
+    expect(page.text()).toContain('已撤回')
+    expect(requests.filter(row => row.method === 'POST').map(({ path, body }) => [path, body])).toEqual([
+      [`${applicationsPath}/application-1/withdraw`, { comment: '无需继续申请' }],
     ])
-    for (const [index, model] of models.entries()) {
-      const row = rows[index]
-      expect(row.text()).toContain('支持协议：OpenAI Chat、Anthropic Messages')
-      expect(row.text()).toContain(`推荐协议：${model.recommended_protocol ? 'OpenAI Chat' : '暂无'}`)
-      expect(row.text()).toContain(model.availability_reason ?? '已有可调用线路。')
-      expect(row.text()).toContain('最后探活')
-      expect(row.get('button').text()).toBe('从当前 Key 移除')
-      if (model.last_probe_at) expect(row.get('time').attributes('datetime')).toBe(model.last_probe_at)
-    }
-    expect(rows[2].text()).toContain('待验证')
-    expect(rows[2].text()).toContain('可尝试调用')
-    expect(rows[2].text()).toContain('暂无记录')
-    expect(rows[3].text()).toContain('维护中')
-    expect(requests.every(request => request.method === 'GET')).toBe(true)
+    expect(requests.some(row => row.path.startsWith(keysPath))).toBe(false)
   })
 
-  it('把 degraded 授权计为可调用并显示探活异常，而不是维护中', async () => {
-    const degraded: Model = {
-      ...readyModel, model_id: 'gpt-degraded', availability: 'degraded', probe_state: 'failed',
-      availability_reason: '最近一次探活失败，但该模型此前长期可用；仍可尝试调用，请求可能失败。',
-    }
-    const models = [readyModel, degraded]
-    mockStudentRequests({ [`GET ${keysPath}`]: [makeKey({ models })] })
-    const { wrapper } = await mountPage()
-
-    expect(wrapper.get('[data-testid="key-whitelist-summary"]').text())
-      .toBe('已登记 2 · 可调用 2（探活异常 1） · 需处理 0')
-    const rows = wrapper.findAll('[data-testid="key-model-row"]')
-    expect(rows.map(row => row.attributes('data-availability'))).toEqual(['available', 'degraded'])
-    const row = rows[1]
-    expect(row.text()).toContain('可用 · 探活异常')
-    expect(row.text()).not.toContain('维护中')
-    expect(row.text()).toContain('请求可能失败')
-  })
-
-  it('只从所选 Key 移除指定模型，移除最后一个时显示待选择模型', async () => {
-    const model = { ...readyModel, availability: 'maintenance', probe_state: 'failed' }
-    const key = makeKey({ id: 'target-key', models: [model], route_ready: false })
-    const otherKey = makeKey({ id: 'other-key', status: 'inactive', models: [model] })
-    const removePath = `${keysPath}/${key.id}/models/remove`
-    const { requests } = mockStudentRequests({
-      [`GET ${keysPath}`]: [key, otherKey],
-      [`POST ${removePath}`]: { model_ids: [], removed_model_ids: [model.model_id] },
+  it('读取错误可重试，分页用服务端的最后一条申请 ID', async () => {
+    const { requests, responses } = server({
+      [`GET ${applicationsPath}?limit=21`]: Response.json({}, { status: 503 }),
+      [`GET ${applicationsPath}?limit=21&before=item-19`]: [application({ id: 'item-20', status: 'rejected' })],
     })
-    const { wrapper } = await mountPage()
-    const [first, second] = wrapper.findAll('.key-card')
-    await first.get('[data-testid="key-model-row"] button').trigger('click')
+    const { page, button } = await render('/student/api-keys?tab=models')
+    expect(page.get('[role="alert"]').text()).toContain('读取失败')
+    expect(page.text()).not.toContain('暂无模型申请')
+    responses.set(`GET ${applicationsPath}?limit=21`, Array.from({ length: 21 }, (_, i) => application({ id: `item-${i}` })))
+    await button('刷新申请').trigger('click')
     await flushPromises()
-
-    expect(requests.filter(request => request.method === 'POST')).toEqual([{
-      method: 'POST', path: removePath, body: { model_ids: [model.model_id] },
-    }])
-    expect(first.find('[data-testid="key-model-row"]').exists()).toBe(false)
-    expect(first.get('[data-testid="empty-key-whitelist"]').text()).toBe('已生效，待选择模型')
-    expect(first.get('[data-testid="key-whitelist-summary"]').text()).toBe('已登记 0 · 可调用 0 · 需处理 0')
-    const otherRow = second.get('[data-testid="key-model-row"]')
-    expect(otherRow.attributes('data-model')).toBe(model.model_id)
-    expect(otherRow.get('button').text()).toBe('从当前 Key 移除')
-  })
-
-  it('移除失败时保留原授权和移除按钮', async () => {
-    const key = makeKey()
-    mockStudentRequests({
-      [`GET ${keysPath}`]: [key],
-      [`POST ${keysPath}/${key.id}/models/remove`]: Response.json({
-        error: { code: 'FORBIDDEN', message: 'forbidden' },
-      }, { status: 403 }),
-    })
-    const { wrapper } = await mountPage()
-    await wrapper.get('[data-testid="key-model-row"] button').trigger('click')
+    expect(page.findAll('.application-row')).toHaveLength(20)
+    await button('加载更多').trigger('click')
     await flushPromises()
-
-    expect(wrapper.get('.error.banner').text()).toContain('没有执行此操作的权限')
-    expect(wrapper.get('[data-testid="key-model-row"] button').attributes()).not.toHaveProperty('disabled')
-    expect(wrapper.get('[data-testid="key-whitelist-summary"]').text()).toBe('已登记 1 · 可调用 1 · 需处理 0')
-  })
-
-  it.each([
-    { label: '空数组', models: [] }, { label: '空值', models: null },
-  ])('白名单返回$label时仍显示为生效，并引导选择模型', async ({ models }) => {
-    const key = { ...makeKey({ route_ready: false }), models }
-    mockStudentRequests({
-      [`GET ${keysPath}`]: [key],
-      [`GET ${keysPath}/${key.id}`]: { ...key, api_key: 'neb_sk_fake_empty_key' },
-    })
-    const { wrapper } = await mountPage()
-
-    expect(wrapper.get('.status-badge.active').text()).toBe('已启用')
-    expect(wrapper.get('[data-testid="empty-key-whitelist"]').text()).toBe('已生效，待选择模型')
-    expect(wrapper.get('.key-models-link').attributes('href')).toBe(`/student/models?key=${key.id}`)
-    expect(wrapper.find('[data-testid="key-protocols"]').exists()).toBe(false)
-    await wrapper.findAll('button').find(button => button.text() === '查看密钥')!.trigger('click')
-    await flushPromises()
-    expect(wrapper.get('[data-testid="detail-key-models"]').attributes('href')).toBe(`/student/models?key=${key.id}`)
-    expect(wrapper.find('[data-testid="configure-api-key"]').exists()).toBe(false)
-  })
-
-  it('移除换算和三块状态卡，保留旧响应的协议信息与待验证模型', async () => {
-    const model = { ...readyModel, availability: undefined, probe_state: undefined, last_probe_at: null }
-    mockStudentRequests({ [`GET ${keysPath}`]: [makeKey({ models: [model] })] })
-    const { wrapper } = await mountPage()
-
-    expect(wrapper.find('[data-testid="key-health-guide"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="key-health"]').exists()).toBe(false)
-    expect(wrapper.findAll('[data-health]')).toHaveLength(0)
-    expect(wrapper.text()).not.toMatch(/100\s*积分\s*[=＝]\s*1\s*元/)
-    expect(wrapper.get('[data-testid="key-credit-summary"]').text()).toContain('本月未使用')
-    expect(wrapper.get('[data-testid="key-model-row"]').text()).toContain('待验证')
-    expect(wrapper.get('[data-testid="key-model-row"]').attributes('data-availability')).toBe('unverified')
-    const protocols = wrapper.get('[data-testid="key-protocols"]').text()
-    expect(protocols).toContain('Anthropic Messages')
-    expect(protocols).toContain('OpenAI Chat')
-    expect(wrapper.text()).toContain('网关不做协议转换')
-  })
-
-  it('显示缺少线路的授权，保留生效 Key 的真实状态', async () => {
-    const brokenModel = {
-      ...readyModel, status: 'inactive' as const, route_ready: false, credit_multiplier: null,
-      availability: undefined, probe_state: undefined, protocols: [],
-    }
-    mockStudentRequests({ [`GET ${keysPath}`]: [makeKey({ models: [brokenModel], route_ready: false, key_prefix: null })] })
-    const { wrapper } = await mountPage()
-
-    expect(wrapper.get('.status-badge.active').text()).toBe('已启用')
-    expect(wrapper.text()).toContain('当前密钥是旧版记录，重新生成后才能查看')
-    expect(wrapper.findAll('button').some(button => button.text() === '重新生成密钥')).toBe(true)
-    expect(wrapper.get('[data-testid="key-model-row"]').text()).toContain('老师已停用该模型')
-    expect(wrapper.get('[data-testid="key-model-row"]').text()).toContain('支持协议：暂无')
-    expect(wrapper.get('[data-testid="key-whitelist-summary"]').text()).toBe('已登记 1 · 可调用 0 · 需处理 1')
+    expect(requests.at(-1)?.path).toBe(`${applicationsPath}?limit=21&before=item-19`)
+    expect(page.findAll('.application-row')).toHaveLength(21)
+    expect(page.text()).toContain('未通过')
   })
 })

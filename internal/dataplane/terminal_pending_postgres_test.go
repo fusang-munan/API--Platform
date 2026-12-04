@@ -51,15 +51,7 @@ func TestTerminalPendingPostgres(t *testing.T) {
 		}
 	}
 	checkRun(1, 0)
-	r, err := usage.PendingAuditBacklog(f.ctx, f.db, f.provider, false, 1, 0, "")
-	if err != nil || r.TerminalMissing != 15 || r.TerminalEnabled || r.AutoSettle != 0 {
-		t.Fatalf("paged preview: %+v %v", r, err)
-	}
 	t.Setenv("NEBULA_TERMINAL_PENDING_POLICY", "known_only")
-	other, err := usage.ResolveProviderTerminalPending(f.ctx, f.db, uuid.New())
-	if err != nil || other.Resolved != 0 || other.Errors != 0 {
-		t.Fatalf("provider scope: %+v %v", other, err)
-	}
 	checkRun(1, 1)
 	assertBeichenGatewayMonth(t, f.ctx, f.db, "terminal-00", "0.0044", 1)
 	f.exec(t, `UPDATE gateway_calls SET finalized_at=now()-interval '20 seconds' WHERE request_id='terminal-13'`)
@@ -68,9 +60,9 @@ func TestTerminalPendingPostgres(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); usage.RunTerminalPending(ctx, f.db) }()
 	defer func() { cancel(); <-done }()
-	manual, err := usage.ResolveProviderTerminalPending(f.ctx, f.db, f.provider)
-	if err != nil || manual.Errors != 0 {
-		t.Fatalf("manual: %+v %v", manual, err)
+	sweep, err := usage.ResolveStaleTerminalPending(f.ctx, f.db, 0)
+	if err != nil || sweep.Errors != 0 {
+		t.Fatalf("concurrent sweep: %+v %v", sweep, err)
 	}
 	var remaining int
 	for {
@@ -174,7 +166,7 @@ func TestTerminalPendingOpenAIKnownCountersPostgres(t *testing.T) {
 	// The contradictory total row is evidence, not "no usage": it must stay
 	// in the manual queue instead of being written off as zero.
 	for _, want := range []int{2, 2, 2, 0} {
-		r, err := usage.ResolveProviderTerminalPending(f.ctx, f.db, f.provider)
+		r, err := usage.ResolveStaleTerminalPending(f.ctx, f.db, 0)
 		if err != nil || r.Resolved != want || r.Errors != 0 {
 			t.Fatalf("batch %+v want %d: %v", r, want, err)
 		}

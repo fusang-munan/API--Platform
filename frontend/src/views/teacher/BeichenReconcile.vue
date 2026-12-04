@@ -2,8 +2,7 @@
 import { computed, onBeforeUnmount, ref, shallowRef, useId, watch } from 'vue'
 import { teacherAPI } from '../../api/teacher'
 import { APIError, apiErrorMessage, sessionExpired } from '../../api/client'
-import type { BeichenReconcile, BeichenReconcileModel, BeichenReconcileSide, BeichenReconcileView, BeichenUsageRange, BeichenWebsiteSync } from '../../api/types'
-import PendingAuditCard from './PendingAuditCard.vue'
+import type { BeichenPendingSettlementStatus, BeichenReconcile, BeichenReconcileModel, BeichenReconcileSide, BeichenReconcileView, BeichenUsageRange, BeichenWebsiteSync } from '../../api/types'
 import BeichenRecentReceipts from './BeichenRecentReceipts.vue'
 import CompareBars from '../../components/CompareBars.vue'
 import CreditDonut from '../../components/CreditDonut.vue'
@@ -22,10 +21,20 @@ const ranges: Array<{ value: BeichenUsageRange; label: string }> = [
   { value: 'day', label: '当天' }, { value: 'month', label: '本月' }, { value: 'all', label: '总计' },
 ]
 const metric = ref<'tokens' | 'money'>('tokens')
-const report = shallowRef<BeichenReconcileView & Pick<BeichenReconcile, 'start' | 'end' | 'comparable_only'>>()
+const modelDetailsOpen = ref(false)
+const report = shallowRef<BeichenReconcileView & Pick<BeichenReconcile, 'start' | 'end' | 'comparable_only' | 'pending_settlement'>>()
 const strict = ref(false)
 const data = computed(() => strict.value ? report.value?.comparable_only : report.value)
 const coverage = computed(() => data.value?.coverage ?? report.value?.coverage)
+const settlement = computed(() => report.value?.pending_settlement)
+const settlementAlert = computed(() => {
+  const current = settlement.value
+  return Boolean(current && (current.state !== 'running' || current.overdue_calls || current.terminal_policy_paused))
+})
+const settlementLabels: Record<BeichenPendingSettlementStatus['state'], string> = {
+  running: '后台运行中', retrying: '后台正在重试', paused: '自动收口已暂停',
+  stale: '未收到近期扫描状态', failed: '最近一轮扫描失败，后台会再试', configuration_error: '证据等待期限配置无效',
+}
 const receiptView = ref(0)
 type UnmatchedRow = BeichenReconcile['unmatched_upstream'][number]
 const unmatchedRows = ref<UnmatchedRow[]>([])
@@ -66,6 +75,11 @@ const coverageLabels: Record<NonNullable<BeichenReconcile['coverage']['coverage_
 const exclusionLabels: Record<string, string> = {
   open_day: '账日尚未结束', incomplete_sync: '渠道未同步完整', stale: '账单已陈旧',
   missing_cost: '缺少实扣金额', incompatible_unit: '金额单位不可比',
+}
+const rejectionLabels: Record<string, string> = {
+  invalid_actual_cost: '实扣金额格式无效',
+  conflicting_cache_creation: '缓存写入计数冲突',
+  invalid_row_json: '流水结构无效',
 }
 const period = computed(() => {
   if (!report.value) return ''
@@ -154,6 +168,12 @@ function beijingDate(value: string, includeTime = false, includeSeconds = false)
     : '—'
 }
 
+function evidenceWindow(seconds: number) {
+  if (seconds % 3600 === 0) return `${formatTokens(seconds / 3600)} 小时`
+  if (seconds % 60 === 0) return `${formatTokens(seconds / 60)} 分钟`
+  return `${seconds} 秒`
+}
+
 function chartNumber(value: string | null | undefined) {
   if (value == null || value.trim() === '') return null
   const number = Number(value)
@@ -187,6 +207,7 @@ function clearUnmatchedAccess(message: string) {
     loading.value = false
     error.value = message
   }
+  if (report.value?.pending_settlement) report.value = { ...report.value, pending_settlement: undefined }
   clearUnmatched()
   unmatchedFailure.value = { cursor: '', page: 1, message }
 }
@@ -196,8 +217,8 @@ function accessDenied(error: unknown) {
 }
 
 function applyReconciliationPage(result: BeichenReconcile, cursor: string, page: number) {
-  const { start, end, coverage, totals, models, keys, comparable_only } = result
-  report.value = { start, end, coverage, totals, models, keys, comparable_only }
+  const { start, end, coverage, totals, models, keys, comparable_only, pending_settlement } = result
+  report.value = { start, end, coverage, totals, models, keys, comparable_only, pending_settlement }
   unmatchedRows.value = result.unmatched_upstream
   unmatchedTotal.value = result.unmatched_total
   unmatchedNextCursor.value = result.unmatched_next_cursor
@@ -263,6 +284,7 @@ function selectStrict(value: boolean) {
   strict.value = value
   clearUnmatched()
   if (report.value) void loadUnmatched('', 1)
+  else void load()
 }
 
 function nextUnmatchedPage() {
@@ -293,32 +315,55 @@ onBeforeUnmount(() => { summaryRequest?.abort(); unmatchedRequest?.abort() })
   <section class="beichen-stack reconcile" :aria-labelledby="titleId">
     <header class="beichen-toolbar reconcile-header">
       <h2 :id="titleId">北辰对账</h2>
-      <div class="beichen-toolbar-group">
-        <div class="range-switch" role="group" aria-label="对账时间范围">
-          <button v-for="item in ranges" :key="item.value" type="button" :aria-pressed="range === item.value" @click="range = item.value">{{ item.label }}</button>
-        </div>
-        <button type="button" class="button secondary" :disabled="loading" @click="load">{{ loading ? '读取中…' : '刷新对账' }}</button>
-      </div>
+      <button type="button" class="button secondary" :disabled="loading" @click="load">{{ loading ? '读取中…' : error ? '重试' : '刷新对账' }}</button>
     </header>
 
-    <div v-if="error" class="reconcile-error" role="alert">
-      <p>{{ error }}</p><button type="button" class="button secondary" @click="load">重试</button>
-    </div>
+    <p v-if="error" class="reconcile-error" role="alert">{{ error }}</p>
     <LoadingRegion :initial-loading="loading" variant="cards" label="正在读取北辰对账" :rows="2">
       <div v-if="report && coverage" class="beichen-stack reconcile-body">
-        <section class="beichen-card coverage-card" aria-label="范围与覆盖">
-          <div class="beichen-section-head">
-            <h3>范围与覆盖</h3>
+        <section class="beichen-card reconcile-verdict" aria-label="对账结论">
+          <p class="beichen-note">
+            {{ ranges.find(item => item.value === range)?.label }} · {{ strict ? '仅完整可比账日' : '全部已观察' }} ·
+            <template v-if="coverage.days_expected">渠道账日已同步 {{ formatTokens(coverage.days_present) }} / {{ formatTokens(coverage.days_expected) }}</template>
+            <template v-else>暂无应同步账日</template>
+          </p>
+          <p v-if="strict && !data" class="coverage-warning" role="status">当前范围无完整可比账日，金额差额不可比。</p>
+          <p v-else-if="empty" role="status">当前范围暂无对账记录。</p>
+          <p v-else-if="data && marginAvailable">
+            金额差额 <strong :class="marginClass(data.totals.money)">{{ margin(data.totals.money) }}</strong> 元
+          </p>
+          <p v-else class="coverage-warning">金额不可比。</p>
+          <p v-if="coverage.rejected_rows" class="coverage-warning">已隔离 {{ formatTokens(coverage.rejected_rows) }} 条异常流水。</p>
+        </section>
+        <p v-if="settlement" class="settlement-status" :class="{ 'coverage-warning': settlementAlert }"
+          :role="settlementAlert ? 'alert' : 'status'" aria-label="自动结算状态">
+          <strong>自动结算</strong>
+          <span v-if="settlement.state === 'retrying' && settlement.retrying_calls">后台将重试 {{ formatTokens(settlement.retrying_calls) }} 笔</span>
+          <span v-else>{{ settlementLabels[settlement.state] }}</span>
+          <span>{{ settlement.pending_calls ? `待处理 ${formatTokens(settlement.pending_calls)} 笔` : '当前无待处理调用' }}</span>
+          <span v-if="settlement.overdue_calls">到期未结 {{ formatTokens(settlement.overdue_calls) }} 笔</span>
+          <span v-if="settlement.state !== 'retrying' && settlement.retrying_calls">待重试 {{ formatTokens(settlement.retrying_calls) }} 笔</span>
+          <span v-if="settlement.terminal_policy_paused">缺终态收口已暂停</span>
+        </p>
+      </div>
+    </LoadingRegion>
+
+    <details class="reconcile-disclosure">
+      <summary>账日范围与覆盖</summary>
+      <section class="coverage-card" aria-label="范围与覆盖">
+          <div class="beichen-toolbar">
+            <div class="range-switch" role="group" aria-label="对账时间范围">
+              <button v-for="item in ranges" :key="item.value" type="button" :aria-pressed="range === item.value" @click="range = item.value">{{ item.label }}</button>
+            </div>
             <div class="range-switch" role="group" aria-label="账日口径">
               <button type="button" :aria-pressed="!strict" @click="selectStrict(false)">全部已观察</button>
               <button type="button" :aria-pressed="strict" @click="selectStrict(true)">仅完整可比账日</button>
             </div>
           </div>
+          <template v-if="report && coverage">
           <p class="beichen-note">{{ period }}。
-            <template v-if="strict">仅纳入已结束、应同步渠道账单齐全且未过期、金额符合比较条件的账日。</template>
-            <template v-else>汇总已取得的记录，可含今天、部分同步或仅一侧有记录的账日。</template>
+            <template v-if="strict">纳入已结束、账单齐全且金额可比的账日。</template>
           </p>
-          <p v-if="strict && !data" class="coverage-warning" role="status">当前范围无完整可比账日，金额差额不可比。以下为全部已观察的同步覆盖。</p>
 
           <dl class="coverage-days">
             <div>
@@ -332,36 +377,46 @@ onBeforeUnmount(() => { summaryRequest?.abort(); unmatchedRequest?.abort() })
           </dl>
           <div class="coverage-notes">
             <p v-if="coverage.missing_days?.length" class="coverage-warning">待同步日期 {{ coverage.missing_days.join('、') }}</p>
-            <details v-if="coverage.covered_dates?.length" class="coverage-dates">
-              <summary>查看渠道均已同步的日期</summary>
-              <p>{{ coverage.covered_dates.join('、') }}</p>
-            </details>
-            <details v-if="strict && data && report.coverage.eligible_dates?.length" class="coverage-dates">
-              <summary>纳入严格汇总的账日（{{ report.coverage.eligible_dates.length }} 天）</summary>
-              <p>{{ report.coverage.eligible_dates.join('、') }}</p>
-            </details>
-            <details v-if="report.coverage.excluded_days?.length" class="coverage-dates">
-              <summary>未纳入严格汇总的账日（{{ report.coverage.excluded_days.length }} 天）</summary>
-              <ul><li v-for="day in report.coverage.excluded_days" :key="day.date">{{ day.date }} · {{ day.reasons.map(reason => exclusionLabels[reason] ?? reason).join('、') }}</li></ul>
-            </details>
+            <p v-if="coverage.covered_dates?.length">渠道均已同步的日期 {{ coverage.covered_dates.join('、') }}</p>
+            <p v-if="strict && data && report.coverage.eligible_dates?.length">
+              纳入严格汇总的账日（{{ report.coverage.eligible_dates.length }} 天）{{ report.coverage.eligible_dates.join('、') }}
+            </p>
+            <div v-if="report.coverage.excluded_days?.length" class="coverage-dates">
+              <p>未纳入严格汇总的账日（{{ report.coverage.excluded_days.length }} 天）</p>
+              <ul><li v-for="day in report.coverage.excluded_days" :key="day.date">{{ day.date }} · {{ day.reasons.map(reason => exclusionLabels[reason] ?? '待核实').join('、') }}</li></ul>
+            </div>
           </div>
           <p v-if="coverage.key_usage_days" class="beichen-note">
             Key 公开用量覆盖 {{ coverage.key_usage_days }} 个渠道账日，模型明细已核对 {{ coverage.key_usage_model_days ?? 0 }} / {{ coverage.key_usage_days }}（{{ formatPercent(String((coverage.key_usage_model_days ?? 0) / coverage.key_usage_days)) }}）。
             <template v-if="coverage.stale_key_usage_days">{{ coverage.stale_key_usage_days }} 个渠道账日保留上次数据（已陈旧）。</template>
           </p>
-          <p v-if="coverage.rejected_rows" class="coverage-warning" role="status">
-            已隔离 {{ coverage.rejected_rows }} 条畸形官网流水（{{ coverage.rejection_reasons?.join('、') || '原因未知' }}）。有效流水仍用于归档或汇总，下轮自动重查。
+          <p v-if="coverage.rejected_rows" class="coverage-warning">
+            异常流水隔离原因 {{ [...new Set(coverage.rejection_reasons?.map(reason => rejectionLabels[reason] ?? '其他格式异常'))].join('、') || '未知' }}
           </p>
           <div v-if="data" class="coverage-facts">
             <span>可逐笔关联 {{ formatTokens(coverage.verified_matched_calls) }} 笔，其中本地 Token 四项完整 {{ formatTokens(coverage.verified_matched_complete_token_calls) }} 笔</span>
             <span :class="{ 'coverage-warning': data.totals.local.charged_tokens_missing_calls > 0 }">已扣款但 Token 不完整 {{ formatTokens(data.totals.local.charged_tokens_missing_calls) }} 笔</span>
-            <span :class="{ 'coverage-warning': coverage.pending_calls > 0 }">待核账请求 {{ formatTokens(coverage.pending_calls) }} 笔</span>
             <span :class="{ 'coverage-warning': coverage.unpriced_calls > 0 }">无报价调用 {{ formatTokens(coverage.unpriced_calls) }} 笔</span>
           </div>
-        </section>
+          <div v-if="settlement" class="coverage-facts beichen-note">
+            <span v-if="settlement.window_seconds && settlement.state !== 'paused' && settlement.state !== 'configuration_error'">
+              证据等待期 {{ evidenceWindow(settlement.window_seconds) }}
+            </span>
+            <span v-if="settlement.state === 'retrying' && settlement.next_retry_at">
+              最早重试 <time :datetime="settlement.next_retry_at">{{ beijingDate(settlement.next_retry_at, true) }}</time>（北京时间）
+            </span>
+            <span v-if="settlement.last_scan_at">
+              后台最近更新 <time :datetime="settlement.last_scan_at">{{ beijingDate(settlement.last_scan_at, true) }}</time>（北京时间）
+            </span>
+          </div>
+          </template>
+      </section>
+    </details>
 
-        <template v-if="data">
-          <section class="beichen-card reconcile-summary" aria-label="两侧 Token 与笔数">
+    <div v-if="report && coverage" class="beichen-stack reconcile-body">
+        <details v-if="data" class="reconcile-disclosure">
+          <summary>金额与 Token 明细</summary>
+          <section class="reconcile-summary" aria-label="两侧 Token 与笔数">
             <div class="beichen-section-head">
               <h3>两侧 Token 与笔数</h3>
               <p class="beichen-note">两侧各自汇总。即使账日完整，汇总 Token 也不能直接相减。</p>
@@ -382,7 +437,7 @@ onBeforeUnmount(() => { summaryRequest?.abort(); unmatchedRequest?.abort() })
             </div>
           </section>
 
-          <section class="beichen-card reconcile-summary" aria-label="金额与可比状态">
+          <section class="reconcile-summary" aria-label="金额与可比状态">
             <h3>金额与可比状态</h3>
             <div class="beichen-summary reconcile-money-kpis">
               <div class="beichen-stat" data-kpi="student-yuan">
@@ -393,7 +448,7 @@ onBeforeUnmount(() => { summaryRequest?.abort(); unmatchedRequest?.abort() })
               <div class="beichen-stat" data-kpi="actual-yuan" :data-source="data.totals.upstream.source">
                 <span>北辰实扣</span><strong>{{ actualAmount(data.totals.upstream, data.totals.money.actual_yuan) }}</strong>
                 <small v-if="sourceLabel(data.totals.upstream)">{{ sourceLabel(data.totals.upstream) }}</small>
-                <small v-if="data.totals.upstream.mixed_units">各币种分别列出，见渠道明细。</small>
+                <small v-if="data.totals.upstream.mixed_units">见渠道明细。</small>
               </div>
               <div class="beichen-stat" data-kpi="margin-yuan">
                 <span>金额差额</span>
@@ -405,20 +460,16 @@ onBeforeUnmount(() => { summaryRequest?.abort(); unmatchedRequest?.abort() })
                 <small v-else>缺少用于比较的实扣金额或账单覆盖。</small>
               </div>
             </div>
-            <p class="beichen-note">基础成本 {{ yuan(data.totals.money.base_yuan) }} {{ moneyUnit }}<template v-if="marginAvailable && data.totals.money.margin_rate != null"> · 差额率 {{ formatPercent(data.totals.money.margin_rate) }}</template>。学校承担只统计超过学生额度上限的部分。</p>
+            <p class="beichen-note">基础成本 {{ yuan(data.totals.money.base_yuan) }} {{ moneyUnit }}<template v-if="marginAvailable && data.totals.money.margin_rate != null"> · 差额率 {{ formatPercent(data.totals.money.margin_rate) }}</template>。学校承担含超过学生额度上限的部分和关账后核实的成本。</p>
             <p v-if="coverage.multiplier_mixed" class="coverage-warning">当前范围包含不同学校扣费倍率，不能统一按 1.10 倍推算差额。</p>
           </section>
-        </template>
+        </details>
 
-        <template v-if="data">
-        <div v-if="empty" class="beichen-empty" role="status">
-          <strong>当前范围暂无对账记录</strong>
-          <span v-if="data.coverage.coverage_kind !== 'full'">请在「模型管理」选中此供应商并同步，完成后返回点击「刷新对账」。</span>
-          <span v-else-if="range !== 'all'">账单已同步，可切换到「总计」查看其他账日。</span>
-          <span v-else>账单已同步，当前没有记录可对账。</span>
-        </div>
+        <details v-if="data && (models.length || keys.length)" class="reconcile-disclosure model-reconciliation"
+          :open="modelDetailsOpen" @toggle="modelDetailsOpen = ($event.currentTarget as HTMLDetailsElement).open">
+        <summary>模型与渠道明细</summary>
         <template v-if="models.length">
-          <div class="compare-grid reconcile-donuts">
+          <div v-if="modelDetailsOpen" class="compare-grid reconcile-donuts">
             <section class="compare-card">
               <h3>本地 Token 模型占比</h3>
               <CreditDonut v-if="data.totals.local.tokens > 0" :segments="localSegments" :total="data.totals.local.tokens" label="本地 Token 模型占比" unit="Token" />
@@ -439,7 +490,7 @@ onBeforeUnmount(() => { summaryRequest?.abort(); unmatchedRequest?.abort() })
                 <button type="button" :aria-pressed="chartMetric === 'money'" :disabled="currencyMismatch" @click="metric = 'money'">金额对比</button>
               </div>
             </div>
-            <CompareBars :categories="bars.categories" :left="bars.left" :right="bars.right" :left-label="chartMetric === 'tokens' ? '本地 Token' : '学生已扣'" :right-label="chartMetric === 'tokens' ? '北辰 Token' : '北辰实扣'" :value-formatter="chartMetric === 'tokens' ? formatTokens : yuan" :unit="chartMetric === 'tokens' ? 'Token' : moneyUnit" />
+            <CompareBars v-if="modelDetailsOpen" :categories="bars.categories" :left="bars.left" :right="bars.right" :left-label="chartMetric === 'tokens' ? '本地 Token' : '学生已扣'" :right-label="chartMetric === 'tokens' ? '北辰 Token' : '北辰实扣'" :value-formatter="chartMetric === 'tokens' ? formatTokens : yuan" :unit="chartMetric === 'tokens' ? 'Token' : moneyUnit" />
           </section>
 
           <section class="beichen-card reconcile-detail">
@@ -513,15 +564,14 @@ onBeforeUnmount(() => { summaryRequest?.abort(); unmatchedRequest?.abort() })
                 <tr v-for="row in keys" :key="row.credential_id">
                   <th scope="row">
                     {{ channelLabel(row) }}
-                    <small v-if="row.upstream.website_key_ids?.length" class="beichen-note model-channel">
+                    <small v-if="row.upstream.website_key_ids?.length && (row.upstream.website_keys?.length ?? 0) <= 1" class="beichen-note model-channel">
                       官网 Key {{ row.upstream.website_key_ids.join('、') }}
                     </small>
-                    <details v-if="(row.upstream.website_keys?.length ?? 0) > 1" class="beichen-note">
-                      <summary>各官网 Key 的金额</summary>
+                    <div v-if="(row.upstream.website_keys?.length ?? 0) > 1" class="beichen-note model-channel">
                       <div v-for="key in row.upstream.website_keys" :key="key.website_key_id">
                         官网 Key {{ key.website_key_id }} · {{ formatTokens(key.requests) }} 笔 · {{ originalAmounts(key.amounts) || '—' }}
                       </div>
-                    </details>
+                    </div>
                   </th>
                   <td class="numeric-cell" data-label="本地 Token">{{ formatTokens(reportedTokens(row.local)) }}</td>
                   <td class="numeric-cell" data-label="北辰 Token">{{ formatTokens(reportedTokens(row.upstream)) }}</td>
@@ -542,10 +592,11 @@ onBeforeUnmount(() => { summaryRequest?.abort(); unmatchedRequest?.abort() })
           </div>
           <p v-else class="beichen-empty">当前范围暂无按渠道 Key 汇总的记录。</p>
         </section>
-        </template>
-        <section class="beichen-card reconcile-detail" aria-label="尚未关联到已验证扣款的北辰流水">
-          <h3>尚未关联到已验证扣款的北辰流水</h3>
-          <p class="beichen-note">超时或待核的请求仍可能有本地调用记录。这里只列已归档的流水。</p>
+        </details>
+        <details class="reconcile-disclosure">
+          <summary>未关联流水 <small v-if="unmatchedTotal">{{ formatTokens(unmatchedTotal) }} 笔</small></summary>
+          <section class="reconcile-detail" aria-label="尚未关联到已验证扣款的北辰流水">
+          <p class="beichen-note">列表仅含已归档且尚未关联到已验证本地扣款的流水。</p>
           <p v-if="unmatchedFailure" class="coverage-warning" role="alert">
             {{ unmatchedFailure.message }}
             <button type="button" @click="retryUnmatchedPage">{{ unmatchedFailure.restart ? '从第一页刷新' : '重试本页' }}</button>
@@ -577,13 +628,12 @@ onBeforeUnmount(() => { summaryRequest?.abort(); unmatchedRequest?.abort() })
           </div>
           <p v-else-if="unmatchedLoading" class="beichen-note" role="status">读取未关联流水中…</p>
           <p v-else-if="!unmatchedFailure" class="beichen-note">所选账日的已归档流水中暂无未关联记录。仅有日汇总的调用无法逐笔核对。</p>
-        </section>
-      </div>
-    </LoadingRegion>
+          </section>
+        </details>
+    </div>
     <BeichenRecentReceipts :key="providerId + ':' + receiptView" :provider-id="providerId"
       :website-sync="websiteSync" :website-sync-loading="websiteSyncLoading"
       @refresh-overview="emit('refreshOverview')" @access-lost="clearUnmatchedAccess" />
-    <PendingAuditCard :key="providerId" :provider-id="providerId" @settled="load" />
   </section>
 </template>
 
@@ -591,6 +641,15 @@ onBeforeUnmount(() => { summaryRequest?.abort(); unmatchedRequest?.abort() })
 .reconcile-header h2 { margin: 0; font-size: 20px; }
 .reconcile { gap: 12px; }
 .reconcile-body { gap: 12px; }
+.reconcile-verdict { display: grid; gap: 6px; padding-block: 12px; }
+.reconcile-verdict p { margin: 0; }
+.reconcile-disclosure { min-width: 0; border-block-end: 1px solid var(--line); padding-inline: 12px; }
+.reconcile-disclosure > summary { padding-block: 10px; cursor: pointer; font-weight: 650; }
+.reconcile-disclosure > summary small { margin-inline-start: 4px; color: var(--ink-soft); font-weight: 400; white-space: nowrap; }
+.reconcile-disclosure[open] { padding-block-end: 12px; }
+.model-reconciliation > :not(summary) { margin-block-start: 8px; }
+.settlement-status { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; padding: 8px 12px; border-inline-start: 2px solid currentColor; color: var(--ink-soft); font-size: 12px; }
+.settlement-status time { font-variant-numeric: tabular-nums; }
 .reconcile-summary { display: grid; gap: 8px; padding-block: 12px; }
 .reconcile-summary h3, .reconcile-summary p { margin: 0; }
 .reconcile-token-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -599,8 +658,7 @@ onBeforeUnmount(() => { summaryRequest?.abort(); unmatchedRequest?.abort() })
 .token-value { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: 6px; }
 .reconcile .positive { color: #16765e; }
 .reconcile .negative { color: #b4233d; }
-.reconcile-error { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border-radius: 12px; background: #fff0f1; color: #b4233d; }
-.reconcile-error p { margin: 0; }
+.reconcile-error { margin: 0; padding: 12px 16px; border-radius: 12px; background: #fff0f1; color: #b4233d; }
 .coverage-card { display: grid; gap: 8px; padding-block: 12px; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .coverage-card h3, .coverage-card p, .coverage-days { margin: 0; }
 .coverage-days { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
@@ -610,7 +668,6 @@ onBeforeUnmount(() => { summaryRequest?.abort(); unmatchedRequest?.abort() })
 .coverage-days small { font-size: 11px; font-weight: 400; }
 .coverage-facts, .coverage-notes { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .coverage-notes:empty { display: none; }
-.coverage-dates summary { cursor: pointer; width: fit-content; }
 .coverage-dates ul { margin-block: 4px 0; }
 .coverage-warning { color: #8a5b10; }
 .compare-section { display: grid; gap: 16px; }
@@ -650,7 +707,7 @@ onBeforeUnmount(() => { summaryRequest?.abort(); unmatchedRequest?.abort() })
   .reconcile-row-status { justify-items: end; }
 }
 @media (max-width: 480px) {
-  .reconcile-header > *, .reconcile-header .beichen-toolbar-group { width: 100%; }
+  .range-switch { flex-wrap: wrap; }
   .coverage-days small { display: block; }
   .reconcile-money-kpis { grid-template-columns: 1fr; }
   .reconcile-donuts :deep(.credit-chart) { grid-template-columns: 1fr; }

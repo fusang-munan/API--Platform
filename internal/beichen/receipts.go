@@ -40,7 +40,9 @@ JOIN beichen_receipt_active_bindings a ON a.credential_id=c.beichen_dispatch_cre
  AND a.upstream_key_id=c.beichen_receipt_api_key_id AND a.updated_at=c.beichen_receipt_panel_revision
 WHERE c.beichen_dispatch_kind='beichen'
  AND (c.beichen_state='pending_review' OR
-      (c.beichen_state='charged' AND c.created_at >= now()-interval '7 days'))
+      (c.beichen_state='charged' AND (c.created_at >= now()-interval '7 days' OR EXISTS (
+        SELECT 1 FROM beichen_pending_settlements t WHERE t.call_id=c.id AND t.state='insufficient_evidence'
+          AND t.completed_at>=now()-interval '7 days'))))
  AND NOT EXISTS (SELECT 1 FROM beichen_call_receipts linked WHERE linked.call_id=c.id)
  AND c.beichen_receipt_response_id IS NOT NULL AND c.beichen_receipt_api_key_id IS NOT NULL
  AND NOT c.beichen_receipt_conflict AND c.sent_at IS NOT NULL AND c.finalized_at IS NOT NULL`

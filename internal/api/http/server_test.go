@@ -169,6 +169,8 @@ func TestBeichenTeacherRoutesRequireLogin(t *testing.T) {
 		{http.MethodGet, "/api/v1/teacher/model-usage"},
 		{http.MethodGet, base + "/reconciliation"},
 		{http.MethodGet, base + "/reconciliation/calls"},
+		{http.MethodPost, base + "/pending-audit"},
+		{http.MethodPost, base + "/resolve-terminal-pending"},
 		{http.MethodGet, base + "/diagnostics"},
 		{http.MethodGet, base + "/receipts"},
 		{http.MethodGet, base + "/keys"},
@@ -187,6 +189,9 @@ func TestBeichenTeacherRoutesRequireLogin(t *testing.T) {
 		server.Handler().ServeHTTP(response, httptest.NewRequest(route.method, "https://school.example"+route.path, nil))
 		if response.Code != http.StatusUnauthorized {
 			t.Errorf("%s %s = %d, want 401", route.method, route.path, response.Code)
+		}
+		if response.Header().Get("Cache-Control") != "private, no-store" {
+			t.Errorf("%s %s = %q, want private, no-store", route.method, route.path, response.Header().Get("Cache-Control"))
 		}
 	}
 }

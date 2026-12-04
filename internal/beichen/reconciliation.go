@@ -149,11 +149,12 @@ const (
 type ReconciliationReport struct {
 	ReportPeriod
 	ReconciliationView
-	ComparableOnly      *ReconciliationView    `json:"comparable_only"`
-	UnmatchedUpstream   []UnmatchedUpstreamRow `json:"unmatched_upstream"`
-	UnmatchedTotal      int64                  `json:"unmatched_total"`
-	UnmatchedNextCursor *string                `json:"unmatched_next_cursor"`
-	UnmatchedScope      string                 `json:"unmatched_scope"`
+	ComparableOnly      *ReconciliationView           `json:"comparable_only"`
+	PendingSettlement   usage.PendingSettlementStatus `json:"pending_settlement"`
+	UnmatchedUpstream   []UnmatchedUpstreamRow        `json:"unmatched_upstream"`
+	UnmatchedTotal      int64                         `json:"unmatched_total"`
+	UnmatchedNextCursor *string                       `json:"unmatched_next_cursor"`
+	UnmatchedScope      string                        `json:"unmatched_scope"`
 }
 
 // grouping=0 按凭据和别名解析后的模型，grouping=1 按凭据，grouping=3 为总计。
@@ -163,7 +164,9 @@ const reconciliationSQL = reportAttributionSQL + `,
    c.student_credits,c.billing_state,c.credit_milli,
    CASE WHEN c.student_credits IS NOT NULL THEN c.school_absorbed_credits END AS settled_school_credits,
    COALESCE(c.beichen_base_credits, (c.pricing_detail->>'base_credits')::numeric) AS recorded_base_credits,
-   COALESCE(c.actual_credits, c.beichen_credit_exact) AS full_charge_credits
+   CASE WHEN c.pricing_detail->>'amount_source' IS DISTINCT FROM 'insufficient_evidence_closed'
+     THEN COALESCE(c.actual_credits, c.beichen_credit_exact) END AS full_charge_credits,
+   c.pricing_detail->>'amount_source' AS amount_source
 ` + reportCallsFromSQL + `,
 usage_scope AS (
  SELECT $1::uuid AS provider_id,$4::text::date AS first_day,$5::text::date AS end_day,
@@ -193,7 +196,8 @@ rejection_summary AS (
  WHERE a.beichen_state = 'charged' AND NOT a.beichen_receipt_conflict
 ), priced_calls AS (
  SELECT a.*, COALESCE(alias.school_model, a.model) AS school_model,
-   CASE WHEN a.tokens_complete AND a.beichen_state IS DISTINCT FROM 'pending_review' THEN
+   CASE WHEN a.tokens_complete AND a.beichen_state IS DISTINCT FROM 'pending_review'
+     AND a.amount_source IS DISTINCT FROM 'insufficient_evidence_closed' THEN
    beichen_weighted_tokens(a.input_tokens::bigint, a.output_tokens::bigint, a.cache_read_tokens, a.cache_write_tokens,
      p.upstream_input, p.upstream_output, p.upstream_cache_read, p.upstream_cache_write)
    END AS estimated_weight
@@ -513,6 +517,9 @@ func (s *Service) ReconciliationPage(ctx context.Context, providerID uuid.UUID, 
 		return ReconciliationReport{}, err
 	}
 	report, err := readReconciliationPage(ctx, tx, providerID, period, now, scope, cursor)
+	if err == nil {
+		report.PendingSettlement, err = usage.ReadPendingSettlementStatus(ctx, tx, providerID)
+	}
 	if err == nil {
 		err = tx.Commit()
 	}
