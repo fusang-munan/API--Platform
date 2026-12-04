@@ -1,6 +1,7 @@
-import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount, RouterLinkStub } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
+import { routeLocationKey } from 'vue-router'
 import type { Provider, ProviderCredential } from '../../api/types'
 import BeichenReconcile from './BeichenReconcile.vue'
 import TeacherProviders from './TeacherProviders.vue'
@@ -15,7 +16,10 @@ vi.mock('../../api/client', async importOriginal => ({
   ...await importOriginal<typeof import('../../api/client')>(),
   ...channelAPI,
 }))
-const Dialog = defineComponent({ props: ['open', 'title'], template: '<section v-if="open" role="dialog" :aria-label="title"><slot /></section>' })
+const Dialog = defineComponent({
+  props: ['open', 'title'], inheritAttrs: false, emits: ['update:open', 'close-auto-focus'],
+  template: '<slot name="trigger" /><section v-if="open" role="dialog" :aria-label="title"><slot /></section>',
+})
 enableAutoUnmount(afterEach)
 
 function provider(id: string, baseUrl = 'https://api.beichenapi.com'): Provider {
@@ -28,13 +32,25 @@ function provider(id: string, baseUrl = 'https://api.beichenapi.com'): Provider 
 function view() {
   return mount(TeacherProviders, {
     attachTo: document.body,
-    global: { stubs: { AppDialog: Dialog, BeichenSchoolModels: true, BeichenReconcile: true } },
+    global: {
+      provide: { [routeLocationKey as symbol]: { name: 'teacher-providers', query: {} } },
+      stubs: { AppDialog: Dialog, RouterLink: RouterLinkStub, BeichenReconcile: true },
+    },
   })
 }
 
 beforeEach(() => {
   for (const mock of Object.values({ ...api, ...channelAPI })) mock.mockReset()
 })
+
+function button(wrapper: ReturnType<typeof view>, label: string) {
+  return wrapper.findAll('button').find(item => item.text() === label)!
+}
+
+async function openSettings(wrapper: ReturnType<typeof view>) {
+  await button(wrapper, '供应商设置').trigger('click')
+  await flushPromises()
+}
 
 describe('渠道切换向导', () => {
   const credential = (id: string, label: string, status: ProviderCredential['status']) => ({
@@ -96,6 +112,7 @@ describe('渠道切换向导', () => {
     })
     const wrapper = view()
     await flushPromises()
+    await openSettings(wrapper)
     await wrapper.findAll('button').find(button => button.text() === '渠道切换向导')!.trigger('click')
     await flushPromises()
     const dialog = wrapper.get('[aria-label="渠道切换向导"]')
@@ -151,6 +168,7 @@ describe('渠道切换向导', () => {
     api.updateProviderCredential.mockResolvedValue(oldKey)
     const wrapper = view()
     await flushPromises()
+    await openSettings(wrapper)
     await wrapper.findAll('button').find(button => button.text() === '渠道切换向导')!.trigger('click')
     await flushPromises()
     const dialog = wrapper.get('[aria-label="渠道切换向导"]')
@@ -167,7 +185,7 @@ describe('渠道切换向导', () => {
 })
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers() })
 
-describe('北辰供应商行', () => {
+describe('供应商对账与设置', () => {
   it('按渠道创建、更新和移除模型别名', async () => {
     api.providers.mockResolvedValue([{ ...provider('north'), credentials: [
       { id: 'first', provider_id: 'north', label: '渠道一', status: 'active', credential_configured: true, created_at: '', updated_at: '' },
@@ -180,6 +198,7 @@ describe('北辰供应商行', () => {
     vi.spyOn(window, 'confirm').mockReturnValue(true)
     const wrapper = view()
     await flushPromises()
+    await openSettings(wrapper)
     await wrapper.findAll('button').find(node => node.text() === '模型别名')!.trigger('click')
     await flushPromises()
     const dialog = wrapper.get('[aria-label="北辰模型别名"]')
@@ -205,104 +224,86 @@ describe('北辰供应商行', () => {
     ])
   })
 
-  it('分 Key 列出目录差异并提示换 Key 和补分组', async () => {
-    api.providers.mockResolvedValue([provider('north')])
-    api.beichenOverview.mockResolvedValue({ model_catalog: [
-      { model: 'tiered', price_state: 'conditional', price_covered: true },
-    ], comparison: [], catalog_differences: [
-      { credential_id: 'first', label: '渠道一', state: 'compared', group_id: 7,
-        checked_at: '2026-11-20T00:00:00Z', website_only: ['only-on-website'], key_only: ['only-on-key'] },
-      { credential_id: 'second', label: '渠道二', state: 'unverified', group_id: null,
-        checked_at: null, website_only: [], key_only: [] },
-    ] })
-    const wrapper = view()
-    await flushPromises()
-    const panel = wrapper.get('.catalog-differences')
-    expect(panel.get('summary').text()).toBe('目录差异')
-    expect(panel.text()).toContain('网页有 Key 无（1）')
-    expect(panel.text()).toContain('Key 有 网页无（1）')
-    expect(panel.text()).toContain('更换为能访问这些模型的 Key')
-    expect(panel.text()).toContain('补齐分组')
-    expect(panel.text()).toContain('待核对')
-    expect(panel.findAll('li').map(item => item.text())).toEqual(['only-on-website', 'only-on-key'])
-    expect(wrapper.get('[aria-label="北辰供应商概览"]').text()).toContain('缺价模型 0 个')
-  })
-
-  it('每个北辰供应商都有对账对比入口，跳到对应的既有对账视图', async () => {
+  it('默认只显示选中的北辰对账，可切换含历史账单的停用供应商', async () => {
     api.providers.mockResolvedValue([
-      provider('north-a'), provider('north-b', 'https://api.beichenapi.com/v1/'), provider('other', 'https://example.test'),
+      provider('other', 'https://example.test'), provider('north-a'),
+      { ...provider('north-b', 'https://api.beichenapi.com/v1/'), status: 'inactive' },
     ])
-    api.beichenOverview.mockResolvedValue({ model_catalog: [], comparison: [] })
     const wrapper = view()
     await flushPromises()
-    const [first, second, other] = wrapper.findAll('article.provider-row')
-    expect(first.get('a').text()).toBe('对账对比')
-    const link = second.get('a')
-    expect(link.text()).toBe('对账对比')
-    expect(link.attributes('href')).toBe('#beichen-reconcile-north-b')
-    expect(other.find('a').exists()).toBe(false)
+    const select = wrapper.get('.provider-toolbar').get('select')
+    expect(select.element.value).toBe('north-a')
+    expect(select.findAll('option').map(option => option.text())).toEqual(['other', 'north-a', 'north-b（已停用）'])
+    expect(wrapper.findAllComponents(BeichenReconcile)).toHaveLength(1)
+    expect(wrapper.getComponent(BeichenReconcile).props('providerId')).toBe('north-a')
+    expect(button(wrapper, '供应商设置').attributes('aria-expanded')).toBe('false')
+    expect(wrapper.find('a').exists()).toBe(false)
+    expect(wrapper.text()).not.toMatch(/对账对比|网页登录|目录差异|官网 Key 清单/)
+    expect(api.beichenOverview).not.toHaveBeenCalled()
+    expect(channelAPI.post).not.toHaveBeenCalled()
+    select.element.focus()
+    await select.setValue('north-b')
+    expect(document.activeElement).toBe(select.element)
+    expect(wrapper.findAllComponents(BeichenReconcile)).toHaveLength(1)
+    expect(wrapper.getComponent(BeichenReconcile).props('providerId')).toBe('north-b')
+    await select.setValue('other')
     expect(wrapper.findComponent(BeichenReconcile).exists()).toBe(false)
-    await link.trigger('click')
-    const region = second.get('#beichen-reconcile-north-b')
-    expect(region.findComponent(BeichenReconcile).props('providerId')).toBe('north-b')
-    expect(document.activeElement).toBe(region.element)
-    expect(first.findComponent(BeichenReconcile).exists()).toBe(false)
-    expect(api.beichenOverview.mock.calls.map(([id]) => id)).toEqual(['north-a', 'north-b'])
+    expect(wrapper.text()).toContain('当前供应商没有北辰对账')
   })
 
-  it('只在北辰供应商行显示网页登录入口', async () => {
-    api.providers.mockResolvedValue([provider('north'), provider('other', 'https://example.test')])
-    api.beichenOverview.mockResolvedValue({ model_catalog: [], comparison: [] })
-    const wrapper = view()
-    await flushPromises()
-    const [north, other] = wrapper.findAll('article.provider-row')
-    expect(north.findAll('button').some(button => button.text() === '网页登录')).toBe(true)
-    expect(other.findAll('button').some(button => button.text() === '网页登录')).toBe(false)
-  })
-
-  it('逐供应商显示北京时间当天待核笔数和去重后的缺价模型数', async () => {
-    vi.useFakeTimers({ toFake: ['Date'] })
-    vi.setSystemTime(new Date('2026-11-19T17:00:00Z'))
-    api.providers.mockResolvedValue([provider('north-a'), provider('north-b')])
-    api.beichenOverview.mockResolvedValueOnce({
-      comparison: [{ pending_review_calls: 2 }, { pending_review_calls: 3 }, { pending_review_calls: null }],
-      model_catalog: [
-        { model: 'lab/missing', price_state: 'missing' }, { model: 'LAB/Missing', price_state: 'missing' },
-        { model: 'lab/mixed', price_state: 'mixed', blockers: [{ code: 'missing_price' }] },
-        { model: 'lab/mixed-active', price_state: 'mixed' },
-        { model: 'lab/conditional', price_state: 'conditional' }, { model: 'lab/priced', price_state: 'manual' },
-        { model: 'lab/retired', retired: true, credential_ids: ['retired-key'], price_state: 'missing' },
-      ],
-      models: [
-        { model: 'lab/mixed-active', mode: 'follow', price_status: 'confirmed' },
-        { model: 'lab/mixed-active', mode: 'follow', price_status: 'not_listed' },
-      ],
-    }).mockResolvedValueOnce({
-      comparison: [{ pending_review_calls: 0 }], model_catalog: [{ model: 'lab/priced', price_state: 'confirmed' }],
+  it('设置只读取所选北辰，保留模型管理深链接、未知状态和维护入口', async () => {
+    const north = { ...provider('north-b'), last_catalog_sync: {
+      provider_id: 'north-b', provider_name: 'north-b', synced: 12, synced_at: '2026-11-20T09:00:00Z',
+    } }
+    api.providers.mockResolvedValue([provider('north-a'), north, provider('other', 'https://example.test')])
+    api.beichenOverview.mockRejectedValueOnce(new Error('概览暂不可用')).mockResolvedValueOnce({
+      catalog_differences: [{ label: '只在模型管理展示' }],
     })
     const wrapper = view()
     await flushPromises()
-    const [first, second] = wrapper.findAll('[aria-label="北辰供应商概览"]')
-    expect(first.text()).toContain('今日待核 5 笔')
-    expect(first.text()).toContain('缺价模型 3 个')
-    expect(second.text()).toContain('今日待核 0 笔')
-    expect(second.text()).toContain('缺价模型 0 个')
-    expect(api.beichenOverview.mock.calls).toEqual([['north-a', '2026-11-20'], ['north-b', '2026-11-20']])
+    await wrapper.get('.provider-toolbar select').setValue('north-b')
+    await openSettings(wrapper)
+    const settings = wrapper.get('[aria-label="北辰供应商设置"]')
+    expect(api.beichenOverview).toHaveBeenCalledExactlyOnceWith('north-b', expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/))
+    expect(settings.text()).toContain('Key 数 —')
+    expect(settings.text()).toContain('最近目录同步')
+    expect(settings.text()).toContain('17:00')
+    expect(settings.get('[role="alert"]').text()).toContain('读取供应商设置状态失败')
+    expect(wrapper.getComponent(BeichenReconcile).props('providerId')).toBe('north-b')
+    expect(button(wrapper, '网页登录').exists()).toBe(true)
+    const links = settings.findAllComponents(RouterLinkStub)
+    expect(links).toHaveLength(1)
+    expect(links[0].text()).toBe('查看模型')
+    expect(links[0].props('to')).toEqual({ name: 'teacher-models', query: { provider_id: 'north-b' } })
+    await button(wrapper, '重试设置状态').trigger('click')
+    await flushPromises()
+    expect(settings.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toMatch(/目录差异|只在模型管理展示|官网 Key 清单/)
+    expect(channelAPI.post).not.toHaveBeenCalled()
+
+    await wrapper.get('.provider-toolbar select').setValue('other')
+    expect(wrapper.text()).not.toMatch(/网页登录|渠道切换向导|模型别名/)
+    const ordinary = wrapper.get('[aria-label="普通供应商设置"]')
+    expect(ordinary.text()).toContain('https://example.test')
+    await ordinary.get('input').setValue('无匹配')
+    expect(ordinary.text()).toContain('没有符合筛选条件的供应商')
+    await ordinary.get('input').setValue('')
+    await button(wrapper, '编辑').trigger('click')
+    expect(wrapper.get('[aria-label="编辑供应商"]').text()).toContain('Base URL')
   })
 
-  it('摘要缺失或读取失败时只隐藏统计，保留对账入口', async () => {
-    api.providers.mockResolvedValue([provider('north-a'), provider('north-b')])
-    api.beichenOverview.mockResolvedValueOnce({
-      comparison: [{ pending_review_calls: null }], model_catalog: [{ model: 'lab/unknown' }],
-    }).mockRejectedValueOnce(new Error('概览暂不可用'))
+  it('供应商读取失败可重试，空列表仍可通过设置添加供应商', async () => {
+    api.providers.mockRejectedValueOnce(new Error('服务暂不可用')).mockResolvedValueOnce([])
     const wrapper = view()
     await flushPromises()
-    const overviews = wrapper.findAll('[aria-label="北辰供应商概览"]')
-    expect(overviews).toHaveLength(2)
-    for (const overview of overviews) {
-      expect(overview.text()).not.toContain('今日待核')
-      expect(overview.text()).not.toContain('缺价模型')
-      expect(overview.get('a').text()).toBe('对账对比')
-    }
+    expect(wrapper.text()).toContain('读取供应商失败')
+    expect(wrapper.text()).not.toContain('还没有供应商')
+    await button(wrapper, '重试供应商').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('还没有供应商')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    await openSettings(wrapper)
+    await button(wrapper, '添加供应商').trigger('click')
+    expect(wrapper.find('[aria-label="创建供应商"]').exists()).toBe(true)
   })
 })

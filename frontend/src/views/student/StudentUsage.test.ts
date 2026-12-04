@@ -278,6 +278,7 @@ describe('StudentUsage', () => {
 
     expect(request.mock.calls.map(([url]) => url)).toEqual(['/api/v1/student/usage?month=2026-11'])
     expect(wrapper.get('h1').text()).toBe('2026 年 11 月个人用量')
+    expect(wrapper.text()).not.toMatch(/100\s*积分\s*[=＝]\s*1\s*元/)
     expect(wrapper.get('input[type="month"]').attributes('max')).toBe('2026-11')
     expect(wrapper.find('.range-switch').exists()).toBe(false)
     expect(wrapper.find('.usage-recent-list').exists()).toBe(false)
@@ -285,7 +286,7 @@ describe('StudentUsage', () => {
     expect(stat('used')).toBe('0.00080000000000003')
     expect(stat('pending')).toBe('0.375')
     expect(stat('available')).toBe('199.62419999999999997')
-    expect(wrapper.get('a[href="student-models"]').text()).toBe('到模型广场添加模型')
+    expect(wrapper.get('a[href="student-models"]').text()).toBe('到模型广场申请模型')
 
     const table = wrapper.get('[data-testid="student-model-summary"]')
     expect(table.element.closest('details')?.open).toBe(false)
@@ -683,7 +684,7 @@ describe('StudentUsage', () => {
     }
   })
 
-  it('only looks up a receipt when submitted in the dialog and displays its amount, all Token fields and reason', async () => {
+  it('only looks up a submitted receipt and displays credits, settlement details and Token evidence', async () => {
     mountUsage(currentUsage)
     await flushPromises()
     expect(document.querySelector('[role="dialog"]')).toBeNull()
@@ -699,11 +700,19 @@ describe('StudentUsage', () => {
     const detail = modal.get('[data-testid="receipt-result"]')
     expect(detail.get('time').attributes('datetime')).toBe(callReceipt.created_at)
     expect(detail.get('time').text()).toContain('00:08:10')
-    expect(detail.findAll('.usage-receipt-meta dd').map(cell => cell.text()).filter((_, index) => index !== 2)).toEqual([
-      '文本模型', callReceipt.request_id, '1.1 积分 回执补记', '1.000', '1.10', '0.011',
-      'receipt_actual_cost（北辰实扣回执折算）', 'receipt_actual_cost（北辰实扣回执折算）',
-      '已扣费（已结算）', '北辰实扣回执折算', '无', '已完成', '北辰', '已用回执补记',
+    const fields = detail.findAll('.usage-receipt-meta > div').filter(field => !field.find('time').exists())
+    expect(fields.map(field => [field.get('dt').text(), field.get('dd').text()])).toEqual([
+      ['模型', '文本模型'],
+      ['请求编号', callReceipt.request_id],
+      ['已扣积分', '1.1 积分'],
+      ['结算状态', '已扣费（已结算）'],
+      ['复核状态', '已完成'],
+      ['回执状态', '已用回执补记'],
     ])
+    expect(detail.text()).not.toMatch(/人民币|北辰余额单位|actual_cost|学校倍率|基础积分|扣分依据/)
+    expect(detail.text()).not.toContain(callReceipt.actual_cost)
+    expect(detail.text()).not.toContain(callReceipt.school_multiplier)
+    expect(detail.get('.usage-receipt-detail').attributes('open')).toBeUndefined()
     expect(detail.findAll('.usage-receipt-tokens dd').map(cell => cell.text())).toEqual([
       '9,007,199,254,740,993', '3', '0', '未回报', '9,007,199,254,740,996',
     ])
@@ -769,7 +778,37 @@ describe('StudentUsage', () => {
     expect(detail.text()).toContain('暂无匹配回执')
     expect(detail.get('.usage-evidence').text()).toContain('分项用量不完整')
     expect(detail.get('.usage-receipt-meta').text()).toContain('待核')
-    expect(detail.get('.usage-receipt-meta').text()).toContain('预留 10.000 积分')
+    expect(detail.get('.usage-receipt-meta').text()).toContain('待核预留')
+    expect(detail.get('.usage-receipt-meta').text()).toContain('10.000 积分')
+    expect(detail.text()).toContain('后台自动重查')
+    expect(detail.text()).not.toContain(callReceipt.actual_cost)
     expect(detail.findAll('.usage-receipt-tokens dd').map(cell => cell.text())).toEqual(['未回报', '4', '未回报', '未回报', '130'])
+  })
+
+  it('explains evidence closure and keeps the late receipt separate from the student debit', async () => {
+    mountUsage(emptyUsage('2026-11'))
+    await flushPromises()
+    const modal = await openCallDialog('receipt')
+    request.mockResolvedValueOnce(response({
+      ...callReceipt,
+      request_id: 'evidence-closed',
+      charged_credits: '0',
+      base_credits: null,
+      base_source: null,
+      settlement_source: 'insufficient_evidence_closed',
+      amount_source: 'insufficient_evidence_closed',
+      reason_code: 'insufficient_evidence_closed',
+      receipt_applied: false,
+    } satisfies StudentCallReceipt))
+    await modal.get('input').setValue('evidence-closed')
+    await modal.get('form').trigger('submit')
+    await flushPromises()
+
+    const detail = modal.get('[data-testid="receipt-result"]')
+    expect(detail.text()).toContain('证据不足关闭，扣 0 积分')
+    expect(detail.text()).toContain('已关闭并释放预留')
+    expect(detail.text()).toContain('已匹配回执，未用于补记')
+    expect(detail.text()).not.toContain('已扣费（已结算）')
+    expect(detail.text()).not.toContain(callReceipt.actual_cost)
   })
 })

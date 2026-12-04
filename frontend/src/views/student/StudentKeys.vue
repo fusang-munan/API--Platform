@@ -1,731 +1,537 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { studentAPI, type StudentUsageSnapshot } from '../../api/student'
-import type { ApiKey, BindingAdapter, Model, Organization, StudentProject, SubmitApiKey } from '../../api/types'
-import { APIError } from '../../api/client'
-import StatusProgress from '../../components/StatusProgress.vue'
-import StatusBadge from '../../components/StatusBadge.vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import { APIError, apiErrorMessage, token } from '../../api/client'
+import { studentAPI, type StudentApplicationProject, type StudentKey, type StudentKeyConnection } from '../../api/student'
+import type { Organization, SubmitApiKey } from '../../api/types'
 import AppDialog from '../../components/AppDialog.vue'
 import LoadingRegion from '../../components/LoadingRegion.vue'
-import StudentHarnessConfig from '../../components/StudentHarnessConfig.vue'
-import { useLoadState } from '../../composables/useLoadState'
+import StatusBadge from '../../components/StatusBadge.vue'
+import StatusProgress from '../../components/StatusProgress.vue'
 import { usePendingActions } from '../../composables/usePendingActions'
 import { useToast } from '../../composables/useToast'
-import { changedApiKeyID, parseApiKeyStatusEvent } from '../../utils/keyStatusEvents'
-import { calculateCredits, fullTime, quotaBalance } from '../../utils/format'
+import { fullTime } from '../../utils/format'
+import { parseApiKeyStatusEvent } from '../../utils/keyStatusEvents'
+import { studentProjectBlockNote, usableStudentKeyModels } from '../../utils/studentModels'
 import { formatUsageCredits } from '../../utils/studentUsage'
-import { harnessDialogTitle, keyCanWithdraw, keyHarnessSupport } from '../../utils/studentHarnessConfig'
-import { BINDING_ADAPTER_OPTIONS, bindingAdapterMeta } from '../../utils/bindingAdapters'
+import StudentKeyManualConnection from './StudentKeyManualConnection.vue'
+import StudentModelApplications from './StudentModelApplications.vue'
 
-type KeyModelAvailability = 'available' | 'degraded' | 'unverified' | 'maintenance'
-type KeyHealthState = 'ok' | 'pending' | 'blocked'
-type KeyHealthItem = {
-  id: 'credential' | 'catalog' | 'probe'
-  title: string
-  state: KeyHealthState
-  value: string
-  detail: string
-  action: string
-}
-
-const orgs = ref<Organization[]>([])
-const projects = ref<StudentProject[]>([])
-const keys = ref<ApiKey[]>([])
-const usage = ref<StudentUsageSnapshot | null>(null)
-const usageLoaded = ref(false)
-const usageFailed = ref(false)
-const detail = ref<ApiKey | null>(null)
-const memberBalance = computed(() => {
-  const key = detail.value
-  if (key?.member_monthly_credits == null || key.member_used_credits == null) return
-  const available = key.member_pending_credits == null ? undefined :
-    calculateCredits(key.member_monthly_credits, calculateCredits(key.member_used_credits, key.member_pending_credits, 'add'), 'subtract')
-  return quotaBalance(key.member_monthly_credits, key.member_used_credits, key.available_effective ?? available)
-})
-const claimConfirm = ref<ApiKey | null>(null)
-const withdrawConfirm = ref<ApiKey | null>(null)
-const withdrawReason = ref('')
-const withdrawError = ref('')
-const configKey = ref<ApiKey | null>(null)
-const regeneratingId = ref('')
-const error = ref('')
-const submittedKeyID = ref('')
-const toast = useToast()
-const loadState = useLoadState()
+const route = useRoute()
+const modelsTab = computed(() => route.query.tab === 'models')
 const actions = usePendingActions()
-const form = reactive<SubmitApiKey>({ organization_id: '', project_id: '', name: '', requested_monthly_credits: '200.000' })
-let loadSequence = 0
+const toast = useToast()
+const heading = ref<HTMLElement>()
+const orgs = ref<Organization[]>([])
+const projects = ref<StudentApplicationProject[]>([])
+const keys = shallowRef<StudentKey[]>([])
+const keysLoading = ref(false)
+const keysLoaded = ref(false)
+const keysError = ref('')
+const orgError = ref('')
+const projectsLoading = ref(false)
+const projectError = ref('')
+const submitError = ref('')
+const submitted = ref(false)
+const form = reactive<SubmitApiKey>({ organization_id: '', project_id: '', name: '' })
+let keysRead: AbortController | undefined
+let orgRead: AbortController | undefined
+let projectsRead: AbortController | undefined
 
-const keyDisplayStatus = (key: ApiKey) => {
-  if (key.status === 'rejected' && key.audits?.some(audit => audit.action === 'student_withdrawn')) return 'withdrawn'
-  return key.status
+const occupied = new Set(['pending_mentor', 'pending_teacher', 'approved', 'active', 'inactive'])
+const occupiedProjectIDs = computed(() => new Set(keys.value.filter(key => occupied.has(key.status)).map(key => key.project.id)))
+const selection = computed(() => projects.value.find(project => project.id === form.project_id))
+const canSubmit = computed(() => Boolean(form.organization_id && form.name.trim() && selection.value && !projectNote(selection.value)))
+const cards = computed(() => keys.value.map(key => ({ key, models: usableStudentKeyModels(key) })))
+
+function projectNote(project: StudentApplicationProject) {
+  return occupiedProjectIDs.value.has(project.id) ? '已有密钥或申请' : studentProjectBlockNote(project)
 }
-const keyCanCall = (key: ApiKey) => key.status === 'active' && key.access_active !== false
-const liveKeyStatuses = new Set<ApiKey['status']>(['pending_mentor', 'pending_teacher', 'approved', 'active', 'inactive'])
-const blockedProjectIds = computed(() => new Set(keys.value.filter(key => liveKeyStatuses.has(key.status)).map(key => key.project.id)))
-const selectableProjects = computed(() => projects.value.filter(project =>
-  project.status === 'active' && !blockedProjectIds.value.has(project.id),
-))
-const canSubmit = computed(() => Boolean(form.organization_id && form.project_id && form.name.trim() && form.requested_monthly_credits.trim()))
-const keyUsageByID = computed(() => {
-  const rows = new Map<string, { used: string; available: string | null }>()
-  for (const project of usage.value?.projects ?? []) {
-    for (const key of project.keys ?? []) {
-      const available = key.available_effective?.trim() || project.available?.trim() || key.available?.trim() || null
-      rows.set(key.id, { used: key.used, available })
+
+function keyStatus(key: StudentKey) {
+  return key.progress.current === 'withdrawn' || key.audits?.some(audit => audit.action === 'student_withdrawn') ?
+    'withdrawn' : key.status
+}
+
+function keyStateNote(key: StudentKey) {
+  switch (keyStatus(key)) {
+    case 'active': return key.access_active === false ? '项目资格已失效，密钥暂停调用。' : ''
+    default: return ''
+  }
+}
+
+async function refreshKeys() {
+  keysRead?.abort()
+  const read = new AbortController()
+  keysRead = read
+  keysLoading.value = true
+  keysError.value = ''
+  try {
+    const rows = await studentAPI.keys(read.signal)
+    if (read.signal.aborted) return
+    if (dialog.value?.kind === 'connection') {
+      const previous = dialogKey.value
+      const latest = rows.find(row => row.id === previous?.id)
+      if (!latest || (previous && (latest.status !== previous.status || latest.access_active !== previous.access_active)) ||
+        (revealedPrefix.value && latest.key_prefix !== revealedPrefix.value)) invalidateConnection()
+      else if (secret.value && !connection.value) claimedKeyModels.value = latest
     }
-  }
-  return rows
-})
-const keyCards = computed(() => keys.value.map(key => {
-  const rows = keyModelList(key).map(model => ({ model, availability: keyModelAvailability(model) }))
-  const availableModels = rows.filter(row => row.availability === 'available' || row.availability === 'degraded').map(row => row.model)
-  const hasUnverified = rows.some(row => row.availability === 'unverified')
-  const degradedCount = keyCanCall(key) ? rows.filter(row => row.availability === 'degraded').length : 0
-  const measured = keyUsageByID.value.get(key.id)
-  return {
-    key, rows, availableCount: keyCanCall(key) ? availableModels.length : 0, degradedCount,
-    protocols: keyProtocols(key),
-    health: keyHealth(key, availableModels, hasUnverified, degradedCount),
-    used: measured?.used ?? key.member_used_credits,
-    available: key.available_effective ?? measured?.available,
-  }
-}))
-const maskedKey = (key: ApiKey) => key.key_prefix ? key.key_prefix + '••••••' : '密钥已生成，点击「查看密钥」'
-const keySupportsHarness = (key: ApiKey) => {
-  const support = keyHarnessSupport(keyModelList(key))
-  return support.codex || support.claude
-}
-const harnessTitle = computed(() => harnessDialogTitle(keyHarnessSupport(configKey.value?.models ?? [])))
-const harnessWide = computed(() => {
-  const support = keyHarnessSupport(configKey.value?.models ?? [])
-  return support.codex && support.claude
-})
-
-const protocolLabels: Record<string, string> = {
-  openai_compatible: 'OpenAI Chat',
-  openai_responses: 'OpenAI Responses',
-  anthropic: 'Anthropic Messages',
-  google_gemini_v1beta: 'Gemini 原生',
-}
-
-const keyHealthStateLabels: Record<KeyHealthState, string> = {
-  ok: '正常',
-  pending: '等一等',
-  blocked: '需处理',
-}
-
-const modelAvailabilityLabels: Record<KeyModelAvailability, string> = {
-  available: '可用',
-  degraded: '可用 · 探活异常',
-  unverified: '待验证',
-  maintenance: '维护中',
-}
-
-function keyModelList(key: ApiKey) {
-  return key.models ?? []
-}
-
-// Key 下的模型与 /v1/models 使用同一组协议字段。
-function protocolsForKeyModel(model: Model) {
-  const protocols = model.protocols ?? model.supported_protocols
-  const values = new Set(protocols)
-  if (!protocols) {
-    if (model.primary_adapter) values.add(model.primary_adapter)
-    if (model.responses_ready) values.add('openai_responses')
-    if (model.anthropic_ready) values.add('anthropic')
-  }
-  return BINDING_ADAPTER_OPTIONS.map(option => option.value as string).filter(value => values.has(value))
-}
-
-function keyProtocols(key: ApiKey) {
-  const values = new Set<string>()
-  for (const model of keyModelList(key)) {
-    protocolsForKeyModel(model).forEach(value => values.add(value))
-  }
-  return BINDING_ADAPTER_OPTIONS.map(option => option.value as string).filter(value => values.has(value))
-}
-
-function keyProtocolLabel(value: string) {
-  return protocolLabels[value] ?? bindingAdapterMeta(value as BindingAdapter).label
-}
-
-function keyModelProtocolLabel(model: Model) {
-  const values = protocolsForKeyModel(model)
-  return values.length ? values.map(keyProtocolLabel).join('、') : '暂无'
-}
-
-function keyModelRecommendedLabel(model: Model) {
-  const value = model.recommended_protocol?.trim()
-  return value ? keyProtocolLabel(value) : '暂无'
-}
-
-function keyModelAvailability(model: Model): KeyModelAvailability {
-  const state = model.availability
-  if (state === 'available' || state === 'degraded' || state === 'unverified' || state === 'maintenance') return state
-  if (state || model.status !== 'active' || !model.route_ready || model.probe_state === 'failed') {
-    return 'maintenance'
-  }
-  return model.probe_state === 'passed' ? 'available' : 'unverified'
-}
-
-function studentSafeReason(reason: string, fallback: string) {
-  if (!reason) return fallback
-  return /(价格|报价|单价|倍率|官网|反推|基础积分|折后|加价|price|quote|cost|multiplier)/i.test(reason)
-    ? fallback
-    : reason
-}
-
-function keyModelReason(model: Model, availability: KeyModelAvailability) {
-  const reason = model.availability_reason?.trim()
-  if (reason) return studentSafeReason(reason, '老师暂未开放该模型。')
-  if (availability === 'available') return '已有可调用线路。'
-  if (availability === 'degraded') return '最近一次探活失败，但此前长期可用；可尝试调用，请求可能失败。'
-  if (availability === 'unverified') return '已有绑定线路，尚无通过探活的协议。'
-  if (model.status === 'inactive') return '老师已停用该模型。'
-  if (model.probe_state === 'failed') return '当前线路探活失败。'
-  return '当前没有可接入的线路。'
-}
-
-function credentialHealth(key: ApiKey): KeyHealthItem {
-  if (key.status === 'active') {
-    if (!keyCanCall(key)) {
-      return {
-        id: 'credential', title: '凭据', state: 'blocked', value: '项目访问已失效',
-        detail: '当前 Key 暂停调用，已授权模型和历史记录仍可查看。', action: '',
-      }
-    }
-    if (key.key_prefix) {
-      return {
-        id: 'credential', title: '凭据', state: 'ok', value: '已签发',
-        detail: `密钥前缀 ${key.key_prefix}，可以用于调用。`, action: '',
-      }
-    }
-    return {
-      id: 'credential', title: '凭据', state: 'pending', value: '已生效，待生成',
-      detail: 'Key 已审批生效，但平台没有可查看的密钥前缀。',
-      action: '先点「重新生成密钥」；失败时找老师重新签发。',
-    }
-  }
-  if (key.status === 'approved') {
-    return {
-      id: 'credential', title: '凭据', state: 'pending', value: '待领取',
-      detail: '老师已审批通过，需要你点「领取并启用」后才会签发 Key。',
-      action: '点「领取并启用」；按钮不可用就找老师。',
-    }
-  }
-  if (key.status === 'pending_mentor') {
-    return {
-      id: 'credential', title: '凭据', state: 'pending', value: '导师审核中',
-      detail: '申请还在导师审核，尚未签发 Key。',
-      action: '等待导师审核；超过一天找导师或老师询问。',
-    }
-  }
-  if (key.status === 'pending_teacher') {
-    return {
-      id: 'credential', title: '凭据', state: 'pending', value: '老师终审中',
-      detail: '导师已通过，等待老师终审。',
-      action: '等待老师终审；超过一天找老师询问。',
-    }
-  }
-  if (key.status === 'inactive') {
-    return {
-      id: 'credential', title: '凭据', state: 'blocked', value: '已停用',
-      detail: '老师已停用这把 Key，继续调用会被拒绝。',
-      action: '找老师确认是否恢复。',
-    }
-  }
-  if (key.audits?.some(audit => audit.action === 'student_withdrawn')) {
-    return {
-      id: 'credential', title: '凭据', state: 'blocked', value: '已撤回',
-      detail: '你已撤回这次申请，这把 Key 不再生效。',
-      action: '如需确认撤回记录，请联系老师。',
-    }
-  }
-  return {
-    id: 'credential', title: '凭据', state: 'blocked', value: '已驳回',
-    detail: '申请被驳回，这把 Key 不能调用。',
-    action: '查看审核意见，有疑问请联系老师。',
+    keys.value = rows
+    keysLoaded.value = true
+  } catch (caught) {
+    if (read.signal.aborted) return
+    if (caught instanceof APIError && [401, 403].includes(caught.status)) closeDialog()
+    keysError.value = apiErrorMessage(caught, '密钥申请读取失败，请刷新。')
+  } finally {
+    if (!read.signal.aborted) keysLoading.value = false
   }
 }
 
-function keyHealth(key: ApiKey, availableModels: Model[], hasUnverified: boolean, degradedCount = 0): KeyHealthItem[] {
-  const models = keyModelList(key)
-  if (!models.length) return [credentialHealth(key)]
-
-  const catalog: KeyHealthItem = {
-    id: 'catalog', title: '目录', state: 'ok', value: `已登记 ${models.length} 个模型`,
-    detail: '每个模型的可用状态见下方 Key 白名单。', action: '',
-  }
-
-  const probe: KeyHealthItem = !keyCanCall(key)
-    ? {
-        id: 'probe', title: '探活', state: 'pending', value: 'Key 当前未启用',
-        detail: '已登记模型的探活记录见下方白名单。', action: '',
-      }
-    : availableModels.length > 0
-      ? {
-          id: 'probe', title: '探活', state: 'ok', value: '线路已打通',
-          detail: degradedCount > 0
-            ? `已确认可调用 ${availableModels.length} 个模型，其中 ${degradedCount} 个最近探活异常。`
-            : `已确认可调用 ${availableModels.length} 个模型。`, action: '',
-        }
-      : hasUnverified
-        ? {
-            id: 'probe', title: '探活', state: 'pending', value: '待验证',
-            detail: '可以尝试调用待验证的模型。', action: '',
-          }
-        : {
-            id: 'probe', title: '探活', state: 'blocked', value: '线路不可用',
-            detail: '当前白名单里的模型都在维护中。',
-            action: '如需恢复线路，请联系老师并提供 Key 名称和模型名。',
-          }
-
-  return [credentialHealth(key), catalog, probe]
-}
-
-function openHarness(key: ApiKey) {
-  configKey.value = key
-}
-
-function closeHarness() {
-  configKey.value = null
-}
-
-async function load() {
-  const sequence = ++loadSequence
-  await loadState.run(async () => {
-    try {
-      const usageRequest = typeof studentAPI.usage === 'function'
-        ? studentAPI.usage()
-          .then(payload => {
-            if (sequence !== loadSequence) return
-            usage.value = payload
-            usageLoaded.value = true
-            usageFailed.value = false
-          })
-          .catch(() => {
-            if (sequence !== loadSequence) return
-            usage.value = null
-            usageLoaded.value = false
-            usageFailed.value = true
-          })
-        : Promise.resolve()
-      void usageRequest
-      const [organizations, apiKeys] = await Promise.all([studentAPI.organizations(), studentAPI.keys()])
-      if (sequence !== loadSequence) return
-      orgs.value = organizations
-      keys.value = apiKeys
-      error.value = ''
-    } catch (caught) {
-      if (sequence === loadSequence) error.value = msg(caught)
-    }
+function refresh() {
+  orgRead?.abort()
+  const read = new AbortController()
+  orgRead = read
+  orgError.value = ''
+  void studentAPI.organizations(read.signal).then(rows => {
+    if (!read.signal.aborted) orgs.value = rows
+  }).catch(() => {
+    if (!read.signal.aborted) orgError.value = '组织列表读取失败，请刷新。'
   })
+  void refreshKeys()
 }
 
-async function chooseOrg() {
-  const organizationID = form.organization_id
+async function loadProjects() {
+  projectsRead?.abort()
+  const read = new AbortController()
+  projectsRead = read
   form.project_id = ''
   projects.value = []
-  if (!organizationID) return
+  projectError.value = ''
+  submitError.value = ''
+  projectsLoading.value = Boolean(form.organization_id)
+  if (!form.organization_id) return
   try {
-    const choices = await studentAPI.projects(organizationID)
-    if (form.organization_id === organizationID) projects.value = choices
-  } catch (caught) {
-    if (form.organization_id === organizationID) error.value = msg(caught)
+    const rows = await studentAPI.projects(form.organization_id, read.signal)
+    if (!read.signal.aborted) projects.value = rows
+  } catch {
+    if (!read.signal.aborted) projectError.value = '项目列表读取失败。'
+  } finally {
+    if (!read.signal.aborted) projectsLoading.value = false
   }
 }
 
 function submit() {
   if (!canSubmit.value) return
   return actions.run('submit', async () => {
-    error.value = ''
+    submitError.value = ''
     try {
-      const created = await studentAPI.submit({ ...form })
-      submittedKeyID.value = created.id
+      const created = await studentAPI.submit({ ...form, name: form.name.trim() })
       keys.value = [created, ...keys.value.filter(key => key.id !== created.id)]
-      Object.assign(form, { organization_id: '', project_id: '', name: '', requested_monthly_credits: '200.000' })
+      submitted.value = true
+      Object.assign(form, { organization_id: '', project_id: '', name: '' })
       projects.value = []
-      await load()
+      if (!modelsTab.value && heading.value) await refreshKeys()
     } catch (caught) {
-      error.value = msg(caught)
+      submitError.value = apiErrorMessage(caught, '密钥申请提交失败，请重试。')
     }
   })
 }
 
-async function show(id: string) {
+type DialogKind = 'claim' | 'withdraw' | 'review' | 'connection'
+const dialog = shallowRef<{ kind: DialogKind; key: StudentKey }>()
+const titles: Record<DialogKind, string> = {
+  claim: '确认领取密钥', withdraw: '撤回密钥申请', review: '密钥审核状态', connection: '查看密钥',
+}
+const dialogKey = computed(() => keys.value.find(key => key.id === dialog.value?.key.id) ?? dialog.value?.key)
+const review = shallowRef<StudentKey>()
+const connection = shallowRef<Pick<StudentKeyConnection, 'status' | 'access_active' | 'models' | 'connection'>>()
+const secret = ref<string>()
+const revealedPrefix = ref<string | null>()
+const claimedKeyModels = shallowRef<StudentKey>()
+const copyButton = ref<HTMLButtonElement>()
+const withdrawInput = ref<HTMLTextAreaElement>()
+const dialogLoading = ref(false)
+const dialogError = ref('')
+const withdrawReason = ref('')
+let dialogRead: AbortController | undefined
+let trigger: HTMLElement | undefined
+let connectionRevision = 0
+
+const connectionModels = computed(() => {
+  const key = connection.value ?? claimedKeyModels.value
+  return key ? usableStudentKeyModels(key) : []
+})
+const canRegenerate = computed(() => connection.value?.connection?.can_regenerate === true)
+const reasonLabels: Record<string, string> = {
+  not_issued: '密钥尚未领取。',
+  project_access_inactive: '项目资格已失效，暂时无法查看密钥。',
+  credential_unavailable: '当前密钥无法读取。找回密钥需要重新生成。',
+}
+const connectionNote = computed(() => {
+  const reason = connection.value?.connection?.credential_unavailable_reason
+  if (reason) return reasonLabels[reason] ?? '暂时无法查看密钥。'
+  return connection.value && !secret.value ? '服务端未提供可查看的密钥。' : ''
+})
+const reviewDecision = computed(() => review.value?.audits?.filter(audit =>
+  ['student_withdrawn', 'mentor_rejected', 'teacher_rejected', 'mentor_approved', 'teacher_approved'].includes(audit.action),
+).at(-1))
+
+function clearDialogRead() {
+  dialogRead?.abort()
+  dialogLoading.value = false
+  dialogError.value = ''
+  review.value = undefined
+  connection.value = undefined
+  claimedKeyModels.value = undefined
+  secret.value = undefined
+  revealedPrefix.value = undefined
+}
+
+function closeDialog() {
+  clearDialogRead()
+  dialog.value = undefined
+  withdrawReason.value = ''
+}
+
+function restoreFocus(event: Event) {
+  event.preventDefault()
+  const target = trigger?.isConnected ? trigger : heading.value
+  target?.focus()
+}
+
+function openDialog(kind: DialogKind, key: StudentKey, event: MouseEvent) {
+  clearDialogRead()
+  trigger = event.currentTarget as HTMLElement
+  withdrawReason.value = ''
+  dialog.value = { kind, key }
+  if (kind === 'review' || kind === 'connection') void readDialog()
+}
+
+async function beginWithdrawal() {
+  const key = review.value
+  if (!key?.allowed_actions?.includes('withdraw')) return
+  clearDialogRead()
+  dialog.value = { kind: 'withdraw', key }
+  await nextTick()
+  withdrawInput.value?.focus()
+}
+
+async function readDialog() {
+  const current = dialog.value
+  if (!current || (current.kind !== 'review' && current.kind !== 'connection')) return
+  if (current.kind === 'connection' && actions.pending('regenerate')) return
+  clearDialogRead()
+  const read = new AbortController()
+  dialogRead = read
+  dialogLoading.value = true
   try {
-    detail.value = await studentAPI.key(id)
+    if (current.kind === 'review') {
+      const result = await studentAPI.keyReview(current.key.id, read.signal)
+      if (!read.signal.aborted) review.value = result
+    } else {
+      const result = await studentAPI.keyConnection(current.key.id, read.signal)
+      if (read.signal.aborted) return
+      connection.value = { status: result.status, access_active: result.access_active, models: result.models, connection: result.connection }
+      if (result.connection?.can_view_key === true && result.api_key) {
+        secret.value = result.api_key
+        revealedPrefix.value = result.key_prefix
+      }
+    }
   } catch (caught) {
-    if (caught instanceof APIError && caught.status === 404 && detail.value?.id === id) detail.value = null
-    error.value = msg(caught)
+    if (!read.signal.aborted) dialogError.value = apiErrorMessage(caught, '读取失败，请重试。')
+  } finally {
+    if (!read.signal.aborted) dialogLoading.value = false
   }
+}
+
+function invalidateConnection() {
+  connectionRevision++
+  clearDialogRead()
+  dialogError.value = '密钥状态已更新，请重新读取。'
 }
 
 function claim() {
-  const approved = claimConfirm.value
-  if (!approved) return
+  const current = dialog.value
+  if (current?.kind !== 'claim' || !current.key.allowed_actions?.includes('claim')) return
   return actions.run('claim', async () => {
-    error.value = ''
+    dialogError.value = ''
     try {
-      const result = await studentAPI.claim(approved.id)
-      const active: ApiKey = {
-        ...approved,
-        status: 'active',
-        access_active: true,
-        progress: { current: 'active', completed_steps: [...approved.progress.completed_steps, 'claimed'] },
-        key_prefix: result.key_prefix,
-        claimed_at: result.claimed_at,
+      const result = await studentAPI.claim(current.key.id)
+      const key: StudentKey = {
+        ...current.key, status: 'active', access_active: true, key_prefix: result.key_prefix,
+        claimed_at: result.claimed_at, allowed_actions: [],
+        progress: { current: 'active', completed_steps: [...current.key.progress.completed_steps, 'claimed'] },
       }
-      claimConfirm.value = null
-      detail.value = { ...active, api_key: result.api_key }
-      keys.value = keys.value.map(key => key.id === active.id ? active : key)
-      toast.success('密钥已启用，可随时查看与复制')
-      await load()
+      keys.value = keys.value.map(row => row.id === key.id ? key : row)
+      if (dialog.value === current) {
+        dialog.value = { kind: 'connection', key }
+        secret.value = result.api_key
+        revealedPrefix.value = result.key_prefix
+        await nextTick()
+        copyButton.value?.focus()
+      }
+      toast.success('密钥已领取')
+      if (!modelsTab.value && heading.value) await refreshKeys()
     } catch (caught) {
-      error.value = msg(caught)
+      if (dialog.value === current) dialogError.value = apiErrorMessage(caught, '领取失败，请重试。')
     }
   })
-}
-
-function removeKeyModel(keyID: string, modelID: string) {
-  return actions.run(`remove:${keyID}`, async () => {
-    error.value = ''
-    try {
-      await studentAPI.removeKeyModels(keyID, [modelID])
-      const update = (key: ApiKey): ApiKey => ({
-        ...key,
-        models: keyModelList(key).filter(model => model.model_id !== modelID),
-      })
-      // 丢弃移除成功前可能捕获旧白名单的列表请求。
-      loadSequence += 1
-      keys.value = keys.value.map(key => key.id === keyID ? update(key) : key)
-      if (detail.value?.id === keyID) detail.value = update(detail.value)
-      toast.success('已从当前 Key 移除模型')
-    } catch (caught) {
-      error.value = msg(caught)
-    }
-  })
-}
-
-function openWithdraw(key: ApiKey) {
-  withdrawConfirm.value = key
-  withdrawReason.value = ''
-  withdrawError.value = ''
 }
 
 function withdraw() {
-  const keyId = withdrawConfirm.value?.id
+  const current = dialog.value
   const reason = withdrawReason.value.trim()
-  if (!keyId || !reason) return
+  if (current?.kind !== 'withdraw' || !current.key.allowed_actions?.includes('withdraw') || !reason) return
   return actions.run('withdraw', async () => {
-    withdrawError.value = ''
+    dialogError.value = ''
     try {
-      await studentAPI.withdraw(keyId, reason)
-      withdrawConfirm.value = null
-      if (detail.value?.id === keyId) detail.value = null
-      await load()
-      toast.success('申请已撤回')
+      await studentAPI.withdraw(current.key.id, reason)
+      if (dialog.value === current) closeDialog()
+      toast.success('密钥申请已撤回')
+      if (!modelsTab.value && heading.value) await refreshKeys()
     } catch (caught) {
-      withdrawError.value = msg(caught)
+      if (dialog.value === current) dialogError.value = apiErrorMessage(caught, '撤回失败，请重试。')
     }
   })
 }
 
-async function regenerate(key: ApiKey) {
-  if (regeneratingId.value) return
-  if (!confirm('重新生成会使旧密钥立即失效，需在所有客户端更新为新密钥。继续？')) return
-  regeneratingId.value = key.id
-  error.value = ''
-  try {
-    const result = await studentAPI.regenerate(key.id)
-    const updated = { ...key, key_prefix: result.key_prefix, claimed_at: result.claimed_at }
-    detail.value = { ...updated, api_key: result.api_key }
-    keys.value = keys.value.map(item => item.id === key.id ? { ...item, key_prefix: result.key_prefix } : item)
-    if (configKey.value?.id === key.id) closeHarness()
-    await load()
-    toast.success('密钥已重新生成')
-  } catch (caught) {
-    error.value = msg(caught)
-  } finally {
-    regeneratingId.value = ''
-  }
+function regenerate() {
+  const current = dialog.value
+  if (current?.kind !== 'connection' || !canRegenerate.value || actions.pending('regenerate')) return
+  if (!window.confirm('重新生成会使旧密钥立即失效，客户端需要更新密钥。确认继续？')) return
+  return actions.run('regenerate', async () => {
+    const revision = connectionRevision
+    dialogError.value = ''
+    secret.value = undefined
+    revealedPrefix.value = undefined
+    try {
+      const result = await studentAPI.regenerate(current.key.id)
+      keys.value = keys.value.map(row => row.id === current.key.id ? { ...row, key_prefix: result.key_prefix, claimed_at: result.claimed_at } : row)
+      if (dialog.value === current && revision === connectionRevision) {
+        secret.value = result.api_key
+        revealedPrefix.value = result.key_prefix
+        dialogError.value = ''
+      }
+      toast.success('密钥已重新生成')
+      if (!modelsTab.value && heading.value) await refreshKeys()
+    } catch (caught) {
+      if (dialog.value === current) dialogError.value = apiErrorMessage(caught, '重新生成失败，请重新读取密钥状态。')
+    }
+  })
 }
 
-async function copy(text: string) {
-  if (!text) return
+async function copyKey() {
+  if (!secret.value) return
   try {
-    await navigator.clipboard.writeText(text)
+    await navigator.clipboard.writeText(secret.value)
     toast.success('已复制密钥')
   } catch {
     toast.error('复制失败，请手动复制')
   }
 }
 
-async function refresh(event: Event) {
+function refreshFromEvent(event: Event) {
+  if (modelsTab.value) return
   const payload = (event as CustomEvent).detail
   const keyEvent = payload?.event === 'api_key.status_changed' ? parseApiKeyStatusEvent(payload.data) : null
-  const changedID = keyEvent ? changedApiKeyID(keys.value, keyEvent) : null
-  const rotatedID = keyEvent?.action === 'student_regenerated' ? keyEvent.api_key_id : null
-  const refreshID = changedID ?? (detail.value?.id === rotatedID ? rotatedID : null)
-  if (configKey.value?.id === (changedID ?? rotatedID)) closeHarness()
-  await load()
-  if (refreshID && keys.value.some(key => key.id === refreshID)) await show(refreshID)
-  else if (refreshID && detail.value?.id === refreshID) detail.value = null
+  const key = dialogKey.value
+  if (key && keyEvent?.api_key_id === key.id) {
+    if (dialog.value?.kind === 'review') void readDialog()
+    if (dialog.value?.kind === 'connection') {
+      const changed = keyStatus(key) !== keyEvent.status
+      if (changed || keyEvent.action === 'student_regenerated') invalidateConnection()
+    }
+  }
+  void refreshKeys()
 }
 
-function msg(caught: unknown) { return caught instanceof APIError ? caught.message : '请求失败，请稍后重试' }
-
-onMounted(() => {
-  void load()
-  window.addEventListener('nebula:refresh', refresh)
+watch(modelsTab, onModels => {
+  if (onModels) {
+    closeDialog()
+    keysRead?.abort()
+    orgRead?.abort()
+    projectsRead?.abort()
+    projectsLoading.value = false
+  } else {
+    refresh()
+    if (form.organization_id && !projects.value.length) void loadProjects()
+  }
+}, { immediate: true })
+watch(() => token.get(), value => { if (!value) closeDialog() })
+onMounted(() => window.addEventListener('nebula:refresh', refreshFromEvent))
+onBeforeUnmount(() => {
+  closeDialog()
+  keysRead?.abort()
+  orgRead?.abort()
+  projectsRead?.abort()
+  window.removeEventListener('nebula:refresh', refreshFromEvent)
 })
-onBeforeUnmount(() => window.removeEventListener('nebula:refresh', refresh))
 </script>
 
 <template>
   <section class="page">
-    <div class="page-heading">
-      <div>
-        <p class="eyebrow">STUDENT</p>
-        <h1>申请密钥</h1>
-      </div>
-      <button class="button secondary" @click="load">刷新</button>
-    </div>
-    <p class="muted" data-testid="credit-rate-note">100 积分 = 1 元；金额统一用积分显示。</p>
-    <p v-if="error" class="error banner">{{ error }}</p>
-    <section class="panel key-health-guide" data-testid="key-health-guide">
-      <h2>Key 可用状态怎么看</h2>
-      <div class="key-health-guide-grid">
-        <div><strong>凭据</strong><p>学校发给你的那串 Key 是否已签发、能证明你的身份。</p></div>
-        <div><strong>目录</strong><p>这个 Key 的白名单里有哪些模型；模型不在目录里，调用会被拒绝。</p></div>
-        <div><strong>探活</strong><p>网关确认请求能不能真正发到上游模型。学生端显示老师同步的线路状态，不是实时探测。</p></div>
-      </div>
-    </section>
-    <LoadingRegion :initial-loading="loadState.initialLoading.value" :refreshing="loadState.refreshing.value" variant="split" label="正在加载申请">
-      <div class="grid two">
-        <section class="panel">
-          <h2>新申请</h2>
-          <form @submit.prevent="submit">
-            <label>1. 组织<select v-model="form.organization_id" @change="chooseOrg"><option value="">请选择</option><option v-for="org in orgs" :key="org.id" :value="org.id">{{ org.name }}</option></select></label>
-            <label>2. 项目<select v-model="form.project_id" :disabled="!form.organization_id"><option value="">请选择</option><option v-for="project in selectableProjects" :key="project.id" :value="project.id">{{ project.name }}</option></select></label>
-            <label>3. Key 名称<input v-model="form.name" maxlength="128" required></label>
-            <label>4. 个人申请月额度（积分）<input v-model="form.requested_monthly_credits" inputmode="decimal" required></label>
-            <button class="button primary wide" :disabled="!canSubmit || actions.pending('submit')">
-              {{ actions.pending('submit') ? '提交中…' : '提交申请' }}
+    <nav ref="heading" class="application-tabs" aria-label="申请类型" tabindex="-1">
+      <RouterLink :to="{ name: 'student-api-keys' }" custom v-slot="{ href, navigate }">
+        <a :href="href" :aria-current="!modelsTab ? 'page' : undefined" class="button"
+          :class="modelsTab ? 'ghost' : 'secondary'" @click="navigate">密钥申请</a>
+      </RouterLink>
+      <RouterLink :to="{ name: 'student-api-keys', query: { tab: 'models' } }" custom v-slot="{ href, navigate }">
+        <a :href="href" :aria-current="modelsTab ? 'page' : undefined" class="button"
+          :class="modelsTab ? 'secondary' : 'ghost'" @click="navigate">模型申请</a>
+      </RouterLink>
+      <button v-if="!modelsTab" class="button ghost refresh-applications" type="button" :disabled="keysLoading" @click="refresh">刷新</button>
+    </nav>
+
+    <StudentModelApplications v-if="modelsTab" />
+    <div v-else class="key-workspace">
+      <section class="panel key-request">
+        <h2>新密钥申请</h2>
+        <p v-if="orgError" class="error banner" role="alert">{{ orgError }}</p>
+        <form @submit.prevent="submit">
+          <fieldset class="key-form" :disabled="actions.pending('submit')">
+            <label>组织<select v-model="form.organization_id" required @change="loadProjects">
+              <option value="" disabled>请选择组织</option>
+              <option v-for="org in orgs" :key="org.id" :value="org.id">{{ org.name }}</option>
+            </select></label>
+            <label>项目<select v-model="form.project_id" :disabled="!form.organization_id || projectsLoading" required>
+              <option value="" disabled>请选择项目</option>
+              <option v-for="project in projects" :key="project.id" :value="project.id" :disabled="Boolean(projectNote(project))">
+                {{ project.name }}{{ projectNote(project) ? `（${projectNote(project)}）` : '' }}
+              </option>
+            </select></label>
+            <p v-if="projectsLoading" class="muted" role="status">正在读取项目…</p>
+            <div v-if="projectError" class="error banner" role="alert">
+              {{ projectError }} <button class="button ghost" type="button" @click="loadProjects">重读项目</button>
+            </div>
+            <label>密钥名称<input v-model="form.name" maxlength="128" required></label>
+            <p v-if="submitError" class="error banner" role="alert">{{ submitError }}</p>
+            <button class="button primary" type="submit" :disabled="!canSubmit || actions.pending('submit')">
+              {{ actions.pending('submit') ? '提交中…' : '提交密钥申请' }}
             </button>
-          </form>
-          <div v-if="submittedKeyID" class="key-models-next">
-            <p class="muted" role="status">密钥申请已提交。审批通过并领取后即可添加模型。</p>
-            <RouterLink
-              class="button secondary"
-              :to="{ name: 'student-models', query: { key: submittedKeyID } }"
-              data-testid="submitted-key-models"
-            >去模型广场选择模型</RouterLink>
-          </div>
-        </section>
-        <section class="panel">
-          <h2>我的申请</h2>
-          <p v-if="!keys.length" class="muted">暂无进行中的申请，可在左侧提交新申请。</p>
-          <article v-for="{ key, rows, availableCount, degradedCount, protocols, health, used, available } in keyCards" :key="key.id" class="key-card">
-            <div class="row">
+          </fieldset>
+        </form>
+        <p v-if="submitted" role="status">密钥申请已提交。</p>
+        <RouterLink :to="{ name: 'student-models' }">到模型广场另行申请模型</RouterLink>
+      </section>
+
+      <section class="panel key-applications">
+        <h2>我的申请</h2>
+        <p v-if="keysError" class="error banner" role="alert">
+          {{ keysError }}<template v-if="keysLoaded"> 当前显示上次读取的记录。</template>
+        </p>
+        <LoadingRegion :initial-loading="keysLoading && !keysLoaded" :refreshing="keysLoading && keysLoaded" label="正在读取密钥申请">
+          <p v-if="keysLoaded && !keys.length" class="muted" role="status">暂无密钥申请。</p>
+          <article v-for="{ key, models } in cards" :key="key.id" class="key-card">
+            <div class="key-card-heading">
               <div>
-                <strong>{{ key.name }}</strong>
-                <p class="muted">{{ key.project.name }} · 申请 {{ key.requested_monthly_credits }} 积分</p>
+                <h3>{{ key.name }}</h3>
+                <p class="muted">{{ key.project.name }} · {{ key.organization.name }}</p>
               </div>
-              <StatusBadge :status="keyDisplayStatus(key)" />
+              <button class="key-review-status" type="button" :aria-label="`审核状态 ${key.name}`"
+                :aria-describedby="`key-status-${key.id}`" @click="openDialog('review', key, $event)">
+                <StatusBadge :id="`key-status-${key.id}`" :status="keyStatus(key)" />
+                <span>审核状态</span>
+              </button>
             </div>
-            <p class="muted key-credit-summary" data-testid="key-credit-summary">
-              <template v-if="used != null && Number(used) > 0">本月已用 <strong>{{ formatUsageCredits(used) }}</strong> 积分</template>
-              <template v-else-if="used == null && usageFailed">本月用量暂不可用</template>
-              <template v-else-if="used == null && !usageLoaded">本月用量读取中…</template>
-              <template v-else>本月未使用</template>
-              · <template v-if="available != null">余额 <strong>{{ formatUsageCredits(available) }}</strong> 积分</template>
-              <template v-else>余额 —</template>
-            </p>
             <StatusProgress :current="key.progress.current" :completed="key.progress.completed_steps" />
-            <div v-if="rows.length" class="key-protocols" data-testid="key-protocols">
-              <span class="muted">支持协议：</span>
-              <span v-for="value in protocols" :key="value" class="chip protocol-chip">{{ keyProtocolLabel(value) }}</span>
-              <span v-if="!protocols.length" class="muted">暂无协议信息。</span>
-            </div>
-            <p v-if="protocols.length" class="protocol-note">网关不做协议转换，客户端需使用对应模型支持的协议。</p>
-            <dl class="key-health" data-testid="key-health">
-              <div v-for="item in health" :key="item.id" class="key-health-item" :class="item.state" :data-health="item.id">
-                <dt>{{ item.title }}<span class="key-health-state">{{ keyHealthStateLabels[item.state] }}</span></dt>
-                <dd>
-                  <strong>{{ item.value }}</strong>
-                  <span>{{ item.detail }}</span>
-                  <span v-if="item.action" class="key-health-action">{{ item.action }}</span>
-                </dd>
-              </div>
-            </dl>
-            <section v-if="key.status === 'active' || rows.length" class="key-whitelist" data-testid="key-whitelist">
-              <h3>Key 白名单</h3>
-              <p class="muted" role="status" data-testid="key-whitelist-summary">
-                已登记 {{ rows.length }} · 可调用 {{ availableCount }}<template v-if="degradedCount">（探活异常 {{ degradedCount }}）</template> · 需处理 {{ rows.length - availableCount }}
-              </p>
-              <ul v-if="rows.length">
-                <li
-                  v-for="{ model, availability } in rows"
-                  :key="model.model_id"
-                  :data-model="model.model_id"
-                  :data-availability="availability"
-                  data-testid="key-model-row"
-                >
-                  <div class="key-model-header">
-                    <span class="key-model-name">{{ model.model_id }}</span>
-                    <span class="chip key-model-status" :class="availability">{{ modelAvailabilityLabels[availability] }}</span>
-                  </div>
-                  <small>原因：{{ keyModelReason(model, availability) }}<template v-if="availability === 'unverified'"> 可尝试调用。</template></small>
-                  <small>支持协议：{{ keyModelProtocolLabel(model) }}</small>
-                  <small>推荐协议：{{ keyModelRecommendedLabel(model) }}</small>
-                  <small>
-                    最后探活：<time v-if="model.last_probe_at" :datetime="model.last_probe_at">{{ fullTime(model.last_probe_at) }}</time>
-                    <span v-else>{{ model.probe_state === 'passed' || model.probe_state === 'failed' ? '时间未同步' : '暂无记录' }}</span>
-                  </small>
-                  <button
-                    class="button ghost key-model-remove"
-                    :aria-label="`从当前 Key 移除 ${model.model_id}`"
-                    :disabled="actions.pending(`remove:${key.id}`)"
-                    @click="removeKeyModel(key.id, model.model_id)"
-                  >从当前 Key 移除</button>
-                </li>
+            <p v-if="keyStateNote(key)" class="muted">{{ keyStateNote(key) }}</p>
+            <details v-if="key.status === 'active' || key.status === 'inactive'" class="key-whitelist">
+              <summary>模型白名单（{{ models.length }}）</summary>
+              <ul v-if="models.length">
+                <li v-for="model in models" :key="model.model_id"><code>{{ model.model_id }}</code></li>
               </ul>
-              <p v-else class="muted" data-testid="empty-key-whitelist">已生效，待选择模型</p>
-              <RouterLink
-                v-if="keyCanCall(key)"
-                class="button secondary key-models-link"
-                :to="{ name: 'student-models', query: { key: key.id } }"
-              >去模型广场选择模型</RouterLink>
-            </section>
-            <div v-if="['active', 'inactive'].includes(key.status)" class="key-material">
-              <p class="secret" data-testid="api-key-mask">{{ maskedKey(key) }}</p>
-            </div>
-            <p v-if="['active', 'inactive'].includes(key.status) && !key.key_prefix" class="muted">
-              当前密钥是旧版记录，重新生成后才能查看。
-              <button class="button ghost" :disabled="regeneratingId === key.id" @click="regenerate(key)">重新生成密钥</button>
-            </p>
+              <p v-else class="muted">当前没有可用模型。</p>
+            </details>
             <div class="actions key-card-actions">
-              <button v-if="['active', 'inactive'].includes(key.status)" class="button secondary" @click="show(key.id)">查看密钥</button>
-              <button class="button ghost" @click="show(key.id)">审核状态</button>
-              <button v-if="keyCanWithdraw(key)" class="button ghost" @click="openWithdraw(key)">撤回申请</button>
-              <button v-if="key.status === 'approved'" class="button primary" @click="claimConfirm = key">领取并启用</button>
+              <button v-if="key.status === 'active' || key.status === 'inactive'" class="button secondary"
+                type="button" @click="openDialog('connection', key, $event)">查看密钥</button>
+              <button v-if="key.allowed_actions?.includes('claim')" class="button primary"
+                type="button" @click="openDialog('claim', key, $event)">领取并启用</button>
             </div>
           </article>
-        </section>
-      </div>
-    </LoadingRegion>
+        </LoadingRegion>
+      </section>
+    </div>
 
-    <AppDialog :open="Boolean(claimConfirm)" title="确认领取密钥" @update:open="claimConfirm = $event ? claimConfirm : null">
-      <p>领取后可以在「我的申请」里查看和复制密钥。到模型广场添加模型后，就可以用这把 Key 调用。</p>
-      <button class="button primary" :disabled="actions.pending('claim')" @click="claim">
-        {{ actions.pending('claim') ? '领取中…' : '确认领取' }}
-      </button>
-    </AppDialog>
-
-    <AppDialog :open="Boolean(withdrawConfirm)" title="确认撤回申请" @update:open="withdrawConfirm = $event ? withdrawConfirm : null">
-      <p>撤回后，这次申请将结束。撤回原因会随申请保留。</p>
-      <label>撤回原因<textarea v-model="withdrawReason" maxlength="1000" required /></label>
-      <p v-if="withdrawError" role="alert">{{ withdrawError }}</p>
-      <button class="button primary" :disabled="!withdrawReason.trim() || actions.pending('withdraw')" @click="withdraw">确认撤回</button>
-    </AppDialog>
-
-    <AppDialog :open="Boolean(detail)" title="申请详情" @update:open="detail = $event ? detail : null">
-      <template v-if="detail">
-        <StatusProgress :current="detail.progress.current" :completed="detail.progress.completed_steps" />
-        <div v-if="keyModelList(detail).length" class="key-protocols" data-testid="key-detail-protocols">
-          <span class="muted">支持协议：</span>
-          <span v-for="value in keyProtocols(detail)" :key="value" class="chip protocol-chip">{{ keyProtocolLabel(value) }}</span>
-          <span v-if="!keyProtocols(detail).length" class="muted">暂无协议信息。</span>
-        </div>
-        <p v-if="keyProtocols(detail).length" class="protocol-note">网关不做协议转换，客户端需使用对应模型支持的协议。</p>
-        <p>学生申请 {{ detail.requested_monthly_credits }} · 导师审核 {{ detail.mentor_monthly_credits ?? '—' }} · 审批额度 {{ detail.monthly_credits ?? '—' }} 积分</p>
-        <p v-if="memberBalance">当前月额度 {{ detail.member_monthly_credits }} · 已用 {{ detail.member_used_credits }} · {{ memberBalance.label }} {{ memberBalance.amount }} 积分</p>
-        <p v-if="keyModelList(detail).length">{{ keyModelList(detail).map(model => `${model.model_id}（${keyModelProtocolLabel(model)} · 推荐 ${keyModelRecommendedLabel(model)}）`).join('、') }}</p>
-        <div v-if="keyCanWithdraw(detail)" class="actions key-card-actions">
-          <button class="button ghost" @click="openWithdraw(detail)">撤回申请</button>
-        </div>
-        <p v-if="detail.progress.current === 'withdrawn' && detail.audits?.find(item => item.action === 'student_withdrawn')?.comment">
-          撤回原因 {{ detail.audits?.find(item => item.action === 'student_withdrawn')?.comment }}
-        </p>
-        <div v-if="detail.api_key" class="key-material">
-          <p class="secret" data-testid="api-key-detail">{{ detail.api_key }}</p>
-          <div class="actions key-card-actions">
-            <button class="button secondary" data-testid="copy-api-key" @click="copy(detail.api_key!)">复制密钥</button>
-            <button v-if="keySupportsHarness(detail)" class="button secondary" data-testid="configure-api-key" @click="openHarness(detail)">一键配置</button>
+    <AppDialog :open="Boolean(dialog)" :title="dialog ? titles[dialog.kind] : '密钥申请'" content-class="student-dialog"
+      :wide="dialog?.kind === 'connection'" :description="dialogKey?.name"
+      @update:open="open => { if (!open) closeDialog() }" @close-auto-focus="restoreFocus">
+      <template v-if="dialog && dialogKey">
+        <p v-if="dialogLoading" class="muted" role="status">正在读取…</p>
+        <p v-if="dialogError" class="error banner" role="alert">{{ dialogError }}</p>
+        <button v-if="dialogError && (dialog.kind === 'review' || dialog.kind === 'connection')" class="button ghost"
+          type="button" :disabled="actions.pending('regenerate')" @click="readDialog">重新读取</button>
+        <template v-if="dialog.kind === 'review' && review">
+          <p>{{ review.name }} · {{ review.project.name }} · {{ review.organization.name }}</p>
+          <StatusProgress :current="review.progress.current" :completed="review.progress.completed_steps" />
+          <p v-if="keyStateNote(review)" class="muted">{{ keyStateNote(review) }}</p>
+          <p v-if="review.review_mentor">审核导师 {{ review.review_mentor.name }}</p>
+          <p>提交于 <time :datetime="review.created_at">{{ fullTime(review.created_at) }}</time></p>
+          <p v-if="reviewDecision?.comment">{{ keyStatus(review) === 'withdrawn' ? '撤回原因' : '审核意见' }} {{ reviewDecision.comment }}</p>
+          <p v-if="review.member_used_credits != null || review.available_effective != null" class="muted review-balance">
+            <span v-if="review.member_used_credits != null">项目本月已扣 {{ formatUsageCredits(review.member_used_credits) }} 积分</span>
+            <span v-if="review.available_effective != null">项目个人余额 {{ formatUsageCredits(review.available_effective) }} 积分</span>
+          </p>
+          <button v-if="review.allowed_actions?.includes('withdraw')" class="button ghost"
+            type="button" @click="beginWithdrawal">撤回申请</button>
+        </template>
+        <template v-else-if="dialog.kind === 'connection' && !dialogLoading">
+          <p v-if="dialogKey.status === 'inactive'" class="muted">密钥已停用。</p>
+          <div v-if="secret" class="key-material">
+            <p class="secret" data-testid="api-key-detail">{{ secret }}</p>
+            <button ref="copyButton" class="button secondary" type="button" @click="copyKey">复制密钥</button>
           </div>
-        </div>
-        <p v-else-if="detail.status === 'active' && !keyCanCall(detail)" class="muted">项目访问资格已失效，历史记录仍可查看。</p>
-        <p v-else-if="['active', 'inactive'].includes(detail.status)" class="muted">
-          密钥暂不可读，请点击下方按钮重新生成。
-        </p>
-        <button v-if="keyCanCall(detail) || detail.status === 'inactive'" class="button ghost"
-          :disabled="regeneratingId === detail.id" @click="regenerate(detail)">重新生成密钥</button>
-        <div v-if="keyCanCall(detail)" class="key-models-next">
-          <p v-if="!keyModelList(detail).length" class="muted">已生效，待选择模型</p>
-          <RouterLink
-            class="button primary"
-            :to="{ name: 'student-models', query: { key: detail.id } }"
-            data-testid="detail-key-models"
-          >去模型广场选择模型</RouterLink>
-        </div>
+          <p v-else-if="connectionNote && !actions.pending('regenerate')" class="muted">{{ connectionNote }}</p>
+          <button v-if="canRegenerate" class="button ghost" type="button" :disabled="actions.pending('regenerate')" @click="regenerate">
+            {{ actions.pending('regenerate') ? '重新生成中…' : '重新生成密钥' }}
+          </button>
+          <StudentKeyManualConnection :models="connectionModels" :models-known="Boolean(connection || claimedKeyModels)" />
+        </template>
+        <template v-else-if="dialog.kind === 'claim'">
+          <p>领取后可在「查看密钥」中手动复制。模型使用范围由项目授权决定。</p>
+          <button class="button primary" type="button" :disabled="actions.pending('claim')" @click="claim">
+            {{ actions.pending('claim') ? '领取中…' : '确认领取' }}
+          </button>
+        </template>
+        <form v-else-if="dialog.kind === 'withdraw'" @submit.prevent="withdraw">
+          <label>撤回原因<textarea ref="withdrawInput" v-model="withdrawReason" required maxlength="1000" rows="3" /></label>
+          <button class="button primary" type="submit" :disabled="!withdrawReason.trim() || actions.pending('withdraw')">
+            {{ actions.pending('withdraw') ? '撤回中…' : '确认撤回' }}
+          </button>
+        </form>
       </template>
-    </AppDialog>
-
-    <AppDialog :open="Boolean(configKey)" :title="harnessTitle" :wide="harnessWide" @update:open="open => { if (!open) closeHarness() }">
-      <StudentHarnessConfig
-        v-if="configKey?.api_key"
-        :api-key="configKey.api_key"
-        :models="keyModelList(configKey)"
-        :key-prefix="configKey.key_prefix"
-        :key-name="configKey.name"
-      />
     </AppDialog>
   </section>
 </template>
 
 <style scoped>
-.key-health-guide { display: grid; gap: 10px; margin-bottom: 16px; }
-.key-health-guide h2 { margin: 0; font-size: 18px; }
-.key-health-guide-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
-.key-health-guide-grid div { padding: 10px 12px; border-radius: 10px; background: #f8f9fc; }
-.key-health-guide-grid strong { display: block; margin-bottom: 4px; }
-.key-health-guide-grid p { margin: 0; color: var(--ink-soft); font-size: 12px; line-height: 1.6; }
-.key-protocols { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
-.key-protocols .protocol-chip { background: #eef7f2; color: #1d6b52; }
-.key-whitelist, .key-models-next { display: grid; gap: 8px; margin-top: 12px; }
-.key-whitelist h3, .key-whitelist p, .key-models-next p { margin: 0; }
-.key-whitelist h3 { font-size: 15px; }
-.key-whitelist ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
-.key-whitelist li { display: grid; gap: 3px; padding: 8px 10px; border-radius: 8px; background: #f8f9fc; }
-.key-model-header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
-.key-model-name { font-weight: 650; overflow-wrap: anywhere; }
-.key-model-status.available { background: #e8f7ee; color: #1d6b3a; }
-.key-model-status.degraded { background: #fff4e5; color: #9a4d00; }
-.key-model-status.unverified { background: #fff1d6; color: #8a4b00; }
-.key-model-status.maintenance { background: #fdecec; color: #a12828; }
-.key-whitelist small { color: var(--ink-soft); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
-.key-model-remove, .key-models-link, .key-models-next .button { justify-self: start; }
-.key-model-remove { margin-top: 3px; padding: 5px 8px; font-size: 12px; }
-.protocol-note { margin: 6px 0 0; color: var(--ink-soft); font-size: 12px; line-height: 1.6; }
-.key-health { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 12px 0 0; }
-.key-health-item { padding: 10px 12px; border-left: 3px solid #cbd5e1; border-radius: 10px; background: #f8f9fc; }
-.key-health-item:only-child { grid-column: 1 / -1; }
-.key-health-item.ok { border-left-color: #2f9e5f; }
-.key-health-item.pending { border-left-color: #d4931a; background: #fffaf0; }
-.key-health-item.blocked { border-left-color: #c0392b; background: #fff5f4; }
-.key-health-item dt { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 650; }
-.key-health-state { padding: 2px 7px; border-radius: 999px; background: #e8edf5; color: #475569; font-size: 11px; font-weight: 600; }
-.key-health-item.ok .key-health-state { background: #e8f7ee; color: #1d6b3a; }
-.key-health-item.pending .key-health-state { background: #fff1d6; color: #8a4b00; }
-.key-health-item.blocked .key-health-state { background: #fdecec; color: #a12828; }
-.key-health-item dd { display: grid; gap: 4px; margin: 6px 0 0; }
-.key-health-item dd strong { font-size: 13px; }
-.key-health-item dd span { color: var(--ink-soft); font-size: 12px; line-height: 1.6; }
-.key-health-item .key-health-action { color: #8a4b00; }
-@media (max-width: 960px) {
-  .key-health-guide-grid,
-  .key-health { grid-template-columns: 1fr; }
+.application-tabs, .key-card-actions, .key-card-heading { display: flex; flex-wrap: wrap; gap: .5rem; }
+.application-tabs { margin-bottom: 1rem; }
+.refresh-applications { margin-inline-start: auto; }
+.key-workspace { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 5fr); gap: 1rem; align-items: start; }
+.key-request, .key-applications { min-width: 0; }
+.key-form { display: grid; gap: .75rem; padding: 0; margin: 0; border: 0; min-width: 0; }
+.key-form label, .key-form p { margin: 0; }
+.key-form select { width: 100%; min-width: 0; }
+.key-request > a { display: inline-block; margin-top: 1rem; text-decoration: underline; }
+.key-card { overflow-wrap: anywhere; }
+.key-card-heading { justify-content: space-between; align-items: flex-start; }
+.key-card-heading h3, .key-card-heading p { margin: 0; }
+.key-review-status { display: flex; flex-wrap: wrap; gap: .375rem; align-items: center; padding: .125rem 0; border: 0; background: transparent; color: var(--ink-soft); }
+.key-review-status > span:last-child { text-decoration: underline; text-underline-offset: .2em; }
+.key-card-actions:empty { display: none; }
+.review-balance > span + span { margin-inline-start: .75rem; }
+.key-whitelist { margin-block: .5rem; }
+.key-whitelist summary { cursor: pointer; width: fit-content; padding-block: .375rem; }
+.key-whitelist ul { margin: .25rem 0; padding-left: 1.125rem; }
+.key-material .secret { overflow-wrap: anywhere; white-space: normal; user-select: text; }
+@media (max-width: 940px) {
+  .key-workspace { grid-template-columns: minmax(0, 1fr); }
+}
+</style>
+
+<style>
+@media (prefers-reduced-motion: reduce) {
+  .dialog-content.student-dialog { transform: translate(-50%, -50%) !important; }
 }
 </style>

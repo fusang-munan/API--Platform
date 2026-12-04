@@ -228,7 +228,7 @@ WHERE model_id=$1 AND provider_id=$2 AND adapter='openai_compatible' RETURNING i
 	}
 }
 
-func seedModelBillingAccount(t *testing.T, f *usageHTTPFixture, model uuid.UUID) (project, key uuid.UUID, bearer, studentToken string) {
+func seedModelBillingAccount(t *testing.T, f *usageHTTPFixture, model uuid.UUID, legacyGrant bool) (project, key uuid.UUID, bearer, studentToken string) {
 	t.Helper()
 	student, studentToken := f.account(t, "student")
 	org, project, key := uuid.New(), uuid.New(), uuid.New()
@@ -244,7 +244,13 @@ VALUES($1,$2,'History project',100000,now(),now())`, project, org)
 VALUES(gen_random_uuid(),$1,$2,50000,now())`, project, student)
 	f.exec(t, `INSERT INTO api_keys(id,project_id,owner_user_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at)
 VALUES($1,$2,$3,'History key','active',$4,$5,now(),now(),now())`, key, project, student, hash, prefix)
-	f.exec(t, `INSERT INTO api_key_models(id,api_key_id,model_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, key, model)
+	if legacyGrant {
+		f.exec(t, `INSERT INTO organization_members(id,organization_id,user_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, org, student)
+		f.exec(t, `INSERT INTO api_key_models(id,api_key_id,model_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, key, model)
+	} else {
+		f.exec(t, `INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at)
+			VALUES(gen_random_uuid(),$1,$2,$3,now())`, student, project, model)
+	}
 	return project, key, bearer, studentToken
 }
 
@@ -278,8 +284,8 @@ func TestOrdinaryCatalogResetKeepsModelHistoryHTTPPostgres(t *testing.T) {
 (gen_random_uuid(),$5,$8,$9,'has-alternative','openai_compatible',now(),now()),
 (gen_random_uuid(),$10,$6,$7,'still-listed','openai_responses',now(),now())`,
 		binding, model, unusedBinding, unused, shared, provider, credential, alternate, alternateKey, listed)
-	project, key, gatewayKey, studentToken := seedModelBillingAccount(t, f, model)
-	f.exec(t, `INSERT INTO api_key_models(id,api_key_id,model_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, key, unused)
+	project, key, gatewayKey, studentToken := seedModelBillingAccount(t, f, model, false)
+	f.exec(t, `INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at) SELECT gen_random_uuid(),owner_user_id,project_id,$2,now() FROM api_keys WHERE id=$1`, key, unused)
 	f.exec(t, `INSERT INTO model_multiplier_audits(id,model_id,actor_user_id,old_multiplier_milli,new_multiplier_milli,reason,created_at) VALUES
 (gen_random_uuid(),$1,$3,1000,1250,'previous price',now()), (gen_random_uuid(),$2,$3,1000,1500,'previous price',now())`, model, unused, teacher)
 	store := usage.NewStore(f.db)
@@ -312,7 +318,8 @@ func TestOrdinaryCatalogResetKeepsModelHistoryHTTPPostgres(t *testing.T) {
 (SELECT status='pending_configuration' AND credit_multiplier_milli IS NULL FROM models WHERE id=$4) AND
 (SELECT status='pending_configuration' FROM models WHERE id=$5) AND
 (SELECT count(*)=2 AND bool_and(status='inactive') FROM model_bindings WHERE id IN ($6,$7)) AND
-(SELECT count(*)=2 FROM api_key_models WHERE api_key_id=$8 AND model_id IN ($1,$2)) AND
+(SELECT count(*)=2 FROM student_project_model_grants g JOIN api_keys k
+ ON k.owner_user_id=g.student_id AND k.project_id=g.project_id WHERE k.id=$8 AND g.model_id IN ($1,$2)) AND
 (SELECT count(*)=2 FROM model_multiplier_audits WHERE model_id IN ($1,$2)) AND
 (SELECT binding_id=$6 AND credit_milli=1250 FROM gateway_calls WHERE id=$9)`,
 		model, unused, shared, listed, orphan, binding, unusedBinding, key, reserved.CallID).Scan(&preserved); err != nil || !preserved {
@@ -363,7 +370,7 @@ VALUES($1,'legacy-zero','Legacy zero','active',0,now(),now()),
 ($2,'legacy-subcent','Legacy subcent','active',1,now(),now()),
 ($3,'legacy-extra-precision','Legacy extra precision','active',1251,now(),now())`,
 			legacy, legacySubcent, legacyExtraPrecision)
-		project, oldKey, bearer, session := seedModelBillingAccount(t, f, legacy)
+		project, oldKey, bearer, session := seedModelBillingAccount(t, f, legacy, true)
 		key, gatewayKey, studentToken = oldKey, bearer, session
 		f.exec(t, `INSERT INTO model_multiplier_audits(id,model_id,actor_user_id,old_multiplier_milli,new_multiplier_milli,reason,created_at)
 VALUES(gen_random_uuid(),$1,$2,1000,0,'historical free price',now())`, legacy, actor)
@@ -395,7 +402,7 @@ VALUES(gen_random_uuid(),$1,$2,$3,'legacy-zero','openai_responses',now(),now())`
 		t.Fatalf("zero-cost history changed on upgrade: %+v", view.Models)
 	}
 	expectModelHTTP(t, writeProviderRoutingHTTP(f, gatewayKey, http.MethodPost, "/v1/responses", `{"model":"legacy-zero","input":"fixture"}`),
-		http.StatusServiceUnavailable, "model_unavailable")
+		http.StatusBadRequest, "model_not_allowed")
 	patchPath := teacherModelsPath + "/configuration"
 	for _, invalid := range []string{"0", "0.00", "-1", "0.001", "0.004", "1.251", ""} {
 		payload := fmt.Sprintf(`{"model_id":"attempted-create","display_name":"Invalid rate","credit_multiplier":%q}`, invalid)
@@ -416,6 +423,16 @@ VALUES(gen_random_uuid(),$1,$2,$3,'legacy-zero','openai_responses',now(),now())`
 		http.StatusOK, "")
 	expectModelHTTP(t, writeProviderRoutingHTTP(f, token, http.MethodPatch, patchPath, `{"model_id":"legacy-zero","credit_multiplier":"0.00"}`),
 		http.StatusBadRequest, domain.CodeValidation)
+	expectModelHTTP(t, writeProviderRoutingHTTP(f, gatewayKey, http.MethodPost, "/v1/responses", `{"model":"legacy-zero","input":"fixture"}`),
+		http.StatusBadRequest, "model_not_allowed")
+	var grantPath string
+	if err := f.db.QueryRowContext(f.ctx, `SELECT '/api/v1/teacher/projects/' || project_id::text || '/members/' ||
+		owner_user_id::text || '/model-grants/' || $2::uuid::text || '/grant' FROM api_keys WHERE id=$1`,
+		key, legacy).Scan(&grantPath); err != nil {
+		t.Fatal(err)
+	}
+	expectModelHTTP(t, writeProviderRoutingHTTP(f, token, http.MethodPost, grantPath, `{"comment":"fixture teacher fallback"}`),
+		http.StatusNoContent, "")
 	store := usage.NewStore(f.db)
 	reserved, err := store.Reserve(f.ctx, key, legacy, "normal-after-price-fix", "openai_responses", "/v1/responses", "", "", usage.CallCorrelation{})
 	if err != nil || reserved.MultiplierMilli != 10 {
@@ -477,7 +494,7 @@ func TestTeacherModelEnableValidatesStoredMultiplierHTTPPostgres(t *testing.T) {
 VALUES($1,$2::citext,$2::text,'inactive',$3,now(),now())`, model, test.name, test.milli)
 			f.exec(t, `INSERT INTO model_bindings(id,model_id,provider_id,credential_id,upstream_model_name,adapter,created_at,updated_at)
 VALUES(gen_random_uuid(),$1,$2,$3,$4,'openai_responses',now(),now())`, model, provider, credential, test.upstream)
-			_, key, bearer, _ := seedModelBillingAccount(t, f, model)
+			_, key, bearer, _ := seedModelBillingAccount(t, f, model, false)
 			var keyStatus, ownerStatus, profileStatus string
 			var storedHash []byte
 			if err := f.db.QueryRowContext(f.ctx, `SELECT k.status,u.status,sp.status,k.key_hash

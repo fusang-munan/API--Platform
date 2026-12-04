@@ -146,7 +146,8 @@ function translateServerMessage(message: string): string | undefined {
     [/mentor already belongs to the project/, '该导师已在项目中'],
     [/mentor does not belong to the project/, '该导师不在此项目中'],
     [/mentor has student quota on this project/, '该用户在本项目有学生额度，无法移除导师身份'],
-    [/member quota cannot be lower than charged plus pending credits/, '学生月额度不能低于已用积分与在途积分之和。'],
+    [/member quota cannot be lower than charged plus pending credits/, '学生月额度须覆盖已扣积分、在途及待核预留。'],
+    [/^api key is no longer pending review$/, 'Key 申请已处理，请重新读取。'],
     [/monthly credits are out of range/, '月额度超出允许范围，请调整积分数。'],
     [/mentor already manages this project/, '该导师已经负责此项目，无需重复审批'],
     [/project application is already pending/, '该项目已有待审核申请，请勿重复提交'],
@@ -165,6 +166,9 @@ function translateServerMessage(message: string): string | undefined {
 
 function detailsMessage(code: string, details: ApiErrorDetails | undefined): string | undefined {
   if (!details) return undefined
+  if (code === 'PROJECT_QUOTA_ALLOCATION_EXCEEDED' && !Array.isArray(details) && typeof details.teacher_quota_ceiling === 'string') {
+    return `成员额度超出教师设定的 ${details.teacher_quota_ceiling} 积分上限。`
+  }
   if ((code === 'MODEL_NOT_READY' || code === 'MODEL_ROUTING_REQUIRED') && !Array.isArray(details) && Array.isArray(details.model_ids)) {
     const modelIds = details.model_ids.filter((value): value is string => typeof value === 'string')
     if (modelIds.length) return `${errorMessages[code]}：${modelIds.join('、')}`

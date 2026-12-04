@@ -24,10 +24,15 @@ func (s *Service) WithdrawAPIKey(ctx context.Context, studentID, keyID uuid.UUID
 	defer tx.Rollback()
 
 	now := s.now().UTC()
-	var id uuid.UUID
-	err = tx.QueryRowContext(ctx, `UPDATE api_keys SET status='rejected',updated_at=$3
-		WHERE id=$1 AND owner_user_id=$2 AND status IN ('pending_mentor','pending_teacher')
-		RETURNING id`, keyID, studentID, now).Scan(&id)
+	event := projectAccessAudit{studentID: studentID, actorID: studentID, subjectID: keyID, subjectType: "api_key",
+		action: "withdrawn", to: domain.KeyRejected, reason: reason}
+	err = tx.QueryRowContext(ctx, `WITH pending AS (
+		SELECT id,project_id,status FROM api_keys WHERE id=$1 AND owner_user_id=$2
+		AND status IN ('pending_mentor','pending_teacher') FOR UPDATE
+	)
+	UPDATE api_keys k SET status='rejected',updated_at=$3 FROM pending
+	WHERE k.id=pending.id AND k.status=pending.status RETURNING pending.project_id,pending.status`,
+		keyID, studentID, now).Scan(&event.projectID, &event.from)
 	if errors.Is(err, sql.ErrNoRows) {
 		var exists bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM api_keys WHERE id=$1 AND owner_user_id=$2)`,
@@ -44,6 +49,9 @@ func (s *Service) WithdrawAPIKey(ctx context.Context, studentID, keyID uuid.UUID
 	}
 	if err := writeStudentKeyAudit(ctx, tx, studentID, keyID, apikeyaudit.ActionStudentWithdrawn, reason, now); err != nil {
 		return err
+	}
+	if err := event.write(ctx, tx); err != nil {
+		return accessOperationError(err)
 	}
 	if err := tx.Commit(); err != nil {
 		return domain.WrapError(domain.CodeDependencyUnavailable, "commit API key withdrawal", err)

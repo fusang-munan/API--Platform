@@ -121,7 +121,7 @@ npm run test -- src/api/client.test.ts src/store/auth.test.ts src/views/auth/aut
 将 `NEBULA_TEST_POSTGRES` 指向独占的本机 PostgreSQL 测试库，将 `NEBULA_TEST_REDIS` 指向只供本次测试的本机 Redis。回归使用模拟邮件和临时数据库 schema，覆盖项目资料与额度一起回滚、两位教师的旧版本冲突、成员调额和移除导师并发、跨月拒绝、历史缺账部分返回、停用学生分配、导师审批前权限复核，以及 `0084_teacher_invitation_lease.sql` 的旧数据升级和邮箱释放。
 
 ```powershell
-go test -p 1 ./internal/api/http ./internal/usage -run 'Test(Teacher(AtomicProjectAndBudget|HistoricalProjectReports|MemberQuotaAndMentorRemoval|OrganizationAndMentorApplicationScope|InvitationLease)|ProjectUsageIncludesMemberPendingCredits|BeichenLedgerPostgres)' -count=1
+go test -p 1 ./internal/api/http ./internal/usage -run 'Test(Teacher(AtomicProjectAndBudget|HistoricalProjectReports|MemberQuotaAndMentorRemoval|OrganizationAndMentorApplicationScope|InvitationLease)|ProjectPendingReviewCreditsHTTPPostgres|ProjectUsageIncludesMemberPendingCredits|BeichenLedgerPostgres)' -count=1
 cd frontend
 npm run typecheck
 npm test -- TeacherProjectQuotaDialog TeacherProjectSpend schoolBillingFlow
@@ -134,7 +134,27 @@ npm run build
 4. 待核笔数与未匹配回执笔数不同属于可核对的两项统计。核对正式待核状态、调用账月和 Token 总量，空 Token 总量显示未知。历史分配须核对当月月桶和加入时间，当前停用状态仍可在历史行查看。
 5. 导师审批返回状态冲突时，检查导师档案、组织、目标项目及其组织内的现有指派。若仍需初次纳入该组织，由教师完成首次项目指派。教师邀请重发后旧邮件链接会失效，邮件失败或到期可从原入口重发，也可用同邮箱走学生验证码注册。
 
+项目回执显示 10 积分待核、监控只显示 0.010 时，用同一个调用编号核对 `gateway_calls.unresolved_credit_milli`、项目及成员的 `pending_review_credits`、两类预留和 `spendable`。`unresolved_credit_milli` 保存整积分，月桶 `pending_milli` 保存千分之一积分。定向用例验证历史回填、零预留待核、调额拒绝与允许的边界，以及释放后额度恢复。
+
+项目显示 10.000 积分而成员详情只显示待核状态时，先核对同一项目及账月响应中的 `members[].pending_review_credits` 和 `members[].keys[].pending_review_credits`，再核对教师详情与导师成员卡片是否渲染各自字段。待核状态为真且金额为 `"0.000"` 时应显示零积分，旧响应缺少金额时应显示未知。切换历史月后核对当月预留。上述三个前端测试文件与定向 Go 用例覆盖金额、Key 归属、旧账回填，以及 11.450 被拒绝和 11.451 可保存。
+
+在 390 和 520 像素宽度检查项目金额、筛选和小环图。在筛选器按 Enter 后核对查询范围，从项目、成员和学生入口打开详情再用 Escape 关闭，焦点应回到打开按钮。项目详情可查看模型图例和两类预留，长表在自己的区域滚动。零额模型核对 `free_models[].calls`，未知的北辰实扣查逐笔证据。学生月度小计缺项目时，先核对 `meta.errors` 和已应用的筛选，再刷新同一范围。
+
 导师只在甲组织有独立指派时，访问乙组织的项目列表、申请乙组织项目和读取其项目用量必须返回 `409 MENTOR_NOT_IN_ORGANIZATION`，响应不带 `data` 或目标组织、项目标识。运行 `TestTeacherOrganizationAndMentorApplicationScopeHTTPPostgres` 覆盖三条原 HTTP 路径。若返回 `404`，检查三个入口是否都经过组织级指派判定。已有组织资格但未负责具体项目仍应为 `404`。
+
+### 教师弹窗减少动态效果回归
+
+若开启系统「减少动态效果」后弹窗从屏幕中央向右下方溢出，先在浏览器检查弹窗的四条边，再查看 `styles-additions.css` 对应的媒体规则。共用样式把弹窗左上角放在屏幕中央，再向上、向左各移动弹窗尺寸的一半。减少动态效果时，共用规则要保留这段静态位移，只让透明度随时间变化。
+
+在已安装 Chrome 和 Python Playwright 的机器上，从仓库根目录执行以下命令。脚本加载本地构建，使用模拟的教师会话与接口数据。
+
+```powershell
+npm --prefix frontend run build
+python -B -u .\frontend\tests\reduced-motion-dialogs.py
+```
+
+检查项目监控详情、成员详情和渠道切换向导在 1280×900 及各自窄屏下的实际边界。两种动态效果偏好都要能用键盘进入弹窗、在弹窗内循环切换焦点、按 Escape 返回打开按钮。项目详情下方的零额记录和渠道表单末尾的保存按钮应能滚到视口内。
+
 ### 模型绑定、目录重置与倍率回归
 
 设置 `NEBULA_TEST_POSTGRES` 指向独占的本机测试库后，从仓库根目录执行以下命令。HTTP 测试使用原教师、学生和网关入口，上游目录由回环测试服务提供。
@@ -169,7 +189,7 @@ npm run build
 ### 限额、调用日志与输入监控
 
 - 学生 `/student/usage`、导师项目用量、老师项目花费必须通过真实 HTTP JSON envelope 验证 snake_case 字段，禁止只构造前端对象。Go usage DTO 缺少 `json` tag 时，接口会返回 `ID/Quota/Models`，前端按 `id/quota/models` 读取后表现为空白或 `undefined.map`。
-- 模型广场展示 `credit_multiplier`。老师修改已有倍率时要求 `multiplier_change_reason`，首次设置默认倍率时可省略原因。Key 申请验证申请额度，导师批准验证项目分配额度。
+- 模型广场使用 `raw_entry.student_offers` 展示学校参考积分价。老师修改已有倍率时要求 `multiplier_change_reason`，首次设置默认倍率时可省略原因。Key 审批和成员调额复核项目预算、教师上限及账务承诺。
 - 老师模型向导只通过顶部节点导航：填写模型 ID 和名称后第二节点解锁，第一步不显示“下一步”。进入第二步必须立即显示一次“一键填充”询问；选择否后保留描述、类别、文本模态、128K/128K/4K 容量和 1.00x 倍率默认值。选择是时模型 ID 与上游模型名默认来自第一步；Probe 必须自动请求 `/v1/models`，将真实 description、tags、model type、endpoint types 和按优先级推断的容量写回第二步，成功后关闭子弹窗且不渲染响应 body。Binding 加号和编辑按钮必须打开 Portal 居中弹窗。
 - 导师批准的测试验证项目月 bucket 更新同时绑定 `project_id` 与当前上海月份。SQL 参数数量不一致时 pgx 拒绝执行并回滚。接口返回的 `request_id` 可用于定位该事务的错误。
 - 调用日志无数据时先区分真实空集和渲染失败：检查 `/mentor/call-logs` 的 `items`，再通过 fake upstream 发一笔测试调用，确认 `gateway_calls`、`monthly_usage_cube` 和适用协议的 `monitored_inputs` 同时更新。
@@ -333,7 +353,7 @@ go test ./internal/infrastructure/db ./internal/usage -run 'TestConcurrentMigrat
 
 最后一条命令需要指向一次性本机 PostgreSQL 的 `NEBULA_TEST_POSTGRES`，关键信息是可核验的 0078 校验值、同一会话执行迁移、超过一批的清理与外键保护、独立的维护状态和带数据的修复预览。Shell 模拟覆盖上传中断、损坏包、备份失败、迁移失败、错误证书、公网目标及业务路由 5xx，以及切换途中进程被终止后的恢复。`test-release-public-probe.py` 使用真实证书验证的本地 HTTPS，确认标准 401 放行，503、畸形 401 和 200 均拒绝。学校真实容器环境另可运行 `bash scripts/test-lab-backend-tls.sh`。
 
-配置已改但自动任务行为不变时，核对 Doppler 与 `compose.production.yaml` 是否同时包含 `NEBULA_TERMINAL_PENDING_POLICY`、`NEBULA_PENDING_AUTO_SETTLE`、`BEICHEN_PROBES_ENABLED`、`BEICHEN_PROBE_DAILY_LIMIT` 及其他额度保护项。紧急关停的示例值依次为 `off`、`0`、`false`。每日探活上限也作用于手动探活。只核对配置名称和非敏感开关。
+配置已改但自动任务行为不变时，核对 Doppler、`compose.production.yaml` 和后台实例的有效配置。北辰自动收口主要检查 `NEBULA_BEICHEN_PENDING_CLOSE_AFTER` 与 `NEBULA_TERMINAL_PENDING_POLICY`。推荐分项扣款检查 `NEBULA_PENDING_AUTO_SETTLE`，探活检查 `BEICHEN_PROBES_ENABLED` 与 `BEICHEN_PROBE_DAILY_LIMIT`。每日探活上限也作用于手动探活。只核对配置名称和非敏感开关。
 
 收到 `shutdown timed out` 时，从日志确认未结束的请求数与后台任务名。前 20 秒允许已开始的任务收尾，后端在 30 秒时结束等待并返回失败。若维护容器一直不健康，读取 `maintenance_state` 的 `credit-maintenance-recovery` 和 `credit-maintenance-hourly` 各自的 `last_success_at`、`last_error`。手工重算历史轮次前先核验恢复点，暂停调用和维护写入，再使用 `bash scripts/repair-call-turns.sh --dry-run` 核对将修改的范围。包装器只接受 `--dry-run` 或不带参数；未知参数、拼写错误、重复参数和附带额外参数会以状态 2 退出，且不会启动 Docker。
 
@@ -342,25 +362,25 @@ go test ./internal/infrastructure/db ./internal/usage -run 'TestConcurrentMigrat
 1. 学生和导师分别完成验证码注册，老师由 bootstrap 或邀请激活。
 2. 老师创建组织和项目，并将导师加入组织。
 3. 导师申请项目，老师批准。
-4. 学生填写组织、项目、Key 名称和申请额度，提交零模型申请。
+4. 学生填写组织、项目和 Key 名称，单独提交 Key 申请。
 5. 负责该项目的导师批准后，状态从 `pending_mentor` 变为 `approved`。
 6. 核对该项目的当月额度分配和审批审计。
 7. 确认学生已自动加入组织和项目。
 8. 学生首次领取，取得一次性明文并转为 `active`；重复领取必须失败。
-9. 使用 Key 调用 `GET /v1/models` 确认目录为空。添加模型后用假上游验证原 Key 可调用；移除后验证原 Key 无法再调用该模型。
+9. 先确认新 Key 的网关目录为空。选择项目和导师提交模型申请，批准后用假上游验证原 Key 可调用。导师撤权后复查两种目录、直接调用及已连接客户端。
 10. 导师撤销 Key，后续网关调用必须失败，但学生成员关系保留。
 
 ### 2.7 控制台人工验收
 
-1. 分别用学生、导师、老师账号登录，确认默认落点、侧栏权限、手机导航抽屉和退出登录；导师从“审核密钥”点击“项目管理”后必须保留完整工作台并显示项目列表或明确空状态。
+1. 分别用学生、导师、老师账号登录，确认默认落点、侧栏权限、手机导航抽屉和退出登录。导师从「申请与密钥」点击「项目管理」后应保留工作台并显示项目列表或明确空状态。
 2. 学生选择组织后确认停用/无导师项目可见但禁选；切换组织确认会清空后续草稿。
-3. 没有生效 Key 时，从模型广场进入申请，填写组织、项目、Key 名称和额度。
-4. 负责导师批准零模型申请，并验证带原因的驳回。
-5. 学生观察 SSE 状态变化：只有已有 Key 的状态真正变化时自动打开该 Key 详情；首次进入、普通刷新、SSE 重连和新提交不会自动弹窗。领取时验证未复制关闭二次确认、复制失败手动选择及关闭后 secret 清空。
-6. 用生效 Key 在模型广场点击「添加到我的 Key」，核对该模型显示「已同步」，并出现在「申请密钥」页的「已授权模型」列表。选择不同项目的 Key 时，核对授权列表与所选 Key 对应。
-6. 老师验证导师候选搜索分页、组织/项目启停、凭据独立替换、模型 nullable 数值和 Binding 编辑。
-7. 缩窄至 375px 宽度并仅使用键盘完成认证、申请、审核和弹层关闭；开启 reduced motion 后确认无位移、缩放、旋转或 shimmer 动画，但加载文字、禁用态和错误信息仍然可见。
-8. 对每个角色依次打开所有侧栏页面：GET 期间应显示顶部加载进度和数据骨架；使用局部 `LoadingRegion` 的复杂列表在初次加载时不得先闪现误导性的空状态，刷新时继续保留已有内容；登录、注册、退出及使用局部 pending 的写操作按钮应显示处理中并禁止重复提交。
+3. 学生在没有生效 Key 时从模型广场选择模型、项目和导师。切换项目后核对导师选择已清空，提交后进入「我的模型申请」查看待审状态。Key 申请填写组织、项目和名称。
+4. 负责导师分别批准无模型的 Key 申请和独立模型申请。对照项目授权、教师上限和导师分配，并验证带原因的驳回。教师在「学生申请与审计」核对改派与审核记录。
+5. 学生观察 SSE 状态变化。状态刷新更新列表或已打开的审核详情。主动打开「查看密钥」后核对两种协议的路径和认证头。验证复制失败可手动复制，关闭、会话失效、收到重置通知后旧密钥退出视图。
+6. 直接使用旧客户端的两条 Key 模型写请求，验证 HTTP 410。用学生目录的 `allowed_projects[]` 核对已允许项目，再对照本人 Key 的模型列表。
+7. 老师验证导师候选搜索分页、组织/项目启停、凭据独立替换、模型 nullable 数值和 Binding 编辑。
+8. 缩窄至 375px 宽度，仅用键盘完成申请、查看审核、展开白名单和关闭弹窗。核对 Tab 焦点顺序、Enter 或空格激活、Escape 关闭后返回触发按钮。开启减少动态效果后核对加载文字、禁用态和错误信息。
+9. 对每个角色依次打开所有侧栏页面。GET 期间核对顶部加载进度和数据骨架。复杂列表加载与确认为空分开展示，刷新保留已读取内容。提交过程中应显示进度并防止重复提交。
 
 ## 3. 常见问题矩阵
 
@@ -378,17 +398,17 @@ go test -p 1 ./internal/dataplane ./internal/infrastructure/db ./internal/usage 
 
 ### 学生 Key 模型授权
 
-用 `npm test -- StudentModels TeacherModels` 核对首屏请求失败的可读错误和重试、跨标签页完整授权名单、学生倍率，以及教师新增模型至配置首条线路、显式启用和独立编辑绑定的原页面入口。用 `go test ./internal/controlplane -run 'TestTeacherModelReadKeepsPendingModelUnpublishedPostgres|TestOrdinaryCatalogRefreshKeepsTeacherDisabledAndPinnedBindingsPostgres'` 核对 GET 保持待配置、后台扫描保留既有绑定。
+用 `npm test -- StudentModels StudentKeys protocolConsistency` 核对失败重试、跨项目授权、服务端报价、两类申请、明文隔离及协议说明。用 `go test ./internal/controlplane -run 'TestTeacherModelReadKeepsPendingModelUnpublishedPostgres|TestOrdinaryCatalogRefreshKeepsTeacherDisabledAndPinnedBindingsPostgres'` 核对 GET 保持待配置、后台扫描保留既有绑定。
 
-当已授权模型的某个协议突然不能用，先在本人 Key 详情核对 `access_active`，再核对该型号的 `available_protocols` 与 `callable_protocols`。过期目录或失败探活不会进入自动清理清单。局部失败保留原授权，待后台扫描或报价恢复后重新获得资格。新版历史清理逐项提交，单项失败显示该型号的原因。
+当已授权模型的某个协议无法使用时，先在本人 Key 详情核对 `access_active`，再检查 `available_protocols`、`callable_protocols` 和报价。目录或探活失败会降低派发可用性，授予仍可从项目范围核对。
 
-同一模型只有部分协议可用时，切换广场协议并核对卡片状态。失败协议会显示原因。向原添加接口提交该协议应返回 `409 MODEL_NOT_READY`，切到 `addable_protocols` 列出的协议后可以添加。若停用渠道返回 `MODEL_ROUTING_REQUIRED`，按 `details.model_ids` 为这些模型配置可用备用线路后再试。
+同一模型只有部分协议可用时，在网关目录核对协议及失败原因。已授权模型通过不匹配的协议访问时，可返回 `protocol_mismatch`。若停用渠道返回 `MODEL_ROUTING_REQUIRED`，按 `details.model_ids` 为这些模型配置可用备用线路后再试。
 
 若上游报告的型号和派发名仅大小写不同，核对账本的 `upstream_model_name`、`beichen_dispatch_model` 和 `beichen_price_at`。前两个字段分别用于查看实际派发名和原目录计价名。按派发时间查询不同拼写时应得到同一报价版本。有实际模型差异的请求仍需待核。
 
 ```powershell
 go test -p 1 ./internal/api/http -run '^TestProviderCredentialDeactivateProtectsLastUsableRouteHTTPPostgres$' -count=1
-go test -p 1 ./internal/dataplane -run 'TestStudentKeyModelAuthorizationPostgres/only_the_callable_selected_protocol' -count=1
+go test -p 1 ./internal/dataplane -run '^TestStudentKeyModelAuthorizationPostgres$' -count=1
 go test -p 1 ./internal/dataplane -run '^TestBeichen(ReportedModelCaseUsesDispatchQuote|GeminiIncompleteGenerationStaysPending)Postgres$' -count=1
 go test -p 1 ./internal/usage -run '^TestBeichenConditionalSnapshotAndSchoolPriceMatchModelCasePostgres$' -count=1
 npm --prefix frontend test -- StudentModels
@@ -398,7 +418,15 @@ npm --prefix frontend test -- StudentModels
 
 用 `go test ./internal/dataplane -run 'TestGatewayOnlyAdvancesToBackupWhenReplayIsSafe|TestUpstreamRetryAfterDateAndSeconds'` 核对首选连接失败后自动切线、限流等候和已派发时的错误保留。测试使用模拟上游。
 
-设置 `NEBULA_TEST_POSTGRES` 为隔离的本机测试库，运行 `go test ./internal/dataplane ./internal/infrastructure/db -run 'TestStudentKey(ApplicationWithoutModels|ModelAuthorization|ModelRemovalMigration)Postgres' -count=1`。测试覆盖零模型申请、批准和领取，九条旧授权中两条进入默认目录，待验证告警、原 Key 即时生效、越权拒绝、审计失败回滚及迁移保留历史。Key 列表和模型广场都验证最近探活时间，包括探活失败和 `null`。调用使用假上游。
+设置 `NEBULA_TEST_POSTGRES` 为独占的本机测试库，使用假密钥及回环模拟上游。
+
+```powershell
+go test -p 1 ./internal/dataplane ./internal/infrastructure/db ./internal/usage -run 'Test(ProjectAccessReviewHTTP|StudentKeyApplicationWithoutModels|StudentKeyModelAuthorization|StudentProjectModelAccessMigration|KeyGatewayAccess|KeyVideoResourceOwnership|GatewayQuota)Postgres' -count=1 -v
+```
+
+测试覆盖两种申请、无导师提交审计、教师改派和兜底、双角色自审、零上限及导师调额、同项目多 Key 继承、不同项目隔离、两种目录与真实转发、撤权和审计失败回滚。迁移测试从旧库结构出发，验证中途失败回滚、重试、可核实数据回填、歧义隔离和旧关联只读。视频测试核对同一把创建 Key 和真实模型授权。
+
+升级演练先停止测试实例的旧版授权写入，使用独立数据库运行 `cmd/migrate`。用教师 `legacy-model-grants` 对照每条旧关联的分类，检查数据库中的隔离对象及当前项目授权。重新执行迁移后核对行数和授权范围。若回填范围异常，暂停发布并复核原记录、成员关系和 `multiple_live_keys` 分类。恢复演练需保全新审批与撤权审计，并继续保持学生旧写入口关闭。
 
 - 模型显示维护中时，核对模型状态、供应商、凭据、目录条目和最近探活结果。
 - 用同一把 Key 分别请求 `GET /v1/models` 和 `GET /v1/models?include_unavailable=1`。前者是客户端默认目录，后者可核对维护中的授权。
@@ -421,7 +449,7 @@ go test ./internal/dataplane ./internal/usage -run 'TestBeichenGemini' -count=1
 2. 从已核实的学校 HTTPS 入口核对镜像版本与收件公钥。教师页应直接显示同一模型的首选倍率和启用状态。目录有模型但暂缺倍率时要显示待同步。核对价格时查看同一把北辰 Key 的分组、基础输入输出价、缓存价格、倍率和适用时段。
 3. 校方准备好真实验收后，使用同一把学生 Key，四条渠道各发一笔短文本请求。依次记录学生可用额、学校请求编号、上游响应编号，以及北辰官网使用明细的数字 Key ID、模型、用量和实扣。收到响应但账单尚未出现时保留待核，继续读取相同编号。
 4. 校内扣分应等于该次基础积分乘发件时的学校系数。把北辰实扣乘 100 换为积分后，再与校内扣分相减。此差额可为正或负。缺价格的调用可能靠官方流水补记，验证时也要记录基础积分来源。
-5. 后台目录、价格及流水均报超时时检查学校后端的 `HTTPS_PROXY`、`NO_PROXY` 和北辰官网授权状态。若提示官网要求额外登录验证，学校的网页登录仍待授权。在个人浏览器打开北辰官网只会影响该浏览器的登录状态。核对后台读取是否恢复时，查看「供应商管理 → 北辰 → 查看模型」中的网页报价及逐笔流水成功时间。
+5. 后台目录、价格及流水均报超时时检查学校后端的 `HTTPS_PROXY`、`NO_PROXY` 和北辰官网授权状态。若提示官网要求额外登录验证，学校的网页登录仍待授权。在个人浏览器打开北辰官网只会影响该浏览器的登录状态。核对后台读取是否恢复时，从「北辰对账 → 近期逐笔对账」查看网页报价及逐笔流水成功时间。
 6. 项目已经扣分但所选日期没有逐笔记录时，先核对北京日期和网页读取进度。最后成功读取一页和已读到末页分别反映最近活动和完整进度。没有成功时间时，空列表只能说明学校尚未归档该日流水。账单已有记录而学校扣分栏待核时，可在「项目监控」核对该学生的调用。使用隔离的本机测试库运行 `go test ./internal/beichen -run TestReceiptSweepPostgresG3 -count=1`，覆盖上游更正金额、同一时间分页、实扣为零和无法确认归属的记录。
 
 ### 北辰教师端用量、定价与对账
@@ -437,17 +465,23 @@ go test ./internal/dataplane ./internal/usage -run 'TestBeichenGemini' -count=1
 
 #### 教师概览与对账排查
 
-教师页若显示「目录待复核」，展开「目录来源与分组」，核对实际绑定线路的 Key、分组、目录和探活。目录超过 30 分钟、最近扫描失败或早于已知的换组轮次时，原证据不计入覆盖。重新扫当前 Key 后，报价和探活分别随当轮证据恢复。其他 Key 未列出该型号时只显示目录详情。官网清单待刷新取决于清单时效及校内已启用 Key 是否有匹配，官网仍启用的未匹配 Key 单列。
+教师页若显示「目录待复核」，从「型号详情」核对实际绑定线路的 Key、分组、目录和探活。目录超过 30 分钟、最近扫描失败或早于已知的换组轮次时，原证据不计入覆盖。同步所选渠道后，报价和探活分别随各自证据恢复。官网清单待刷新取决于清单时效及校内已启用 Key 是否有匹配，官网仍启用的未匹配 Key 单列。
 
 设置 `NEBULA_TEST_POSTGRES` 后执行 `go test ./internal/beichen ./internal/dataplane -run 'TestBeichenTeacherCoveragePostgres|TestBeichenOverviewRetiredCatalogPostgres|TestBeichenCapabilitiesAndGatewayPostgres' -count=1`。前端执行 `npm run test -- BeichenSchoolModels TeacherModels BeichenPriceDrawer`。回归覆盖 G3 / GM1 六个型号、绑定 Key 去重、原始上游名和校内别名、条件价、换组及目录过期、能力不可读和作废型号历史用量入口。
 
-「北辰对账」默认总计的下一页若返回 503，核对请求是否使用同一账期、口径和供应商。旧版把查询时刻写进游标，同一天的下一次请求也会失效。当前查询把截止固定在北京时间次日 00:00，换账期或跨过零点后从第一页刷新。页面上的「重试本页」会重新请求刚才失败的那一页。
+「北辰对账」下一页若返回 503，可用「重试本页」重新请求同一页。返回 400 时检查页标所属的供应商、账期、视图及严格入选日期，再点「从第一页刷新」同时重读汇总和归档。当前截止固定在北京时间次日 00:00，跨零点会使旧页标失效。
+
+供应商管理直接打开所选北辰的对账。看到两侧 Token 或笔数不同，先在「范围与覆盖」核对日期、已同步的渠道账日和已核实关联笔数。严格视图对齐入选日期及金额条件，两侧仍按各自记录汇总。金额区显示「差额不可比」时，核对缺失账日、原币实扣和账单覆盖。只有日汇总的记录可能无逐笔证据，未关联归档数也只反映已保存的流水。
+
+「供应商设置」默认收起。选中北辰后可打开网页登录、渠道切换向导、模型别名及校方工作区。从「查看模型」进入该供应商的模型管理，在「诊断信息」查看官网 Key 清单、当前目录差异和最近抓取记录。设置状态或某页流水读取失败时，可使用对应重试。若逐笔读取遇到身份或权限错误，页面会撤下旧逐笔内容。
+
+在 `frontend` 执行 `npm run test -- TeacherProviders TeacherModels BeichenReconcile BeichenRecentReceipts BeichenLoginPanel BeichenSchoolModels BeichenWebsiteKeys schoolBillingFlow`。用例覆盖单个及多个供应商、对账顺序、严格视图空态、明确的零与缺项、混币、坏行、过期请求和翻页重试，以及模型管理跳转、设置确认、返焦和角色约束。浏览器检查可将窗口缩至 375 像素，使用 Tab、Enter、Escape 走查供应商选择、设置及弹窗，确认关闭时回到触发按钮。逐笔表可在表格区域内横向滚动。
 
 采价配置变更后，若停用渠道又导致后续账日缺同步，检查是否应用迁移 `0067`。在本机隔离测试库对照 `provider_credentials.retired_at` 和 `updated_at`，确认改采价配置只更新版本时间，停用当天继续计入覆盖要求。执行 `go test -p 1 ./internal/beichen -run 'Test(ReconciliationUnmatchedCursorPostgres|ReconciliationRetiredCredentialStopsExpectedDaysPostgres|SaveCredentialRetiredAtPostgres|ReconciliationPostgresVerifiedCallsRequireUnconflictedReceipt)$' -count=1` 可复查分页和停用行为。进入 `frontend` 执行 `npm run test -- --run BeichenReconcile`，复查账期切换、失败重试和严格视图的加载、错误及空态。
 
 #### 官网目录模型数少于网页渠道页
 
-打开「模型管理 → 北辰」，检查「官网目录」的最近完整读取时间，并展开具体模型的「目录来源与分组」。收到官网错误时，页面会保留已存的型号并提示待更新。官网有 Claude 但接替 Key 的目录没有时，核查该行的平台、分组和 CC1 新 Key，选择对应 Key 重扫。重扫成功后仍为零时，核对新 Key 的上游权限、分组和模型原名。出现多个近似名称时，可为正确的上游名称配置教师别名。
+打开「模型管理 → 北辰」，在「诊断信息 → 官网目录与差异」检查最近完整读取时间，在「型号详情」核对具体线路。收到官网错误时，页面会保留已存的型号并提示待更新。官网有 Claude 但接替 Key 的目录没有时，核查该行的平台、分组和 CC1 新 Key，再选择所需渠道同步。同步成功后仍为零时，核对新 Key 的上游权限、分组和模型原名。出现多个近似名称时，可为正确的上游名称配置教师别名。
 
 配置隔离的本机 `NEBULA_TEST_POSTGRES` 后运行 `go test ./internal/beichen -run 'TestBeichenWebsiteDirectoryPostgres|TestBeichenDirectoryNameMatching|TestBeichenPanelPricesMatchEquivalentKeySpelling' -count=1 -v`。测试仅用构造数据和假上游，覆盖多平台完整入库、空列表、空价格、名称变体和教师别名、仅官网型号、换 Key 后重新匹配、部分更新、失败保留和退避。运行 `npm test -- BeichenSchoolModels TeacherProviders` 检查教师页显示和指定 Key 重扫。
 
@@ -469,7 +503,7 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 Key 卡片显示旧个人倍率、错误 Key 编号或旧直接表值时，检查 `beichen_datasets.website_group_observation` 的 `billing_account_rate`。首次成功计费前，Key 卡片可显示该 Key 30 分钟内且分组配对的官网直读值；过期后清除。`credential_revision` 和 `last_success` 必须与当前 billing 数据集一致；`key_id` 必须对应当前 `website_key_id` 和官网清单中的 Key。仅证据轮次或修订不匹配时，只隐藏账户倍率，不单独撤销报价；确认 Key 编号变化、同 Key 换组或无组时，失效旧倍率和报价，历史版本仍保留。Key 清单省略分组时，一旦匹配到新 Key 编号，旧报价就会退出当前计价。在途任务提交时校验凭据修订、租约和按请求时间排序的 `confirmed_key_binding`。独立回归 `go test ./internal/beichen ./internal/infrastructure/db -run '^TestIndependentReview' -count=1 -v` 覆盖旧请求延迟返回、用量刷新换组或换号、明确拒绝分组权限、高峰报价和迁移保留其他约束。旧快照失效时只采用当前 billing 成功轮次写入的官网直接表值，该值不产生 Key 编号；Key-only 倍率也不冒充官网直接表值。`group_rate` 不依赖该子对象，直接从匹配的当前倍率版本读取。
 
-若北辰有价而教师页显示缺价，运行 `go run ./cmd/beichen-crawl --fixture ./internal/beichen/testdata/website-price-details.json`。以 `sources[].price_complete` 确认官网报价，在 `base_token_prices_per_million` 查每百万 Token 的原价。`cache_write_price` 是 5 分钟缓存写入价，`cache_write_1h_price` 是 1 小时缓存写入价，`cache_read_price` 是缓存读取价。Claude 的 1 小时价为 `null`，对应未列单价。官网分组与 Key 分组不同时，到当前模型的「目录来源与分组」核对两个分组号。运行 `go test ./internal/beichen -run TestBeichenWebsitePriceDetails -count=1 -v` 与 `npm test -- BeichenSchoolModels` 验收原价、同组匹配和教师页展示。
+若北辰有价而教师页显示缺价，运行 `go run ./cmd/beichen-crawl --fixture ./internal/beichen/testdata/website-price-details.json`。以 `sources[].price_complete` 确认官网报价，在 `base_token_prices_per_million` 查每百万 Token 的原价。`cache_write_price` 是 5 分钟缓存写入价，`cache_write_1h_price` 是 1 小时缓存写入价，`cache_read_price` 是缓存读取价。Claude 的 1 小时价为 `null`，对应未列单价。官网分组与 Key 分组不同时，到当前模型的「型号详情」核对两个分组号。运行 `go test ./internal/beichen -run TestBeichenWebsitePriceDetails -count=1 -v` 与 `npm test -- BeichenSchoolModels` 验收原价、同组匹配和教师页展示。
 
 Group 16 的渠道目录缺少正式价时，查看模型页是否标记「反推价，待核对」及观察时间。若报价缺失，先核对 `0058` 是否已应用、Key 是否仍属于 group 16，以及实际型号清单和当前倍率是否核实成功。用隔离的 PostgreSQL 运行 `go test ./internal/beichen -run '^TestBeichenDerivedPricesPostgres$' -count=1 -v`，回归两款 Claude 的自动结算、缓存缺价待核账、手动修正，以及官网固定价和分档价生效后的版本切换。
 
@@ -495,7 +529,7 @@ Group 16 的渠道目录缺少正式价时，查看模型页是否标记「反�
 | 本机会话文件读写失败 | 在 PowerShell 运行 `icacls "$env:LOCALAPPDATA\Nebula\beichen-session.json"` 和 `icacls "$env:LOCALAPPDATA\Nebula\beichen-session.key"`，核对当前账号是唯一的授权主体。会话文件损坏时可重新登录覆盖 |
 | 本机提示重新登录 | 打开本机登录窗口，重新登录后点「测试抓取」。北辰未发续期凭证时，Token 到期需再次登录 |
 | 窗口显示部分抓取失败 | 按失败项中的平台、字段位置和原因核对北辰渠道页。窗口仍会显示本轮可读的平台及去重模型数 |
-| 清除网页登录后所有渠道报价都提示「请先配置北辰网页账号或 Token」 | 清除登录会保留一条空记录，用来阻止旧的环境令牌或旧会话复活；随版本交付的学校网页会话仍应继续读取官网价。先核对教师接口 `GET /api/v1/teacher/providers/{provider_id}/beichen/account` 的 `web_session_configured=true` 和 `session_release_sha256`，确认已加载本轮交付文件，再刷新官网 Key 与价格同步。仍失败时查看同一把 Key 的错误和「目录来源与分组」 |
+| 清除网页登录后所有渠道报价都提示「请先配置北辰网页账号或 Token」 | 清除登录会保留一条空记录，用来阻止旧的环境令牌或旧会话复活；随版本交付的学校网页会话仍应继续读取官网价。先核对教师接口 `GET /api/v1/teacher/providers/{provider_id}/beichen/account` 的 `web_session_configured=true` 和 `session_release_sha256`，确认已加载本轮交付文件，再刷新官网 Key 与同步北辰数据。仍失败时查看同一把 Key 的错误和「型号详情」里的分组 |
 
 设置隔离的本机 `NEBULA_TEST_POSTGRES` 后运行 `go test ./internal/beichen -run '^Test(ReviewCleared|ClearedPanelAccount)' -count=1 -v`。用模拟学校会话核对清除后的定时目录、Key 清单、渠道发现、逐 Key 采价、账单归属和旧凭据拦截。
 
@@ -503,7 +537,7 @@ Group 16 的渠道目录缺少正式价时，查看模型页是否标记「反�
 
 设置隔离的本机 `NEBULA_TEST_POSTGRES` 后运行 `go test ./internal/beichen -run TestBeichenWebsiteKeysPostgres -count=1 -v`，前端运行 `npm test -- BeichenWebsiteKeys`。构造样例覆盖「cc不满血」从旧倍率 0.15 更新到 `[CC2]ClaudeCode高智` 的 0.6、哈吉米 0.3、国模 GM1、分组信息缺失、已停用 Key、重复抓取、旧采价任务作废和 HTTP 401。测试服务器仅接收已登录网页所需的 GET 请求。
 
-进入「供应商管理 → 北辰官网 Key 清单」，点「刷新官网 Key」并核对最近成功读取时间。出现「匹配不唯一」时复核官网的 Key 前缀和学校渠道的对应关系。出现「待核实」时查看北辰密钥页的分组及渠道目录的倍率字段。会话过期时在「北辰网页登录」恢复授权，再刷新清单。
+进入「模型管理 → 北辰 → 诊断信息 → 官网 Key 清单」，点「刷新官网 Key」并核对最近成功读取时间。出现「匹配不唯一」时复核官网的 Key 前缀和学校渠道的对应关系。出现「待核实」时查看北辰密钥页的分组及渠道目录的倍率字段。会话过期时从诊断进入「供应商设置」，打开「网页登录」恢复授权，再返回刷新清单。
 
 运行 `go run ./cmd/beichen-crawl --keys`，核对 `keys[].group_id`、`group`、`rate`、`peak` 与北辰密钥页，同时查看 `group_check` 和同组 `models`。`missing_group` 表示目录未列出分组，`no_models` 表示目录列出分组但没有型号，两者显示「该分组未分配模型」。目录的分组或型号无法完整解析时，空列表显示 `unverified`。只有报价无法解析时，仍可判断模型归属，并保留报价失败及原有非零退出码。
 
@@ -571,7 +605,7 @@ go test -p 1 ./internal/beichen -run 'Test(Review|BeichenPanelAccount|CapturedWe
 在同一隔离测试库运行 `go test ./internal/beichen -run 'TestBeichenProbeAndCatalogPostgres|TestSingleAndBatchEnableUseSamePricesPostgres' -count=1`。探活测试使用模拟 HTTP 响应，核对协议请求的输出限制、重复排队、每小时触发、结果脱敏和 Key 轮换后的隔离。前端运行 `npm test -- BeichenSchoolModels TeacherProviders` 验证健康项、探活状态和目录差异。
 
 - 「待探活」时先核对该 Key 是否启用、目录是否已同步，以及模型是否登记了可限制为 1 个输出 Token 的生成协议。检查 `BEICHEN_PROBES_ENABLED` 后可点「立即探活」，再用教师探活 GET 查看状态、错误代码及 HTTP 状态。北辰若拒绝 1 Token 限制，失败结果会保留，方便核实当前协议及其参数要求。
-- 「已启用 · 线路异常」时查看模型下的说明，并在供应商页核对 Key 状态和目录差异。目录差异显示「待核对」时，先核实网页读取授权和渠道分组，再同步。纯 Token 条件价需有有效的输入、输出费率及可判定的档位，才能计入报价覆盖。
+- 已发布型号出现在「暂不可使用」时，先查看型号主行原因，再用「型号详情」核对同一线路的目录、报价和探活。目录差异显示「待核对」时，在模型页的诊断中核实网页登录授权和渠道分组。缺价时可从型号详情定价，或从诊断主动同步数据。
 
 用 `go test ./internal/usage -run 'TestBeichenTokenQuoteBlocker|TestEvaluateBeichenConditional' -count=1` 验证空计价模式、非 Token 报价、分档缺价及结算。为本机测试库设置 `NEBULA_TEST_POSTGRES` 后，上面的启用测试还会核对概览、单个启用和批量启用的报价提示是否一致，以及线路不可用时是否优先显示线路原因。`go test ./internal/api/http -run '^TestBeichenBatchProbeDiagnosticsKeepSingleRouteCodesHTTPPostgres$' -count=1` 通过原 HTTP 入口核对探活 404 的单个、批量和概览诊断；消息必须包含“探活失败”和 HTTP 状态，批量返回 `probe_failed`，详情保留 `model_probe_404`、`endpoint_unsupported`，同批下一项仍使用自己的结果。
 
@@ -609,7 +643,11 @@ go test -p 1 ./internal/beichen -run 'Test(Review|BeichenPanelAccount|CapturedWe
 
 发布状态和就绪绑定分开判断。已发布型号即使 `ready_count=0`，只要报价状态为 `missing` 或 `derived` 且没有手动价、可计算条件价或有价备用，也应显示 `availability=unavailable`，同时 `published=true`、`blockers[].code=price_missing`。手动价、条件价或有价备用均不应被判为不可用；未发布缺价仍为 `not_published`。运行 `go test -p 1 ./internal/beichen -run '^TestOverview(StudentPriceDiagnostics|ClaudeQuoteRenewal)Postgres$' -count=1` 复查概况，运行 `go test -p 1 ./internal/dataplane -run '^TestBeichenCapabilitiesAndGatewayPostgres$' -count=1` 复查能力接口。
 
-教师页的未发布型号显示「未发布」，不应因缺价变成「不可用」。待配置但已有 `price_covered=true` 的型号计入报价覆盖，例如单项页面显示 `1 / 1`。采价续期失败时，`datasets[].refresh_error` 非空，诊断区的「续期失败，沿用旧报价」显示 Key 标签和具体原因。在 `frontend` 运行 `npm test -- BeichenSchoolModels`，核对未发布缺价、待发布有价覆盖和续期失败诊断。
+教师页用同一条已发布线路的 B2 证据区分「可使用」和「暂不可使用」。型号意外移组时，先在 `student_offer_routes[]` 核对该线路的派发、探活、报价和原因，再对照官网 Key 清单与上次读取时间。仅高档报价可在「查看档位」确认适用范围。续期错误在诊断显示，当前参考报价以线路证据和有效期为准。官网 Key 清单读取失败时可在清单内重新读取，成功前将该来源标为未知，并保留可查看的上次记录。用量失败可在用量区重试。
+
+在 `frontend` 运行 `npm test -- BeichenSchoolModels BeichenWebsiteKeys schoolBillingFlow`，核对探活和报价分散在不同线路、健康手动零价、仅高档、已作废、缺证旧响应、跨协议备用、换组、分组搜索、局部失败及只读路径。运行 `npm run typecheck`、`npm run build` 后，可用本机 Playwright 和 Chrome 执行 `python tests/beichen-model-groups.py --dist dist`。脚本使用模拟接口，在窄屏和桌面通过 Tab、Enter、Space、Escape 检查分组、诊断、定价和批量预览、弹窗返焦、空态和读取权限。验收时首屏应只显示分组结论、必要状态和当前操作，官网、线路及报价细节按需打开。
+
+窄屏展开官网 Key 清单时，按 Tab 聚焦清单表格，再按方向键横向滚动表格。页面宽度应保持在视口内。若打开计价或批量确认时弹窗右下角被裁切，用上述浏览器脚本分别检查正常动效和减少动态效果，核对 `styles-additions.css` 的减少动态效果规则保留了共用弹窗的静态居中位移。
 
 教师页金额或启用反馈异常时，在 `frontend` 运行 `npm test -- BeichenSchoolModels BeichenKeyCapabilities`。用例核对 Key 清单与账日记录分开计数、金额显示元及原币、一键启用的跳过和失败分类，以及单项和批量 `no_candidate` 的诊断计数。浏览器复查 390、520、1024 和 1280 像素宽度下的状态列、报价表和档位弹窗，窄屏的宽表在容器内横向滚动。
 
@@ -617,7 +655,7 @@ go test -p 1 ./internal/beichen -run 'Test(Review|BeichenPanelAccount|CapturedWe
 
 #### 作废渠道的历史型号
 
-旧版会把某些仅关联停用渠道的型号继续列为线路异常。教师可刷新「模型管理 → 北辰」，在「全部模型」的「全部」筛选中查找「已作废」并打开原有用量明细，再切换「常用模型」「异常」和「待配置」确认这些型号已退出对应列表。若刷新后仍属异常，可核对教师概览的 `model_catalog[].retired`、渠道状态和绑定状态。普通换 Key 后可能仍有指向旧 Key 的启用绑定，此时「异常」应显示维护提示，可用渠道切换向导核对接替 Key。官网 Key 清单里的「未匹配校内 Key（官网仍启用）」对应 `match_status=unmatched` 和 `status=active`。
+在「模型管理」切到顶层「已作废」并打开历史用量，再浏览当前的两组确认历史型号已经移出。若仍出现在当前目录，核对教师概览的 `model_catalog[].retired`、渠道状态和绑定状态。换 Key 后仍有指向旧 Key 的发布绑定时，在「暂不可使用」查看原因，并通过渠道切换向导核对接替 Key。官网 Key 清单里的「未匹配校内 Key（官网仍启用）」对应 `match_status=unmatched` 和 `status=active`。
 
 在 frontend 下运行 `npm test -- BeichenSchoolModels BeichenWebsiteKeys BeichenPriceDrawer TeacherProviders`，核对启用 Key 计数、作废行显示范围和只读操作、刷新后旧定价与批量操作的拦截、真实异常、官网清单和缺价概况。设置隔离的本机 `NEBULA_TEST_POSTGRES` 后运行 `go test ./internal/beichen -run 'TestBeichenOverviewRetiredCatalogPostgres|TestCredentialSwitchLifecyclePostgres' -count=1`，核对历史目录和绑定、同时存在启用和停用绑定的型号、仍需迁移的启用绑定、陈旧目录，以及同一型号重新列入启用 Key 目录时的概览。
 
@@ -664,7 +702,7 @@ go test ./...
 
 待核账审计报告出现 `unknown` 时，先看 `missing` 和 `note`，再核对协议的计数口径、原始输入输出总量、缓存计数，以及可产生费用的分项在派发时刻的报价。报告中的金额零值需结合分类阅读。运行 `go test ./internal/usage/pendingaudit -count=1 -v`，在无数据库连接的情况下复查协议拆分、缺项、金额区间、推荐比例和自动结算阈值。
 
-教师批量结算返回 409 pending_audit_changed 时，重新点击「只读回放」核对最新预计扣分，再在弹窗确认。批次外新增待核（含无派发价格的历史行）或跨页使用令牌均会触发冲突。若本批无可结算项但仍有下一批，点击「查看下一批」。核对剩余数量时按供应商及 pending_review 计数，价格时间为空的记录也应计入。设置隔离本机测试库 NEBULA_TEST_POSTGRES 后运行 `go test -p 1 ./internal/dataplane -run TestBeichenPendingBacklog -count=1 -v`，核对只读事务、分页、未定价行、宽区间 1 → 28、重复确认和学生预留封顶、并发确认、单笔回滚和月度实扣。若宽区间仍保留旧值，检查批量确认是否因该行不能自动扣款而跳过了预留写入，并核对同学生其他待核行占用的额度。运行 `go test ./internal/api/http -run TestPendingAudit` 验证权限及缓存头，在 frontend 下运行 `npm test -- src/views/teacher/BeichenReconcile.test.ts` 验证弹窗、翻页及冲突提示。
+旧标签页若仍有待核按钮，刷新后查看「供应商管理 → 北辰对账」。合法教师会话向两条旧 POST 提交任何旧格式均得到 410 和 `private, no-store`。从隔离库验证前后调用、预留、三层账月余额、回执、归档及任务审计一致。若仍得到旧版业务响应，核对请求实际到达的后端实例以及回滚目标的路由保护。未关联流水翻页继续通过教师 GET 读取。
 
 - 网页提示会话过期时，先用本机登录窗口更新会话，再运行 `go run ./cmd/beichen-report --range 7d`。
 - 平台卡片的请求差额在 `platforms.account_minus_platforms`，四把 Key 的差额在 `key_reconciliation.account_minus_sum`。实际金额和 Token 的差额另有字段。
@@ -696,6 +734,23 @@ go test -p 1 ./internal/beichen ./internal/api/http ./internal/infrastructure/db
 前端在 `frontend` 运行 `npm test -- BeichenReconcile TeacherBeichenDialog`，核对 USD 原额、历史 Key 编号和禁用跨币种金额对比。
 
 本次复核的固定断言：纯 CSV 为 3.5346 USD；再加入 0.25 北辰余额单位后，请求数 4、`mixed_units=true`、`actual_cost` 与 `actual_yuan` 均为 `null`，分项仍为 USD 3.5346 和 CNY 0.25。同一官网 Key 81/42 的 1 笔 0.75 在另一校内凭据刷新同日账后仍为 1 笔 0.75；同 Key 的两份相同手工导入也只保留 1 笔 0.90。含 1 条 `actual_cost="malformed"` 和 2 条合法流水的页面，合法行写入 2 条，坏行原因码为 `invalid_actual_cost`；再次刷新后坏行修复，3 条均入库且拒绝记录写入 `resolved_at`。
+
+#### 区间对账的 Token、账日与逐笔覆盖
+
+| 现象 | 本地排查 |
+| --- | --- |
+| 两侧 Token 或笔数不同 | 保存同一次 GET 的顶层与 `comparable_only`。先核对 `days_present/days_expected`、`covered_dates`、`eligible_dates` 和 `excluded_days`。再按各自的来源及 `requests`、`completeness` 查看有哪些证据入选。金额差额由 `money.margin_available` 单独说明。 |
+| Token 显示为 0 或未知 | 同时查看该侧 `completeness`，确认是完整零、部分已知小计还是缺失占位。对照逐笔的可空分项。`tokens_missing` 已计入本地 `tokens`，`charged_tokens_missing_calls` 的单位为笔。 |
+| 严格视图为空或列表没有待关联流水 | 查看 `eligible_dates` 与 `comparable_only`。归档列表的 `unmatched_total` 只反映指定口径的归档候选。官网快照的汇总证据与 `verified_matched_calls`、`verified_matched_complete_token_calls` 各有范围。 |
+| 翻页失败 | 临时失败用原游标重试。若返回 400，使用「从第一页刷新」重新读取当前账日和口径的汇总与归档。 |
+
+在独占的本机 PostgreSQL 测试库设置 `NEBULA_TEST_POSTGRES` 后运行以下命令。HTTP 测试走真实教师路由，使用合成归档、官网日快照和带两条派发尝试的本地调用，核对两种视图、来源、零与缺项、关联、只读事务、权限和失效游标。服务测试另验证两侧笔数不同的严格账日、跨北京时间零点、停用及换 Key、选源和原币金额，以及归档游标重试。
+
+```powershell
+go test -p 1 ./internal/beichen ./internal/api/http -run 'Test(Reconciliation|UpstreamArchiveIsolatesMalformedRowsPostgres|BeichenReconciliationReadContractHTTPPostgres|UsageReportHandlers)' -count=1 -v
+```
+
+在 `frontend` 运行 `npm test -- BeichenReconcile` 验证对账页面显示的两侧数字、金额空值、严格视图和归档分页。
 
 #### 回执补记
 
@@ -729,13 +784,21 @@ go test -p 1 -count=1 ./internal/usage ./internal/beichen ./internal/api/http -r
 - Token 总量大于四项之和时，查看 `token_coverage.unclassified_tokens`。分项为 `null` 时，用同一账月的逐笔 `usage_state`、`usage_reason` 和原始协议计数核对。缓存命中率的实际样本数在 `cache_hit_coverage.sample_calls`。
 - 待核与在途金额差异可用同一账月的 `pending_review_calls`、`pending_review_credits` 和 `in_flight_credits` 复核。账页间的已用和次数应比较同一账月的服务端汇总 `data.totals`、`data.models`，最近调用分页可用来查对应的逐笔状态。
 - 两把 Key 都能受理请求、旧 `available` 却显示为零时，检查 `available_effective` 和 `project_member_available`。前者还受项目总余额限制，后者等于所属项目的个人余额。运行 `go test ./internal/api/http -run TestStudentUsageEffectiveBalanceHTTPPostgres -count=1 -v`，复现 Key 月桶为零、两把 Key 通过受理和项目总余额不足的场景。
-- 在 `frontend` 执行 `npm test -- StudentModels StudentUsage studentUsage.test.ts`，核对切换 Key 后的模型用量、精确小数余额、零额已结算次数、在途占用和待核笔数。发现跨 Key 数字混入时，核对同一项目下所选 Key 的 `models` 与 `available_effective`。模型仅保留历史授权时，用 `TestStudentKeyModelAuthorizationPostgres` 核对渠道当前目录、扫描失败和探活状态。
+- 在 `frontend` 执行 `npm test -- StudentUsage studentUsage.test.ts schoolBillingFlow`，核对项目和 Key 用量、精确小数余额、零额已结算次数、在途占用和待核笔数。发现跨 Key 数字混入时，核对同一项目下对应 Key 的 `models` 与 `available_effective`。
+
+学生模型广场、申请密钥和个人用量以积分展示金额。单笔回执的金额区核对已扣积分、适用的待核预留和结算状态。申请列表和详情显示「已提交、导师审核、领取生效」三步。若学生页仍出现人民币换算或原始实扣，先核对页面是否仍在渲染旧文案或回执的 `actual_cost`，再用同一账月、同一笔请求核对扣分、预留和历史调用数。前端回归可用模拟响应执行 `npm run test -- StudentModels StudentKeys StudentUsage schoolBillingFlow`。
 
 ### 学生模型目录搜索
 
+核对师生报价时，在本机隔离库运行 `go test -p 1 ./internal/catalog ./internal/api/http ./internal/dataplane -run '^TestBeichenStudent(Offer|Price)|^TestBeichenTeacherEnablesDiscoveredModelForStudent$' -count=1 -v`。从教师概览和学生列表、Key 或目录获取 `student_offers`，逐项对照协议、`route_ref`、`quote_version` 与档位。目录首次浏览和带查询的分页响应都验证同样报价。学生看不到教师的逐线路诊断字段。
+
+学生参考价缺失或仅有高档报价时，在教师 `student_offer_routes[]` 的同一条绑定核对发布、派发资格、分组和修订、探活时间与当前价格原因。切换备用线路时，用假的上游请求比对实际派发、`gateway_calls.beichen_dispatch_quote` 及账本实扣。倍率用于复核对应的费率换算，结算使用派发快照及实际用量。
+
 运行 `go test ./internal/api/http -run 'TestStudentCatalog(Batch|Bounds)HTTPPostgres' -count=1 -v`。测试记录 PostgreSQL 实际执行的 SQL，比较 1 个匹配和 23 个匹配的第二页，检查排序、候选总数、绑定优先级、协议和探活证据。搜索被拒绝时，检查 `q` 的 128 字符上限、`page` 的 1 至 10000 范围、`page_size` 的 1 至 50 范围及 URL 编码。
 
-状态计数异常时，核对无搜索词的第一页返回的 `directory.models` 和本人 Key 授权。目录列表与统计都以 `addable` 为准。北辰 Key 下的型号明细按调用记录中的项目、学生和 Key 归属聚合。运行 `go test ./internal/beichen -run TestModelUsageKeyBreakdownUsesRecordedOwnerAndProjectPostgres -count=1` 核对同一 Key 的历史归属。
+「已允许」项目对不上时，读取无搜索词的第一页 `directory.models[].allowed_projects`，按项目 ID 核对授权，按组织 ID 到组织列表查显示名称。响应缺项目字段时先刷新并排查版本。项目候选不全时可在模型申请弹窗重读项目，核对 `can_apply`、`has_mentor` 与 `mentors[]`。白名单按本人 Key 的 `access_active` 和当前可用协议核对，北辰模型需有稳定报价。用 `npm test -- StudentModels StudentKeys` 复现项目读取部分失败、报价缺项、迟到响应和旧链接情形。
+
+学生三页首屏验收聚焦结论、当前状态和下一步。报价档位、模型申请意见、白名单及单笔调用的 Token 详情默认折叠。使用长模型名、同名项目及空响应，在 375px 和桌面宽度通过键盘检查选项、审批状态、重试与手工连接。开启减少动态效果后检查弹窗四边仍在视口内。对照网络请求核实审核仅调用 `/review`，查看密钥才读取本人连接响应。用占位密钥确认地址中只有一个 `/v1`，密钥只通过请求头发送。
 
 ### 教师学生用量
 
@@ -827,9 +890,9 @@ ORDER BY j.channel;
 | 浏览器没有 refresh Cookie | 非 HTTPS 环境却设置 Secure，或跨站 Cookie 被阻止 | 本地环境关闭 Secure；生产使用 HTTPS 同源 | 检查 Set-Cookie、SameSite、Path 和浏览器存储策略 |
 | SSE 连接 401 | 浏览器 EventSource 无法附加 Authorization Header | 使用 fetch streaming 并携带 Bearer token | 检查请求 Header；禁止把 token 放在 URL |
 | SSE 已连接但状态不更新 | Redis stream 不可用、事件过期或客户端只监听未刷新 REST | 恢复 Redis并重新拉取权威 REST 状态 | 查看 heartbeat、Last-Event-ID 和用户 stream；事件不是权威数据 |
-| 学生看得到项目但提交失败 | 项目没有 ACTIVE 负责导师 | 导师申请该项目并由老师批准 | 查看项目 `has_mentor` 与 ACTIVE project member |
+| 学生提交 Key 或模型申请返回 `409 PROJECT_HAS_NO_MENTOR` | 项目没有非申请人的有效导师，服务端已写提交拦截审计 | 由教师为项目指派有效导师后重试；已有待审单可先改派 | 查看项目 `can_apply`、`mentors[]` 和 `project_access_audits` 的 `submission_blocked` |
 | 申请提示 Key 名称冲突 | 同一学生已有同名进行中/生效 Key，citext 不区分大小写 | 更换名称，或等待原申请进入 rejected/revoked | 查询自己的 Key 列表，核对状态和大小写 |
-| 添加模型返回 `MODEL_NOT_READY` | 模型暂停发布、缺报价、没有有效线路或线路探活均失败 | 根据响应原因检查模型配置、绑定和探活结果 | 通过 `details.model_id` 定位模型 |
+| 批准或直接授予模型返回 `MODEL_NOT_READY` | 校内模型暂停发布、已停用或正倍率缺失 | 由教师恢复模型发布后重试 | 通过错误中的模型 ID 检查模型状态和倍率 |
 | 首次保存模型默认倍率返回 `multiplier change reason is required` | 后端把 NULL -> 默认倍率误判为倍率变更 | 首次设置倍率不要求原因；只有已有倍率改为不同值时填写变更原因 | 用默认基础配置直接保存，应返回 200 并进入 Binding 节点 |
 | 老师新增模型搜不到 Matrix 候选 | `model-catalog` 未启动、`MATRIX_APIKEY` 缺失或最近同步失败 | 检查生产 worker 状态和日志；失败保留上次快照，不清表、不把目录暴露给学生 | `docker compose -p nebula-api -f compose.production.yaml ps model-catalog`；日志不得包含 API Key |
 | 一键配置拒绝测试地址 | 手写 Base URL 解析到 localhost、私网、链路本地或云元数据地址 | 使用公网 HTTP/HTTPS 上游，或先注册经审核的供应商 | 不得关闭连接阶段 DNS/IP 校验或允许重定向绕过 |
@@ -837,18 +900,20 @@ ORDER BY j.channel;
 | 一键配置未带出简介、标签、能力或容量始终是默认值 | Probe 未请求供应商模型目录、未精确匹配上游模型 ID，或只解析结构化容量字段 | Probe 固定先请求 `/v1/models`，将真实 description 写入表单，并统一执行 tags/model type/endpoint types/description 映射与 description 正则、模型族、全局默认容量规则 | `go test ./internal/catalog ./internal/controlplane`；不要记录目录原始响应或供应商 Key |
 | Binding 加号打开的表单仍出现在右下角 | Binding 仍使用旧 `.inline-editor` 页面面板，没有进入 Dialog Portal | 新增和编辑 Binding 统一使用 `AppDialog`，删除旧 inline editor 样式 | `cd frontend; npm run test -- src/views/teacher/TeacherModels.test.ts`；打开 Binding 后应存在主向导和居中的 Binding Dialog |
 | 学生 `0x` 模型显示 0 次而老师有记录 | 学生查询遗漏 `zero_cost_count` | 学生调用数使用 `charged_count + zero_cost_count`，0 credits 行仍返回 | `go test ./internal/usage`；对照学生个人用量与老师/导师免费模型汇总 |
-| 学生“选择模型广场模型”点击右上角关闭后立即重开 | 搜索框用 `focus` 自动开窗，Dialog 关闭后恢复焦点触发同一事件 | 仅在用户点击搜索框时打开；焦点恢复不得改变 Dialog 状态 | `npm run test -- src/views/student/StudentKeys.test.ts`；Playwright 点击叉号并等待 300ms，页面应无 Dialog |
-| 导师看不到待审 Key | 导师不是目标项目的 ACTIVE 负责成员，或已被其他导师处理 | 完成项目申请，或刷新状态 | 查项目成员关系和 Key 当前状态；首个有效初审胜出 |
+| 学生模型申请弹窗关闭后焦点丢失 | 外部按钮打开弹窗，关闭时没有指定返回位置 | 恢复到打开弹窗的按钮，按钮已移除时返回所在区域标题 | 用键盘打开申请、审核或连接弹窗，按 Escape 后检查焦点和弹窗状态 |
+| 导师看不到待审 Key | 导师不是目标项目的有效成员、本人是申请人、申请已由教师改派或已经处理 | 由教师确认项目指派或改派，再刷新待办 | 查 `active_project_mentors`、`review_mentor_id` 和 Key 当前状态 |
 | 导师/老师重复审批得到 409 | 条件更新阻止并发重复状态迁移 | 刷新详情，不要重复提交 | 检查审计时间线和当前状态，不要直接改数据库 |
-| 导师审批返回 `503 DEPENDENCY_UNAVAILABLE` | 审批事务的数据库操作失败，项目月 bucket 更新必须绑定额度、时间、项目 ID 和月份 | 查看响应的 `request_id` 对应日志，处理事务错误并重试 | 运行 `go test ./internal/usage -run TestApproveKeyBindsProjectBucketMonth` |
+| 导师审批返回 `503 DEPENDENCY_UNAVAILABLE` | 项目、账月、成员或审计事务失败 | 检查 `request_id` 对应错误以及 `0093` 是否已迁移 | 在隔离库运行 `TestStudentKeyApplicationWithoutModelsPostgres` |
+| 提交申请返回 `409 PROJECT_HAS_NO_MENTOR` | 项目缺少有效且可独立审核的导师 | 由教师核对项目组织和导师指派，再重新提交 | 读取学生项目的 `can_apply` 及教师项目 `access-audits` |
+| 学生模型写入口返回 `410 STUDENT_MODEL_WRITE_RETIRED` | 客户端仍发送旧 Key 模型写入请求 | 通过独立模型申请由项目导师审核 | 验证项目授权及额度前后相同 |
 | 老师驳回申请返回原因缺失 | 驳回请求没有填写非空审核意见；通过请求的审核意见可以省略 | 在驳回弹窗填写具体原因；通过时可以留空意见 | 期望错误码为 `REJECTION_REASON_REQUIRED`；通过请求空 body 应返回 `204` |
 | 老师审批导师项目申请提示导师关系异常 | 审批时发现导师未加入项目所属组织，或导师已经是项目成员；空 body 则可能是请求体解析错误 | `MENTOR_NOT_IN_ORGANIZATION`：在“组织管理”重新分配导师；`MENTOR_ALREADY_PROJECT_MEMBER`：无需重复审批并刷新列表 | 查看响应 `error.code`；核对 `organization_members`、`project_members` 和申请状态 |
-| 老师看不到 ACTIVE Key | 这是首期权限边界，不是数据丢失 | 由负责导师查看和撤销 | 老师接口只暴露 `pending_teacher` 摘要 |
+| 老师待办列表没有 ACTIVE Key | 教师待办列表只列待审 Key，已生效 Key 的日常管理仍由项目导师负责 | 由负责导师查看、停用或恢复 Key | 教师仍可按 Key ID 读取审核详情、模型申请和项目审计 |
 | 批准申请后学生成员关系缺失 | 审批事务回滚或数据库约束失败 | 核对请求结果和事务错误，修复后重新批准 | 同时检查 Key、组织成员、项目成员和审计记录 |
-| 领取接口没有再次返回完整 Key | 明文只在首次领取返回一次 | 创建新申请，不支持找回 | 只能使用 prefix 定位；任何人都不应从数据库恢复明文 |
-| 领取时报 `KEY_ALREADY_CLAIMED` | Key 已是 ACTIVE 或并发请求已有一个成功 | 使用首次响应中的明文 | 检查 `claimed_at` 和 prefix，不要要求后台重显 |
+| 领取接口没有再次返回完整 Key | 领取是一次性状态迁移，连接详情有独立的本人权限校验 | 在本人 Key 详情打开「查看密钥」，或按页面提示确认重置 | 核对 `claimed_at`、prefix 及连接权限。排查记录只使用 prefix |
+| 领取时报 `KEY_ALREADY_CLAIMED` | Key 已是 ACTIVE 或并发请求已有一个成功 | 刷新列表后打开本人「查看密钥」 | 核对 `claimed_at`、prefix 和当前项目资格 |
 | 网关返回 invalid API key | Key 不存在、HMAC pepper 变化、状态非 ACTIVE | 使用正确 Key；恢复原 pepper 或重新申请 | 只记录 prefix；检查部署间 `API_KEY_HASH_PEPPER` 是否一致 |
-| 网关返回 model_not_allowed | 请求模型不在该 Key 的规范化白名单 | 使用 `GET /v1/models` 返回的模型 | 核对 `api_key_models`，不要依赖客户端缓存 |
+| 网关返回 `model_not_allowed` | 学生项目缺少当前有效授权，或授权在选路后变动 | 使用 `GET /v1/models` 核对当前 Key 的模型 | 核对 `active_student_project_model_grants` 与项目、账号和成员资格 |
 | 北辰返回 429 `unresolved_exposure_limit` | 同一学生待核预留加本笔默认预留达到上限 | 核对跨项目和 Key 的待核金额 | 按学生 ID 执行 `SELECT count(*), coalesce(sum(unresolved_credit_milli),0) FROM gateway_calls WHERE user_id=$1 AND beichen_state='pending_review'`；同一学生非北辰路由仍可受理 |
 | 网关返回 429 `student_concurrency_exceeded` | 同一学生派发中的调用已达上限，所有 Key 和项目共用名额 | 等已有调用结束后重试；直接运行或本地 Compose 可设置 `NEBULA_STUDENT_CONCURRENCY_LIMIT` 覆盖默认 5，生产 Compose 显式指定 5 | 设置本机测试库 `NEBULA_TEST_POSTGRES`，运行 `go test -p 1 ./internal/usage ./internal/dataplane -run 'TestGatewayQuotaPostgres\|TestStudentConcurrencyHTTPPostgres' -count=5`，核对第六笔被拒且未计费 |
 | 回退后返回 429 `pending_review_limit` | `NEBULA_UNRESOLVED_EXPOSURE=0`，待核笔数达到旧上限 | 核对待核行数，默认上限为 20 | 只想关闭推荐分项扣款时，保留额度开关默认值，设置 `NEBULA_PENDING_AUTO_SETTLE=0` |
@@ -909,7 +974,7 @@ ORDER BY j.channel;
 | 注册成功收到验证码但提交返回 `VALIDATION_ERROR` 且提示未知字段 | 注册页面把 `role`、密码确认字段等 UI 状态一并发送；后端注册 DTO 只接受 `name`、`email`、`password`、`verification_code` 并严格拒绝未知 JSON 字段 | API client 现在显式构造四个允许字段；更新前端构建后重新注册 | 浏览器 Network 查看请求 JSON 的字段名，不要提交 `role`、`confirm` 或其他表单状态；错误提示会指出具体字段 |
 | 前端错误提示出现 `body: 包含不支持字段` 或英文原始错误 | 客户端直接展示 Gin/JSON 解析器原文，未按错误码和字段原因翻译 | 使用统一 API error 文案映射；校验错误显示具体字段和可执行处理方式 | 检查响应 `error.code`、`error.details` 和 `request_id`；不要把完整请求头或 token 粘贴到工单 |
 | 前端 SSE 无状态更新 | 使用 EventSource 无法带 Bearer，或 fetch stream 中断 | 使用内置 fetch streaming，重连后重新拉取列表 | 检查 `/api/v1/events` Authorization 与响应 Content-Type；不要把 token 放 query |
-| 领取弹窗关闭后找不到完整 Key | 明文按契约只在首次响应与当前内存弹窗出现 | 使用首次领取时复制的值；遗失后只能重新申请 | 数据库和浏览器存储都不应存在明文，禁止增加“再次显示”功能 |
+| 领取弹窗关闭后找不到完整 Key | 关闭时清除页面持有的明文 | 由本人主动打开「查看密钥」。历史 Key 无可读凭据时，按页面提示确认重置 | 核对本人连接详情的 `connection.can_view_key` 和 `connection.can_regenerate`，审核接口只用于读取状态 |
 | 8081 端口被占用 | 本机其他进程占用前端入口 | 停止冲突进程或按正式变更流程修改端口和文档 | `Get-NetTCPConnection -LocalPort 8081 -State Listen` |
 | DeepSeek harness 已完成回答，调用审查仍是 `upstream_failed` 且没有 token | 客户端携带 `gzip`/`br` 时，`deepseek-flash` 的 SSE 会混入二进制；网关原样转发该压缩头，流里没有可解析的 `data:` 事件和 `usage` | 向上游请求 `Accept-Encoding: identity`。学生提问的失败轮次仍保留；历史失败记录没有用量，不能补记 token | 运行 `go test ./internal/dataplane -run 'TestUpstreamRequestDisablesResponseCompression|TestDeepSeekAnthropicUpstreamUsesOfficialPrefix'` |
 | 调用审查出现成串 `upstream_failed`，用户 prompt 为「—」或客户端标题/时钟文本 | 上游以 HTTP 200 结束 SSE，且在正常 `data:` 事件前断开；这类请求没有学生句子，也没有会话编号，每次重试都新开一轮 | 审查列表只保留存有学生提问的轮次。空标题，以及「Generate the session title」和「Time sampled while preparing turn」开头的客户端请求不列出。学生提问失败的轮次仍保留 | 运行 `go test ./internal/usage -run 'TestHumanTurnTextDropsClientBookkeeping|TestCallReviewPromptSQLHidesEmptyAndClientBookkeeping'`；不要把响应正文补进审查列表 |
@@ -948,9 +1013,60 @@ ORDER BY j.channel;
 
 ### 缺终态待核积压
 
-先在供应商对账页回放，查看全量 `terminal_missing` 和策略开关。尚在宽限期的调用继续等待上游；到期后可等下次 60 秒扫描，也可确认「立即处理缺终态」。若仍积压，检查策略是否为 `hold`、调用结束时间、批量上限及服务日志中的调用 ID。数据库错误会回滚该笔，其他调用继续处理。已结清但积分为 0 时查看 `pricing_detail.reason`，并核对保存的计数与派发时报价。
+在北辰对账查看「自动结算」和「账日范围与覆盖」。若显示缺终态暂停，先核对 `NEBULA_TERMINAL_PENDING_POLICY`。超过等待时限仍未结时查看原终态恢复队列、调用结束时间、批次设置，以及下文的持久任务与 `pricing_detail.closure_reason`。旧缺终态核销使用 `pricing_detail.reason`。
 
-设置本机测试库 `NEBULA_TEST_POSTGRES` 后运行 `go test -p 1 ./internal/dataplane -run TestTerminalPending -count=1 -v`。测试核对 15 笔样本的实扣和零元核销、宽限期、暂停策略、并发、迟到用量和月度账本，并单测 OpenAI 缓存包含在输入总数中的计费口径。教师端确认流程用 `npm test -- src/views/teacher/BeichenReconcile.test.ts` 验证。
+设置本机测试库 `NEBULA_TEST_POSTGRES` 后运行 `go test -p 1 ./internal/dataplane -run 'TestTerminalPending|TestRework' -count=1 -v`。测试核对实扣和零额核销、宽限期、暂停、后台并发、迟到用量和月度账本，以及 OpenAI 缓存包含在输入总数中的计费口径。
+
+### 北辰待核只读试判
+
+在本机隔离库完成显式迁移并设置 `DATABASE_URL` 后，可运行以下命令。支持仅有读取权限的数据库账号。带 `--once` 时出现整轮读取失败或单笔失败会返回非零退出码，失败明细见 JSON 日志。
+
+```powershell
+go run ./cmd/maintenance pending-trial --once
+go test -p 1 ./internal/usage ./internal/dataplane ./internal/api/http -run 'Test(BeichenPendingTrial|TerminalPending|BeichenPendingRetiredActions)' -count=1 -v
+```
+
+`beichen_pending_trial_progress` 记录一轮起始及每个完成的批次，`beichen_pending_trial_finished` 记录结束状态。按 `sweep_id` 汇总，`pending_by_reason` 是该轮开始时的待核快照，`by_reason` 是这轮已经复验的结果。`scanned` 含已成功复验、已离队和失败的候选。`oldest_pending_at` 是最老待核调用的创建时间。扫描期间原账务流程仍可推进，快照数和逐笔完成数可能不同。
+
+单笔坏行查看 `failures_by_reason` 和 `last_failed_call_id`，核对该笔现存的派发时间、缓存计数和回执。坏行之后的批次继续扫描。整轮读取失败查看 `error_code`。循环模式以 `next_retry_at` 标明失败后的下次试判时间。`earliest_finalization_retry_at` 和 `earliest_terminal_retry_at` 来自原账务证据，分别表示已保存的终态重试时间和已失败的缺终态调用再次满足宽限期及冷却条件的最早时间。关闭缺终态策略时没有该策略的试判重试时间。重启后从当前队首再扫描，可用新的 `sweep_id` 对照进度。
+
+回归检查覆盖试判与假上游的同报价结果、真实零或证据缺项的区分、回执归属、空队列、跨批、坏行与重启。用 PostgreSQL 全行快照和更新版本核对试判前后的调用、预留、三层月桶、用量汇总、回执、归档、原重试队列及审计。日志仅保留汇总、原因码和定位失败所需的内部编号。
+
+多个测试包共用一个隔离库并行执行时，先在该测试库的 `public` schema 安装 `citext`、`pg_trgm` 和 `pgcrypto` 扩展。若报 `type "citext" does not exist`，先核对扩展是否装到了某个用例的临时 schema。临时 schema 删除时会带走其中的扩展。此时用新隔离库预装扩展后重跑原测试。
+
+### 北辰待核自动收口
+
+在隔离库将 `DATABASE_URL` 和 `NEBULA_TEST_POSTGRES` 指向本机测试实例后运行。测试自行设定样本的证据期限，并用测试计数、报价和归档回执执行后台周期。
+
+```powershell
+go run ./cmd/migrate
+go test -p 1 ./internal/usage ./internal/dataplane ./internal/infrastructure/db ./internal/api/http ./internal/beichen -run 'Test(BeichenPendingSettlement|BeichenPendingTrial|TerminalPending|BeichenPendingRetiredActions|BeichenReconciliationReadContract)' -count=1 -v
+```
+
+迁移用例从 `0091` 连续应用 `0092` 和 `0093`，再执行一次迁移并检查校验和。分别运行 `TestBeichenPendingSettlementMigrationPostgres` 和 `TestStudentProjectModelAccessMigrationPostgres` 核对存量待核、历史授权回填和旧关联只读。关键账务回归包括旧账完整等待窗口、按原快照精确扣分、真实零、冲突与宽区间到期关闭、回执匹配和歧义、持久终态优先、独立进程竞争、三层月桶精确扣分、失败回滚后重试和迟到成本归学校。
+
+```sql
+SELECT last_success_at,last_error,updated_at
+FROM maintenance_state WHERE name='beichen-pending-settlement';
+
+SELECT state,review_reason,reason,count(*),min(pending_since),min(next_attempt_at),max(consecutive_failures)
+FROM beichen_pending_settlements GROUP BY state,review_reason,reason;
+
+SELECT call_id,deadline_at,next_attempt_at,error_code,late_recheck_at
+FROM beichen_pending_settlements
+WHERE state='retry' OR (completed_at IS NULL AND deadline_at<=now())
+ORDER BY deadline_at,call_id LIMIT 100;
+```
+
+`disabled` 表示配置关闭或本机未启用。生产 Compose 在缺省和空值时采用 `72h`，正时长可覆盖。`invalid_window_configuration` 表示格式或取值无效。`item_retry` 表示本轮至少一笔失败。查看任务的 `error_code`、连续失败数和重试时间，定位后复查后续扫描。当下一轮扫描成功但该笔仍在等待重试时，教师摘要继续依据持久任务显示重试。状态超过三分钟未更新时核对后台容器、数据库与 0092 迁移版本。到期仍在排队的原终态可以用 `gateway_call_finalizations` 对照。
+
+收口为零时用任务状态、原预留和原因区分真实零与缺证关闭。基础价或上游金额为 `NULL` 表示暂无可核实依据。迟到回执可查 `late_receipt_row_id` 与 `applied=false`，并核对学生月桶和次数未二次更新。
+
+**暂停和回滚。** 所有后台实例设置 `NEBULA_BEICHEN_PENDING_CLOSE_AFTER=off` 并重启可暂停自动收口。若同时暂停尚未接管记录的旧缺终态扫描，另设 `NEBULA_TERMINAL_PENDING_POLICY=hold`。已登记的任务保留原期限和状态，迟到归档继续对账。恢复为 `72h` 或另一批准时长后，后台从原任务继续扫描。代码或页面回退须保留 0092 数据及对两条退役 POST 的禁写保护。原结账及迟报证据留存供对账。
+
+**教师页面验收。** 零积压和有积压都从对账结论进入。默认显示账日覆盖结论、一个后台状态和「刷新对账」。通过键盘展开范围、金额与 Token、模型与渠道或未关联流水，再核对严格空态、坏行的可读原因、逐笔的前后页和失败重试。至少用 320 像素窄屏检查可读性和横向边界。过期页面与不同角色直发旧 POST，核验 410／401／403 和防缓存响应头。恢复后再次刷新，核对告警和重试数清除。用既有申请与审批用例覆盖教师和学生正常入口。
+
+在 `frontend` 运行 `npm test -- BeichenReconcile BeichenModelUsageDrawer TeacherProjectSpend TeacherStudentUsage`，并执行全量前端测试、类型检查和构建。
 
 ### 网关完整性回归
 
@@ -967,7 +1083,7 @@ go test -p 1 ./internal/dataplane ./internal/usage ./internal/infrastructure/db 
 | SSE 输出已出现，同学生下一笔返回 429 | 检查前笔的 `gateway_calls.billing_state` 与 `gateway_call_attempts.status`。出现首段输出时仍应为 `pending` 和 `connecting`，终帧或断流后才释放。客户端收到传输错误时，应对照 `usage_state` 和已保留的计数。 |
 | 正文中断或终态存储失败 | 正文读取在写出任何字节前失败时返回 502。已经开始传输时检查客户端读取错误。终态事务失败后，网关会重试写入 `gateway_call_finalizations`；成功时客户端流不受影响。只有该队列也写不进去才会出现 `retry_queued=false`。检查 `gateway_call_finalizations.retry_at` 与分钟维护回报，确认排队的调用重放后清除且只扣一次。 |
 | WebSocket 打不开或生成一直在途 | 检查版本 13、Origin 和首帧时限。核对响应 ID、`lease_expires_at` 与对应尝试状态。上游明确返回 401、403 或 429 时应有失败尝试，且没有北辰待核占用。 |
-| remix 新 ID 查询 404 | 以创建 Key 和新 ID 查询 `gateway_calls`，确认创建或 remix 的成功行、原 binding 和凭据。Redis 缓存缺失时由成功调用记录确认归属。 |
+| remix 新 ID 查询 404 | 在 `gateway_calls` 或 `gateway_call_finalizations` 核对原 Key、项目、学生、模型、线路、凭据和成功创建结果，再复核当前项目模型授权。 |
 | 已归属视频 GET 在账本故障时返回 404 | 资源不存在、Key 不匹配和依赖故障必须分开。检查日志 SQL 错误；账本、binding 或模型授权资料读取失败应返回 `503 dependency_unavailable`，只有无行或授权不符才返回 404。 |
 | 空 Realtime 连接导致后续 HTTP 返回 429 | `gateway_calls` 不应有开连占位行，`gateway_call_attempts` 不应有连接尝试。检查会话是否发送了 `response.create`，以及 VAD 的 `response.created` 是否在准入成功后转发。关闭 VAD 时收到无关联 `response.*` 应由 `untracked_response` 关闭连接且不产生调用。 |
 | WebSocket 两端子协议不同 | Realtime 应在客户端 101 前返回 502 `subprotocol_mismatch`。Responses 在首帧前无法确定上游，网关只在客户端已选协议上向上游协商；上游未选中同一协议时在首帧转发前返回错误并以 1002 关闭。检查请求与上游的 `Sec-WebSocket-Protocol` 日志和主动拨号记录。 |

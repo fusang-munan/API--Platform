@@ -3,36 +3,45 @@ package usage
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"time"
 
 	"github.com/google/uuid"
 )
 
-// VideoCreationRoute retrieves only the invoking Key's recorded creation
-// result. A video ID can be duplicated by different upstream bindings.
-func (s *Store) VideoCreationRoute(ctx context.Context, keyID uuid.UUID, resourceID string, since time.Time) (uuid.UUID, uuid.UUID, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT binding_id,provider_credential_id
-		FROM gateway_calls WHERE api_key_id=$1 AND upstream_response_id=$2 AND created_at>=$3
-			AND (request_path='/v1/videos' OR request_path LIKE '/v1/videos/%/remix') AND protocol='openai_video'
-			AND outcome='succeeded' AND binding_id IS NOT NULL LIMIT 2`, keyID, resourceID, since)
+type VideoCreation struct {
+	BindingID, CredentialID, ModelID uuid.UUID
+}
+
+// VideoCreationRoute requires ownership from the original Key, student and
+// project. A queued terminal success is also durable creation evidence.
+func (s *Store) VideoCreationRoute(ctx context.Context, keyID, studentID, projectID uuid.UUID, resourceID string, since time.Time) (VideoCreation, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT c.binding_id,c.provider_credential_id,c.model_id
+		FROM gateway_calls c LEFT JOIN gateway_call_finalizations q ON q.call_id=c.id
+		WHERE c.api_key_id=$1 AND c.user_id=$2 AND c.project_id=$3 AND c.created_at>=$5
+		  AND (c.request_path='/v1/videos' OR c.request_path LIKE '/v1/videos/%/remix') AND c.protocol='openai_video'
+		  AND c.binding_id IS NOT NULL AND (
+		    (c.outcome='succeeded' AND c.upstream_response_id=$4)
+		    OR (c.billing_state='pending' AND q.terminal->>'Success'='true'
+		        AND q.terminal->'Metrics'->>'UpstreamResponseID'=$4)
+		  ) LIMIT 2`, keyID, studentID, projectID, resourceID, since)
 	if err != nil {
-		return uuid.Nil, uuid.Nil, err
+		return VideoCreation{}, err
 	}
 	defer rows.Close()
 	if !rows.Next() {
 		if err := rows.Err(); err != nil {
-			return uuid.Nil, uuid.Nil, err
+			return VideoCreation{}, err
 		}
-		return uuid.Nil, uuid.Nil, sql.ErrNoRows
+		return VideoCreation{}, sql.ErrNoRows
 	}
-	var binding uuid.UUID
+	var result VideoCreation
 	var credential uuid.NullUUID
-	if err := rows.Scan(&binding, &credential); err != nil {
-		return uuid.Nil, uuid.Nil, err
+	if err := rows.Scan(&result.BindingID, &credential, &result.ModelID); err != nil {
+		return VideoCreation{}, err
 	}
 	if rows.Next() {
-		return uuid.Nil, uuid.Nil, errors.New("video resource matches multiple creation routes")
+		return VideoCreation{}, sql.ErrNoRows
 	}
-	return binding, credential.UUID, rows.Err()
+	result.CredentialID = credential.UUID
+	return result, rows.Err()
 }

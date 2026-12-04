@@ -11,11 +11,11 @@ import (
 )
 
 type accountingFixture struct {
-	ctx                         context.Context
-	db                          *sql.DB
-	store                       *Store
-	org, student, project, key  uuid.UUID
-	model, provider, credential uuid.UUID
+	ctx                                context.Context
+	db                                 *sql.DB
+	store                              *Store
+	org, student, mentor, project, key uuid.UUID
+	model, provider, credential        uuid.UUID
 }
 
 func newAccountingFixture(t *testing.T) *accountingFixture {
@@ -23,29 +23,31 @@ func newAccountingFixture(t *testing.T) *accountingFixture {
 	ctx, db := newBeichenLedgerTestDB(t)
 	exec := func(q string, args ...any) { t.Helper(); ledgerTestExec(t, ctx, db, q, args...) }
 	f := &accountingFixture{ctx: ctx, db: db, store: NewStore(db),
-		org: uuid.New(), student: uuid.New(), project: uuid.New(), key: uuid.New(),
+		org: uuid.New(), student: uuid.New(), mentor: uuid.New(), project: uuid.New(), key: uuid.New(),
 		model: uuid.New(), provider: uuid.New(), credential: uuid.New()}
 	exec(`INSERT INTO organizations(id,name,created_at,updated_at) VALUES($1,'Accounting Org',now(),now())`, f.org)
 	exec(`INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at)
 		VALUES($1,'Accounting Student','accounting@example.test','fixture','student',now(),now())`, f.student)
 	exec(`INSERT INTO student_profiles(id,user_id,created_at,updated_at)
 		VALUES(gen_random_uuid(),$1,now(),now())`, f.student)
+	exec(`INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at)
+		VALUES($1,'Accounting Mentor','accounting-mentor@example.test','fixture','student',now(),now())`, f.mentor)
 	exec(`INSERT INTO mentor_profiles(id,user_id,status,created_at,updated_at)
-		VALUES(gen_random_uuid(),$1,'active',now(),now())`, f.student)
+		VALUES(gen_random_uuid(),$1,'active',now(),now())`, f.mentor)
 	exec(`INSERT INTO projects(id,organization_id,name,monthly_credit_quota_milli,created_at,updated_at)
 		VALUES($1,$2,'Accounting Project',2000000,now(),now())`, f.project, f.org)
 	exec(`INSERT INTO project_members(id,project_id,user_id,monthly_credit_quota_milli,created_at)
-		VALUES(gen_random_uuid(),$1,$2,2000000,now())`, f.project, f.student)
+		VALUES(gen_random_uuid(),$1,$2,2000000,now()),(gen_random_uuid(),$1,$3,0,now())`,
+		f.project, f.student, f.mentor)
 	exec(`INSERT INTO organization_members(id,organization_id,user_id,created_at)
-		VALUES(gen_random_uuid(),$1,$2,now())`, f.org, f.student)
-	exec(`INSERT INTO project_mentor_assignments(project_id,user_id) VALUES($1,$2)`, f.project, f.student)
+		VALUES(gen_random_uuid(),$1,$2,now()),(gen_random_uuid(),$1,$3,now())`, f.org, f.student, f.mentor)
+	exec(`INSERT INTO project_mentor_assignments(project_id,user_id) VALUES($1,$2)`, f.project, f.mentor)
 	exec(`INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
 		VALUES($1,'accounting-test','Accounting test','active',1000,now(),now())`, f.model)
 	exec(`INSERT INTO api_keys(id,project_id,owner_user_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at)
 		VALUES($1,$2,$3,'Accounting Key','active','accounting-test-hash','fixture',now(),now(),now())`,
 		f.key, f.project, f.student)
-	exec(`INSERT INTO api_key_models(id,api_key_id,model_id,created_at)
-		VALUES(gen_random_uuid(),$1,$2,now())`, f.key, f.model)
+	exec(`INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at) SELECT gen_random_uuid(),owner_user_id,project_id,$2,now() FROM api_keys WHERE id=$1`, f.key, f.model)
 	exec(`INSERT INTO providers(id,name,base_url,created_at,updated_at)
 		VALUES($1,'Accounting Beichen','https://api.beichenapi.com',now(),now())`, f.provider)
 	exec(`INSERT INTO provider_credentials(id,provider_id,label,credential_ciphertext,created_at,updated_at)
@@ -381,8 +383,7 @@ func TestRecoverExpiredRebuildsMissingBucketPostgres(t *testing.T) {
 	ledgerTestExec(t, f.ctx, f.db, `INSERT INTO models
 		(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
 		VALUES($1,'bucket-fraction','Bucket fraction','active',1000,now(),now())`, other.model)
-	ledgerTestExec(t, f.ctx, f.db, `INSERT INTO api_key_models(id,api_key_id,model_id,created_at)
-		VALUES(gen_random_uuid(),$1,$2,now())`, f.key, other.model)
+	ledgerTestExec(t, f.ctx, f.db, `INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at) SELECT gen_random_uuid(),owner_user_id,project_id,$2,now() FROM api_keys WHERE id=$1`, f.key, other.model)
 	f.price(t, "gemini-bucket-carry", int64Ptr(1_000_000), int64Ptr(0), int64Ptr(0), int64Ptr(0))
 	for _, fixture := range []*accountingFixture{f, &other} {
 		call, route := fixture.dispatch(t, "gemini-bucket-carry", "google_gemini_v1beta")
@@ -692,7 +693,7 @@ func TestDeactivateKeyReleasesUndispatchedReservePostgres(t *testing.T) {
 	if err := f.store.PrepareDispatch(f.ctx, sent.CallID, beichen); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.store.DeactivateKey(f.ctx, f.student, f.key, "fixture deactivation"); err != nil {
+	if _, err := f.store.DeactivateKey(f.ctx, f.mentor, f.key, "fixture deactivation"); err != nil {
 		t.Fatal(err)
 	}
 	var legacyBilling, legacyCategory string

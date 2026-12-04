@@ -250,7 +250,7 @@ func TestKeyLifecyclePostgres(t *testing.T) {
 		const name = "Occupied name"
 		key := f.addKey(t, f.project, f.student, name, domain.KeyInactive, lifecycleLegacyKey)
 		other := f.addProject(t, "New application", f.student)
-		input := controlplane.SubmitAPIKeyInput{Name: name, OrganizationID: f.org, ProjectID: other, RequestedMonthlyCredits: 500}
+		input := controlplane.SubmitAPIKeyInput{Name: name, OrganizationID: f.org, ProjectID: other}
 		for _, flagged := range []bool{false, true} {
 			f.exec(t, `UPDATE api_keys SET legacy_name_duplicate=$2 WHERE id=$1`, key, flagged)
 			if _, err := f.service.SubmitAPIKey(f.ctx, f.student, input); domain.ErrorCode(err) != domain.CodeNameConflict {
@@ -265,7 +265,7 @@ func TestKeyLifecyclePostgres(t *testing.T) {
 		model := uuid.New()
 		f.exec(t, `INSERT INTO models(id,model_id,display_name,status,created_at,updated_at)
 			VALUES($1,'historical-model','Historical model','inactive',now(),now())`, model)
-		f.exec(t, `INSERT INTO api_key_models(id,api_key_id,model_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, key, model)
+		f.exec(t, `INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at) SELECT gen_random_uuid(),owner_user_id,project_id,$2,now() FROM api_keys WHERE id=$1`, key, model)
 		f.exec(t, `INSERT INTO api_key_audits(id,api_key_id,actor_user_id,action,comment,created_at)
 			VALUES(gen_random_uuid(),$1,$2,'student_model_added','historical-model',now())`, key, f.student)
 		f.exec(t, `INSERT INTO api_key_month_credit_buckets(id,api_key_id,project_id,month,quota_milli,
@@ -277,9 +277,9 @@ func TestKeyLifecyclePostgres(t *testing.T) {
 		blocker := f.lockKey(t, key)
 		withdrawn, approved := make(chan error, 1), make(chan error, 1)
 		go func() { withdrawn <- f.service.WithdrawAPIKey(f.ctx, f.student, key, "  Fixture reason  ") }()
-		f.waitForKeyWriters(t, 1, "%UPDATE api_keys SET status='rejected'%")
+		f.waitForKeyWriters(t, 1, "%UPDATE api_keys k SET status='rejected'%")
 		go func() { approved <- f.service.ReviewKeyAsMentor(f.ctx, f.mentor, key, true, "", 10000) }()
-		f.waitForKeyWriters(t, 1, "%SELECT owner_user_id FROM api_keys%pending_mentor%FOR UPDATE%")
+		f.waitForKeyWriters(t, 1, "%SELECT owner_user_id,review_mentor_id,status FROM api_keys%FOR UPDATE%")
 		if err := blocker.Commit(); err != nil {
 			t.Fatal(err)
 		}
@@ -290,7 +290,8 @@ func TestKeyLifecyclePostgres(t *testing.T) {
 			t.Fatalf("approval after the competing withdrawal: %v", err)
 		}
 		f.assertBool(t, `SELECT k.status='rejected' AND k.key_hash IS NULL
-			AND EXISTS(SELECT 1 FROM api_key_models WHERE api_key_id=k.id AND model_id=$2)
+			AND EXISTS(SELECT 1 FROM student_project_model_grants g
+				WHERE g.project_id=k.project_id AND g.student_id=k.owner_user_id AND g.model_id=$2)
 			AND EXISTS(SELECT 1 FROM api_key_month_credit_buckets WHERE api_key_id=k.id AND quota_milli=2000 AND charged_milli=125)
 			AND EXISTS(SELECT 1 FROM api_key_audits WHERE api_key_id=k.id AND action='student_model_added')
 			AND EXISTS(SELECT 1 FROM api_key_audits WHERE api_key_id=k.id AND action='student_withdrawn' AND comment='Fixture reason')

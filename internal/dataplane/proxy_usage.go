@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/domain"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
 	"github.com/starprince1234/Nebula-api/internal/usage"
 )
@@ -169,7 +170,7 @@ func traceUpstreamWrite(request *http.Request, routed bool) (*http.Request, func
 	}
 }
 
-func (g *Gateway) proxyHTTP(w http.ResponseWriter, original *http.Request, replay *replayBody, routes []route, reservation *usage.Reservation) {
+func (g *Gateway) proxyHTTP(w http.ResponseWriter, original *http.Request, replay *replayBody, routes []route, reservation *usage.Reservation, resource *usage.GatewayModelAccess) {
 	ctx := original.Context()
 	routed := reservation != nil && len(beichenReservationRoutes(routes)) != 0
 	attempted := usage.CallRoute{DefinitelyNotSent: routed}
@@ -272,6 +273,18 @@ func (g *Gateway) proxyHTTP(w http.ResponseWriter, original *http.Request, repla
 		request.GetBody = nil
 		client := *g.client
 		client.CheckRedirect = stopUpstreamRedirect
+		if resource != nil {
+			if _, err := g.usage.ReadGatewayModelAccess(ctx, *resource); err != nil {
+				cleanup()
+				cancelBody()
+				if domain.ErrorCode(err) == domain.CodeNotFound {
+					writeProtocolError(w, original.URL.Path, http.StatusNotFound, "invalid_request_error", "resource_not_found", "The requested upstream resource is unavailable.", "")
+				} else {
+					writeProtocolError(w, original.URL.Path, http.StatusServiceUnavailable, "server_error", "dependency_unavailable", "Unable to verify resource ownership.", "")
+				}
+				return
+			}
+		}
 		response, err := client.Do(request)
 		cleanup()
 		if cancelAttempt != nil && err == nil {
@@ -488,7 +501,7 @@ func (g *Gateway) proxyHTTPBody(attemptCtx context.Context, w http.ResponseWrite
 	var resourceID string
 	var bodyErr error
 	streamed := false
-	resourceType, isCreation := createdResourceType(original.Method, original.URL.Path)
+	_, isCreation := createdResourceType(original.Method, original.URL.Path)
 	if success {
 		category, message = "", ""
 		limit := int64(maxHTTPMetricsBody)
@@ -572,9 +585,6 @@ func (g *Gateway) proxyHTTPBody(attemptCtx context.Context, w http.ResponseWrite
 			writeProtocolError(w, original.URL.Path, http.StatusServiceUnavailable, "server_error", "billing_unavailable", "Unable to finalize model usage.", "")
 		}
 		return true, false
-	}
-	if success && resourceID != "" {
-		g.rememberResourceRoute(ctx, resourceType, resourceID, reservation.APIKeyID, candidate)
 	}
 	if bodyErr != nil {
 		_ = response.Body.Close()

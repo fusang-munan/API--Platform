@@ -33,13 +33,19 @@ type ModelAvailability struct {
 	AvailabilityState  string     `json:"availability_state,omitempty"`
 	AvailabilityReason string     `json:"availability_reason"`
 	LastProbeAt        *time.Time `json:"last_probe_at"`
-	routes             []ProtocolCapability
-	state              string
+
+	StudentOffers *StudentOffers `json:"student_offers,omitempty"`
+	routes        []ProtocolCapability
+	state         string
 }
 
 func (route ProtocolCapability) canDispatch() bool {
+	return route.canDispatchAt(time.Now())
+}
+
+func (route ProtocolCapability) canDispatchAt(now time.Time) bool {
 	return route.BindingReady && route.blockState == "" &&
-		(route.ProbeState != probeFailed || recentlyProvenAvailable([]ProtocolCapability{route}, time.Now()))
+		(route.ProbeState != probeFailed || recentlyProvenAvailable([]ProtocolCapability{route}, now))
 }
 
 // Addable permits a priced, eligible route with current directory evidence.
@@ -127,6 +133,20 @@ type StudentChannelCatalog struct {
 // confirmed directory restriction from its published protocol summary.
 func (view *ModelAvailability) SetStudentState(modelID string, status entmodel.Status, channels []StudentChannelCatalog) {
 	view.AvailabilityState, view.AvailabilityReason = view.studentState(modelID, status, channels)
+	view.StudentOffers = nil
+	if status != entmodel.StatusActive {
+		return
+	}
+	var diagnostics []StudentRouteDiagnostic
+	for _, route := range view.routes {
+		if offer := route.studentOffer; offer != nil {
+			diagnostics = append(diagnostics, *offer.evidence.studentOffer(route, offer.bindingID, offer.priority, offer.revision))
+		}
+	}
+	if len(diagnostics) != 0 || len(channels) != 0 {
+		offers := SummarizeBeichenStudentOffers(modelID, diagnostics, "route_unavailable")
+		view.StudentOffers = &offers
+	}
 }
 
 func (view *ModelAvailability) studentState(modelID string, status entmodel.Status, channels []StudentChannelCatalog) (string, string) {

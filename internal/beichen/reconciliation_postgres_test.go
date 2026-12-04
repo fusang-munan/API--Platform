@@ -26,12 +26,14 @@ func reconciliationTestSetup(t *testing.T) (context.Context, *sql.DB, *sql.Tx) {
 	execTestSQL(t, ctx, tx, `
 ALTER TABLE providers ADD COLUMN status text;
 ALTER TABLE provider_credentials ADD COLUMN status text, ADD COLUMN updated_at timestamptz, ADD COLUMN credential_ciphertext bytea;
-ALTER TABLE gateway_calls ADD COLUMN id uuid PRIMARY KEY DEFAULT gen_random_uuid();`)
+ALTER TABLE gateway_calls ADD COLUMN id uuid PRIMARY KEY DEFAULT gen_random_uuid();
+CREATE TABLE maintenance_state(name text PRIMARY KEY,last_error text,updated_at timestamptz NOT NULL);`)
 	applyBeichenTestMigrations(t, ctx, tx, "0031_beichen_usage_export.sql", "0033_beichen_panel_prices.sql",
 		"0034_beichen_panel_access.sql", "0035_beichen_receipts.sql", "0041_beichen_upstream_usage.sql",
 		"0044_beichen_conditional_billing.sql",
 		"0050_beichen_crawl_runs.sql", "0052_beichen_key_usage.sql", "0054_beichen_key_website_evidence.sql")
 	applyReconciliationEvidenceTestMigration(t, ctx, tx)
+	applyBeichenTestMigrations(t, ctx, tx, "0092_beichen_pending_settlements.sql")
 	execTestSQL(t, ctx, tx, "INSERT INTO users(id) VALUES($1)", reportImportActor)
 	return ctx, db, tx
 }
@@ -117,6 +119,8 @@ func TestReconciliationClosedComparableDaysPostgres(t *testing.T) {
 			unit, daily = "USD", `{"requests":1,"actual_cost":1}`
 		case "2026-11-19":
 			unit, daily = "CNY", `{"requests":1}`
+		case "2026-11-20":
+			unit, daily = "CNY", `{"requests":1,"total_tokens":0,"actual_cost":0}`
 		}
 		seedVerifiedKeyDay(t, ctx, tx, second, 42, date, fetched, unit, daily, `[]`)
 	}
@@ -140,17 +144,31 @@ func TestReconciliationClosedComparableDaysPostgres(t *testing.T) {
 	if !reflect.DeepEqual(report.Coverage.ExcludedDays, expectExcluded) {
 		t.Fatalf("排除账日的依据错误: %+v", report.Coverage.ExcludedDays)
 	}
+	wantCovered := []string{"2026-11-15", "2026-11-18", "2026-11-19", "2026-11-20", "2026-11-21"}
+	if !reflect.DeepEqual(report.Coverage.CoveredDates, wantCovered) ||
+		report.Coverage.ComparableDays != int64(len(wantCovered)) || report.Coverage.SyncedDays != 12 || report.Coverage.ExpectedDays != 14 {
+		t.Fatalf("渠道账日、同步齐全的自然日及严格入选条件应分别统计: %+v", report.Coverage)
+	}
 	strict := report.ComparableOnly
 	if report.Coverage.Comparable || !reflect.DeepEqual(report.Coverage.EligibleDates, []string{"2026-11-15", "2026-11-20"}) ||
 		strict == nil || !strict.Coverage.Comparable || strict.Totals.Local.Tokens != 20 || strict.Totals.Upstream.Tokens != 40 ||
 		len(strict.Models) != 2 || len(strict.Keys) != 2 || reportDecimal(strict.Totals.Money.MarginYuan) != "-1.96" {
 		t.Fatalf("严格视图应使用相同已关闭日期汇总两侧: %+v, %+v", report.Coverage, strict)
 	}
+	if !reflect.DeepEqual(strict.Coverage.CoveredDates, report.Coverage.EligibleDates) ||
+		strict.Totals.Local.Requests != 2 || strict.Totals.Upstream.Requests != 3 ||
+		strict.Coverage.VerifiedMatchedCalls != 0 || strict.Coverage.VerifiedMatchedCompleteTokenCalls != 0 {
+		t.Fatalf("同一批账日内两侧各计调用，关联数须有独立逐笔证据: %+v", strict)
+	}
 	strictPage, err := readReconciliationPage(ctx, tx, provider, period, now, unmatchedScopeComparable, "")
 	if err != nil || strictPage.UnmatchedTotal != 2 || len(strictPage.UnmatchedUpstream) != 2 ||
 		strictPage.UnmatchedUpstream[0].OccurredAt.Format(dayLayout) != "2026-11-20" ||
 		strictPage.UnmatchedUpstream[1].OccurredAt.Format(dayLayout) != "2026-11-15" {
 		t.Fatalf("严格视图的未关联流水应由服务端限定在同一组账日: %+v, %v", strictPage, err)
+	}
+	if !reflect.DeepEqual(strictPage.ReconciliationView, report.ReconciliationView) ||
+		!reflect.DeepEqual(strictPage.ComparableOnly, report.ComparableOnly) {
+		t.Fatal("查询未关联流水的口径不应改变任一汇总视图")
 	}
 	period, _ = reportPeriod("day", now)
 	report, err = readReconciliation(ctx, tx, provider, period, now)
@@ -220,7 +238,8 @@ func TestReconciliationUnmatchedCursorPostgres(t *testing.T) {
 	ctx, db, tx := reconciliationTestSetup(t)
 	applyBeichenTestMigrations(t, ctx, tx, credentialRetirementMigration)
 	provider, credential := uuid.New(), uuid.New()
-	day, err := dayStart(time.Now().In(beijing).Format(dayLayout))
+	now := time.Now()
+	day, err := dayStart(now.In(beijing).Format(dayLayout))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,10 +260,6 @@ func TestReconciliationUnmatchedCursorPostgres(t *testing.T) {
 			cursor := ""
 			expectedRowID := int64(201)
 			for page, size := range []int{50, 50, 50, 50, 1} {
-				now := time.Now()
-				if now.In(beijing).Format(dayLayout) != day.Format(dayLayout) {
-					t.Skip("测试正好跨过北京时间零点")
-				}
 				report, err := service.ReconciliationPage(ctx, provider, rangeValue, "", cursor, now)
 				if err != nil {
 					t.Fatalf("第 %d 页读取失败: %v", page+1, err)
@@ -262,6 +277,14 @@ func TestReconciliationUnmatchedCursorPostgres(t *testing.T) {
 				next := report.UnmatchedNextCursor
 				if (next == nil) != (page == 4) {
 					t.Fatalf("第 %d 页的下一页游标错误: %v", page+1, next)
+				}
+				if page == 1 {
+					retry, err := service.ReconciliationPage(ctx, provider, rangeValue, "", cursor, now)
+					if err != nil || retry.UnmatchedTotal != report.UnmatchedTotal ||
+						!reflect.DeepEqual(retry.UnmatchedUpstream, report.UnmatchedUpstream) ||
+						!reflect.DeepEqual(retry.UnmatchedNextCursor, next) {
+						t.Fatalf("用同一有效游标重试应获得同一页与相同下一页游标: %v", err)
+					}
 				}
 				if next != nil {
 					cursor = *next
@@ -413,9 +436,9 @@ func TestReconciliationPostgresStudentAndSchoolChargesAndTokenCompleteness(t *te
  WHERE beichen_dispatch_credential_id=$1`, second)
 	call.model, call.prompt = "partial-local", 10
 	insertReportCall(t, ctx, tx, call)
-	call.usage = "missing"
+	call.usage, call.total = "missing", 18
 	insertReportCall(t, ctx, tx, call)
-	call.model, call.usage = "partial-upstream", "reported"
+	call.model, call.usage, call.total = "partial-upstream", "reported", nil
 	insertReportCall(t, ctx, tx, call)
 	call.model, call.credential, call.usage = "no-tokens", third, "missing"
 	insertReportCall(t, ctx, tx, call)
@@ -454,6 +477,9 @@ func TestReconciliationPostgresStudentAndSchoolChargesAndTokenCompleteness(t *te
 			}
 		} else if row.SchoolAbsorbedCredits != nil || row.StudentYuan == "0" {
 			t.Errorf("历史记录的学校承担或学生已扣错误: %+v", row)
+		}
+		if row.Model == "partial-local" && (row.Local.Tokens != 28 || row.Local.InputTokens != 20 || row.Local.TokensMissing != 8) {
+			t.Errorf("待归类 Token 必须只计入一次且已经包含在本地总量内: %+v", row.Local)
 		}
 		if row.Model == "no-tokens" && (row.Local.ChargedTokensMissingCalls != 1 || row.Local.Completeness != "partial" ||
 			row.Local.Tokens != 10 || row.Local.TokensMissing != 0 || row.Upstream.Completeness != "missing") {
@@ -553,4 +579,56 @@ func TestReconciliationPostgresVerifiedCallsRequireUnconflictedReceipt(t *testin
 			t.Fatalf("%s 逐笔关联数或本地 Token 完整笔数错误: %+v, err=%v", tc.rangeValue, view.Coverage, err)
 		}
 	}
+}
+
+func TestBeichenPendingSettlementReadSidePostgres(t *testing.T) {
+	ctx, tx := reconciliationTestTransaction(t)
+	provider, credential, response := uuid.New(), uuid.New(), uuid.New()
+	execTestSQL(t, ctx, tx, "INSERT INTO providers VALUES($1,$2)", provider, origin)
+	execTestSQL(t, ctx, tx, `INSERT INTO provider_credentials VALUES($1,$2,'测试渠道','2026-11-19 00:00+08')`, credential, provider)
+	execTestSQL(t, ctx, tx, `ALTER TABLE gateway_calls ADD COLUMN request_id text NOT NULL DEFAULT 'evidence-closed',
+		ADD COLUMN error_category text, ADD COLUMN beichen_review_reason text,
+		ADD COLUMN beichen_upstream_price_version bigint, ADD COLUMN beichen_multiplier_version bigint`)
+	insertReportCall(t, ctx, tx, reportCallFixture{provider: provider, credential: credential,
+		project: uuid.New(), user: uuid.New(), key: uuid.New(), model: "evidence-model", protocol: "anthropic",
+		state: "charged", usage: "reported", credits: "0", multiplier: "1", sent: "2026-11-20T10:00:00+08:00",
+		prompt: 10, read: 0, write: 0, total: 10})
+	var callID uuid.UUID
+	err := tx.QueryRowContext(ctx, `UPDATE gateway_calls SET sent_at=beichen_dispatch_at,
+		finalized_at=beichen_dispatch_at+interval '1 second', billing_state='charged',student_credits=0,
+		school_absorbed_credits=NULL, pricing_detail='{"amount_source":"insufficient_evidence_closed","closure_reason":"missing_upstream_price"}'
+		RETURNING id`).Scan(&callID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, _ := dayStart("2026-11-20")
+	check := func(wantCost, wantStatus string) {
+		t.Helper()
+		page, err := readReconciliationCalls(ctx, tx, provider, start, start.AddDate(0, 0, 1), nil)
+		if err != nil || len(page.Items) != 1 {
+			t.Fatalf("closed call page: %+v, %v", page, err)
+		}
+		row := page.Items[0]
+		if row.BaseCredits != nil || row.ExpectedCredits != nil || reportDecimal(row.StudentCredits) != "0" ||
+			reportDecimal(row.ActualCredits) != wantCost || reportDecimal(row.SchoolAbsorbedCredits) != wantCost ||
+			row.ReceiptStatus != wantStatus || reportDecimal(row.ReviewReason) != "missing_upstream_price" {
+			t.Fatalf("unproven base or wrong school/student cost: %+v", row)
+		}
+		asOf := start.Add(12 * time.Hour)
+		period, _ := reportPeriod("day", asOf)
+		view, err := readReconciliation(ctx, tx, provider, period, asOf)
+		if err != nil || view.Coverage.UnpricedCalls != 1 || view.Totals.Local.EstimatedMicros != nil ||
+			view.Totals.Local.Credits != "0" || len(view.Models) != 1 || reportDecimal(view.Models[0].SchoolAbsorbedCredits) != wantCost {
+			t.Fatalf("unexpected closed-call aggregation: %+v, %v", view, err)
+		}
+	}
+	check("<null>", "receipt_id_missing")
+	execTestSQL(t, ctx, tx, `UPDATE gateway_calls SET beichen_receipt_response_id=$2,actual_credits=0.12345,
+		school_absorbed_credits=0.12345 WHERE id=$1`, callID, response)
+	execTestSQL(t, ctx, tx, `INSERT INTO beichen_receipt_response_claims(response_id,first_call_id) VALUES($1,$2)`, response, callID)
+	execTestSQL(t, ctx, tx, `INSERT INTO beichen_call_receipts(row_id,call_id,credential_id,response_id,api_key_id,model,occurred_at,
+		actual_cost,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,credits_booked,applied)
+		SELECT 1,c.id,$2,$3,1,c.beichen_dispatch_model,c.sent_at,0.0012345,10,0,0,0,0,false FROM gateway_calls c WHERE c.id=$1`,
+		callID, credential, response)
+	check("0.12345", "matched")
 }

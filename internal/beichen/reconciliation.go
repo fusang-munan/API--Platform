@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/domain"
 	"github.com/starprince1234/Nebula-api/internal/usage"
 )
 
@@ -28,7 +29,7 @@ type ReconciliationLocal struct {
 
 type ReconciliationUpstream struct {
 	Requests         int64                      `json:"requests"` // 北辰日账回报的调用笔数。
-	Tokens           int64                      `json:"tokens"`   // 北辰 Token 总量，为四项已回报分项的合计。
+	Tokens           int64                      `json:"tokens"`   // 各入选证据取已知四项和与显式总量的较大值后求和。
 	InputTokens      int64                      `json:"input_tokens"`
 	OutputTokens     int64                      `json:"output_tokens"`
 	CacheReadTokens  int64                      `json:"cache_read_tokens"`
@@ -112,18 +113,19 @@ type ReconciliationExcludedDay struct {
 
 type ReconciliationCoverage struct {
 	ExcludedDays                      []ReconciliationExcludedDay        `json:"excluded_days"`
-	Comparable                        bool                               `json:"comparable"`
+	Comparable                        bool                               `json:"comparable"` // 金额差额是否可用。
+	CoveredDates                      []string                           `json:"covered_dates"`
 	EligibleDates                     []string                           `json:"eligible_dates"`
 	ExpectedDays                      int64                              `json:"days_expected"`
 	SyncedDays                        int64                              `json:"days_present"`
-	ComparableDays                    int64                              `json:"comparable_days"`
+	ComparableDays                    int64                              `json:"comparable_days"` // 历史字段名，等于 covered_dates 的长度。
 	MissingDays                       []string                           `json:"missing_days"`
 	Credentials                       []ReconciliationCredentialCoverage `json:"credentials"`
 	PendingCalls                      int64                              `json:"pending_calls"`
 	UnpricedCalls                     int64                              `json:"unpriced_calls"`
 	MultiplierMixed                   bool                               `json:"multiplier_mixed"`
 	VerifiedMatchedCalls              int64                              `json:"verified_matched_calls"`
-	VerifiedMatchedCompleteTokenCalls int64                              `json:"verified_matched_complete_token_calls"`
+	VerifiedMatchedCompleteTokenCalls int64                              `json:"verified_matched_complete_token_calls"` // 已验证关联中本地 Token 完整的笔数。
 	CoverageKind                      string                             `json:"coverage_kind"`
 	KeyUsageDays                      int64                              `json:"key_usage_days"`
 	KeyUsageModelDays                 int64                              `json:"key_usage_model_days"`
@@ -147,11 +149,12 @@ const (
 type ReconciliationReport struct {
 	ReportPeriod
 	ReconciliationView
-	ComparableOnly      *ReconciliationView    `json:"comparable_only"`
-	UnmatchedUpstream   []UnmatchedUpstreamRow `json:"unmatched_upstream"`
-	UnmatchedTotal      int64                  `json:"unmatched_total"`
-	UnmatchedNextCursor *string                `json:"unmatched_next_cursor"`
-	UnmatchedScope      string                 `json:"unmatched_scope"`
+	ComparableOnly      *ReconciliationView           `json:"comparable_only"`
+	PendingSettlement   usage.PendingSettlementStatus `json:"pending_settlement"`
+	UnmatchedUpstream   []UnmatchedUpstreamRow        `json:"unmatched_upstream"`
+	UnmatchedTotal      int64                         `json:"unmatched_total"`
+	UnmatchedNextCursor *string                       `json:"unmatched_next_cursor"`
+	UnmatchedScope      string                        `json:"unmatched_scope"`
 }
 
 // grouping=0 按凭据和别名解析后的模型，grouping=1 按凭据，grouping=3 为总计。
@@ -161,7 +164,9 @@ const reconciliationSQL = reportAttributionSQL + `,
    c.student_credits,c.billing_state,c.credit_milli,
    CASE WHEN c.student_credits IS NOT NULL THEN c.school_absorbed_credits END AS settled_school_credits,
    COALESCE(c.beichen_base_credits, (c.pricing_detail->>'base_credits')::numeric) AS recorded_base_credits,
-   COALESCE(c.actual_credits, c.beichen_credit_exact) AS full_charge_credits
+   CASE WHEN c.pricing_detail->>'amount_source' IS DISTINCT FROM 'insufficient_evidence_closed'
+     THEN COALESCE(c.actual_credits, c.beichen_credit_exact) END AS full_charge_credits,
+   c.pricing_detail->>'amount_source' AS amount_source
 ` + reportCallsFromSQL + `,
 usage_scope AS (
  SELECT $1::uuid AS provider_id,$4::text::date AS first_day,$5::text::date AS end_day,
@@ -191,7 +196,8 @@ rejection_summary AS (
  WHERE a.beichen_state = 'charged' AND NOT a.beichen_receipt_conflict
 ), priced_calls AS (
  SELECT a.*, COALESCE(alias.school_model, a.model) AS school_model,
-   CASE WHEN a.tokens_complete AND a.beichen_state IS DISTINCT FROM 'pending_review' THEN
+   CASE WHEN a.tokens_complete AND a.beichen_state IS DISTINCT FROM 'pending_review'
+     AND a.amount_source IS DISTINCT FROM 'insufficient_evidence_closed' THEN
    beichen_weighted_tokens(a.input_tokens::bigint, a.output_tokens::bigint, a.cache_read_tokens, a.cache_write_tokens,
      p.upstream_input, p.upstream_output, p.upstream_cache_read, p.upstream_cache_write)
    END AS estimated_weight
@@ -259,6 +265,8 @@ credential_lifecycle AS (
  FROM day_coverage d LEFT JOIN day_cost_quality q USING(day)
 ), day_summary AS (
  SELECT COALESCE(jsonb_agg(to_char(day,'YYYY-MM-DD') ORDER BY day) FILTER
+   (WHERE synced), '[]'::jsonb) AS covered_dates,
+   COALESCE(jsonb_agg(to_char(day,'YYYY-MM-DD') ORDER BY day) FILTER
    (WHERE cardinality(reasons)=0), '[]'::jsonb) AS eligible_dates,
    COALESCE(jsonb_agg(jsonb_build_object('date',to_char(day,'YYYY-MM-DD'),'reasons',reasons) ORDER BY day)
      FILTER (WHERE cardinality(reasons)>0), '[]'::jsonb) AS excluded_days,
@@ -344,6 +352,7 @@ SELECT jsonb_build_object(
  'keys', COALESCE((SELECT jsonb_agg(item ORDER BY label NULLS LAST, credential_id) FROM lines WHERE level = 1), '[]'::jsonb),
  'coverage', jsonb_build_object(
    'days_expected', (SELECT count(*) FROM coverage_days), 'days_present', (SELECT count(*) FROM coverage_days WHERE synced),
+   'covered_dates', (SELECT covered_dates FROM day_summary),
    'eligible_dates', (SELECT eligible_dates FROM day_summary), 'excluded_days', (SELECT excluded_days FROM day_summary),
    'comparable_days', (SELECT comparable_days FROM day_summary),
    'key_usage_days', (SELECT count(*) FROM selected_key_days),
@@ -509,9 +518,15 @@ func (s *Service) ReconciliationPage(ctx context.Context, providerID uuid.UUID, 
 	}
 	report, err := readReconciliationPage(ctx, tx, providerID, period, now, scope, cursor)
 	if err == nil {
+		report.PendingSettlement, err = usage.ReadPendingSettlementStatus(ctx, tx, providerID)
+	}
+	if err == nil {
 		err = tx.Commit()
 	}
 	if err != nil {
+		if domain.ErrorCode(err) == domain.CodeValidation {
+			return ReconciliationReport{}, err
+		}
 		return ReconciliationReport{}, unavailable("读取北辰区间对账失败", err)
 	}
 	return report, nil

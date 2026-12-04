@@ -19,10 +19,12 @@ const (
 	UnresolvedExposureLimit    = "unresolved_exposure_limit"
 )
 
-const activeModelAccessSQL = access.StudentProjectScope + `
+const gatewayModelGrantSQL = access.StudentProjectScope + `
 JOIN api_keys k ON k.project_id=p.id AND k.owner_user_id=u.id
-JOIN api_key_models km ON km.api_key_id=k.id
-JOIN models m ON m.id=km.model_id
+JOIN student_project_model_grants km ON km.project_id=k.project_id AND km.student_id=k.owner_user_id AND km.revoked_at IS NULL
+JOIN models m ON m.id=km.model_id`
+
+const activeModelAccessSQL = gatewayModelGrantSQL + `
 WHERE k.id=$1 AND m.id=$2 AND k.status='active' AND m.status='active'
   AND m.credit_multiplier_milli>0
   AND ($3::bigint IS NULL OR k.key_version=$3) AND ($4::uuid IS NULL OR km.id=$4)
@@ -61,6 +63,20 @@ func (s *Store) ReadGatewayModelAccess(ctx context.Context, scope GatewayModelAc
 	err := s.db.QueryRowContext(ctx, `SELECT km.id `+activeModelAccessSQL,
 		scope.KeyID, scope.ModelID, scope.KeyVersion, nullableUUID(scope.GrantID)).Scan(&scope.GrantID)
 	return scope, callAccessError(err)
+}
+
+// ReadRecordedGatewayGrant distinguishes an unpublished school model from a
+// missing or revoked grant. Only the error explanation uses this query.
+func (s *Store) ReadRecordedGatewayGrant(ctx context.Context, scope GatewayKeyAccess, publicModelID string) (uuid.UUID, string, error) {
+	if s == nil {
+		return uuid.Nil, "", domain.NewError(domain.CodeNotFound, "gateway access store is unavailable")
+	}
+	var id uuid.UUID
+	var status string
+	err := s.db.QueryRowContext(ctx, `SELECT m.id,m.status `+gatewayModelGrantSQL+`
+		WHERE k.id=$1 AND m.model_id=$2 AND k.key_version=$3 AND k.status='active' AND `+access.ActiveStudentProject,
+		scope.KeyID, publicModelID, scope.KeyVersion).Scan(&id, &status)
+	return id, status, callAccessError(err)
 }
 
 const callDispatchStartedSQL = `c.sent_at IS NOT NULL OR c.beichen_dispatch_at IS NOT NULL OR EXISTS (

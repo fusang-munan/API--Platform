@@ -23,7 +23,7 @@ VALUES($1,$2,'手动价测试',2000000,now(),now())`, project, org)
 VALUES(gen_random_uuid(),$1,$2,2000000,now())`, project, student)
 	exec(`INSERT INTO api_keys(id,project_id,owner_user_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at)
 VALUES($1,$2,$3,'手动价 Key','active','manual-test-hash','fixture',now(),now(),now())`, key, project, student)
-	exec(`INSERT INTO api_key_models(id,api_key_id,model_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, key, model)
+	exec(`INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at) SELECT gen_random_uuid(),owner_user_id,project_id,$2,now() FROM api_keys WHERE id=$1`, key, model)
 	for _, name := range []string{"manual-priced", "manual-follow", "manual-later", "manual-fallback"} {
 		exec(`INSERT INTO beichen_price_versions(credential_id,model,track,basis,source,effective_at,input_rate,output_rate,cache_read_rate,cache_write_rate)
 VALUES($1,$2,'upstream','effective','billing',now()-interval '1 hour',1000000,2000000,500000,250000)`, credential, name)

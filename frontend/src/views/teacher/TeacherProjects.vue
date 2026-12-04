@@ -1,17 +1,19 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { ArrowLeftRight } from 'lucide-vue-next'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { teacherAPI } from '../../api/teacher'
 import type { Application, MentorCandidate, MentorSummary, Organization, Project, ProjectBudget, ProjectReadError, ProjectUpdate } from '../../api/types'
 import { APIError } from '../../api/client'
 import StatusBadge from '../../components/StatusBadge.vue'
 import AppDialog from '../../components/AppDialog.vue'
 import TeacherProjectQuotaDialog from './TeacherProjectQuotaDialog.vue'
+import TeacherProjectAccessDialog from './TeacherProjectAccessDialog.vue'
 import LoadingRegion from '../../components/LoadingRegion.vue'
 import EmptyState from '../../components/EmptyState.vue'
 import { useLoadState } from '../../composables/useLoadState'
 import { useToast } from '../../composables/useToast'
 import { schoolMonth } from '../../utils/format'
+import { formatCredits } from '../../utils/credits'
+import { accessError } from '../../utils/projectAccess'
 
 const orgs = ref<Organization[]>([])
 const projects = ref<Project[]>([])
@@ -28,6 +30,8 @@ const saving = ref(false)
 const editError = ref('')
 const editConflict = ref(false)
 const manageProject = ref<Project | null>(null)
+const mentorSaving = ref(false)
+const mentorWriteError = ref('')
 const mentorPicker = ref<'add' | 'replace' | null>(null)
 const replacingMentor = ref<MentorSummary | null>(null)
 const candidates = ref<MentorCandidate[]>([])
@@ -36,16 +40,21 @@ const candidateCursor = ref<string | null>(null)
 const candidateLoading = ref(false)
 const candidateError = ref('')
 const reviewing = ref<Application | null>(null)
-const approve = ref(false)
 const comment = ref('')
+const mentorReviewError = ref('')
+const mentorReviewSaving = ref(false)
+const mentorTabButton = ref<HTMLButtonElement | null>(null)
 const error = ref('')
 const toast = useToast()
 const loadState = useLoadState()
 const detailProject = ref<Project | null>(null)
+const accessProject = ref<Project | null>(null)
+const expandedProject = ref('')
 const form = reactive({ organization_id: '', name: '', description: '', status: 'active' as 'active' | 'inactive', monthly_credit_quota: '' })
 let listRequest = 0
 let candidateRequest = 0
 let budgetScope = ''
+let dialogOpener: HTMLElement | null = null
 
 type Tab = 'projects' | 'pending'
 const tab = ref<Tab>('projects')
@@ -57,13 +66,7 @@ const filtered = computed(() => projects.value.filter(project => {
   return !query.value || project.name.toLowerCase().includes(query.value.toLowerCase())
 }))
 const pendingApps = computed(() => apps.value.filter(app => app.status === 'pending'))
-const tabLabel = computed(() => (tab.value === 'pending' ? '待审核' : '全部项目'))
-const tabHint = computed(() => (tab.value === 'pending' ? '切换到全部项目' : '切换到待审核'))
 const pickerCandidates = computed(() => candidates.value.filter(candidate => !candidate.is_member))
-
-function toggleTab() {
-  tab.value = tab.value === 'projects' ? 'pending' : 'projects'
-}
 
 async function load() {
   const request = ++listRequest
@@ -94,8 +97,9 @@ async function load() {
   })
 }
 
-function open(project?: Project) {
+function open(project?: Project, event?: MouseEvent) {
   if (saving.value) return
+  dialogOpener = event ? event.currentTarget as HTMLElement : null
   editing.value = project ?? null
   editMonth.value = schoolMonth()
   editError.value = ''
@@ -141,7 +145,7 @@ async function save() {
       })
     }
     toast.success(project ? (changesQuota ? '项目与额度已更新' : '项目已更新') : '项目已创建')
-    drawer.value = false
+    closeProjectDialog()
     await load()
   } catch (e) {
     editError.value = msg(e)
@@ -176,23 +180,31 @@ async function refreshEditVersion() {
   }
 }
 
-async function toggle(project: Project) {
-  try {
-    await teacherAPI.updateProject(project.id, { expected_updated_at: project.updated_at ?? '', status: project.status === 'active' ? 'inactive' : 'active' })
-    await load()
-  } catch (e) {
-    error.value = msg(e)
-  }
+function closeProjectDialog() {
+  drawer.value = false
+  accessProject.value = null
+  detailProject.value = null
+  void nextTick(() => dialogOpener?.focus())
 }
 
-function openMentorManage(project: Project) {
+function openProjectDetails(project: Project, kind: 'quota' | 'access', event: MouseEvent) {
+  dialogOpener = event.currentTarget as HTMLElement
+  if (kind === 'quota') detailProject.value = project
+  else accessProject.value = project
+}
+
+function openMentorManage(project: Project, event: MouseEvent) {
+  dialogOpener = event.currentTarget as HTMLElement
   manageProject.value = project
+  mentorWriteError.value = ''
   closeMentorPicker()
 }
 
 function closeMentorManage() {
+  if (mentorSaving.value) return
   manageProject.value = null
   closeMentorPicker()
+  void nextTick(() => dialogOpener?.focus())
 }
 
 function closeMentorPicker() {
@@ -254,59 +266,98 @@ async function searchCandidates(reset = true) {
 }
 
 async function addMentor(candidate: MentorCandidate) {
-  if (!manageProject.value || !confirm(`确认添加 ${candidate.name} 为导师？`)) return
+  if (!manageProject.value || mentorSaving.value || !confirm(`确认添加 ${candidate.name} 为导师？`)) return
+  mentorSaving.value = true
+  mentorWriteError.value = ''
   try {
     await teacherAPI.assignProjectMentor(manageProject.value.id, candidate.id)
     toast.success('导师已添加')
     closeMentorPicker()
     await refreshManageProject()
   } catch (e) {
-    error.value = msg(e)
+    mentorWriteError.value = accessError(e)
+  } finally {
+    mentorSaving.value = false
   }
 }
 
 async function replaceMentor(candidate: MentorCandidate) {
-  if (!manageProject.value || !replacingMentor.value || !confirm(`确认将 ${replacingMentor.value.name} 更换为 ${candidate.name}？`)) return
+  const project = manageProject.value
+  const original = replacingMentor.value
+  if (!project || !original || mentorSaving.value || !confirm(`确认将 ${original.name} 更换为 ${candidate.name}？`)) return
+  mentorSaving.value = true
+  mentorWriteError.value = ''
+  let added = false
   try {
-    await teacherAPI.removeProjectMentor(manageProject.value.id, replacingMentor.value.id)
-    await teacherAPI.assignProjectMentor(manageProject.value.id, candidate.id)
+    await teacherAPI.assignProjectMentor(project.id, candidate.id)
+    added = true
+    await teacherAPI.removeProjectMentor(project.id, original.id)
     toast.success('导师已更换')
     closeMentorPicker()
     await refreshManageProject()
   } catch (e) {
-    error.value = msg(e)
+    mentorWriteError.value = added ? `新导师已添加，请重试移除原导师。${accessError(e)}` : accessError(e)
+    if (added) {
+      closeMentorPicker()
+      await refreshManageProject()
+    }
+  } finally {
+    mentorSaving.value = false
   }
 }
 
 async function removeMentor(mentor: MentorSummary) {
-  if (!manageProject.value || !confirm(`确认删除导师 ${mentor.name}？`)) return
+  if (!manageProject.value || mentorSaving.value || !confirm(`确认移除导师 ${mentor.name}？`)) return
+  mentorSaving.value = true
+  mentorWriteError.value = ''
   try {
     await teacherAPI.removeProjectMentor(manageProject.value.id, mentor.id)
-    toast.success('导师已删除')
+    toast.success('导师已移除')
     await refreshManageProject()
   } catch (e) {
-    error.value = msg(e)
+    mentorWriteError.value = accessError(e)
+  } finally {
+    mentorSaving.value = false
   }
 }
 
-async function review() {
-  if (!reviewing.value) return
-  if (!approve.value && !comment.value.trim()) {
-    error.value = '驳回必须填写原因'
+function openMentorReview(application: Application, event: MouseEvent) {
+  dialogOpener = event.currentTarget as HTMLElement
+  mentorReviewError.value = ''
+  comment.value = ''
+  reviewing.value = application
+}
+
+function closeMentorReview() {
+  reviewing.value = null
+  void nextTick(() => {
+    if (dialogOpener?.isConnected) dialogOpener.focus()
+    else mentorTabButton.value?.focus()
+  })
+}
+
+async function review(approve: boolean) {
+  if (!reviewing.value || mentorReviewSaving.value) return
+  if (!approve && !comment.value.trim()) {
+    mentorReviewError.value = '请填写驳回原因。'
     return
   }
+  mentorReviewSaving.value = true
+  mentorReviewError.value = ''
   try {
-    await teacherAPI.reviewMentor(reviewing.value.id, approve.value, comment.value || undefined)
-    reviewing.value = null
+    await teacherAPI.reviewMentor(reviewing.value.id, approve, comment.value.trim() || undefined)
     await load()
+    closeMentorReview()
   } catch (e) {
-    error.value = msg(e)
+    mentorReviewError.value = accessError(e)
+  } finally {
+    mentorReviewSaving.value = false
   }
 }
 
 function mentorLabel(project: Project) {
   if (!project.mentors?.length) return '暂无导师'
-  return project.mentors.map(mentor => mentor.name).join('、')
+  return project.mentors.length > 1 ? `${project.mentors.length} 位导师` : `导师 ${project.mentors[0].name}`
 }
 
 function budgetStats(project: Project) {
@@ -320,8 +371,9 @@ function orgName(id: string) {
 function statsLine(project: Project) {
   const stats = budgetStats(project)
   if (budgetErrors.value.some(error => error.project_id === project.id)) return '所选账月的额度读取失败'
-  if (!stats) return month.value === schoolMonth() ? `月额度 ${project.monthly_credit_quota}` : '所选账月暂无额度报表'
-  return `月额度 ${stats.quota} · 已发给学生 ${stats.allocated} · 可再分配 ${stats.available} · 已消耗 ${stats.charged}`
+  if (!stats) return month.value === schoolMonth() && project.monthly_credit_quota != null
+    ? `月预算 ${formatCredits(project.monthly_credit_quota)} 积分` : '所选账月暂无额度报表'
+  return `月预算 ${formatCredits(stats.quota)} · 可再分配 ${formatCredits(stats.available)} 积分`
 }
 
 function msg(e: unknown) {
@@ -341,31 +393,17 @@ onBeforeUnmount(() => { listRequest += 1; candidateRequest += 1 })
 <template>
   <section class="page">
     <div class="page-heading">
-      <div>
-        <p class="eyebrow">TEACHER</p>
-        <div class="title-row">
-          <h1>项目管理</h1>
-          <button
-            type="button"
-            class="view-toggle"
-            :class="{ reviewed: tab === 'projects' }"
-            :aria-label="tabHint"
-            :title="tabHint"
-            @click="toggleTab"
-          >
-            <span class="view-toggle-label">{{ tabLabel }}</span>
-            <ArrowLeftRight :size="14" class="view-toggle-icon" aria-hidden="true" />
-          </button>
-        </div>
+      <div class="project-tabs" role="group" aria-label="项目管理视图">
+        <button type="button" class="button" :class="tab === 'projects' ? 'secondary' : 'ghost'" :aria-pressed="tab === 'projects'" @click="tab = 'projects'">项目列表</button>
+        <button ref="mentorTabButton" type="button" class="button" :class="tab === 'pending' ? 'secondary' : 'ghost'" :aria-pressed="tab === 'pending'" @click="tab = 'pending'">导师申请</button>
       </div>
-      <div class="row">
+      <div class="row project-page-controls">
         <label v-if="tab === 'projects'">月份<input v-model="month" type="month" @change="load"></label>
         <button class="button secondary" @click="load">刷新</button>
-        <button v-if="tab === 'projects'" class="button primary" @click="open()">添加项目</button>
+        <button v-if="tab === 'projects'" class="button primary" @click="open(undefined, $event)">添加项目</button>
       </div>
     </div>
-    <p v-if="error" class="error banner">{{ error }}</p>
-    <p v-if="budgetErrors.length" class="error banner" role="alert">部分项目额度读取失败。{{ budgetErrors.map(item => item.project_name).join('、') }}</p>
+    <p v-if="error" class="error banner" role="alert">{{ error }}</p>
     <section class="panel">
       <template v-if="tab === 'projects'">
         <div class="filter-grid project-filters">
@@ -374,23 +412,34 @@ onBeforeUnmount(() => { listRequest += 1; candidateRequest += 1 })
         </div>
         <div v-if="loadState.initialLoading.value" class="empty">正在加载项目…</div>
         <template v-else>
-          <div v-for="project in filtered" :key="project.id" class="list-row project-row">
-            <div class="project-row-main">
-              <strong>{{ project.name }}</strong>
-              <p class="muted">{{ orgName(project.organization_id) }} · 导师：{{ mentorLabel(project) }}</p>
-              <p class="muted">{{ statsLine(project) }}</p>
+          <article v-for="project in filtered" :key="project.id" class="project-entry">
+            <div class="project-entry-line">
+              <div class="project-row-main">
+                <strong>{{ project.name }}</strong>
+                <p class="muted">{{ orgName(project.organization_id) }} · {{ mentorLabel(project) }}</p>
+                <p class="muted">{{ statsLine(project) }}</p>
+              </div>
+              <div class="project-entry-state">
+                <StatusBadge v-if="project.status !== 'active'" :status="project.status" />
+                <button
+                  type="button"
+                  class="button ghost"
+                  :aria-expanded="expandedProject === project.id"
+                  :aria-controls="`project-actions-${project.id}`"
+                  @click="expandedProject = expandedProject === project.id ? '' : project.id"
+                >{{ expandedProject === project.id ? '收起' : '管理项目' }}</button>
+              </div>
             </div>
-            <div class="actions">
-              <StatusBadge :status="project.status" />
-              <button class="button ghost" @click="detailProject = project">学生额度</button>
-              <button class="button ghost" @click="openMentorManage(project)">导师管理</button>
-              <button class="button ghost" @click="open(project)">编辑</button>
-              <button class="button" :class="project.status === 'active' ? 'danger' : 'secondary'" @click="toggle(project)">
-                {{ project.status === 'active' ? '停用' : '启用' }}
-              </button>
+            <div v-show="expandedProject === project.id" :id="`project-actions-${project.id}`" class="project-entry-actions">
+              <button v-if="!project.has_mentor" type="button" class="button secondary" @click="openMentorManage(project, $event)">指派导师</button>
+              <button v-if="budgetErrors.some(item => item.project_id === project.id)" type="button" class="button secondary" @click="load">重读额度</button>
+              <button type="button" class="button ghost" @click="open(project, $event)">编辑项目预算与资料</button>
+              <button type="button" class="button ghost" @click="openProjectDetails(project, 'quota', $event)">学生额度</button>
+              <button v-if="project.has_mentor" type="button" class="button ghost" @click="openMentorManage(project, $event)">导师管理</button>
+              <button type="button" class="button ghost" @click="openProjectDetails(project, 'access', $event)">学生申请与审计</button>
             </div>
-          </div>
-          <div v-if="!filtered.length" class="empty">暂无项目</div>
+          </article>
+          <EmptyState v-if="!filtered.length && !error" title="暂无项目" />
         </template>
       </template>
 
@@ -402,21 +451,19 @@ onBeforeUnmount(() => { listRequest += 1; candidateRequest += 1 })
               <strong>{{ app.mentor.name }}</strong>
               <p>{{ app.project.name }} · {{ orgName(app.project.organization_id) }}</p>
             </div>
-            <div class="actions">
-              <button class="button danger" @click="reviewing = app; approve = false">驳回</button>
-              <button class="button primary" @click="reviewing = app; approve = true">通过</button>
-            </div>
+            <button type="button" class="button ghost" @click="openMentorReview(app, $event)">查看申请</button>
           </article>
           <EmptyState v-if="!pendingApps.length" title="暂无待审核申请" />
         </template>
       </template>
     </section>
 
-    <AppDialog :open="drawer" :title="editing ? '编辑项目' : '创建项目'" @update:open="open => !saving && (drawer = open)">
+    <AppDialog :open="drawer" :title="editing ? '编辑项目预算与资料' : '创建项目'" description="填写项目资料和月度积分预算。"
+      @update:open="open => !open && !saving && closeProjectDialog()">
       <form @submit.prevent="save">
         <label>所属组织<select v-model="form.organization_id" :disabled="Boolean(editing) || saving" required><option value="">请选择</option><option v-for="org in orgs" :key="org.id" :value="org.id">{{ org.name }}</option></select></label>
         <label>名称<input v-model="form.name" :disabled="saving" required /></label>
-        <label>月额度（credits）<input v-model="form.monthly_credit_quota" inputmode="decimal" :disabled="saving" required /></label>
+        <label>月预算（积分）<input v-model="form.monthly_credit_quota" inputmode="decimal" :disabled="saving" required /></label>
         <p v-if="editing" class="muted">调整额度的账月为 {{ editMonth }}。</p>
         <label>说明<textarea v-model="form.description" rows="3" :disabled="saving" /></label>
         <label>状态<select v-model="form.status" :disabled="saving"><option value="active">启用</option><option value="inactive">停用</option></select></label>
@@ -426,11 +473,13 @@ onBeforeUnmount(() => { listRequest += 1; candidateRequest += 1 })
       </form>
     </AppDialog>
 
-    <AppDialog :open="Boolean(manageProject)" :title="`导师管理 · ${manageProject?.name || ''}`" wide @update:open="open => !open && closeMentorManage()">
+    <AppDialog :open="Boolean(manageProject)" :title="`导师管理 · ${manageProject?.name || ''}`" description="查看或更改本项目的导师指派。"
+      wide @update:open="open => !open && closeMentorManage()">
       <div class="mentor-manage-toolbar">
-        <button v-if="!mentorPicker" type="button" class="button primary" @click="openAddPicker">添加导师</button>
-        <button v-else type="button" class="button ghost" @click="closeMentorPicker">取消</button>
+        <button v-if="!mentorPicker" type="button" class="button primary" :disabled="mentorSaving" @click="openAddPicker">添加导师</button>
+        <button v-else type="button" class="button ghost" :disabled="mentorSaving" @click="closeMentorPicker">取消</button>
       </div>
+      <p v-if="mentorWriteError" class="error" role="alert">{{ mentorWriteError }}</p>
 
       <LoadingRegion
         v-if="mentorPicker"
@@ -440,15 +489,16 @@ onBeforeUnmount(() => { listRequest += 1; candidateRequest += 1 })
         label="正在加载导师"
       >
         <p v-if="mentorPicker === 'replace' && replacingMentor" class="muted picker-hint">更换 {{ replacingMentor.name }}</p>
-        <div class="row">
-          <input v-model="candidateQuery" placeholder="搜索姓名或邮箱" @keyup.enter="searchCandidates()">
-          <button type="button" class="button secondary" @click="searchCandidates()">搜索</button>
-        </div>
+        <form class="mentor-search" @submit.prevent="searchCandidates()">
+          <label>姓名或邮箱<input v-model="candidateQuery" :disabled="mentorSaving"></label>
+          <button type="submit" class="button secondary" :disabled="candidateLoading || mentorSaving">搜索</button>
+        </form>
         <article v-for="candidate in pickerCandidates" :key="candidate.id" class="list-row">
           <div><strong>{{ candidate.name }}</strong><span class="muted"> · {{ candidate.email }}</span></div>
           <button
             type="button"
             class="button primary"
+            :disabled="mentorSaving"
             @click="mentorPicker === 'replace' ? replaceMentor(candidate) : addMentor(candidate)"
           >
             选择
@@ -462,16 +512,24 @@ onBeforeUnmount(() => { listRequest += 1; candidateRequest += 1 })
       <article v-for="mentor in manageProject?.mentors ?? []" :key="mentor.id" class="list-row mentor-row">
         <div><strong>{{ mentor.name }}</strong><span class="muted"> · {{ mentor.email }}</span></div>
         <div class="actions">
-          <button type="button" class="button ghost" @click="openReplacePicker(mentor)">修改</button>
-          <button type="button" class="button danger" @click="removeMentor(mentor)">删除</button>
+          <button type="button" class="button ghost" :disabled="mentorSaving" @click="openReplacePicker(mentor)">更换</button>
+          <button type="button" class="button danger" :disabled="mentorSaving" @click="removeMentor(mentor)">移除</button>
         </div>
       </article>
       <p v-if="!(manageProject?.mentors?.length)" class="empty">暂无导师</p>
     </AppDialog>
 
-    <AppDialog :open="Boolean(reviewing)" :title="approve ? '通过导师申请' : '驳回导师申请'" @update:open="reviewing = $event ? reviewing : null">
-      <label>审核意见<textarea v-model="comment" rows="3" /></label>
-      <button class="button" :class="approve ? 'primary' : 'danger'" @click="review">确认</button>
+    <AppDialog :open="Boolean(reviewing)" title="导师申请" description="审核负责项目的申请。"
+      @update:open="open => !open && !mentorReviewSaving && closeMentorReview()">
+      <form v-if="reviewing" @submit.prevent="review(true)">
+        <p>{{ reviewing.mentor.name }} · {{ reviewing.project.name }}</p>
+        <label>审核意见（驳回时必填）<textarea v-model="comment" :disabled="mentorReviewSaving" maxlength="1000" rows="2" /></label>
+        <p v-if="mentorReviewError" class="error" role="alert">{{ mentorReviewError }}</p>
+        <div class="actions">
+          <button type="button" class="button danger" :disabled="mentorReviewSaving" @click="review(false)">驳回</button>
+          <button type="submit" class="button primary" :disabled="mentorReviewSaving">通过导师申请</button>
+        </div>
+      </form>
     </AppDialog>
 
     <TeacherProjectQuotaDialog
@@ -479,79 +537,18 @@ onBeforeUnmount(() => { listRequest += 1; candidateRequest += 1 })
       :key="detailProject.id"
       :project="detailProject"
       :initial-month="month"
-      @close="detailProject = null"
+      :organization-status="orgs.find(org => org.id === detailProject?.organization_id)?.status"
+      @close="closeProjectDialog"
       @saved="load"
     />
+    <TeacherProjectAccessDialog v-if="accessProject" :project="accessProject" @close="closeProjectDialog" />
   </section>
 </template>
 
 <style scoped>
-.title-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
-}
-
-.title-row h1 {
-  margin: 0;
-}
-
-.view-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  margin-top: 2px;
-  padding: 5px 10px 5px 12px;
-  border: 1px dashed rgba(154, 106, 23, 0.42);
-  border-radius: 10px;
-  background: rgba(255, 244, 221, 0.72);
-  color: #9a6a17;
-  font-size: 12px;
-  font-weight: 760;
-  line-height: 1;
-  cursor: pointer;
-  transition:
-    transform var(--motion-press) var(--ease-out),
-    box-shadow var(--motion-press) var(--ease-out),
-    border-color var(--motion-press) var(--ease-out),
-    background var(--motion-press) var(--ease-out);
-}
-
-.view-toggle.reviewed {
-  border-color: rgba(101, 66, 220, 0.34);
-  background: rgba(101, 66, 220, 0.07);
-  color: #6542dc;
-}
-
-.view-toggle:hover {
-  transform: translateY(-1px);
-  border-style: solid;
-  box-shadow: 0 4px 14px rgba(101, 66, 220, 0.12);
-}
-
-.view-toggle:active {
-  transform: translateY(0);
-}
-
-.view-toggle-icon {
-  opacity: 0.5;
-  transition:
-    transform var(--motion-state) var(--ease-out),
-    opacity var(--motion-state) var(--ease-out);
-}
-
-.view-toggle:hover .view-toggle-icon,
-.view-toggle:focus-visible .view-toggle-icon {
-  opacity: 1;
-  transform: rotate(180deg);
-}
-
-.view-toggle:focus-visible {
-  outline: 2px solid rgba(101, 66, 220, 0.35);
-  outline-offset: 2px;
-}
-
+.project-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+.project-page-controls { flex-wrap: wrap; justify-content: flex-start; max-width: 100%; }
+.project-page-controls label { flex: 0 1 9rem; min-width: 0; }
 .mentor-manage-toolbar {
   display: flex;
   justify-content: flex-end;
@@ -565,4 +562,18 @@ onBeforeUnmount(() => { listRequest += 1; candidateRequest += 1 })
 .mentor-row + .mentor-row {
   border-top: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.08));
 }
+.project-entry { border-bottom: 1px solid var(--line); padding-block: 12px; }
+.project-entry:last-child { border-bottom: 0; }
+.project-entry-line, .project-entry-state, .project-entry-actions, .mentor-search {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.project-entry-line { justify-content: space-between; }
+.project-entry-actions { margin-top: 10px; }
+.project-row-main { min-width: 0; overflow-wrap: anywhere; }
+.project-row-main p { margin: 3px 0 0; }
+.mentor-search { align-items: end; margin-bottom: 12px; }
+.mentor-search label { flex: 1 1 12em; }
 </style>

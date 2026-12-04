@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -205,6 +206,14 @@ func (s *Server) updateMentorKeyQuota(c *gin.Context) {
 }
 
 func (s *Server) updateTeacherMemberQuota(c *gin.Context) {
+	s.updateProjectMemberQuota(c, true)
+}
+
+func (s *Server) updateMentorMemberQuota(c *gin.Context) {
+	s.updateProjectMemberQuota(c, false)
+}
+
+func (s *Server) updateProjectMemberQuota(c *gin.Context, asTeacher bool) {
 	projectID, ok := pathID(c, "project_id")
 	if !ok {
 		return
@@ -217,7 +226,11 @@ func (s *Server) updateTeacherMemberQuota(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := s.service.UpdateTeacherMemberQuota(c.Request.Context(), identity(c).UserID, projectID, userID, change); err != nil {
+	update := s.service.UpdateMentorMemberQuota
+	if asTeacher {
+		update = s.service.UpdateTeacherMemberQuota
+	}
+	if err := update(c.Request.Context(), identity(c).UserID, projectID, userID, change); err != nil {
 		writeError(c, err)
 		return
 	}
@@ -226,11 +239,12 @@ func (s *Server) updateTeacherMemberQuota(c *gin.Context) {
 
 func bindMemberQuotaChange(c *gin.Context) (usage.MemberQuotaChange, bool) {
 	var input struct {
-		MonthlyCredits string `json:"monthly_credits" binding:"required"`
-		Expected       string `json:"expected_monthly_credits" binding:"required"`
-		Month          string `json:"month" binding:"required"`
-		Reason         string `json:"quota_change_reason" binding:"max=1000"`
-		IncreaseOnly   bool   `json:"increase_only"`
+		MonthlyCredits         string          `json:"monthly_credits" binding:"required"`
+		Expected               string          `json:"expected_monthly_credits" binding:"required"`
+		Month                  string          `json:"month" binding:"required"`
+		Reason                 string          `json:"quota_change_reason" binding:"max=1000"`
+		IncreaseOnly           bool            `json:"increase_only"`
+		ExpectedTeacherCeiling json.RawMessage `json:"expected_teacher_quota_ceiling"`
 	}
 	var change usage.MemberQuotaChange
 	if !bindJSON(c, &input) {
@@ -243,6 +257,16 @@ func bindMemberQuotaChange(c *gin.Context) (usage.MemberQuotaChange, bool) {
 	}
 	if err == nil {
 		change.Month, err = quotaMonthInput(input.Month)
+	}
+	if err == nil && len(input.ExpectedTeacherCeiling) != 0 {
+		change.CheckTeacherCeiling = true
+		var expected *string
+		if json.Unmarshal(input.ExpectedTeacherCeiling, &expected) != nil {
+			err = domain.NewError(domain.CodeValidation, "教师额度上限须为积分字符串或 null")
+		} else if expected != nil {
+			value, parseErr := domain.ParseCredits(*expected)
+			change.ExpectedTeacherCeiling, err = &value, parseErr
+		}
 	}
 	if err != nil {
 		writeError(c, err)

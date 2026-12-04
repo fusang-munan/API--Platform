@@ -125,7 +125,7 @@ if [[ "$*" == *api.doppler.com* ]]; then
   for arg; do
     if [[ "$arg" == secrets=* ]]; then printf '%s\n' "${arg#secrets=}" >"$MOCK_STATE/doppler"; fi
   done
-  printf '%s' '{"secrets":{"DATABASE_RUNTIME_URL":{"raw":"postgres://fixture_runtime:fixture@127.0.0.1:5432/fixture?sslmode=disable"},"HTTP_TRUSTED_PROXY_CIDRS":{"raw":"172.31.10.2/32"},"CONTROL_MAX_REQUEST_BYTES":{"raw":"1048576"},"CONTROL_REQUEST_BODY_TIMEOUT_SECONDS":{"raw":"15"},"GATEWAY_MAX_REQUEST_BYTES":{"raw":"104857600"},"GATEWAY_REQUEST_BODY_TIMEOUT_SECONDS":{"raw":"120"},"NEBULA_TERMINAL_PENDING_POLICY":{"raw":"off"},"NEBULA_PENDING_AUTO_SETTLE":{"raw":"0"},"BEICHEN_PROBES_ENABLED":{"raw":"false"},"BEICHEN_PROBE_DAILY_LIMIT":{"raw":"50"},"NEBULA_STUDENT_CONCURRENCY_LIMIT":{"raw":"3"}}}'
+  printf '%s' '{"secrets":{"DATABASE_RUNTIME_URL":{"raw":"postgres://fixture_runtime:fixture@127.0.0.1:5432/fixture?sslmode=disable"},"HTTP_TRUSTED_PROXY_CIDRS":{"raw":"172.31.10.2/32"},"CONTROL_MAX_REQUEST_BYTES":{"raw":"1048576"},"CONTROL_REQUEST_BODY_TIMEOUT_SECONDS":{"raw":"15"},"GATEWAY_MAX_REQUEST_BYTES":{"raw":"104857600"},"GATEWAY_REQUEST_BODY_TIMEOUT_SECONDS":{"raw":"120"},"NEBULA_TERMINAL_PENDING_POLICY":{"raw":"off"},"NEBULA_BEICHEN_PENDING_CLOSE_AFTER":{"raw":"24h"},"NEBULA_PENDING_AUTO_SETTLE":{"raw":"0"},"BEICHEN_PROBES_ENABLED":{"raw":"false"},"BEICHEN_PROBE_DAILY_LIMIT":{"raw":"50"},"NEBULA_STUDENT_CONCURRENCY_LIMIT":{"raw":"3"}}}'
   exit 0
 fi
 target="${@: -1}"
@@ -299,6 +299,7 @@ recover
 
 bash "$repo/scripts/fetch-production-configuration.sh" bash -ec '
   [[ -z "${DOPPLER_TOKEN+x}" && "$NEBULA_TERMINAL_PENDING_POLICY" == off &&
+     "$NEBULA_BEICHEN_PENDING_CLOSE_AFTER" == 24h &&
      "$NEBULA_PENDING_AUTO_SETTLE" == 0 && "$BEICHEN_PROBES_ENABLED" == false &&
      "$BEICHEN_PROBE_DAILY_LIMIT" == 50 && "$NEBULA_STUDENT_CONCURRENCY_LIMIT" == 3 ]]
 '
@@ -307,6 +308,7 @@ for flag in \
     NEBULA_STUDENT_PENDING_REVIEW_LIMIT NEBULA_STUDENT_PENDING_RESERVE_CREDITS \
     NEBULA_PENDING_AUTO_SETTLE NEBULA_PENDING_AUTO_SETTLE_YUAN NEBULA_PENDING_AUTO_SETTLE_RELATIVE \
     NEBULA_TERMINAL_PENDING_POLICY NEBULA_TERMINAL_PENDING_GRACE_SECONDS NEBULA_TERMINAL_PENDING_BATCH \
+    NEBULA_BEICHEN_PENDING_CLOSE_AFTER \
     BEICHEN_PROBES_ENABLED BEICHEN_PROBE_DAILY_LIMIT; do
   grep -qw "$flag" "$MOCK_STATE/doppler"
   grep -q "^  $flag:" "$repo/compose.production.yaml"

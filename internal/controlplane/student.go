@@ -2,10 +2,12 @@ package controlplane
 
 import (
 	"context"
-	"strings"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/starprince1234/Nebula-api/internal/access"
 	"github.com/starprince1234/Nebula-api/internal/catalog"
 	"github.com/starprince1234/Nebula-api/internal/domain"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
@@ -15,27 +17,15 @@ import (
 )
 
 type SubmitAPIKeyInput struct {
-	Name                    string
-	OrganizationID          uuid.UUID
-	ProjectID               uuid.UUID
-	RequestedMonthlyCredits int64
-	Models                  []RequestedModelInput // Accepted for older callers and ignored.
-}
-
-type RequestedModelInput struct {
-	ModelID     string
-	DisplayName string
+	Name           string
+	OrganizationID uuid.UUID
+	ProjectID      uuid.UUID
 }
 
 type ClaimView struct {
 	APIKey    string    `json:"api_key"`
 	KeyPrefix string    `json:"key_prefix"`
 	ClaimedAt time.Time `json:"claimed_at"`
-}
-
-var liveAPIKeyStatuses = []apikey.Status{
-	apikey.StatusPendingMentor, apikey.StatusPendingTeacher, apikey.StatusApproved,
-	apikey.StatusActive, apikey.StatusInactive,
 }
 
 func (s *Service) StudentOrganizations(ctx context.Context) ([]OrganizationView, error) {
@@ -53,7 +43,7 @@ func (s *Service) StudentOrganizations(ctx context.Context) ([]OrganizationView,
 	return result, nil
 }
 
-func (s *Service) StudentProjects(ctx context.Context, organizationID uuid.UUID) ([]StudentProjectView, error) {
+func (s *Service) StudentProjects(ctx context.Context, studentID, organizationID uuid.UUID) ([]StudentProjectView, error) {
 	orgExists, err := s.db.Organization.Query().Where(
 		organization.IDEQ(organizationID),
 		organization.StatusEQ(organization.StatusActive),
@@ -81,7 +71,24 @@ func (s *Service) StudentProjects(ctx context.Context, organizationID uuid.UUID)
 	}
 	result := make([]StudentProjectView, 0, len(rows))
 	for _, row := range rows {
-		result = append(result, studentProjectView(row, len(mentorProjects[row.ID]) > 0))
+		view := studentProjectView(row, false)
+		view.Mentors = []ReviewMentor{}
+		if row.Status == project.StatusActive {
+			for _, mentor := range mentorProjects[row.ID] {
+				if mentor.ID != studentID.String() {
+					view.Mentors = append(view.Mentors, ReviewMentor{ID: uuid.MustParse(mentor.ID), Name: mentor.Name})
+				}
+			}
+			view.HasMentor = len(view.Mentors) > 0
+		}
+		view.CanApply = view.HasMentor
+		switch {
+		case row.Status != project.StatusActive:
+			view.ApplyBlockedReason = "PROJECT_INACTIVE"
+		case !view.HasMentor:
+			view.ApplyBlockedReason = domain.CodeProjectNoMentor
+		}
+		result = append(result, view)
 	}
 	return result, nil
 }
@@ -90,89 +97,74 @@ func (s *Service) StudentModels(ctx context.Context, studentID uuid.UUID) (Stude
 	return s.StudentModelPlaza(ctx, studentID)
 }
 
-func (s *Service) SubmitAPIKey(ctx context.Context, studentID uuid.UUID, input SubmitAPIKeyInput) (APIKeyView, error) {
+func (s *Service) SubmitAPIKey(ctx context.Context, studentID uuid.UUID, input SubmitAPIKeyInput) (_ APIKeyView, err error) {
+	defer func() { err = accessOperationError(err) }()
 	name, err := ValidateName(input.Name, 128)
 	if err != nil {
 		return APIKeyView{}, err
 	}
-	tx, err := s.db.Tx(ctx)
+	tx, err := s.sqlDB.BeginTx(ctx, nil)
 	if err != nil {
-		return APIKeyView{}, domain.WrapError(domain.CodeDependencyUnavailable, "start API key transaction", err)
+		return APIKeyView{}, err
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	orgExists, err := tx.Organization.Query().Where(
-		organization.IDEQ(input.OrganizationID),
-		organization.StatusEQ(organization.StatusActive),
-	).Exist(ctx)
+	defer tx.Rollback()
+	orgID, err := access.LockActiveProject(ctx, tx, input.ProjectID)
 	if err != nil {
-		return APIKeyView{}, domain.WrapError(domain.CodeDependencyUnavailable, "query organization", err)
+		return APIKeyView{}, err
 	}
-	if !orgExists {
-		return APIKeyView{}, domain.NewError(domain.CodeNotFound, "organization not found")
+	if orgID != input.OrganizationID {
+		return APIKeyView{}, domain.NewError(domain.CodeNotFound, "project not found in organization")
 	}
-	targetProject, err := tx.Project.Query().Where(
-		project.IDEQ(input.ProjectID),
-		project.OrganizationIDEQ(input.OrganizationID),
-		project.StatusEQ(project.StatusActive),
-	).Only(ctx)
-	if ent.IsNotFound(err) {
-		return APIKeyView{}, domain.NewError(domain.CodeNotFound, "project not found")
+	if err := access.LockActiveStudent(ctx, tx, studentID); err != nil {
+		return APIKeyView{}, err
 	}
+	event := projectAccessAudit{projectID: input.ProjectID, studentID: studentID, actorID: studentID, subjectType: "api_key"}
+	available, err := access.IndependentMentorExists(ctx, tx, input.ProjectID, studentID)
 	if err != nil {
-		return APIKeyView{}, domain.WrapError(domain.CodeDependencyUnavailable, "query project", err)
+		return APIKeyView{}, err
 	}
-	hasLiveKey, err := tx.APIKey.Query().Where(
-		apikey.OwnerUserIDEQ(studentID),
-		apikey.ProjectIDEQ(targetProject.ID),
-		apikey.StatusIn(liveAPIKeyStatuses...),
-	).Exist(ctx)
+	if !available {
+		return APIKeyView{}, event.blockSubmission(ctx, tx)
+	}
+	var projectOccupied, nameOccupied bool
+	err = tx.QueryRowContext(ctx, `SELECT
+		COALESCE(bool_or(project_id=$2),false),COALESCE(bool_or(name=$3),false)
+		FROM api_keys WHERE owner_user_id=$1 AND status IN ('pending_mentor','pending_teacher','approved','active','inactive')`,
+		studentID, input.ProjectID, name).Scan(&projectOccupied, &nameOccupied)
 	if err != nil {
-		return APIKeyView{}, domain.WrapError(domain.CodeDependencyUnavailable, "query existing API key", err)
+		return APIKeyView{}, err
 	}
-	if hasLiveKey {
+	if projectOccupied {
 		return APIKeyView{}, domain.NewError(domain.CodeProjectKeyAlreadyExists, "project already has an active API key application")
 	}
-	hasLiveName, err := tx.APIKey.Query().Where(
-		apikey.OwnerUserIDEQ(studentID), apikey.NameEQ(name), apikey.StatusIn(liveAPIKeyStatuses...),
-	).Exist(ctx)
-	if err != nil {
-		return APIKeyView{}, domain.WrapError(domain.CodeDependencyUnavailable, "query existing API key name", err)
-	}
-	if hasLiveName {
+	if nameOccupied {
 		return APIKeyView{}, domain.NewError(domain.CodeNameConflict, "API key name is already in use")
 	}
-	if input.RequestedMonthlyCredits < 0 || input.RequestedMonthlyCredits > targetProject.MonthlyCreditQuotaMilli {
-		return APIKeyView{}, domain.NewError(domain.CodeValidation, "requested monthly credits exceed project quota")
-	}
-
-	key, err := tx.APIKey.Create().
-		SetOwnerUserID(studentID).
-		SetProjectID(targetProject.ID).
-		SetName(name).
-		SetStatus(apikey.StatusPendingMentor).
-		SetRequestedMonthlyCreditQuotaMilli(input.RequestedMonthlyCredits).
-		Save(ctx)
-	if ent.IsConstraintError(err) {
-		if strings.Contains(err.Error(), "api_keys_owner_project_live") {
-			return APIKeyView{}, domain.NewError(domain.CodeProjectKeyAlreadyExists, "project already has an active API key application")
+	keyID, now := uuid.Must(uuid.NewV7()), s.now().UTC()
+	_, err = tx.ExecContext(ctx, `INSERT INTO api_keys
+		(id,owner_user_id,project_id,name,status,requested_monthly_credit_quota_milli,created_at,updated_at)
+		VALUES($1,$2,$3,$4,'pending_mentor',0,$5,$5)`, keyID, studentID, input.ProjectID, name, now)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			switch pgErr.ConstraintName {
+			case "api_keys_owner_project_live", "api_key_owner_user_id_project_id":
+				return APIKeyView{}, domain.NewError(domain.CodeProjectKeyAlreadyExists, "project already has an active API key application")
+			case "api_keys_owner_name_live":
+				return APIKeyView{}, domain.NewError(domain.CodeNameConflict, "API key name is already in use")
+			}
 		}
-		return APIKeyView{}, domain.NewError(domain.CodeNameConflict, "API key name is already in use")
+		return APIKeyView{}, err
 	}
-	if err != nil {
-		return APIKeyView{}, domain.WrapError(domain.CodeDependencyUnavailable, "create API key application", err)
+	event.subjectID, event.action, event.to = keyID, "submitted", domain.KeyPendingMentor
+	if err := event.write(ctx, tx); err != nil {
+		return APIKeyView{}, err
 	}
 	if err := tx.Commit(); err != nil {
-		return APIKeyView{}, domain.WrapError(domain.CodeDependencyUnavailable, "commit API key transaction", err)
+		return APIKeyView{}, err
 	}
-	view, err := s.keyView(ctx, s.db.APIKey.Query().Where(
-		apikey.IDEQ(key.ID),
-		apikey.OwnerUserIDEQ(studentID),
-	))
-	if err == nil {
-		s.publishKeyStatus(ctx, studentID, key.ID, domain.KeyPendingMentor, key.UpdatedAt)
-	}
-	return view, err
+	s.publishKeyStatus(ctx, studentID, keyID, domain.KeyPendingMentor, now)
+	return s.StudentKeyReview(ctx, studentID, keyID)
 }
 
 func (s *Service) StudentAPIKeys(ctx context.Context, studentID uuid.UUID) ([]APIKeyView, error) {
@@ -201,14 +193,14 @@ func (s *Service) StudentAPIKeys(ctx context.Context, studentID uuid.UUID) ([]AP
 	result := make([]APIKeyView, 0, len(rows))
 	models := make([][]ModelView, 0, len(rows))
 	for _, row := range rows {
-		view, err := s.buildKeyView(ctx, row)
+		view, err := s.buildKeyView(ctx, row, true)
 		if err != nil {
 			return nil, err
 		}
 		if err := s.populateKeyAvailability(ctx, &view); err != nil {
 			return nil, err
 		}
-		if err := s.setStudentKeyAccess(ctx, row, &view); err != nil {
+		if _, err := s.setStudentKeyAccess(ctx, row, &view); err != nil {
 			return nil, err
 		}
 		if balance, found := balances[row.ProjectID]; found && keyShowsMemberQuota(view.Status) {
@@ -225,6 +217,14 @@ func (s *Service) StudentAPIKeys(ctx context.Context, studentID uuid.UUID) ([]AP
 }
 
 func (s *Service) StudentAPIKey(ctx context.Context, studentID, keyID uuid.UUID) (APIKeyView, error) {
+	return s.studentAPIKey(ctx, studentID, keyID, true)
+}
+
+func (s *Service) StudentKeyReview(ctx context.Context, studentID, keyID uuid.UUID) (APIKeyView, error) {
+	return s.studentAPIKey(ctx, studentID, keyID, false)
+}
+
+func (s *Service) studentAPIKey(ctx context.Context, studentID, keyID uuid.UUID, includeCredential bool) (APIKeyView, error) {
 	key, err := readKeyViewRow(ctx, s.db.APIKey.Query().Where(
 		apikey.IDEQ(keyID),
 		apikey.OwnerUserIDEQ(studentID),
@@ -232,7 +232,7 @@ func (s *Service) StudentAPIKey(ctx context.Context, studentID, keyID uuid.UUID)
 	if err != nil {
 		return APIKeyView{}, err
 	}
-	view, err := s.buildKeyView(ctx, key)
+	view, err := s.buildKeyView(ctx, key, true)
 	if err != nil {
 		return APIKeyView{}, err
 	}
@@ -242,37 +242,57 @@ func (s *Service) StudentAPIKey(ctx context.Context, studentID, keyID uuid.UUID)
 	if err := s.setStudentModelStates(ctx, view.Models); err != nil {
 		return APIKeyView{}, err
 	}
-	if err := s.setStudentKeyAccess(ctx, key, &view); err != nil {
+	eligible, err := s.setStudentKeyAccess(ctx, key, &view)
+	if err != nil {
 		return APIKeyView{}, err
 	}
 	if err := s.populateMemberQuota(ctx, &view); err != nil {
 		return APIKeyView{}, err
 	}
-	if *view.AccessActive || key.Status == apikey.StatusInactive {
-		eligible := *view.AccessActive
-		if key.Status == apikey.StatusInactive {
-			eligible, err = catalog.StudentProjectAccessActive(ctx, s.db, studentID, key.ProjectID)
-			if err != nil {
-				return APIKeyView{}, domain.WrapError(domain.CodeDependencyUnavailable, "verify inactive API key ownership access", err)
-			}
-		}
-		if eligible {
-			s.populateStudentAPIKeySecret(key, &view)
+	if !includeCredential {
+		return view, nil
+	}
+	issued := key.Status == apikey.StatusActive || key.Status == apikey.StatusInactive
+	view.Connection = &KeyConnectionView{CanRegenerate: eligible && issued}
+	switch {
+	case !issued:
+		view.Connection.CredentialUnavailableReason = "not_issued"
+	case !eligible:
+		view.Connection.CredentialUnavailableReason = "project_access_inactive"
+	default:
+		s.populateStudentAPIKeySecret(key, &view)
+		view.Connection.CanViewKey = view.APIKey != nil
+		if !view.Connection.CanViewKey {
+			view.Connection.CredentialUnavailableReason = "credential_unavailable"
 		}
 	}
 	return view, nil
 }
 
-func (s *Service) setStudentKeyAccess(ctx context.Context, key *ent.APIKey, view *APIKeyView) error {
-	active, err := catalog.StudentKeyAccessActive(ctx, s.db, key)
-	if err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "verify student Key project access", err)
+func (s *Service) setStudentKeyAccess(ctx context.Context, key *ent.APIKey, view *APIKeyView) (bool, error) {
+	var eligible bool
+	if keyShowsMemberQuota(view.Status) {
+		var err error
+		eligible, err = catalog.StudentProjectAccessActive(ctx, s.db, key.OwnerUserID, key.ProjectID)
+		if err != nil {
+			return false, domain.WrapError(domain.CodeDependencyUnavailable, "verify student Key project access", err)
+		}
 	}
+	active := eligible && key.Status == apikey.StatusActive
 	view.AccessActive = &active
 	if !active {
 		view.RouteReady = false
+		view.Models = []ModelView{}
 	}
-	return nil
+	switch {
+	case view.Status == domain.KeyPendingMentor || view.Status == domain.KeyPendingTeacher:
+		view.AllowedActions = append(view.AllowedActions, "withdraw")
+	case eligible && key.Status == apikey.StatusApproved:
+		view.AllowedActions = append(view.AllowedActions, "claim")
+	case eligible:
+		view.AllowedActions = append(view.AllowedActions, "regenerate")
+	}
+	return eligible, nil
 }
 
 func (s *Service) populateStudentAPIKeySecret(key *ent.APIKey, view *APIKeyView) {

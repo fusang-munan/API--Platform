@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
 import { teacherAPI } from '../../api/teacher'
 import type { Organization, ProjectReadError, ProjectUsage, UsageSlice } from '../../api/types'
 import { APIError } from '../../api/client'
-import { beichenBillingExplanation, calculateCredits, quotaBalance, schoolMonth } from '../../utils/format'
+import { calculateCredits, pendingReviewReserveLabel, quotaBalance, schoolMonth } from '../../utils/format'
 import CreditDonut from '../../components/CreditDonut.vue'
 import EmptyState from '../../components/EmptyState.vue'
 import LoadingRegion from '../../components/LoadingRegion.vue'
@@ -15,6 +15,10 @@ import BeichenReceiptSpend from './BeichenReceiptSpend.vue'
 const rows = ref<ProjectUsage[]>([])
 const organizations = ref<Organization[]>([])
 const students = computed(() => studentSpend(rows.value))
+const projectRows = computed(() => rows.value.map(row => ({
+  row,
+  overQuota: calculateCredits(row.charged, row.quota, 'subtract'),
+})))
 const projectId = ref('')
 const selection = ref<{ projectId: string; userId: string } | null>(null)
 const expanded = computed(() => rows.value.find(project => project.project_id === projectId.value))
@@ -29,6 +33,8 @@ const partial = ref(false)
 const loading = ref(false)
 const loaded = ref(false)
 let applied = { month: month.value, organization: '', query: '' }
+let projectOpener: HTMLButtonElement | null = null
+let memberOpener: HTMLButtonElement | null = null
 
 let latestRequest = 0
 async function load() {
@@ -67,7 +73,7 @@ function applyFilters(next: typeof applied) {
     failures.value = []
     partial.value = false
     loaded.value = false
-    closeProjectDialog()
+    clearDetails()
   }
   return load()
 }
@@ -82,11 +88,6 @@ function applyMonth() {
 
 useVisibilityPolling(load)
 onBeforeUnmount(() => { latestRequest += 1 })
-
-function rateLabel(row: ProjectUsage) {
-  if (Number(row.quota) === 0) return 'N/A'
-  return `${(Number(row.charged) / Number(row.quota) * 100).toFixed(1)}%`
-}
 
 function usagePercent(used: string, quota: string) {
   const total = Number(quota)
@@ -106,13 +107,42 @@ function initials(name: string) {
   return name.trim().charAt(0).toUpperCase() || '?'
 }
 
-function closeProjectDialog() {
+function clearDetails() {
   projectId.value = ''
   selection.value = null
+  projectOpener = null
+  memberOpener = null
 }
 
-function openMemberDetail(projectId: string, userId: string) {
+function restoreFocus(opener: HTMLButtonElement | null) {
+  void nextTick(() => {
+    if (opener?.isConnected) opener.focus({ preventScroll: true })
+  })
+}
+
+function openProjectDialog(id: string, event: MouseEvent) {
+  projectOpener = event.currentTarget as HTMLButtonElement
+  projectId.value = id
+}
+
+function updateProjectDialog(open: boolean) {
+  if (open) return
+  const opener = projectOpener
+  clearDetails()
+  restoreFocus(opener)
+}
+
+function openMemberDetail(projectId: string, userId: string, event: MouseEvent) {
+  memberOpener = event.currentTarget as HTMLButtonElement
   selection.value = { projectId, userId }
+}
+
+function updateMemberDialog(open: boolean) {
+  if (open) return
+  const opener = memberOpener
+  selection.value = null
+  memberOpener = null
+  restoreFocus(opener)
 }
 
 function modelDisplayLine(model: UsageSlice) {
@@ -124,38 +154,30 @@ function modelDisplayLine(model: UsageSlice) {
 
 <template>
   <section class="page">
-    <div class="page-heading">
-      <div>
-        <p class="eyebrow">TEACHER</p>
-        <h1>项目监控</h1>
-        <p class="muted page-lead">查看项目级消耗与各成员模型调用明细</p>
-      </div>
-      <div class="heading-actions">
-        <label>月份<input v-model="month" type="month" @change="applyMonth"></label>
-        <button type="button" class="button secondary" @click="load">刷新</button>
-      </div>
-    </div>
-    <p v-if="error" class="error banner" role="alert">{{ error }}</p>
-    <div v-else-if="partial" class="error banner" role="alert">
-      部分项目账目读取失败，以下报表和学生小计仅含已读取项目。
-      <ul v-if="failures.length"><li v-for="item in failures" :key="item.project_id">{{ item.project_name }} · {{ item.message }}</li></ul>
-    </div>
-    <p class="muted">{{ beichenBillingExplanation }}</p>
+    <p class="muted page-lead">已扣积分按校内账目显示，北辰实扣只计已匹配的回执。</p>
 
-    <section class="panel filter-panel">
+    <section class="panel filter-panel" aria-label="筛选项目用量">
       <div class="filter-toolbar">
+        <label>月份<input v-model="month" type="month" @change="applyMonth"></label>
         <label>组织<select v-model="organization"><option value="">全部组织</option><option v-for="item in organizations" :key="item.id" :value="item.id">{{ item.name }}</option></select></label>
         <label>项目名称<input v-model="query" placeholder="输入项目名称" @keyup.enter="applySearch"></label>
-        <div class="filter-action">
+        <div class="filter-actions">
           <button type="button" class="button primary" @click="applySearch">查询</button>
+          <button type="button" class="button secondary" @click="load">刷新</button>
         </div>
       </div>
     </section>
 
+    <p v-if="error" class="error banner" role="alert">{{ error }}</p>
+    <div v-if="partial" class="error banner" role="alert">
+      部分项目账目读取失败，项目报表和学生小计仅含已读取项目。
+      <ul v-if="failures.length"><li v-for="item in failures" :key="item.project_id">{{ item.project_name }} · {{ item.message }}</li></ul>
+    </div>
+
     <details v-if="students.length" class="panel student-summary">
       <summary>学生月度开销（{{ students.length }} 人）</summary>
-      <p class="muted">汇总当前查询范围内各项目的校内积分。北辰实扣合计已匹配的独立回执。</p>
-      <div class="model-table-wrap">
+      <p class="muted">汇总当前查询范围内已读取项目的校内积分。</p>
+      <div class="model-table-wrap table-scroll" role="region" aria-label="学生月度开销明细" tabindex="0">
         <table class="usage-table">
           <thead><tr><th scope="col">学生</th><th scope="col">校内积分合计</th><th scope="col">北辰回执小计</th><th scope="col">分项目明细</th></tr></thead>
           <tbody>
@@ -164,51 +186,40 @@ function modelDisplayLine(model: UsageSlice) {
               <td>{{ student.credits }}</td>
               <td><BeichenReceiptSpend :spend="student" /></td>
               <td><button v-for="entry in student.entries" :key="entry.project.project_id" type="button" class="button ghost"
-                @click="openMemberDetail(entry.project.project_id, student.id)">{{ entry.project.project_name }} · {{ entry.member.credits }} 积分</button></td>
+                @click="openMemberDetail(entry.project.project_id, student.id, $event)">{{ entry.project.project_name }} · {{ entry.member.credits }} 积分</button></td>
             </tr>
           </tbody>
         </table>
       </div>
     </details>
 
-    <section class="panel">
+    <section class="panel project-list">
       <LoadingRegion :initial-loading="loading && !loaded" :refreshing="loading && loaded" label="正在加载项目花费">
-        <table v-if="rows.length" class="usage-table project-spend-table">
-        <caption class="table-caption"><strong>项目级花费</strong></caption>
-        <thead>
-          <tr>
-            <th scope="col">项目</th>
-            <th scope="col">实际开销</th>
-            <th scope="col">已用 / 总额度</th>
-            <th scope="col">操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="row in rows" :key="row.project_id">
-            <th scope="row">
-              <span class="project-spend-name">
-                <strong>{{ row.project_name }}</strong>
-                <small class="muted">可用 {{ row.spendable }} credits</small>
-                <small v-if="Number(row.in_flight_credits) > 0" class="muted">在途 {{ row.in_flight_credits }}</small>
-                <small v-if="row.pending_review" class="muted">待核 {{ row.pending_review_calls }} 笔 · 预留 {{ row.pending_review_credits }}</small>
-              </span>
-            </th>
-            <td class="project-spend-chart">
-              <CreditDonut mini :segments="segments(row)" :total="Number(row.quota)" :label="`${row.project_name} 实际开销概览`" />
-            </td>
-            <td>
-              <div class="project-spend-usage">
-                <strong>{{ row.charged }} / {{ row.quota }}</strong>
-                <div class="quota-progress" aria-hidden="true">
-                  <span :style="{ width: `${usagePercent(row.charged, row.quota)}%` }"></span>
+        <table v-if="projectRows.length" class="usage-table project-spend-table">
+          <caption class="table-caption"><strong>项目级花费</strong></caption>
+          <thead>
+            <tr>
+              <th scope="col">项目</th>
+              <th scope="col">已扣 / 总额度</th>
+              <th scope="col">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="{ row, overQuota } in projectRows" :key="row.project_id">
+              <th scope="row">
+                <div class="project-name-cell">
+                  <strong>{{ row.project_name }}</strong>
+                  <CreditDonut mini :segments="segments(row)" :total="Number(row.quota)" :label="`${row.project_name} 实际开销概览`" />
                 </div>
-                <span class="muted">{{ rateLabel(row) }} 已用</span>
-                <span v-if="calculateCredits(row.charged, row.quota, 'subtract') !== '0.000'" class="error over-quota">超额 {{ calculateCredits(row.charged, row.quota, 'subtract') }} credits</span>
-              </div>
-            </td>
-            <td><button type="button" class="button ghost" @click="projectId = row.project_id">查看详情</button></td>
-          </tr>
-        </tbody>
+              </th>
+              <td class="project-amounts">
+                <strong>{{ row.charged }} / {{ row.quota }}</strong>
+                <small class="muted">可用 {{ row.spendable }} 积分</small>
+                <small v-if="overQuota !== '0.000'" class="error over-quota">超额 {{ overQuota }} 积分</small>
+              </td>
+              <td><button type="button" class="button ghost detail-button" @click="openProjectDialog(row.project_id, $event)">查看详情</button></td>
+            </tr>
+          </tbody>
         </table>
         <EmptyState v-else-if="loaded && !loading && !error && !partial" title="暂无项目花费数据" />
       </LoadingRegion>
@@ -217,17 +228,21 @@ function modelDisplayLine(model: UsageSlice) {
     <AppDialog
       :open="Boolean(expanded)"
       :title="`${expanded?.project_name || ''} · 项目监控`"
-      description="查看本月成员开销、模型用量与北辰回执。"
+      description="查看所选账月的成员开销、模型用量与北辰回执。"
       wide
-      @update:open="open => !open && closeProjectDialog()"
+      @update:open="updateProjectDialog"
     >
-      <template v-if="expanded">
+      <div v-if="expanded" class="project-monitor-dialog">
         <div class="usage-summary usage-dialog-summary dialog-stats">
           <div class="usage-stat">项目月额度<strong>{{ expanded.quota }}</strong></div>
           <div class="usage-stat">已发给学生<strong>{{ expanded.allocated }}</strong></div>
           <div class="usage-stat">可再分配<strong>{{ expanded.available }}</strong></div>
-          <div class="usage-stat">可用额度<strong>{{ expanded.spendable }}</strong></div>
-          <div class="usage-stat highlight">本月实际消耗<strong>{{ expanded.charged }}</strong><small v-if="expanded.pending_review">待核 {{ expanded.pending_review_calls }} 笔 · 预留 {{ expanded.pending_review_credits }}</small></div>
+          <div class="usage-stat">
+            可用额度<strong>{{ expanded.spendable }}</strong>
+            <small v-if="Number(expanded.in_flight_credits) > 0">在途 {{ expanded.in_flight_credits }}</small>
+            <small v-if="expanded.pending_review">{{ pendingReviewReserveLabel(expanded.pending_review_credits) }}</small>
+          </div>
+          <div class="usage-stat highlight">已扣积分<strong>{{ expanded.charged }}</strong></div>
         </div>
 
         <section class="dialog-section">
@@ -247,7 +262,7 @@ function modelDisplayLine(model: UsageSlice) {
                     <h3>{{ member.user_name }}<small v-if="member.student_status === 'disabled'" class="muted"> · 已停用</small></h3>
                     <div class="member-metrics">
                       <span>月额度 <strong>{{ member.quota }}</strong></span>
-                      <span>已用 <strong>{{ member.credits }}</strong><template v-if="member.pending_review"> · 待核 {{ member.pending_review_calls }} 笔</template></span>
+                      <span>已用 <strong>{{ member.credits }}</strong></span>
                       <span>{{ quotaBalance(member.quota, member.credits, member.available).label }} <strong>{{ quotaBalance(member.quota, member.credits, member.available).amount }}</strong></span>
                       <BeichenReceiptSpend :spend="member" />
                     </div>
@@ -256,7 +271,7 @@ function modelDisplayLine(model: UsageSlice) {
                     </div>
                   </div>
                 </div>
-                <button type="button" class="button primary member-detail-btn" @click="openMemberDetail(expanded.project_id, member.user_id)">查看详情</button>
+                <button type="button" class="button primary member-detail-btn" @click="openMemberDetail(expanded.project_id, member.user_id, $event)">查看详情</button>
               </div>
               <div v-if="memberModelRows(member).length" class="model-chip-list">
                 <span v-for="model in memberModelRows(member).slice(0, 4)" :key="model.id" class="model-chip">
@@ -271,10 +286,7 @@ function modelDisplayLine(model: UsageSlice) {
 
         <section class="dialog-section project-total-section">
           <div class="section-heading">
-            <div>
-              <h2>项目总用量</h2>
-              <p class="muted">校内积分按月汇总。北辰实扣仅计已匹配回执，待核笔数另列。</p>
-            </div>
+            <h2>项目总用量</h2>
           </div>
           <div class="project-total-layout">
             <div class="usage-chart-card project-total-chart">
@@ -284,7 +296,7 @@ function modelDisplayLine(model: UsageSlice) {
                 :label="`${expanded.project_name} 按模型拆分的实际开销`"
               />
             </div>
-            <div v-if="expanded.models.length || expanded.free_models.length" class="model-table-wrap">
+            <div v-if="expanded.models.length || expanded.free_models.length" class="model-table-wrap table-scroll" role="region" aria-label="项目模型用量明细" tabindex="0">
               <table class="usage-table project-model-table">
                 <caption class="table-caption"><strong>项目模型用量明细</strong></caption>
                 <thead>
@@ -302,13 +314,13 @@ function modelDisplayLine(model: UsageSlice) {
                     <td class="numeric-cell"><span class="call-pill">{{ model.calls ?? 0 }}</span></td>
                     <td class="numeric-cell"><BeichenReceiptSpend :spend="model" /></td>
                   </tr>
-                  <tr v-for="model in expanded.free_models" :key="`free-${model.id}`">
+                  <tr v-for="model in expanded.free_models" :key="`zero-${model.id}`">
                     <th scope="row">
                       {{ model.name }}
-                      <span class="free-tag">0 倍率</span>
+                      <span class="zero-call-label">零额调用</span>
                     </th>
-                    <td class="numeric-cell">0.000</td>
-                    <td class="numeric-cell"><span class="call-pill free">{{ model.calls ?? 0 }}</span></td>
+                    <td class="numeric-cell">{{ model.credits }}</td>
+                    <td class="numeric-cell"><span class="call-pill">{{ model.calls ?? 0 }}</span></td>
                     <td class="numeric-cell"><BeichenReceiptSpend :spend="model" /></td>
                   </tr>
                   <tr v-if="Number(expanded.pending) > 0" class="remaining-row">
@@ -327,7 +339,7 @@ function modelDisplayLine(model: UsageSlice) {
             <EmptyState v-else class="project-empty-side" title="暂无项目模型用量" />
           </div>
         </section>
-      </template>
+      </div>
     </AppDialog>
 
     <AppDialog
@@ -335,16 +347,17 @@ function modelDisplayLine(model: UsageSlice) {
       :title="`${memberDetail?.user_name || ''} · ${memberProject?.project_name || ''} · 成员用量`"
       description="查看该学生在本项目的积分、北辰回执和各 Key 的模型明细。"
       wide
-      @update:open="open => !open && (selection = null)"
+      @update:open="updateMemberDialog"
     >
-      <template v-if="memberDetail">
+      <div v-if="memberDetail" class="project-monitor-dialog">
         <div class="member-detail-hero">
           <span class="member-avatar member-avatar-large" aria-hidden="true">{{ initials(memberDetail.user_name) }}</span>
           <div class="member-detail-copy">
             <h3>{{ memberDetail.user_name }}</h3>
             <div class="member-hero-stats">
               <span>月额度 <strong>{{ memberDetail.quota }}</strong></span>
-              <span>已用 <strong>{{ memberDetail.credits }}</strong><template v-if="memberDetail.pending_review"> · 有调用待核账</template></span>
+              <span>已用 <strong>{{ memberDetail.credits }}</strong></span>
+              <span v-if="memberDetail.pending_review">有调用待核账 · {{ pendingReviewReserveLabel(memberDetail.pending_review_credits) }}</span>
               <span>{{ quotaBalance(memberDetail.quota, memberDetail.credits, memberDetail.available).label }} <strong>{{ quotaBalance(memberDetail.quota, memberDetail.credits, memberDetail.available).amount }}</strong></span>
               <BeichenReceiptSpend :spend="memberDetail" />
               <span>{{ memberModelRows(memberDetail).length }} 个模型</span>
@@ -359,28 +372,29 @@ function modelDisplayLine(model: UsageSlice) {
           <div class="section-heading compact">
             <h2>模型调用明细</h2>
           </div>
-          <p class="muted">北辰实扣仅计已匹配回执，按北辰余额单位显示。</p>
-          <table v-if="memberModelRows(memberDetail).length" class="usage-table member-model-table">
-            <thead>
-              <tr>
-                <th scope="col">模型</th>
-                <th scope="col" class="numeric-cell">学校已用积分</th>
-                <th scope="col" class="numeric-cell">调用次数</th>
-                <th scope="col" class="numeric-cell">北辰回执</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="model in memberModelRows(memberDetail)" :key="model.id">
-                <th scope="row">
-                  <span class="model-name">{{ modelDisplayLine(model).title }}</span>
-                  <span v-if="modelDisplayLine(model).subtitle" class="muted model-id">{{ modelDisplayLine(model).subtitle }}</span>
-                </th>
-                <td class="numeric-cell">{{ model.credits }}</td>
-                <td class="numeric-cell">{{ model.calls ?? 0 }}</td>
-                <td class="numeric-cell"><BeichenReceiptSpend :spend="model" /></td>
-              </tr>
-            </tbody>
-          </table>
+          <div v-if="memberModelRows(memberDetail).length" class="table-scroll" role="region" aria-label="成员模型调用明细" tabindex="0">
+            <table class="usage-table member-model-table">
+              <thead>
+                <tr>
+                  <th scope="col">模型</th>
+                  <th scope="col" class="numeric-cell">学校已用积分</th>
+                  <th scope="col" class="numeric-cell">调用次数</th>
+                  <th scope="col" class="numeric-cell">北辰回执</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="model in memberModelRows(memberDetail)" :key="model.id">
+                  <th scope="row">
+                    <span class="model-name">{{ modelDisplayLine(model).title }}</span>
+                    <span v-if="modelDisplayLine(model).subtitle" class="muted model-id">{{ modelDisplayLine(model).subtitle }}</span>
+                  </th>
+                  <td class="numeric-cell">{{ model.credits }}</td>
+                  <td class="numeric-cell">{{ model.calls ?? 0 }}</td>
+                  <td class="numeric-cell"><BeichenReceiptSpend :spend="model" /></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
           <EmptyState v-else title="暂无模型调用" description="该成员本月还没有产生模型调用记录" />
         </section>
 
@@ -392,31 +406,33 @@ function modelDisplayLine(model: UsageSlice) {
             <article v-for="key in memberDetail.keys" :key="key.id" class="member-key-block">
               <div class="member-key-head">
                 <strong>{{ key.name }}</strong>
-                <span class="muted">已用 {{ key.used }} credits<template v-if="key.pending_review"> · 有调用待核账</template></span>
+                <span class="muted">已用 {{ key.used }} credits<template v-if="key.pending_review"> · 有调用待核账 · {{ pendingReviewReserveLabel(key.pending_review_credits) }}</template></span>
               </div>
-              <table v-if="key.models.length" class="usage-table key-model-table">
-                <thead>
-                  <tr>
-                    <th scope="col">模型</th>
-                    <th scope="col" class="numeric-cell">学校已用积分</th>
-                    <th scope="col" class="numeric-cell">调用次数</th>
-                    <th scope="col" class="numeric-cell">北辰回执</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-for="model in key.models" :key="model.id">
-                    <th scope="row">{{ modelDisplayLine(model).title }}</th>
-                    <td class="numeric-cell">{{ model.credits }}</td>
-                    <td class="numeric-cell">{{ model.calls ?? 0 }}</td>
-                    <td class="numeric-cell"><BeichenReceiptSpend :spend="model" /></td>
-                  </tr>
-                </tbody>
-              </table>
+              <div v-if="key.models.length" class="table-scroll" role="region" :aria-label="`${key.name} 模型用量`" tabindex="0">
+                <table class="usage-table key-model-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">模型</th>
+                      <th scope="col" class="numeric-cell">学校已用积分</th>
+                      <th scope="col" class="numeric-cell">调用次数</th>
+                      <th scope="col" class="numeric-cell">北辰回执</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="model in key.models" :key="model.id">
+                      <th scope="row">{{ modelDisplayLine(model).title }}</th>
+                      <td class="numeric-cell">{{ model.credits }}</td>
+                      <td class="numeric-cell">{{ model.calls ?? 0 }}</td>
+                      <td class="numeric-cell"><BeichenReceiptSpend :spend="model" /></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
               <p v-else class="muted key-empty">暂无模型调用</p>
             </article>
           </div>
         </section>
-      </template>
+      </div>
     </AppDialog>
   </section>
 </template>
@@ -425,40 +441,85 @@ function modelDisplayLine(model: UsageSlice) {
 .student-summary summary { cursor: pointer; font-weight: 700; }
 
 .page-lead {
-  margin: 0;
-}
-
-.heading-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  gap: 10px;
+  margin: 0 0 14px;
 }
 
 .filter-panel {
-  padding-bottom: 22px;
+  padding: 14px 18px;
 }
 
 .filter-toolbar {
   display: grid;
-  grid-template-columns: minmax(180px, 1fr) minmax(180px, 1fr) auto;
+  grid-template-columns: minmax(9rem, .7fr) minmax(0, 1fr) minmax(0, 1.3fr) auto;
   gap: 12px;
   align-items: end;
 }
 
-.filter-action {
+.filter-toolbar label {
+  min-width: 0;
+}
+
+.filter-actions {
   display: flex;
-  align-items: flex-end;
+  gap: 8px;
 }
 
-.filter-action .button {
-  min-width: 88px;
+.filter-actions .button {
+  flex: 1;
+  white-space: nowrap;
 }
 
-.over-quota {
+.project-spend-table,
+.table-scroll .usage-table {
+  display: table;
+}
+
+.project-spend-table th,
+.project-spend-table td {
+  vertical-align: middle;
+}
+
+.project-spend-table tbody th {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.project-name-cell {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+
+.project-name-cell strong {
+  min-width: 0;
+  color: var(--ink);
+  font-size: 14px;
+}
+
+.project-name-cell :deep(.credit-chart.mini .credit-donut) {
+  width: 52px;
+  height: 52px;
+  min-width: 0;
+}
+
+.project-amounts {
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.project-amounts small,
+.dialog-stats small {
   display: block;
-  margin-top: 4px;
-  font-size: 12px;
+}
+
+.detail-button {
+  white-space: nowrap;
+}
+
+.project-monitor-dialog,
+:global(.dialog-content:has(> .project-monitor-dialog) > .dialog-title) {
+  overflow-wrap: anywhere;
 }
 
 .dialog-stats .usage-stat.highlight {
@@ -608,11 +669,12 @@ function modelDisplayLine(model: UsageSlice) {
 
 .project-total-layout {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 18px;
 }
 
 .project-total-chart {
+  position: relative;
   margin: 0;
   overflow: hidden;
 }
@@ -633,9 +695,12 @@ function modelDisplayLine(model: UsageSlice) {
   min-width: 0;
 }
 
-.model-table-wrap {
+.table-scroll {
   min-width: 0;
   overflow-x: auto;
+}
+
+.model-table-wrap {
   padding: 14px;
   border: 1px solid rgba(83, 99, 136, 0.1);
   border-radius: 14px;
@@ -658,12 +723,7 @@ function modelDisplayLine(model: UsageSlice) {
   font-weight: 700;
 }
 
-.call-pill.free {
-  background: rgba(154, 106, 23, 0.1);
-  color: #9a6a17;
-}
-
-.free-tag {
+.zero-call-label {
   display: inline-flex;
   margin-left: 8px;
   padding: 2px 8px;
@@ -749,6 +809,7 @@ function modelDisplayLine(model: UsageSlice) {
 
 .member-key-blocks {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
 }
 
@@ -789,11 +850,7 @@ function modelDisplayLine(model: UsageSlice) {
 
 @media (max-width: 900px) {
   .filter-toolbar {
-    grid-template-columns: 1fr;
-  }
-
-  .filter-action .button {
-    width: 100%;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .member-card-top {
@@ -808,9 +865,54 @@ function modelDisplayLine(model: UsageSlice) {
     grid-template-columns: 1fr;
     justify-items: center;
   }
+}
 
-  .project-total-layout {
-    grid-template-columns: 1fr;
+@media (max-width: 560px) {
+  .filter-toolbar {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .project-list {
+    padding: 12px;
+  }
+
+  .project-spend-table {
+    table-layout: fixed;
+  }
+
+  .project-spend-table th,
+  .project-spend-table td {
+    padding: 8px 4px;
+  }
+
+  .project-spend-table thead th {
+    white-space: normal;
+  }
+
+  .project-spend-table thead th:first-child {
+    width: 30%;
+  }
+
+  .project-spend-table thead th:last-child {
+    width: 5rem;
+  }
+
+  .project-name-cell {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .project-name-cell :deep(.credit-chart.mini .credit-donut) {
+    width: 42px;
+    height: 42px;
+  }
+
+  .detail-button {
+    padding-inline: 6px;
+  }
+
+  .dialog-section {
+    padding: 12px;
   }
 }
 </style>

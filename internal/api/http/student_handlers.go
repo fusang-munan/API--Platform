@@ -25,7 +25,7 @@ func (s *Server) studentProjects(c *gin.Context) {
 	if !ok {
 		return
 	}
-	rows, err := s.service.StudentProjects(c.Request.Context(), organizationID)
+	rows, err := s.service.StudentProjects(c.Request.Context(), identity(c).UserID, organizationID)
 	if err != nil {
 		writeError(c, err)
 		return
@@ -67,7 +67,7 @@ func (s *Server) studentModelCatalog(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	result, err := s.service.StudentCatalogSearch(c.Request.Context(), params.Get("q"), page, pageSize)
+	result, err := s.service.StudentCatalogSearch(c.Request.Context(), identity(c).UserID, params.Get("q"), page, pageSize)
 	if err != nil {
 		writeError(c, err)
 		return
@@ -120,8 +120,8 @@ func (s *Server) submitAPIKey(c *gin.Context) {
 		Name                    string          `json:"name" binding:"required"`
 		OrganizationID          string          `json:"organization_id" binding:"required"`
 		ProjectID               string          `json:"project_id" binding:"required"`
-		RequestedMonthlyCredits string          `json:"requested_monthly_credits" binding:"required"`
-		Models                  json.RawMessage `json:"models"` // Accepted for older clients and ignored.
+		RequestedMonthlyCredits json.RawMessage `json:"requested_monthly_credits"` // Compatibility only.
+		Models                  json.RawMessage `json:"models"`                    // Accepted for older clients and ignored.
 	}
 	if !bindJSON(c, &input) {
 		return
@@ -136,14 +136,8 @@ func (s *Server) submitAPIKey(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	requestedCredits, err := domain.ParseCredits(input.RequestedMonthlyCredits)
-	if err != nil {
-		writeError(c, err)
-		return
-	}
 	view, err := s.service.SubmitAPIKey(c.Request.Context(), identity(c).UserID, controlplane.SubmitAPIKeyInput{
 		Name: input.Name, OrganizationID: organizationID, ProjectID: projectID,
-		RequestedMonthlyCredits: requestedCredits,
 	})
 	if err != nil {
 		writeError(c, err)
@@ -175,19 +169,12 @@ func (s *Server) studentAPIKey(c *gin.Context) {
 	respond(c, http.StatusOK, view)
 }
 
-func (s *Server) addStudentAPIKeyModels(c *gin.Context) {
-	keyID, ok := pathID(c, "api_key_id")
+func (s *Server) studentKeyReview(c *gin.Context) {
+	id, ok := pathID(c, "api_key_id")
 	if !ok {
 		return
 	}
-	var input struct {
-		ModelIDs []string `json:"model_ids"`
-		Protocol string   `json:"protocol,omitempty"`
-	}
-	if !bindJSON(c, &input) {
-		return
-	}
-	view, err := s.service.AddStudentAPIKeyModels(c.Request.Context(), identity(c).UserID, keyID, input.ModelIDs, input.Protocol)
+	view, err := s.service.StudentKeyReview(c.Request.Context(), identity(c).UserID, id)
 	if err != nil {
 		writeError(c, err)
 		return
@@ -195,28 +182,8 @@ func (s *Server) addStudentAPIKeyModels(c *gin.Context) {
 	respond(c, http.StatusOK, view)
 }
 
-func (s *Server) removeStudentAPIKeyModels(c *gin.Context) {
-	keyID, ok := pathID(c, "api_key_id")
-	if !ok {
-		return
-	}
-	var input struct {
-		ModelIDs       []string `json:"model_ids"`
-		OnlyHistorical bool     `json:"only_historical,omitempty"`
-	}
-	if !bindJSON(c, &input) {
-		return
-	}
-	if input.OnlyHistorical && len(input.ModelIDs) != 1 {
-		writeError(c, domain.NewError(domain.CodeValidation, "每次清理一条历史授权"))
-		return
-	}
-	view, err := s.service.RemoveStudentAPIKeyModels(c.Request.Context(), identity(c).UserID, keyID, input.ModelIDs, input.OnlyHistorical)
-	if err != nil {
-		writeError(c, err)
-		return
-	}
-	respond(c, http.StatusOK, view)
+func studentModelWriteRetired(c *gin.Context) {
+	writeError(c, domain.NewError(domain.CodeStudentModelWriteRetired, "请在项目下申请模型，由导师审核授权"))
 }
 
 func (s *Server) claimAPIKey(c *gin.Context) {

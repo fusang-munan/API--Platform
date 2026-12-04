@@ -57,10 +57,12 @@ type CallReconciliation struct {
 
 const callReconciliationSQL = reportAttributionSQL + `,
  c.id AS call_id, c.request_id, c.outcome, c.usage_reason, c.error_category, c.reasoning_tokens,c.completion_tokens,
- c.beichen_review_reason, c.beichen_receipt_response_id, c.beichen_receipt_conflict,
+ COALESCE(c.beichen_review_reason,c.pricing_detail->>'closure_reason') AS beichen_review_reason,
+ c.beichen_receipt_response_id, c.beichen_receipt_conflict,
  COALESCE(c.beichen_base_source,c.pricing_detail->>'base_source') AS base_source,
- COALESCE(c.beichen_base_credits,(c.pricing_detail->>'base_credits')::numeric,
-   COALESCE(c.actual_credits,c.beichen_credit_exact)/NULLIF(COALESCE(c.beichen_school_multiplier,1),0)) AS base,
+ CASE WHEN c.pricing_detail->>'amount_source' IS DISTINCT FROM 'insufficient_evidence_closed'
+   THEN COALESCE(c.beichen_base_credits,(c.pricing_detail->>'base_credits')::numeric,
+    COALESCE(c.actual_credits,c.beichen_credit_exact)/NULLIF(COALESCE(c.beichen_school_multiplier,1),0)) END AS base,
  COALESCE(c.student_credits,c.beichen_credit_exact) AS student,
  CASE WHEN c.student_credits IS NOT NULL THEN c.school_absorbed_credits END AS school_absorbed,
  c.price_tier,c.beichen_upstream_price_version,c.beichen_multiplier_version,c.pricing_detail

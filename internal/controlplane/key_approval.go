@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 
 	"github.com/google/uuid"
@@ -11,38 +12,133 @@ import (
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/apikey"
 )
 
-// FinalizeKeyApproval allocates project quota and moves a key from
-// pending_mentor to approved. Only responsible project mentors may call this.
-func (s *Service) FinalizeKeyApproval(ctx context.Context, mentorID, keyID uuid.UUID, quota int64, comment string) (uuid.UUID, error) {
-	if quota < 0 || quota > domain.MaxCreditMilli {
-		return uuid.Nil, domain.NewError(domain.CodeValidation, "monthly credits are out of range")
+func (s *Service) ReviewKey(ctx context.Context, actorID, keyID uuid.UUID, approve, asTeacher bool, comment string, quota *int64) error {
+	status, action := domain.KeyApproved, "mentor_approved"
+	if !approve {
+		status, action = domain.KeyRejected, "mentor_rejected"
 	}
-	key, err := s.db.APIKey.Query().Where(
-		apikey.IDEQ(keyID),
-		apikey.StatusEQ(apikey.StatusPendingMentor),
-	).Only(ctx)
-	if ent.IsNotFound(err) {
-		return uuid.Nil, domain.NewError(domain.CodeInvalidTransition, "API key is no longer pending mentor review")
-	}
+	comment, err := ValidateComment(action, comment)
 	if err != nil {
-		return uuid.Nil, domain.WrapError(domain.CodeDependencyUnavailable, "query API key", err)
+		return err
 	}
-	responsible, err := access.HasProjectMentor(ctx, s.sqlDB, key.ProjectID, mentorID)
+	if asTeacher && comment == "" {
+		return domain.NewError(domain.CodeValidation, "请填写教师兜底原因")
+	}
+	ownerID, err := s.usage.ReviewKey(ctx, actorID, keyID, quota, comment, approve, asTeacher)
 	if err != nil {
-		return uuid.Nil, domain.WrapError(domain.CodeDependencyUnavailable, "query mentor responsibility", err)
-	}
-	if !responsible {
-		return uuid.Nil, domain.NewError(domain.CodeNotFound, "API key application not found")
-	}
-	ownerID, approveErr := s.usage.ApproveKey(ctx, mentorID, keyID, quota, comment)
-	if approveErr != nil {
 		var appErr *domain.Error
-		if errors.As(approveErr, &appErr) {
-			return uuid.Nil, approveErr
+		if errors.As(err, &appErr) {
+			return err
 		}
-		dependencyErr := domain.WrapError(domain.CodeDependencyUnavailable, "approve API key allocation", approveErr)
+		dependencyErr := domain.WrapError(domain.CodeDependencyUnavailable, "review API key application", err)
 		dependencyErr.Details = map[string]any{"operation": "api_key_approval", "state_changed": false}
-		return uuid.Nil, dependencyErr
+		return dependencyErr
 	}
-	return ownerID, nil
+	s.publishKeyStatus(ctx, ownerID, keyID, status, s.now().UTC())
+	return nil
+}
+
+func (s *Service) TeacherKeyReviews(ctx context.Context, before uuid.UUID, limit int) ([]APIKeyView, error) {
+	query := s.db.APIKey.Query().Where(apikey.StatusIn(apikey.StatusPendingMentor, apikey.StatusPendingTeacher))
+	if before != uuid.Nil {
+		query.Where(apikey.IDLT(before))
+	}
+	rows, err := query.Order(ent.Desc(apikey.FieldID)).Limit(limit).All(ctx)
+	if err != nil {
+		return nil, accessOperationError(err)
+	}
+	views, err := s.keyViews(ctx, rows)
+	for i := range views {
+		setTeacherKeyActions(&views[i])
+	}
+	return views, err
+}
+
+func (s *Service) TeacherKeyReview(ctx context.Context, keyID uuid.UUID) (APIKeyView, error) {
+	view, err := s.keyView(ctx, s.db.APIKey.Query().Where(apikey.IDEQ(keyID)))
+	if err == nil {
+		setTeacherKeyActions(&view)
+		err = s.populateMemberQuota(ctx, &view)
+	}
+	return view, err
+}
+
+func setTeacherKeyActions(view *APIKeyView) {
+	if (view.Status != domain.KeyPendingMentor && view.Status != domain.KeyPendingTeacher) ||
+		view.Project.Status != "active" || view.Organization.Status != "active" {
+		return
+	}
+	if view.Project.HasMentor {
+		view.AllowedActions = []string{"reassign"}
+	} else {
+		view.AllowedActions = []string{"approve", "reject"}
+	}
+}
+
+func (s *Service) ReassignKeyReview(ctx context.Context, teacherID, keyID, mentorID uuid.UUID, reason string) (err error) {
+	defer func() { err = accessOperationError(err) }()
+	reason, err = ValidateComment("key_reassignment", reason)
+	if err != nil {
+		return err
+	}
+	if reason == "" {
+		return domain.NewError(domain.CodeValidation, "请填写改派原因")
+	}
+	tx, err := s.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	event := projectAccessAudit{actorID: teacherID, subjectType: "api_key", subjectID: keyID, action: "reassigned",
+		to: domain.KeyPendingMentor, mentorID: mentorID, reason: reason}
+	err = tx.QueryRowContext(ctx, `SELECT project_id FROM api_keys WHERE id=$1`, keyID).Scan(&event.projectID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.NewError(domain.CodeNotFound, "API key application not found")
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := access.LockActiveProject(ctx, tx, event.projectID); err != nil {
+		return err
+	}
+	if err := access.LockTeacher(ctx, tx, teacherID); err != nil {
+		return err
+	}
+	var previousMentor uuid.NullUUID
+	err = tx.QueryRowContext(ctx, `SELECT owner_user_id,status,review_mentor_id FROM api_keys WHERE id=$1 FOR UPDATE`, keyID).
+		Scan(&event.studentID, &event.from, &previousMentor)
+	if err != nil {
+		return err
+	}
+	if event.from != domain.KeyPendingMentor && event.from != domain.KeyPendingTeacher {
+		return domain.NewError(domain.CodeInvalidTransition, "API Key 申请已经处理")
+	}
+	if event.studentID == mentorID || event.studentID == teacherID {
+		return domain.NewError(domain.CodeForbidden, "不能指定申请人审核")
+	}
+	valid, err := access.LockProjectMentor(ctx, tx, event.projectID, mentorID)
+	if err != nil {
+		return err
+	}
+	if !valid {
+		return domain.NewError(domain.CodeNotFound, "指定导师在该项目没有有效指派")
+	}
+	event.previousMentorID = previousMentor.UUID
+	if event.from == event.to && event.previousMentorID == mentorID {
+		return nil
+	}
+	now := s.now().UTC()
+	_, err = tx.ExecContext(ctx, `UPDATE api_keys SET review_mentor_id=$2,status='pending_mentor',updated_at=$3
+		WHERE id=$1 AND status=$4`, keyID, mentorID, now, event.from)
+	if err != nil {
+		return err
+	}
+	if err := event.write(ctx, tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.publishKeyStatus(ctx, event.studentID, keyID, event.to, now)
+	return nil
 }

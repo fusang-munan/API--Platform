@@ -31,8 +31,10 @@ func (s *Store) QueueCallFinalization(ctx context.Context, callID uuid.UUID, fin
 	if err != nil {
 		return err
 	}
+	// Serialize acceptance of terminal evidence with zero-close's locked recheck.
 	_, err = s.db.ExecContext(ctx, `INSERT INTO gateway_call_finalizations(call_id,terminal)
-		VALUES ($1,$2::jsonb) ON CONFLICT (call_id) DO NOTHING`, callID, string(data))
+		SELECT id,$2::jsonb FROM gateway_calls WHERE id=$1 FOR UPDATE
+		ON CONFLICT (call_id) DO NOTHING`, callID, string(data))
 	return err
 }
 

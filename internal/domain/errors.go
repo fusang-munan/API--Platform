@@ -40,7 +40,6 @@ func ErrorCode(err error) string {
 }
 
 const (
-	CodePendingAuditChanged        = "pending_audit_changed"
 	CodeValidation                 = "VALIDATION_ERROR"
 	CodeRequestBodyTooLarge        = "REQUEST_BODY_TOO_LARGE"
 	CodeRequestBodyTimeout         = "REQUEST_BODY_TIMEOUT"
@@ -61,6 +60,7 @@ const (
 	CodeMentorNotProjectMember     = "MENTOR_NOT_PROJECT_MEMBER"
 	CodeModelNotReady              = "MODEL_NOT_READY"
 	CodeModelRoutingRequired       = "MODEL_ROUTING_REQUIRED"
+	CodeStudentModelWriteRetired   = "STUDENT_MODEL_WRITE_RETIRED"
 	CodeKeyAlreadyClaimed          = "KEY_ALREADY_CLAIMED"
 	CodeProjectKeyAlreadyExists    = "PROJECT_KEY_ALREADY_EXISTS"
 	CodeProjectQuotaAllocation     = "PROJECT_QUOTA_ALLOCATION_EXCEEDED"

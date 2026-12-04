@@ -75,7 +75,7 @@ func TestStudentKeyApplicationWithoutModelsPostgres(t *testing.T) {
 	const studentPath = "/api/v1/student/api-keys"
 	submit := func(projectID uuid.UUID, name, legacyField string) string {
 		t.Helper()
-		body := fmt.Sprintf(`{"name":%q,"organization_id":%q,"project_id":%q,"requested_monthly_credits":"2.00"%s}`,
+		body := fmt.Sprintf(`{"name":%q,"organization_id":%q,"project_id":%q%s}`,
 			name, org.String(), projectID.String(), legacyField)
 		response := serve("POST", studentPath, body, student, "student", 201)
 		var envelope struct{ Data controlplane.APIKeyView }
@@ -83,13 +83,13 @@ func TestStudentKeyApplicationWithoutModelsPostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 		key := envelope.Data
-		if key.Status != "pending_mentor" || key.Models == nil || len(key.Models) != 0 {
+		if key.Status != "pending_mentor" || key.Models == nil || len(key.Models) != 0 || key.RequestedMonthlyCredits != "0.000" {
 			t.Fatalf("new application was not created with empty authorization: %s", response)
 		}
 		return key.ID
 	}
 	key := submit(project, "no models", "")
-	legacyKey := submit(legacyProject, "old client", `,"models":[{"model_id":"unknown-model"},{"display_name":"no model ID"}]`)
+	legacyKey := submit(legacyProject, "old client", `,"requested_monthly_credits":"999.00","models":[{"model_id":"unknown-model"}]`)
 	approvePath := func(key string) string { return "/api/v1/mentor/api-key-reviews/" + key + "/approve" }
 	serve("POST", approvePath(key), `{"monthly_credits":"2.00"}`, unrelated, "mentor", 404)
 	exec(`UPDATE projects SET status='inactive' WHERE id=$1`, project)
@@ -101,7 +101,7 @@ func TestStudentKeyApplicationWithoutModelsPostgres(t *testing.T) {
 	read := func(keyID string) {
 		t.Helper()
 		if err := db.QueryRowContext(ctx, `SELECT k.status,
-			(SELECT count(*) FROM api_key_models km WHERE km.api_key_id=k.id),
+			(SELECT count(*) FROM student_project_model_grants g WHERE g.project_id=k.project_id AND g.student_id=k.owner_user_id),
 			(SELECT count(*) FROM project_members pm WHERE pm.project_id=k.project_id AND pm.user_id=k.owner_user_id AND pm.monthly_credit_quota_milli=2000),
 			(SELECT count(*) FROM api_key_audits a WHERE a.api_key_id=k.id AND a.action='mentor_approved' AND a.actor_user_id=$2)
 			FROM api_keys k WHERE k.id=$1`, keyID, mentor).Scan(&status, &models, &membership, &audits); err != nil {
@@ -134,15 +134,9 @@ func TestStudentKeyApplicationWithoutModelsPostgres(t *testing.T) {
 		t.Fatalf("newly claimed key did not expose an empty model list: %d %s", res.Code, res.Body.Bytes())
 	}
 
-	// Pending applications created before the upgrade may already have links.
-	model := uuid.New()
-	exec(`INSERT INTO models(id,model_id,display_name,status,created_at,updated_at)
-		VALUES($1,'retired-model','Retired model','inactive',now(),now())`, model)
-	exec(`INSERT INTO api_key_models(id,api_key_id,model_id,created_at)
-		VALUES(gen_random_uuid(),$1,$2,now())`, legacyKey, model)
 	serve("POST", approvePath(legacyKey), `{"monthly_credits":"2.00"}`, mentor, "mentor", 204)
 	read(legacyKey)
-	if status != "approved" || models != 1 || membership != 1 || audits != 1 {
-		t.Fatalf("legacy model blocked approval or was dropped: %s %d %d %d", status, models, membership, audits)
+	if status != "approved" || models != 0 || membership != 1 || audits != 1 {
+		t.Fatalf("legacy fields had an effect on approval: %s %d %d %d", status, models, membership, audits)
 	}
 }

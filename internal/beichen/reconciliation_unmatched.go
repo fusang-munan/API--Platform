@@ -96,19 +96,19 @@ func encodeUnmatchedUpstreamPosition(pos unmatchedUpstreamCursor) (string, error
 
 func readUnmatchedUpstream(ctx context.Context, tx *sql.Tx, provider uuid.UUID, start *time.Time, end time.Time,
 	dates []string, scope, cursor string) (UnmatchedUpstreamPage, error) {
-	if scope == unmatchedScopeComparable && len(dates) == 0 {
-		return UnmatchedUpstreamPage{Rows: []UnmatchedUpstreamRow{}}, nil
-	}
 	filter := unmatchedDateFilterKey(dates)
 	pos, err := unmatchedUpstreamPosition(cursor, provider, scope, start, end, filter)
 	if err != nil {
 		return UnmatchedUpstreamPage{}, err
 	}
+	page := UnmatchedUpstreamPage{Rows: []UnmatchedUpstreamRow{}}
+	if scope == unmatchedScopeComparable && len(dates) == 0 {
+		return page, nil
+	}
 	var dateFilter any
 	if scope == unmatchedScopeComparable {
 		dateFilter = dates
 	}
-	page := UnmatchedUpstreamPage{Rows: []UnmatchedUpstreamRow{}}
 	if err := tx.QueryRowContext(ctx, `
 SELECT count(*)`+archivedMatchesSQL+`
  WHERE u.provider_id=$1 AND ($2::timestamptz IS NULL OR u.occurred_at >= $2)

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -42,7 +43,7 @@ func TestBeichenTeacherEnablesDiscoveredModelForStudent(t *testing.T) {
 		}
 		sends++
 		httptrace.ContextClientTrace(r.Context()).WroteRequest(httptrace.WroteRequestInfo{})
-		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"fixture-response","status":"completed","usage":{"input_tokens":2,"output_tokens":1}}`))}, nil
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"fixture-response","model":"` + model + `","status":"completed","usage":{"input_tokens":2,"output_tokens":1,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0}}}`))}, nil
 	})
 	service := controlplane.NewService(client, db, nil, manager, nil, controlplane.Config{})
 	server := httpapi.NewServer(service, manager, nil, gateway, httpapi.HealthDependencies{}, httpapi.Config{}).Handler()
@@ -154,7 +155,7 @@ VALUES($1,$2,'line A',$3,now()-interval '1 hour',now()-interval '1 hour')`, key,
 		t.Fatal("publication granted an existing key access")
 	}
 	// Simulate the separate, approved key-model entitlement.
-	exec(`INSERT INTO api_key_models(id,api_key_id,model_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, studentKeyID, id)
+	exec(`INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at) SELECT gen_random_uuid(),owner_user_id,project_id,$2,now() FROM api_keys WHERE id=$1`, studentKeyID, id)
 	if !strings.Contains(request("GET", "/v1/models", studentKey, "", 200), model) {
 		t.Fatal("authorized model missing from student gateway")
 	}
@@ -167,6 +168,43 @@ VALUES($1,$2,$3,'openai_responses',200,1,clock_timestamp())`, provider, key, mod
 	if fresh := status(); fresh.CatalogState != "key_listed" || fresh.CurrentKeyCount != 1 || fresh.ProbeState != "passed" {
 		t.Fatalf("expected current Key and probe evidence: %+v", fresh)
 	}
+	t.Run("same teacher and student HTTP quote as the dispatch ledger", func(t *testing.T) {
+		teacherOffers := status().StudentOffers
+		var response struct{ Data controlplane.APIKeyView }
+		keyPath := "/api/v1/student/api-keys/" + studentKeyID.String()
+		if err := json.Unmarshal([]byte(request("GET", keyPath, studentToken, "", 200)), &response); err != nil {
+			t.Fatal(err)
+		}
+		if len(response.Data.Models) != 1 || response.Data.Models[0].StudentOffers == nil {
+			t.Fatalf("student Key response is missing its school offer: %+v", response.Data.Models)
+		}
+		studentOffers := response.Data.Models[0].StudentOffers
+		if teacherOffers.Status != "stable" || len(teacherOffers.Quotes) != 1 || len(studentOffers.Quotes) != 1 {
+			t.Fatalf("expected one stable quote: teacher=%+v student=%+v", teacherOffers, studentOffers)
+		}
+		teacherOffers.Quotes[0].QuotedAt, studentOffers.Quotes[0].QuotedAt = time.Time{}, time.Time{}
+		if !reflect.DeepEqual(teacherOffers, *studentOffers) {
+			t.Fatalf("versions or student rates diverged: teacher=%+v student=%+v", teacherOffers, studentOffers)
+		}
+		quote := studentOffers.Quotes[0]
+		if quote.Protocol != "openai_responses" || quote.Source != "manual" || len(quote.Bands) != 1 ||
+			quote.Bands[0].Rates.Input == nil || *quote.Bands[0].Rates.Input != "1" ||
+			quote.Bands[0].Rates.Output == nil || *quote.Bands[0].Rates.Output != "1" {
+			t.Fatalf("unexpected rates charged by the fixture: %+v", quote)
+		}
+		var matches bool
+		err := db.QueryRowContext(ctx, `SELECT billing_state='charged' AND student_credits=0.000003::numeric
+			AND beichen_dispatch_credential_id=$2 AND beichen_dispatch_quote->>'mode'='manual'
+			AND (beichen_dispatch_quote->>'school_version')::bigint=(
+			    SELECT id FROM beichen_price_versions WHERE credential_id=$2 AND model=$3 AND track='school'
+			    ORDER BY effective_at DESC,id DESC LIMIT 1)
+			AND (beichen_dispatch_quote->>'school_input')::numeric=1000000
+			AND (beichen_dispatch_quote->>'school_output')::numeric=1000000
+			FROM gateway_calls WHERE api_key_id=$1 AND outcome='succeeded'`, studentKeyID, key, model).Scan(&matches)
+		if err != nil || !matches {
+			t.Fatalf("the fake request did not use and book the same versioned tariff: %t (%v)", matches, err)
+		}
+	})
 	exec(`UPDATE beichen_datasets SET last_success=clock_timestamp()-interval '31 minutes'
 WHERE credential_id=$1 AND kind='catalog'`, key)
 	var overview struct{ Data beichen.Overview }

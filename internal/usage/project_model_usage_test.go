@@ -60,7 +60,8 @@ func testProjectReceiptAttribution(t *testing.T, ctx context.Context, db *sql.DB
 	addCall(project, student, key, model, month, "beichen", "charged", "0.00014352")
 	addCall(project, student, key, model, month, "beichen", "charged", "0.00000000000000000001")
 	addCall(project, student, key, model, month, "beichen", "charged", "")
-	addCall(project, student, key, pendingModel, month, "beichen", "pending_review", "")
+	pendingCall := addCall(project, student, key, pendingModel, month, "beichen", "pending_review", "")
+	exec(`UPDATE gateway_calls SET unresolved_credit_milli=10 WHERE id=$1`, pendingCall)
 	addCall(project, student, key, model, month, "legacy", "released", "")
 	addCall(project, second, secondKey, model, month, "beichen", "charged", "0")
 	collision := addCall(project, second, secondKey, model, month, "beichen", "charged", "8")
@@ -80,6 +81,10 @@ func testProjectReceiptAttribution(t *testing.T, ctx context.Context, db *sql.DB
 		len(main.Keys) != 1 || len(main.Keys[0].Models) != 2 ||
 		len(other.Keys) != 1 || len(other.Keys[0].Models) != 1 {
 		t.Fatalf("unexpected member keys/models: %+v", got.Members)
+	}
+	if !main.Keys[0].PendingReview || main.Keys[0].PendingReviewCredits != "10.000" ||
+		other.Keys[0].PendingReview || other.Keys[0].PendingReviewCredits != "0.000" {
+		t.Fatalf("pending reserve must be scoped to its own key: %+v / %+v", main.Keys[0], other.Keys[0])
 	}
 	check := func(spend BeichenSpend, expected string, missing int64) {
 		t.Helper()

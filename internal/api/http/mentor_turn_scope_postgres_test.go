@@ -35,6 +35,7 @@ func TestMentorTurnScopeAndPromptAuditHTTPPostgres(t *testing.T) {
 		}
 		student, _ = f.account(t, "student")
 		f.exec(t, `INSERT INTO organizations(id,name,created_at,updated_at) VALUES($1,'Fixture organization',now(),now())`, org)
+		f.exec(t, `INSERT INTO organization_members(id,organization_id,user_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, org, student)
 		for _, scope := range []historicalTurnCall{a, b} {
 			f.exec(t, `INSERT INTO projects(id,organization_id,name,monthly_credit_quota_milli,created_at,updated_at)
 				VALUES($1,$2,$3,10000,now(),now())`,

@@ -153,7 +153,7 @@ func run() error {
 	cancelProvision()
 
 	usageStore := usage.NewStore(sqlDB)
-	gateway := dataplane.NewGateway(dbClient, usageStore, cacheStore, securityManager, dataplane.Config{
+	gateway := dataplane.NewGateway(dbClient, usageStore, securityManager, dataplane.Config{
 		ConnectTimeout:        cfg.UpstreamConnectTimeout,
 		ResponseHeaderTimeout: cfg.UpstreamResponseHeaderTimeout,
 		MaxRequestBytes:       cfg.GatewayMaxRequestBytes,
@@ -218,7 +218,7 @@ func run() error {
 			slog.Info("maintenance HTTPS certificate", "origin", origin, "sha256", fingerprint)
 		}
 	}
-	server.startWorker("terminal pending", func(ctx context.Context) { usage.RunTerminalPending(ctx, sqlDB) })
+	server.startWorker("Beichen pending settlement", func(ctx context.Context) { usage.RunTerminalPending(ctx, sqlDB) })
 	server.startWorker("Beichen sync", controlService.Beichen().Run)
 	server.startWorker("Beichen receipts", func(ctx context.Context) { controlService.Beichen().RunReceipts(ctx, usageStore) })
 	server.startWorker("Beichen probes", func(ctx context.Context) { controlService.Beichen().RunProbes(ctx, cfg.BeichenProbesEnabled) })

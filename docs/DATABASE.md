@@ -26,7 +26,7 @@
 
 额度审批、项目/Key 调额与撤销必须同时锁定项目、Key 和当月 bucket。额度字段、bucket 与不可变审计在同一事务中提交。维护服务启动时及每分钟预建 bucket，并恢复租约过期超过 15 分钟的 pending 调用。分钟恢复与小时维护各自使用 PostgreSQL 会话锁。
 
-成员级免费模型调用不新增持久化表或重复计数列。查询项目用量时从 `monthly_usage_cube` 按 `(project_id, month, user_id, model_id)` 汇总 `zero_cost_count` 生成 `members[].free_models`，再由成员明细求和生成项目级 `free_models`，保证成员之和与项目总数一致。
+成员级零额调用从 `monthly_usage_cube` 按 `(project_id, month, user_id, model_id)` 汇总 `zero_cost_count` 生成 `members[].free_models`，再按模型求和生成项目级 `free_models`。历史零价调用和北辰以零积分入账的调用均可计入。聚合只表示零额入账次数，逐笔价格、北辰实扣及关闭原因按原记录核对。
 
 本文档定义 Nebula 首期 PostgreSQL 持久化契约，与 `internal/infrastructure/db/ent/schema` 和控制面事务实现对应。仓库提供显式 `cmd/migrate` 初始化入口，服务启动不自动迁移；Docker 本地环境通过一次性 `migrate` service 执行同一入口，成功退出后 backend 才启动。项目不迁移参考项目历史数据。
 
@@ -255,6 +255,7 @@ Matrix 候选目录以 `model_id citext UNIQUE` 保存合并后的描述、owner
 | `key_ciphertext` | bytea | 是 | NULL | 加密后的学生 Key。旧版本可为空 |
 | `key_version` | bigint | 否 | 0 | 领取、重置与停用递增，用于防止并发写覆盖并使旧连接失效 |
 | `legacy_name_duplicate` | boolean | 否 | false | 迁移标记的历史同名 Key，可保留名称和恢复启用 |
+| `review_mentor_id` | uuid | 是 | NULL | 教师明确改派的导师，NULL 表示项目导师共同待办 |
 | `claimed_at` | timestamptz | 是 | NULL | 首次领取时间，不可变 |
 | `revoked_at` | timestamptz | 是 | NULL | 最近一次停用时间，恢复时清空 |
 | `created_at` | timestamptz | 否 | 当前时间 | 申请时间 |
@@ -273,9 +274,17 @@ Matrix 候选目录以 `model_id citext UNIQUE` 保存合并后的描述、owner
 | `model_id` | uuid | 否 | - | FK -> `models.id` |
 | `created_at` | timestamptz | 否 | 当前时间 | 关联创建时间 |
 
-索引：唯一索引 `(api_key_id, model_id)`；普通索引 `model_id`。该规范化关联替代旧 JSON 模型白名单。
+旧数据保留 `(api_key_id, model_id)` 唯一约束和原始关联。迁移 `0093` 的触发器拒绝写入、修改或清空。执行授权统一读取项目授权表。
 
-Key 申请和审批可在没有任何授权关联时完成。学生扩充授权时，事务锁定本人 Key 行，校验 Key 和项目访问状态、模型报价及发布线路。待验证线路可授权，维护中的模型暂停新增。学生移除授权时同样锁定本人 Key。每批新增或删除的关联和审计一起提交，同一 Key 的并发写入依次处理。个人模型库用于收藏。网关按请求直接读取授权关系。
+#### 项目授权和模型申请
+
+迁移 `0093_student_project_model_access.sql` 在 `0092_beichen_pending_settlements.sql` 之后执行。授权回填依照项目成员、有效 Key 和模型资格，自动结算使用原调用的派发证据和月账本。
+
+- `student_project_model_grants` 用 `(student_id, project_id, model_id)` 约束唯一关系，`model_id` 指向校内模型 UUID。保存 `id`、`granted_at` 与可空 `revoked_at`。撤权保留行，重新授权更新 `id`，已连接的旧 WebSocket 仍持有过期授权标识。学生和网关目录从 `active_student_project_model_grants` 取有效项目授权，网关预留与派发锁定相同授权和资格行。模型发布、学生档案、账号、项目成员、项目或组织状态都会影响关系是否有效。
+- `student_model_applications` 保存学生、项目、模型、指定导师、申请和决定意见、审核人及时间。状态是 `pending_mentor`、`approved`、`rejected` 或 `withdrawn`。同一学生项目模型最多一张待审申请。申请人与导师、审核人不得相同。申请可先提交，批准前要有有效项目成员资格。批准、授权和审计在同一事务提交。
+- `project_access_audits` 追加项目、学生、执行人、模型、对象类型和 ID、动作、前后状态、原导师、新导师、原因及时间。无导师提交失败写 `submission_blocked`，没有申请 ID。迁移来源写 `legacy_backfilled`，人工授权、撤权和重新授予均有记录。
+- `legacy_key_model_migration` 为每条旧关联记录 Key、学生、项目、模型和迁移结果。只有该学生项目恰有一个占位 Key 且为有效 `active`、有哈希、学生及项目资格可核实、在该组织有成员记录、模型启用且倍率为正时才回填。迁移标签为 `backfilled`、`multiple_live_keys`、`inactive_key`、`ineligible_project_student` 或 `inactive_model`。后四类仅供教师追溯。存在多个独立且已核实的项目时分别判断各项目。
+- `project_members.teacher_quota_ceiling_milli` 保存教师给成员的上限，NULL 表示仅受项目预算等约束，零表示明确的零上限。迁移从已标记为教师分配的当前额度初始化上限。项目有可独立处理的导师时，提高上限保留导师的实际分配，降低上限最多把分配收至新上限，并检查已扣、在途和待核约束。无有效导师时教师可兜底设置分配和上限。 `quota_adjustment_audits` 记录前后额度和前后上限。
 
 ### 4.12 `api_key_audits`
 
@@ -325,8 +334,10 @@ erDiagram
     MODELS ||--o{ MODEL_BINDINGS : routes_through
     USERS ||--o{ API_KEYS : owns
     PROJECTS ||--o{ API_KEYS : scopes
-    API_KEYS ||--o{ API_KEY_MODELS : allows
-    MODELS ||--o{ API_KEY_MODELS : selected_by
+    USERS ||--o{ STUDENT_PROJECT_MODEL_GRANTS : receives
+    PROJECTS ||--o{ STUDENT_PROJECT_MODEL_GRANTS : scopes
+    MODELS ||--o{ STUDENT_PROJECT_MODEL_GRANTS : grants
+    API_KEYS ||--o{ API_KEY_MODELS : legacy_history
     API_KEYS ||--o{ API_KEY_AUDITS : records
     USERS ||--o{ API_KEY_AUDITS : acts
 ```
@@ -338,12 +349,14 @@ erDiagram
 ```text
 pending_mentor --负责导师批准--> approved --学生领取--> active
 pending_mentor --导师驳回--> rejected
+pending_teacher --教师改派--> pending_mentor
+pending_mentor/pending_teacher --无独立导师时教师兜底--> approved/rejected
 pending_mentor/pending_teacher --学生带原因撤回--> rejected（进度 withdrawn）
 active --负责导师停用--> inactive --负责导师恢复--> active
 ```
 
-- 项目的负责导师只能对 `pending_mentor` 申请做出一次有效决定。通过与驳回均以条件更新保证单次状态变化，并写审核记录。
-- 批准事务校验组织、项目、申请状态及月额度，建立学生组织和项目成员关系，写审核审计并更新为 `approved`。允许零模型申请通过。
+- 项目的有效导师可审核项目待办，改派后由对应导师审核。教师兜底仅在项目无可独立审核的导师时可用。通过与驳回以旧状态条件更新，并写审核记录。
+- 批准事务校验组织、项目、申请状态和成员额度，建立学生组织和项目成员关系。额度须覆盖已扣、在途和待核，且在项目预算及教师上限内。允许零模型与零额度的 Key 获批。
 - 撤回以待审状态为条件更新，并在同一事务写入审计。Key、模型授权、额度和历史记录继续保留。
 - 领取和重置在同一事务校验项目资格，再按原状态及 `key_version` 更新哈希、密文和前缀，最后写审计。提交后发布状态事件。仅当解密结果与已保存哈希匹配时，详情才返回明文。
 - 停用仅允许 `active -> inactive`，同时写入 `revoked_at`、版本和审计。停用前尚未派发的调用释放预留。已派发调用沿原结算流程完成。
@@ -375,11 +388,10 @@ active --负责导师停用--> inactive --负责导师恢复--> active
 | 老师邀请 | 令牌哈希、邮箱、邀请人、受邀账号 ID、签发时账号版本 | 邀请 TTL，激活后删除。重发后旧版本即失效 |
 | 用户 SSE stream | Key 状态事件 | 有界 Redis Stream |
 | 全局模型 SSE stream | 常用模型变更事件 | 有界 Redis Stream |
-| 网关资源路由 | 以创建视频的校内 Key、资源类型和资源 ID 为范围，记录 binding 与凭据 | `GATEWAY_RESOURCE_ROUTE_TTL_HOURS` |
 
 Redis 不是业务权威数据源。客户端 SSE 断线重连后必须重新调用 REST API 获取权威状态。
 
-异步视频以成功创建或 remix 的 `gateway_calls.upstream_response_id`、Key、binding 和凭据确认归属。成功 remix 返回的新 ID 随调用终态保存，同步登记 Redis，可用于后续查询或再次 remix。迁移 0082 将上游响应 ID 列扩为 `varchar(256)`。旧版仅有 binding 的路由记录缺少归属证据时返回 404。
+异步视频用 `gateway_calls` 的成功创建或 remix 记录核实 Key、学生、项目、模型、原线路和凭据。结算待重试期间，`gateway_call_finalizations` 中的成功终态可以证明已创建。查询窗口由 `GATEWAY_RESOURCE_ROUTE_TTL_HOURS` 控制，查询、下载及 remix 均复核当前项目模型授权。旧 Redis 数据缺少完整归属证据时，只有数据库证据能恢复访问。
 
 ## 8. Docker 本地持久化
 
@@ -423,7 +435,7 @@ Redis 不是业务权威数据源。客户端 SSE 断线重连后必须重新调
 
 学生余额查询读取所属项目的 `project_month_credit_buckets` 和个人的 `project_member_month_credit_buckets`，两边均按额度减已扣、千分之一积分以下的余数和在途占用。有效可用额取两边的较小值，最低为零。本月个人额度取 `project_members.monthly_credit_quota_milli`，与网关受理时刷新月桶的来源相同。历史账月优先读该月份的月桶。缺少历史桶时，当前额度仅回退给该月已加入项目的成员；Key 可用额还须等到批准审计月份（旧记录无审计时取 Key 创建月）。加入项目或获批之前的月份不借用当前额度。已退出成员或删除 Key 的历史用量从月账本/调用快照恢复名称和用量，不丢账。Key 月桶继续提供旧字段 `available`。
 
-教师和导师的项目账月报表区分三种账务信息。月桶的 `pending_milli` 为在途预留，`beichen_state='pending_review'` 行的 `unresolved_credit_milli` 为待核预留，均以千分积分整数计。北辰回执匹配单独汇总。项目余额扣除精确已扣积分和两类预留，成员余额取个人和项目两者中的较小值。Token 汇总只统计正式待核行。至少一行缺失 Token 总量时呈现未知。
+教师和导师的项目账月报表区分三种账务信息。月桶的 `pending_milli` 以千分之一积分为单位记录在途预留，`beichen_state='pending_review'` 行的 `unresolved_credit_milli` 以整积分为单位记录待核预留。项目账月查询先把待核整积分之和乘以 1,000，再与月桶在途预留、已扣和小数余数按同一单位计算。项目及成员调额校验使用同一份月账查询。项目余额扣除精确已扣积分和两类预留，成员余额取个人和项目两者中的较小值。成员详情的 Key 待核预留按同一项目和账月，从同一批待核调用按学生及 Key 汇总整积分。北辰回执匹配单独汇总。Token 汇总只统计正式待核行。至少一行缺失 Token 总量时呈现未知。
 
 教师学生用量由 `monthly_usage_cube` 与 `gateway_calls` 按调用时记录的学生、项目、Key 和模型全外连接聚合。两个来源先按这四个字段各归为一行，利用精确十进制 `numeric` 汇总已扣积分并避免连接放大计数。学生当前状态和项目成员资格只影响正常业务权限。教师报表从使用事实确定历史范围，当前用户、项目与 Key 资料用于名称、邮箱、状态和额度展示。明细用一条 SQL 按学生整体、项目、Key、模型各层合计，积分、已结算次数、零额次数及待核字段可逐层核对。
 
@@ -455,15 +467,37 @@ Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式�
 
 已扣调用的 `pricing_detail` 保留原有价格明细，并附加 `auto_settled=true`、`min_yuan`、`max_yuan`、`recommended_yuan`（均为上游元）、`recommended_read_tokens`、`recommended_write_tokens`、`prior_read_share` 和 `policy_version=pending-audit-v1`。推荐分项仅用于定价，调用行保留上游观测。先验用派发前 30 天内同学生、同 `model_id`、同协议且当时已扣款的 Token 加权比例。模型改显示名后仍共用历史。Anthropic 用缓存读除以普通输入、缓存读和缓存写之和，OpenAI 用缓存读除以输入。有效比例限制在 0.05 至 0.95，无有效样本用 0.5。
 
-教师待核回放在 PostgreSQL 可重复读的只读事务中读取指定供应商的全部 pending_review 调用，按 created_at、id 升序分页。缺少 beichen_price_at 的调用列为 unknown，保留原预留。SHA-256 覆盖供应商、offset、有效 limit、全部有序调用 ID、本批逐笔报价和分类。确认时先重算令牌，再对本批调用逐笔开启事务，先锁学生再锁调用，重验报价并扣除其他待核预留计算可用额度。状态或报价变化的行跳过。已结算行清零预留，调用、月度桶和轮次在同一事务提交。不可扣款但能计算上界的行按上界覆盖原预留，并截到学生剩余额度；没有可靠上界的行保留原预留，完成后重新统计该供应商全部待核行。
+后台只读试判逐笔使用 PostgreSQL 可重复读事务，读取时不锁定调用行。试判和结算共用证据分类和派发报价器，保留 `beichen_dispatch_quote` 及旧行的派发时点查价规则。`ReservedWholeCredits` 读取原行的整积分列 `unresolved_credit_milli`。`UpperCredits` 和 `CandidateCredits` 是精确十进制积分字符串，空值表示缺少对应结果。上界尚未应用同学生其他调用占用、取整及预留上下限。
+
+每轮以数据库时间划定候选范围，按 `(created_at,id)` 顺序分批向后读取。开始时按 `beichen_review_reason` 汇总全部 `pending_review` 的数量和最早创建时间。`gateway_call_finalizations` 中已排队的北辰在途记录也会试查，同一调用只占一个候选位置。扫描期间已结清或消失的候选计入跳过。只读命令每轮从队首读取当前证据，进度通过日志输出。另行启用的自动结算使用持久任务表。
+
+#### 待核自动收口与迟到证据
+
+迁移 `0092_beichen_pending_settlements.sql` 增加 `gateway_calls.beichen_pending_since` 和首次进入待核时写入该时间的触发器。存量行的该列保持空。启用后逐批接管，存量从该笔登记时起计时，新调用从首次进入待核起计时。后续复查和重启不重置期限。`school_absorbed_credits` 的新约束允许缺证关闭且未核实成本的行使用 `NULL`。迁移只扩展结构，关账由服务在启用后写入。
+
+`beichen_pending_settlements` 每笔调用一行。`call_id` 为调用外键和主键，父调用清理时级联删除。`policy_version` 保存 `beichen-evidence-close-v1`，`pending_since`、`enrolled_at` 和 `deadline_at` 保存起算、接管和截止时间。`review_reason` 保存接管时的原因，`reason` 和 `evidence` 保存最近一次或终态判断的原因、原观察、报价引用和回执归属。网站核验完成的回执可先存为 `receipt_evidence` 与 `receipt_observed_at`，以便入账事务失败后复用。
+
+| 任务状态 | 含义 |
+| --- | --- |
+| `waiting` | 继续复查证据、等待原终态恢复或等缺终态策略恢复。 |
+| `retry` | 写入或读取失败。`error_code`、`consecutive_failures` 和 `next_attempt_at` 记录重试，按连续失败次数递增到最多 15 分钟。 |
+| `settled` | 原派发报价或已核实回执足以结算。`released_whole_credits` 记录释放的原整积分预留。 |
+| `insufficient_evidence` | 截止后锁内复核仍缺证。与精确定价为零的 `settled` 区分。 |
+| `resolved_elsewhere` | 网关终结或回执处理先完成账务，任务据此记录最终状态。 |
+
+活动任务按 `next_attempt_at,deadline_at,call_id` 索引扫描。单笔锁内复验状态，优先等待持久终态恢复，然后核对可信回执及派发报价。存在金额区间或只知道部分计费用量时继续留待核，估算上界仅用于预留。结清事务写调用、账月三层月桶、用量汇总、对话轮次和任务，一并释放待核整积分预留。错误回滚后另存重试状态。已持久证据的账务失败原样保留待核。`maintenance_state.name='beichen-pending-settlement'` 记录这一循环的心跳及错误码。
+
+教师区间对账在同一个可重复读的只读事务读取后台状态。当前供应商队列按 `gateway_calls.beichen_state='pending_review'` 汇总，缺少供应商 ID 的旧行可按派发凭据归属。只有已登记且仍未完成的任务计入到期数，`state='retry'` 的任务提供重试数和最早排期。全站扫描新鲜度使用 `maintenance_state.updated_at`。两条退役 POST 在教师鉴权之后直接返回，调用、预留、额度桶、回执、用量汇总和审计均不写入。B7 复用迁移 0092 的结构。
+
+证据不足关闭兼容 `beichen_state=billing_state='charged'`，学生精确扣分为 0，仍计一次零额调用，`actual_credits`、`school_absorbed_credits` 及派发基价为空。`pricing_detail` 带 `settlement_policy`、`amount_source='insufficient_evidence_closed'`、`closure_reason`、`cost_bearer='school'` 和 `late_evidence_policy='reconciliation_only'`。与原归属和账月一起保留供对账。迟到网关用量可更新用量证据并写 `late_terminal_at`，金额维持已结状态。关闭后按 `late_recheck_at` 的独立索引、每轮最多 20 笔核对本地归档。已核实的迟到回执以 `applied=false` 保存，通过 `late_receipt_row_id` 关联，按 `actual_cost × 100` 记录学校成本，学生积分、精确余数、用量次数和预留维持关账结果。归属不明的成本仍可在渠道归档观察，暂不归到具体学生调用。启用策略期间由网关直接结清的精确定价调用也保存 `settlement_policy`，后续迟到回执只用于对账，重启或暂停策略后沿用此规则。
 
 试算以 `max_yuan × 100 × COALESCE(beichen_school_multiplier, 2)` 为学生积分上界。派发报价已含北辰分组倍率。自动定价候选超过上界 `1e-9` 积分以上则待核，容差内最多扣到上界，月桶按实际学生扣款更新。已有教师价和唯一金额路径保持业务优先级，包括 `estimated_unique_amount`。Gemini 原生文本按可确认的分项和派发时的有效报价结算。缺失的缓存写入保留为空，回执可用于差额核对或补记仍待核的调用。
 
-结束事务先锁学生行，再锁调用行，单独查询同学生其他待核行之和，得到剩余额度。默认预留、重放和上界预留均截到剩余额度，额度用完只挂待核状态、预留 0。已知上界先向上取整并限制在 1 至 1000 整积分。`NEBULA_UNRESOLVED_EXPOSURE=0` 将准入回退到旧的每学生待核笔数限制（默认 20），同时停用分项试算。仅 `NEBULA_PENDING_AUTO_SETTLE=0` 时保留新金额准入和上界预留。两种切换均只作用于之后的处理。
+结束事务先锁学生行，再锁调用行，单独查询同学生其他待核行之和，得到剩余额度。默认预留和上界预留均截到剩余额度，额度用完只挂待核状态、预留 0。已知上界先向上取整并限制在 1 至 1000 整积分。`NEBULA_UNRESOLVED_EXPOSURE=0` 将准入回退到旧的每学生待核笔数限制（默认 20），同时停用分项试算。仅 `NEBULA_PENDING_AUTO_SETTLE=0` 时保留新金额准入和上界预留。两种切换均只作用于之后的处理。
 
 迁移 0049 为 `gateway_calls.usage_state` 增加 `partial`，用 `usage_reason` 保存网关无法确认完整用量的原因，用 `tool_prompt_tokens` 保存 Gemini 单列的工具提示计数。网关用量字段可空，明确上报的零单独保存。账务待核原因记录在 `beichen_review_reason`。区间与逐笔查询按已有原始分项读取历史数据，迁移无需重写历史调用或金额。
 
-完整且适用派发时费率的用量可以即时结算。待核调用匹配到可信回执后，跟随价以回执实扣乘 100 计算基础积分。可计算的派发时教师价继续适用。学校系数及额度封顶在同一入账事务生效。已结算调用只关联回执证据。原始协议计数和回执计数分别保存在 `gateway_calls`、`beichen_call_receipts`。
+完整且适用派发时费率的用量可以即时结算。待核调用匹配到可信回执后，跟随价以回执实扣乘 100 计算基础积分。可计算的派发时教师价继续适用。同一事务内应用学校系数，已保存 `student_cap_milli` 的历史调用按原上限入账。已结算且用量为 `partial` 的调用，只有保存了派发价格时点且原计费依据为 `confirmed_tokens_only` 或 `estimated_unique_amount` 时，才可能凭可信回执按原价补记正差。原始协议计数和回执计数分别保存在 `gateway_calls`、`beichen_call_receipts`。
 
 回执补记与首次入账使用同一派发报价：固定四项费率、纯档位条件和教师手动价都能参与补记，缺失所需费率时只保留原扣款与待核证据，不再把额度封顶当成差额扣满。`beichen_call_receipts.base_credits` 保存乘学校系数前的基础积分，`school_multiplier` 保存 1 或 1.10，`cap_credits` 保存派发封顶；已应用行满足 `credits_booked = LEAST(base_credits*school_multiplier, cap_credits)`。没有基础价的历史行走旧口径 `credits_booked = actual_cost*100`。首次按 0 积分结算、随后补记成功的调用会从 `zero_cost_count` 移入 `charged_count`。
 
@@ -482,6 +516,8 @@ Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式�
 迁移 `0080_beichen_price_model_case.sql` 增加型号匹配索引。上游和学校报价按忽略大小写的型号选择生效版本，档位快照和回执也使用相同的型号语义。新调用在 `beichen_dispatch_model` 保存计价使用的目录原名，在 `upstream_model_name` 保存绑定派发原名。
 
 迁移 `0083_beichen_dispatch_quote.sql` 增加 `gateway_calls.beichen_dispatch_quote`。派发登记以同一语句的已提交视图保存当时已生效的手动价、官网固定费率、条件报价和适用倍率。首扣、回执补记、待核回放及教师试算复用这份快照。迁移前无快照的调用按原派发时间查历史报价。保存了缺项快照的调用维持当时的报价状态。
+
+学校参考报价读取当前 `model_bindings`、Key 及分组目录、`upstream_probes` 和 `beichen_dispatch_quote_at`。固定跟随费率已经包含渠道倍率，条件价使用快照中的渠道倍率和适用条件。手动价以基础积分保存，读端按实际绑定应用学校系数。有效报价续期失败时，仍可采用归属及倍率版本均匹配且尚未到期的快照。对外换算为积分／百万 Token 并按身份、费率及其条件派生版本，读取沿用既有表和迁移。
 
 教师价事务最多 30 秒，先把新版本写为采样时刻后 1 分钟生效，提交后尝试前移。前移失败仍保留已保存的新版本，到点后自动生效。派发登记时，新价同时满足已提交和已生效才进入快照。
 
@@ -583,6 +619,8 @@ Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式�
 
 日对账、区间对账和账务诊断按北京时间账日及原官网 Key 选用已完整读取的长期归档，其次采用单 Key 日快照。历史归档核对账号、上游 Key ID 和学校渠道，检查点须达到次日零点。已结束的快照须在次日零点后抓取。手工 CSV 按型号更正，其他官网型号继续参加汇总。若多个官网 Key 使更正归属无法唯一确定，保留官网数据并将账日标为不完整。快照缺少足以重建总额的模型明细时保留已知型号，账日汇总金额为空。未被官网日账确认的逐笔导出作为补账展示，完整性仍取决于官网证据。
 
+区间对账在同一个只读快照内计算两侧汇总、严格账日与未关联归档页。渠道账日按渠道和日期计数，`covered_dates` 汇总各应同步渠道都已同步的日历日，`eligible_dates` 进一步要求关账、证据新鲜和金额可比。北辰证据中明确上报的总 Token 为 0 时保留为已知值，分项缺失仍标为部分回报。归档表缺少逐笔时，官网日快照依然可以给出各自观察到的笔数和 Token。
+
 `beichen_key_usage_days` 的唯一约束包含凭据、密文摘要、日期和官网 Key ID。同一凭据和密文复用时，旧官网 Key 日账仍保留。日对账以“供应商、官网 Key、北京时间账日”为逻辑唯一键；同一官网 Key 即使被另一校内凭据再次刷新，也只选一份快照，历史完整且未陈旧的快照优先保留原凭据归属。已结束账日按快照记录的官网 Key 归属读取。当天快照仍核对当前凭据和抓取新鲜度。北辰 Key 或供应商的 DELETE 在同一事务内改为停用并保留原 ID、目录历史及线路关系，仍会校验已发布模型的最后可用线路。日快照、长期归档检查点和回执扫描进度的凭据外键使用 `ON DELETE RESTRICT`。
 
 `beichen_usage_checkpoints.failed_at` 记录最近一次网页读取失败。轮询按「2 分钟内失败」排到最后，再按 `last_success` 从最久未成功排起，因此持续失败的渠道不会永久占据每轮开头；成功读取会清空该标记。进程停机导致的取消不是读取失败，不撤销 `caught_up`，恢复后从原分页续传。
@@ -591,7 +629,7 @@ Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式�
 
 `beichen_receipt_scan_progress` 按凭据保存本批目标、已匹配回执、下一页、上一页边界和补记队列。工作进程取得租约后才读取官网，租约到期可由另一进程接续并复核上一页。保存的会话指纹只用于确认读取来自同一会话。补记失败的回执可单独重试，调用回执的唯一约束保护已经入账的调用。
 
-结束调用移动三层月桶时，若桶行缺失或 `pending_milli` 不足，会在同一事务内按可归属月账本和仍在途调用的预留重建该月桶，再重试一次。重建仍失败时该笔保持待核，`pricing_detail.ledger_retry_reason` 记录原因，下一轮自动恢复再次尝试。历史项目、成员或 Key 已不存在而无法重建时，该笔是唯一需要人工处理的数据缺口。
+结束调用移动三层月桶时，若桶行缺失或 `pending_milli` 不足，会在同一事务内按可归属月账本和仍在途调用的预留重建该月桶，再重试一次。重建仍失败时该笔保持待核，`pricing_detail.ledger_retry_reason` 记录原因，下一轮自动恢复再次尝试。无法重建的历史归属会持续保留错误和待核预留，后台在账本数据恢复后重试。
 
 学生项目与教师学生行的 `legacy_aggregate_gap` 是只读差额：`project_member_month_credit_buckets` 的已用总额减去 `monthly_usage_cube` 同月可归属金额。0015/0017 迁移删除的重复 Key 明细无法还原，正差额标为「历史汇总缺明细」，不改写桶、不清空明细、不参与扣款和待核判断。
 
@@ -605,7 +643,7 @@ Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式�
 
 迁移 `0058_beichen_usage_derived_prices.sql` 把 `source` 纳入分组报价观察的主键。官网抓取只追加 `source='website'`，历史流水证据为 `derived_from_usage`。Group 16 两条反推记录各来自 6 笔流水，取复核窗口结束时间 `2026-11-21 20:14 +08:00` 作为 `observed_at`。0.60× 保存为核对时观察到的倍率（测试样例）。输入和输出保存为每 Token 的基础元价，缓存单价缺省。
 
-同步在核实当前 Key 分组、实际型号与倍率后，将对应证据写入 `beichen_price_versions`。行的 `source` 和 `observed_at` 保留反推来源及时间，`effective_at` 为这次同步开始生效的时刻。反推费率依附同批分组与倍率快照，新调用优先使用同组官网价，已派发调用仍按当时的版本结算。用反推价结算的调用在 `gateway_calls.beichen_base_source` 标记 `derived_from_usage` 并引用原报价版本。缓存缺价与回执补记沿用现有待核账规则。
+历史流水反推费率保存在分组观察中供核对，当前同步只发布符合报价要求的费率。已有 `beichen_price_versions` 反推历史保留来源、观察时间和生效时间供审计。派发报价只有反推价且无适用教师手动价时，结算以 `derived_price_requires_review` 进入待核。自动收口使用原派发报价中的正式费率或后续符合条件的唯一回执。
 
 导师批准申请时，同一事务锁定项目、所属组织、待审 Key 与当月项目 bucket。更新 `project_month_credit_buckets.allocated_milli` 时，条件包含 `project_id` 和当前上海月份。任一步骤失败时，Key 状态、额度、成员关系和审核记录一起回滚。
 
@@ -627,9 +665,9 @@ Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式�
 
 ### 缺终态调用的最终结算
 
-`pending_review` 且 `beichen_review_reason='missing_terminal_usage'` 的调用按 `COALESCE(finalized_at,created_at), id` 从早到晚处理。宽限期给迟到的上游终态和回执留出时间。每笔独立事务先锁学生，再锁调用并重新核对状态、原因、供应商范围和等待时间。
+未接入新策略的 `pending_review` 且 `beichen_review_reason='missing_terminal_usage'` 的调用，按 `COALESCE(finalized_at,created_at), id` 从早到晚处理。宽限期给迟到的上游终态和回执留出时间。每笔独立事务先锁学生，再锁调用并重新核对状态、原因和等待时间。已接管的记录按上文持久任务规则复核。
 
-仅在内存中重建定价用量。保留已知缓存读、未命中和写入，缺失的输出计 0，总数不能用来猜输出。Anthropic 普通输入与缓存分列，OpenAI 输入总数包含缓存。缓存分项冲突、计数互相矛盾等解析证据不完整时保留人工待核，不按 0 核销；缓存费率无法唯一确定或输入不足以确定价格档位时按 0 核销并留痕。原始计数与中断状态继续保留。按派发时价格和现有学生上限记账，调用、额度桶、月度汇总与轮次一起提交。零元与正额都落为 charged/charged，清空待核原因和预留。已结清的调用不再补扣。
+旧策略仅在内存中重建定价用量。保留已知缓存读、未命中和写入，缺失的输出计 0。Anthropic 普通输入与缓存分列，OpenAI 输入总数包含缓存。缓存分项冲突、计数互相矛盾等解析证据不完整时继续等待证据。缓存费率无法唯一确定或输入不足以确定价格档位时按 0 核销并留痕。原始计数与中断状态继续保留。按派发时价格和现有学生上限记账，调用、额度桶、月度汇总与轮次一起提交。零元与正额都落为 `charged/charged`，清空待核原因和预留。旧结算仍适用已有回执补差资格，受自动收口保护的账采用仅对账的迟到规则。
 
 父缓存总量大于已确认时长子项时，剩余写入没有确认时长，两侧都有报价时按两种时长中较低的价格计价；只有一侧有报价且另一侧写入未确认时按缺价核销；某个时长被明确报为 0 次时排除该时长，全部写入按另一时长计价，另一时长缺报价则按缺价核销。数值矛盾、解析冲突等已知无法自动处理的记录会在 pricing_detail 标记 terminal_blocked，不再占用后台候选窗口；成功结算会清除 terminal_blocked 和 terminal_retry_epoch。单笔事务失败会回滚并写入约 55 秒重试退避，下一次 60 秒扫描重试；后续正常记录不会被它占满整批。批量上限只统计成功结清的笔数。
 `pricing_detail` 追加 `terminal_missing=true`、`terminal_policy="known_only"`、`known_input_tokens`（含已知缓存）、`known_output_tokens`、`processed_at`（UTC）和 `priced`。Gemini 的已知输入包含工具提示计数，已知输出包含思考计数，总 Token 保留用于一致性核对。无法定价或没有可计费用量时 `priced=false`，`reason` 记录核销原因。历史报价和原始缓存证据随明细保留。

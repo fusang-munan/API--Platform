@@ -1,18 +1,63 @@
 import { get, post, request } from './client'
 import type {
-  ApiKey, KeyUsage, Model, ModelCatalogCandidate, ModelCatalogPage, Organization, StudentProject,
+  ApiKey, BeichenStudentOffers, KeyUsage, ModelCatalogCandidate, ModelCatalogPage, Organization, StudentProject,
   StudentProjectUsage, StudentUsage, StudentUsageMetrics, SubmitApiKey,
 } from './types'
 
-export type StudentAvailabilityState = 'available' | 'degraded' | 'maintenance' | 'probe_failed'
-  | 'channel_unavailable' | 'unverified' | 'disabled' | 'not_published' | 'price_missing'
-
-type StudentAvailabilityInfo = { availability_state?: StudentAvailabilityState; addable?: boolean; addable_protocols?: string[] }
-export type StudentModel = Model & StudentAvailabilityInfo
-export type StudentModelCandidate = ModelCatalogCandidate & StudentAvailabilityInfo
-export type StudentModelCatalogPage = Omit<ModelCatalogPage, 'items'> & { items: StudentModelCandidate[] }
-type StudentModelPlaza = { common_models: StudentModel[]; library_models: StudentModel[] }
-type StudentKey = Omit<ApiKey, 'models'> & { models: StudentModel[] }
+export type StudentAllowedProject = { id: string; name: string; organization_id: string }
+type StudentReviewMentor = { id: string; name: string }
+export type StudentApplicationProject = StudentProject & {
+  can_apply: boolean
+  apply_blocked_reason?: string
+  mentors: StudentReviewMentor[]
+}
+export type StudentModelCandidate = ModelCatalogCandidate & {
+  school_model_id?: string
+  allowed_projects?: StudentAllowedProject[]
+  raw_entry: ModelCatalogCandidate['raw_entry'] & { student_offers?: BeichenStudentOffers }
+}
+export type StudentModelCatalogPage = Omit<ModelCatalogPage, 'items'> & {
+  items: StudentModelCandidate[]
+  directory?: { models: StudentModelCandidate[] }
+}
+export type StudentKey = Omit<ApiKey, 'api_key'> & {
+  type: 'key'
+  review_mentor: StudentReviewMentor | null
+  allowed_actions: string[]
+}
+export type StudentKeyConnection = StudentKey & {
+  api_key?: string | null
+  connection: {
+    can_view_key: boolean
+    can_regenerate: boolean
+    credential_unavailable_reason?: string
+  }
+}
+export type StudentModelApplicationStatus = 'pending_mentor' | 'approved' | 'rejected' | 'withdrawn'
+export type StudentModelApplication = {
+  id: string
+  type: 'model'
+  project: StudentAllowedProject
+  mentor: StudentReviewMentor
+  school_model_id: string
+  model_id: string
+  display_name: string
+  status: StudentModelApplicationStatus
+  request_note: string | null
+  decision_note: string | null
+  reviewed_at: string | null
+  created_at: string
+  updated_at: string
+  needs_reassignment: boolean
+  approval_blocked_reason?: string
+  allowed_actions: string[]
+}
+type SubmitStudentModelApplication = {
+  project_id: string
+  mentor_id: string
+  school_model_id: string
+  note?: string
+}
 
 // A frontend rollout can receive either version of the student usage response.
 export type StudentUsageFields = Partial<StudentUsageMetrics> & {
@@ -90,14 +135,20 @@ export type StudentCallReceipt = {
 }
 
 export const studentAPI = {
-  organizations: () => get<Organization[]>('/api/v1/student/organizations'),
-  projects: (org: string) => get<StudentProject[]>(`/api/v1/student/organizations/${org}/projects`),
-  models: () => get<StudentModelPlaza>('/api/v1/student/models'),
-  commonModels: () => get<StudentModel[]>('/api/v1/student/common-models'),
+  organizations: (signal?: AbortSignal) => request<Organization[]>('/api/v1/student/organizations', { signal }),
+  projects: (org: string, signal?: AbortSignal) =>
+    request<StudentApplicationProject[]>(`/api/v1/student/organizations/${encodeURIComponent(org)}/projects`, { signal }),
   modelCatalog: (query = '', page = 1, pageSize = 20, signal?: AbortSignal) =>
     request<StudentModelCatalogPage>(`/api/v1/student/model-catalog?${new URLSearchParams({ q: query, page: String(page), page_size: String(pageSize) })}`, { signal }),
-  addModel: (modelID: string) => post<StudentModel>('/api/v1/student/models', { model_id: modelID }),
-  removeModel: (modelID: string) => post<{ removed: boolean }>('/api/v1/student/models/remove', { model_id: modelID }),
+  modelApplications: (limit: number, before?: string, signal?: AbortSignal) => {
+    const query = new URLSearchParams({ limit: String(limit) })
+    if (before) query.set('before', before)
+    return request<StudentModelApplication[]>(`/api/v1/student/model-applications?${query}`, { signal })
+  },
+  submitModelApplication: (body: SubmitStudentModelApplication) =>
+    post<StudentModelApplication>('/api/v1/student/model-applications', body),
+  withdrawModelApplication: (id: string, comment: string) =>
+    post<void>(`/api/v1/student/model-applications/${encodeURIComponent(id)}/withdraw`, { comment }),
   usage: (month?: string) => get<StudentUsageSnapshot>(`/api/v1/student/usage${month ? `?month=${month}` : ''}`),
   recentCalls: (range: StudentRecentRange, cursor: string | null, signal: AbortSignal) => {
     const query = new URLSearchParams({ range, limit: '20' })
@@ -107,16 +158,12 @@ export const studentAPI = {
   callReceipt: (requestID: string) => get<StudentCallReceipt>(
     `/api/v1/student/usage/calls/${encodeURIComponent(requestID)}`,
   ),
-  keys: () => get<StudentKey[]>('/api/v1/student/api-keys'),
-  key: (id: string) => get<StudentKey>(`/api/v1/student/api-keys/${id}`),
-  addKeyModels: (id: string, modelIDs: string[], protocol: string) =>
-    post<{ model_ids: string[]; added_model_ids: string[]; warnings?: { model_id: string; code: string; message: string }[] }>(
-      `/api/v1/student/api-keys/${id}/models`, { model_ids: modelIDs, ...(protocol ? { protocol } : {}) },
-    ),
-  removeKeyModels: (id: string, modelIDs: string[], onlyHistorical = false) =>
-    post<{ model_ids: string[]; removed_model_ids: string[] }>(`/api/v1/student/api-keys/${id}/models/remove`,
-      { model_ids: modelIDs, ...(onlyHistorical ? { only_historical: true } : {}) }),
-  submit: (body: SubmitApiKey) => post<ApiKey>('/api/v1/student/api-keys', body),
+  keys: (signal?: AbortSignal) => request<StudentKey[]>('/api/v1/student/api-keys', { signal }),
+  keyReview: (id: string, signal?: AbortSignal) =>
+    request<StudentKey>(`/api/v1/student/api-keys/${encodeURIComponent(id)}/review`, { signal, cache: 'no-store' }),
+  keyConnection: (id: string, signal?: AbortSignal) =>
+    request<StudentKeyConnection>(`/api/v1/student/api-keys/${encodeURIComponent(id)}`, { signal, cache: 'no-store' }),
+  submit: (body: SubmitApiKey) => post<StudentKey>('/api/v1/student/api-keys', body),
   claim: (id: string) => post<{ api_key: string; key_prefix: string; claimed_at: string }>(`/api/v1/student/api-keys/${id}/claim`),
   regenerate: (id: string) => post<{ api_key: string; key_prefix: string; claimed_at: string }>(`/api/v1/student/api-keys/${id}/regenerate`),
   withdraw: (id: string, reason: string) => post<{ withdrawn: boolean }>(`/api/v1/student/api-keys/${id}/withdraw`, { reason }),

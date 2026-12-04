@@ -267,9 +267,9 @@ func (g *Gateway) serveRealtimeWebSocket(w http.ResponseWriter, r *http.Request,
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "invalid_model", "A valid model query parameter is required.", "model")
 		return
 	}
-	routes, err := g.routesForModel(r.Context(), key.ID, modelID, adapter)
+	routes, err := g.routesForModel(r.Context(), key, modelID, adapter)
 	if err != nil || len(routes) == 0 {
-		g.writeModelProtocolRejection(w, r, key.ID, modelID, adapter)
+		g.writeModelProtocolRejection(w, r, key, modelID, adapter)
 		return
 	}
 	scope, err := g.usage.ReadGatewayModelAccess(r.Context(), gatewayModelAccess(key, routes[0].Binding.ModelID))
@@ -340,9 +340,9 @@ func (g *Gateway) serveResponsesWebSocket(w http.ResponseWriter, r *http.Request
 		_ = writeSocketEvent(client, socketError("invalid_model", "response.create with model is required."))
 		return
 	}
-	routes, err := g.routesForModel(ctx, key.ID, modelID, adapter)
+	routes, err := g.routesForModel(ctx, key, modelID, adapter)
 	if err != nil || len(routes) == 0 {
-		_, fields := g.modelProtocolRejection(ctx, key.ID, modelID, adapter)
+		_, fields := g.modelProtocolRejection(ctx, key, modelID, adapter)
 		_ = writeSocketEvent(client, map[string]any{"type": "error", "error": fields})
 		return
 	}

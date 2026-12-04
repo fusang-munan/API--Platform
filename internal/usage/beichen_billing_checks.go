@@ -12,6 +12,7 @@ const BeichenSentCallsSQL = `
 SELECT COALESCE(c.provider_id, pc.provider_id) AS provider_id,
   a.credential_id, a.model, c.sent_at,
   CASE WHEN c.beichen_state = 'charged'
+    AND c.pricing_detail->>'amount_source' IS DISTINCT FROM '` + insufficientEvidence + `'
     AND COALESCE(` + beichenBaseSourceSQL + `, '') <> 'receipt_actual_cost'
     AND (` + beichenBaseSourceSQL + ` IS NOT NULL OR NOT EXISTS (
       SELECT 1 FROM beichen_call_receipts r WHERE r.call_id=c.id AND r.applied AND r.base_credits IS NULL

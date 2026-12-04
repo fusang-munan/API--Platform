@@ -289,11 +289,13 @@ func errorStatus(code string) int {
 		return http.StatusForbidden
 	case domain.CodeNotFound:
 		return http.StatusNotFound
+	case domain.CodeStudentModelWriteRetired:
+		return http.StatusGone
 	case domain.CodeRequestBodyTooLarge:
 		return http.StatusRequestEntityTooLarge
 	case domain.CodeRequestBodyTimeout:
 		return http.StatusRequestTimeout
-	case domain.CodePendingAuditChanged, domain.CodeEmailRegistered, domain.CodeNameConflict, domain.CodeInvalidTransition, domain.CodeRefreshInProgress,
+	case domain.CodeEmailRegistered, domain.CodeNameConflict, domain.CodeInvalidTransition, domain.CodeRefreshInProgress,
 		domain.CodeProjectNoMentor, domain.CodeMentorNotInOrganization, domain.CodeMentorAlreadyProjectMember, domain.CodeMentorNotProjectMember,
 		domain.CodeModelNotReady, domain.CodeModelRoutingRequired,
 		domain.CodeKeyAlreadyClaimed, domain.CodeProjectKeyAlreadyExists, domain.CodeProjectQuotaAllocation:

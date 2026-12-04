@@ -1,40 +1,56 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { mentorAPI } from '../../api/mentor'
 import type { Application, Organization, Project, ProjectUsage } from '../../api/types'
 import { APIError } from '../../api/client'
-import { schoolMonth } from '../../utils/format'
+import { pendingReviewReserveLabel, schoolMonth } from '../../utils/format'
 import StatusBadge from '../../components/StatusBadge.vue'
 import AppDialog from '../../components/AppDialog.vue'
 import LoadingRegion from '../../components/LoadingRegion.vue'
 import CreditDonut, { type CreditSegment } from '../../components/CreditDonut.vue'
+import EmptyState from '../../components/EmptyState.vue'
+import ProjectModelGrants from '../../components/projectAccess/ProjectModelGrants.vue'
+import ProjectQuotaSummary from '../../components/projectAccess/ProjectQuotaSummary.vue'
 import { useLoadState } from '../../composables/useLoadState'
 import { useToast } from '../../composables/useToast'
+import { useAuthStore } from '../../store/auth'
+import { formatCredits, shiftDecimal } from '../../utils/credits'
+import { accessError, mentorQuotaIssue, selfQuotaReason } from '../../utils/projectAccess'
 
 type MemberUsage = ProjectUsage['members'][number]
 
-const orgs = ref<Organization[]>([])
 const groups = ref<Array<{ org: Organization; projects: Project[] }>>([])
 const applications = ref<Application[]>([])
 const activeProject = ref<Project | null>(null)
 const projectUsage = ref<ProjectUsage | null>(null)
-const quotaKey = ref<{ id: string; name: string; quota: string; month: string } | null>(null)
+const quotaMember = ref<MemberUsage | null>(null)
+const grantMember = ref<MemberUsage | null>(null)
+const grantSaving = ref(false)
 const quota = ref('')
 const month = ref(schoolMonth())
 const error = ref('')
 const usageError = ref('')
 const quotaError = ref('')
 const quotaSaving = ref(false)
+const quotaConflict = ref(false)
 const toast = useToast()
+const auth = useAuthStore()
 const loadState = useLoadState()
 const usageLoadState = useLoadState()
 let usageRequest = 0
+let usageOpener: HTMLElement | null = null
+let memberOpener: HTMLElement | null = null
+
+const currentUsage = computed(() => !usageError.value && !usageLoadState.loading.value
+  && projectUsage.value?.month === month.value && month.value === schoolMonth())
+const quotaValidation = computed(() => projectUsage.value && quotaMember.value
+  ? mentorQuotaIssue(quota.value, projectUsage.value, quotaMember.value) : '')
 
 async function load() {
   await loadState.run(async () => {
     try {
-      orgs.value = await mentorAPI.organizations()
-      groups.value = await Promise.all(orgs.value.map(async org => ({
+      const organizations = await mentorAPI.organizations()
+      groups.value = await Promise.all(organizations.map(async org => ({
         org,
         projects: await mentorAPI.projects(org.id),
       })))
@@ -56,18 +72,23 @@ async function apply(project: Project) {
   }
 }
 
-async function showUsage(project: Project) {
+async function showUsage(project: Project, event?: MouseEvent) {
+  if (event) usageOpener = event.currentTarget as HTMLElement
   const request = ++usageRequest
   const selectedMonth = month.value
   if (activeProject.value?.id !== project.id || projectUsage.value?.month !== selectedMonth) projectUsage.value = null
   activeProject.value = project
   usageError.value = ''
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(selectedMonth)) {
+    usageError.value = '请选择有效月份。'
+    return
+  }
   await usageLoadState.run(async () => {
     try {
       const result = await mentorAPI.usage(project.id, selectedMonth)
       if (request === usageRequest) projectUsage.value = result
     } catch (e) {
-      if (request === usageRequest) usageError.value = msg(e)
+      if (request === usageRequest) usageError.value = accessError(e)
     }
   })
 }
@@ -75,36 +96,77 @@ async function showUsage(project: Project) {
 function closeUsage() {
   activeProject.value = null
   usageRequest += 1
+  void nextTick(() => usageOpener?.focus())
 }
 
-function openQuota(member: MemberUsage) {
-  const key = firstAdjustableKey(member)
-  if (!key || !projectUsage.value) return
-  quotaKey.value = { id: key.id, name: member.user_name, quota: member.quota, month: projectUsage.value.month }
+function isSelf(member: MemberUsage) {
+  return auth.user?.id === member.user_id
+}
+
+function canAdjust(member: MemberUsage) {
+  return Boolean(auth.user?.id && !isSelf(member) && member.is_student && currentUsage.value && activeProject.value?.is_responsible)
+}
+
+function openQuota(member: MemberUsage, event: MouseEvent) {
+  if (!canAdjust(member)) return
+  memberOpener = event.currentTarget as HTMLElement
+  quotaMember.value = member
   quota.value = member.quota
   quotaError.value = ''
+  quotaConflict.value = false
 }
 
 async function adjustQuota() {
-  const target = quotaKey.value
-  if (!target || quotaSaving.value) return
+  const target = quotaMember.value
+  const project = activeProject.value
+  const balance = projectUsage.value
+  if (!target || !project || !balance || quotaSaving.value || quotaConflict.value || quotaValidation.value) return
+  if (balance.month !== schoolMonth()) {
+    quotaError.value = '账月已变化，请关闭后选择本月。'
+    return
+  }
+  if (!canAdjust(target)) return
   quotaSaving.value = true
   quotaError.value = ''
   try {
-    await mentorAPI.updateQuota(target.id, { monthly_credits: quota.value.trim(), expected_monthly_credits: target.quota, month: target.month })
+    await mentorAPI.updateMemberQuota(project.id, target.user_id, {
+      monthly_credits: quota.value.trim(), expected_monthly_credits: target.quota, month: balance.month,
+    })
     toast.success('学生月额度已调整')
-    quotaKey.value = null
-    if (activeProject.value) await showUsage(activeProject.value)
+    closeMember()
+    await showUsage(project)
   } catch (e) {
-    quotaError.value = msg(e)
+    quotaError.value = accessError(e)
+    quotaConflict.value = e instanceof APIError && [403, 404, 409].includes(e.status)
   } finally {
     quotaSaving.value = false
   }
 }
 
-function firstAdjustableKey(member: MemberUsage) {
-  if (!member.is_student || month.value !== schoolMonth() || projectUsage.value?.month !== month.value) return
-  return member.keys.find(key => key.status === 'active' || key.status === 'approved')
+async function refreshQuota() {
+  const project = activeProject.value
+  if (!project || !quotaMember.value) return
+  await showUsage(project)
+  const latest = projectUsage.value?.members.find(item => item.user_id === quotaMember.value?.user_id)
+  if (!latest || !canAdjust(latest)) {
+    quotaError.value = usageError.value || '当前无法调整该成员的额度。'
+    return
+  }
+  quotaMember.value = latest
+  quotaConflict.value = false
+  quotaError.value = ''
+}
+
+function openGrants(member: MemberUsage, event: MouseEvent) {
+  if (!currentUsage.value || isSelf(member) || !auth.user?.id) return
+  memberOpener = event.currentTarget as HTMLElement
+  grantMember.value = member
+}
+
+function closeMember() {
+  quotaMember.value = null
+  grantMember.value = null
+  void nextTick(() => memberOpener?.focus())
 }
 
 function allocationSegments(usage: ProjectUsage): CreditSegment[] {
@@ -128,98 +190,95 @@ function msg(e: unknown) {
 }
 
 onMounted(load)
+onBeforeUnmount(() => { usageRequest += 1 })
 </script>
 
 <template>
   <section class="page">
-    <div class="page-heading">
-      <div>
-        <p class="eyebrow">MENTOR</p>
-        <h1>项目管理</h1>
-      </div>
+    <div class="page-heading mentor-project-toolbar">
       <button class="button secondary" @click="load">刷新</button>
     </div>
-    <p v-if="error" class="error banner">{{ error }}</p>
+    <p v-if="error" class="error banner" role="alert">{{ error }}</p>
     <LoadingRegion
       :initial-loading="loadState.initialLoading.value"
       :refreshing="loadState.refreshing.value"
       variant="split"
       label="正在加载项目和申请"
     >
-      <section v-for="group in groups" :key="group.org.id" class="panel" style="margin-bottom:20px">
+      <section v-for="group in groups" :key="group.org.id" class="panel mentor-project-group">
         <h2>{{ group.org.name }}</h2>
-        <div class="grid two">
-          <article v-for="project in group.projects" :key="project.id" class="panel">
-            <div class="row">
-              <strong>{{ project.name }}</strong>
-              <StatusBadge :status="project.status" />
-            </div>
-            <p v-if="project.monthly_credit_quota != null">月额度 {{ project.monthly_credit_quota }}</p>
-            <button v-if="project.is_responsible" class="button ghost" @click="showUsage(project)">查看额度与用量</button>
-            <button
-              v-else
-              class="button primary"
-              :disabled="project.status !== 'active' || project.application_status === 'pending'"
-              @click="apply(project)"
-            >
-              {{ project.application_status === 'pending' ? '审核中' : '申请负责' }}
-            </button>
-          </article>
-        </div>
+        <article v-for="project in group.projects" :key="project.id" class="list-row">
+          <div class="mentor-project-identity">
+            <strong>{{ project.name }}</strong>
+            <StatusBadge v-if="project.status !== 'active'" :status="project.status" />
+            <p v-if="project.monthly_credit_quota != null" class="muted">月预算 {{ formatCredits(project.monthly_credit_quota) }} 积分</p>
+          </div>
+          <button v-if="project.is_responsible" class="button ghost" @click="showUsage(project, $event)">查看额度与授权</button>
+          <StatusBadge v-else-if="project.application_status === 'pending'" status="pending" />
+          <button
+            v-else-if="project.status === 'active'"
+            class="button primary"
+            @click="apply(project)"
+          >申请负责</button>
+        </article>
+        <EmptyState v-if="!group.projects.length" title="暂无项目" />
       </section>
-      <section class="panel">
-        <h2>申请历史</h2>
+      <EmptyState v-if="!groups.length && !error" title="暂无可查看的项目" />
+      <details class="panel">
+        <summary>负责项目的申请历史</summary>
         <article v-for="item in applications" :key="item.id" class="list-row">
           <strong>{{ item.project.name }}</strong>
           <StatusBadge :status="item.status" />
         </article>
-      </section>
+        <EmptyState v-if="!applications.length && !error" title="暂无负责项目的申请记录" />
+      </details>
     </LoadingRegion>
   </section>
 
   <AppDialog
     :open="Boolean(activeProject)"
-    :title="`${activeProject?.name || ''} · 额度与用量`"
+    :title="`${activeProject?.name || ''} · 额度与授权`"
     description="按北京时间查账。历史月份仅供查看。"
     wide
     @update:open="open => !open && closeUsage()"
   >
     <div class="row">
-      <label>月份<input v-model="month" type="month" @change="activeProject && showUsage(activeProject)"></label>
+      <label>月份<input v-model="month" type="month" :max="schoolMonth()" @change="activeProject && showUsage(activeProject)"></label>
     </div>
-    <p v-if="usageError" class="error" role="alert">{{ usageError }}</p>
+    <div v-if="usageError">
+      <p class="error" role="alert">{{ usageError }}</p>
+      <button type="button" class="button secondary" @click="activeProject && showUsage(activeProject)">重新读取用量</button>
+    </div>
+    <p v-else-if="month !== schoolMonth()" class="muted">历史月份仅供查阅。</p>
     <LoadingRegion
       :initial-loading="usageLoadState.initialLoading.value"
       :refreshing="usageLoadState.refreshing.value"
       variant="list"
       label="正在加载项目用量"
     >
-      <template v-if="projectUsage">
-        <div class="usage-summary usage-dialog-summary">
-          <div class="usage-stat">项目月额度<strong>{{ projectUsage.quota }}</strong></div>
-          <div class="usage-stat">已发给学生<strong>{{ projectUsage.allocated }}</strong></div>
-          <div class="usage-stat">可再分配<strong>{{ projectUsage.available }}</strong></div>
-          <div class="usage-stat">本月实际消耗<strong>{{ projectUsage.charged }}</strong></div>
-          <div class="usage-stat">可用额度<strong>{{ projectUsage.spendable }}</strong><small>在途 {{ projectUsage.in_flight_credits }} · 待核预留 {{ projectUsage.pending_review_credits }}</small></div>
-        </div>
-        <div class="grid two">
-          <section class="usage-chart-card">
-            <h2>学生额度</h2>
-            <CreditDonut
-              :segments="allocationSegments(projectUsage)"
-              :total="Number(projectUsage.quota)"
-              :label="`${activeProject?.name || ''} 学生额度`"
-            />
-          </section>
-          <section class="usage-chart-card">
-            <h2>实际开销</h2>
-            <CreditDonut
-              :segments="spendSegments(projectUsage)"
-              :total="Number(projectUsage.quota)"
-              :label="`${activeProject?.name || ''} 实际开销`"
-            />
-          </section>
-        </div>
+      <template v-if="projectUsage && !usageError">
+        <ProjectQuotaSummary :balance="projectUsage" show-spendable />
+        <details class="mentor-usage-charts">
+          <summary>查看额度与用量图</summary>
+          <div class="grid two">
+            <section class="usage-chart-card">
+              <h2>学生额度</h2>
+              <CreditDonut
+                :segments="allocationSegments(projectUsage)"
+                :total="Number(projectUsage.quota)"
+                :label="`${activeProject?.name || ''} 学生额度`"
+              />
+            </section>
+            <section class="usage-chart-card">
+              <h2>实际开销</h2>
+              <CreditDonut
+                :segments="spendSegments(projectUsage)"
+                :total="Number(projectUsage.quota)"
+                :label="`${activeProject?.name || ''} 实际开销`"
+              />
+            </section>
+          </div>
+        </details>
         <section class="member-usage-section">
           <div class="member-usage-heading">
             <h2>成员用量</h2>
@@ -234,40 +293,76 @@ onMounted(load)
                 <span class="member-avatar" aria-hidden="true">{{ member.user_name.slice(0, 1).toUpperCase() }}</span>
                 <div>
                   <h3>{{ member.user_name }}</h3>
-                  <p>月额度 {{ member.quota }} · 已用 {{ member.credits }} · 剩余 {{ member.available }}<template v-if="member.pending_review"> · 待核 {{ member.pending_review_calls }} 笔</template></p>
+                  <p>
+                    已分配 {{ formatCredits(member.quota) }} · 已扣 {{ shiftDecimal(member.credits, 0) }} · 剩余 {{ shiftDecimal(member.available, 0) }}
+                    <template v-if="member.pending_review">· 待核 {{ member.pending_review_calls }} 笔 · {{ pendingReviewReserveLabel(member.pending_review_credits) }}</template>
+                  </p>
+                  <p v-if="currentUsage && member.is_student">教师上限 {{ member.teacher_quota_ceiling == null ? '未设置' : formatCredits(member.teacher_quota_ceiling) }}</p>
+                  <p v-if="currentUsage && isSelf(member)">{{ selfQuotaReason }}。</p>
                 </div>
-                <button
-                  v-if="firstAdjustableKey(member)"
-                  class="button ghost"
-                  @click="openQuota(member)"
-                >
-                  调整月额度
-                </button>
               </header>
+              <div v-if="currentUsage && auth.user?.id && !isSelf(member) && member.student_status !== 'historical'" class="member-controls">
+                <button v-if="canAdjust(member)" type="button" class="button ghost" @click="openQuota(member, $event)">调整月额度</button>
+                <button type="button" class="button ghost" @click="openGrants(member, $event)">模型授权</button>
+              </div>
               <div v-if="member.keys.length" class="member-key-stack">
                 <article v-for="key in member.keys" :key="key.id" class="member-key-row">
                   <div class="member-key-label">
                     <strong>{{ key.name }}</strong>
                     <StatusBadge :status="key.status" />
-                    <small>已用 {{ key.used }} credits<template v-if="key.pending_review"> · 有调用待核账</template></small>
+                    <small>已用 {{ key.used }} credits<template v-if="key.pending_review"> · 有调用待核账 · {{ pendingReviewReserveLabel(key.pending_review_credits) }}</template></small>
                   </div>
                 </article>
               </div>
             </article>
           </div>
+          <EmptyState v-if="!projectUsage.members.length" title="暂无成员用量" />
         </section>
       </template>
     </LoadingRegion>
   </AppDialog>
 
   <AppDialog
-    :open="Boolean(quotaKey)"
-    :title="`调整 ${quotaKey?.name || ''} 月额度`"
+    :open="Boolean(quotaMember)"
+    :title="`调整 ${quotaMember?.user_name || ''} 月额度`"
     description="提交时会核对账月和当前额度。出现冲突时请重新读取用量。"
-    @update:open="open => !open && !quotaSaving && (quotaKey = null)"
+    @update:open="open => !open && !quotaSaving && closeMember()"
   >
-    <label>新月额度（{{ quotaKey?.month }}）<input v-model="quota" inputmode="decimal" :disabled="quotaSaving"></label>
-    <p v-if="quotaError" class="error" role="alert">{{ quotaError }}</p>
-    <button class="button primary" :disabled="quotaSaving" @click="adjustQuota">确认调额</button>
+    <form v-if="quotaMember && projectUsage" @submit.prevent="adjustQuota">
+      <ProjectQuotaSummary :balance="projectUsage" />
+      <p class="muted">已分配 {{ formatCredits(quotaMember.quota) }} · 教师上限 {{ quotaMember.teacher_quota_ceiling == null ? '未设置' : formatCredits(quotaMember.teacher_quota_ceiling) }}</p>
+      <label>新月额度（积分）
+        <input v-model="quota" inputmode="decimal" :disabled="quotaSaving" :aria-invalid="Boolean(quotaValidation)" :aria-describedby="quotaValidation ? 'mentor-quota-validation' : undefined">
+      </label>
+      <p v-if="quotaValidation" id="mentor-quota-validation" class="error" role="status">{{ quotaValidation }}</p>
+      <p v-if="quotaError" class="error" role="alert">{{ quotaError }}</p>
+      <button v-if="quotaConflict" type="button" class="button secondary" :disabled="usageLoadState.loading.value" @click="refreshQuota">读取最新额度</button>
+      <button v-else type="submit" class="button primary" :disabled="quotaSaving || Boolean(quotaValidation) || !currentUsage">确认调额</button>
+    </form>
+  </AppDialog>
+
+  <AppDialog
+    :open="Boolean(grantMember)"
+    :title="`${grantMember?.user_name || ''} · 模型授权`"
+    description="查看和调整该学生在当前项目的模型授权。"
+    @update:open="open => !open && !grantSaving && closeMember()"
+  >
+    <ProjectModelGrants
+      v-if="grantMember && activeProject"
+      :project-id="activeProject.id"
+      :student-id="grantMember.user_id"
+      :editable="canAdjust(grantMember)"
+      @busy="grantSaving = $event"
+    />
   </AppDialog>
 </template>
+
+<style scoped>
+.mentor-project-group { margin-bottom: 12px; }
+.mentor-project-toolbar { justify-content: flex-end; }
+.mentor-project-identity { min-width: 0; overflow-wrap: anywhere; }
+.mentor-project-identity .status-badge { margin-inline-start: 8px; }
+.mentor-usage-charts { margin-block: 8px 16px; }
+.mentor-usage-charts .grid { margin-top: 8px; }
+.member-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 8px; }
+</style>

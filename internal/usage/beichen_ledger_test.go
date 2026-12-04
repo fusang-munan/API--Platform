@@ -75,8 +75,7 @@ func TestBeichenLedgerPostgres(t *testing.T) {
 		VALUES($1,$2,$3,'Key','active','test-hash','fixture',now(),now(),now())`, key, project, student)
 	ledgerTestExec(t, ctx, isolated, `INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
 		VALUES($1,'model','Model','active',1250,now(),now())`, model)
-	ledgerTestExec(t, ctx, isolated, `INSERT INTO api_key_models(id,api_key_id,model_id,created_at)
-		VALUES(gen_random_uuid(),$1,$2,now())`, key, model)
+	ledgerTestExec(t, ctx, isolated, `INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at) SELECT gen_random_uuid(),owner_user_id,project_id,$2,now() FROM api_keys WHERE id=$1`, key, model)
 
 	route := CallRoute{Beichen: true, CredentialID: uuid.New(), UpstreamModelName: "actual-model"}
 	other := CallRoute{Beichen: true, CredentialID: uuid.New(), UpstreamModelName: "wrong-model"}

@@ -19,7 +19,8 @@ func TestGatewayClientTurnCorrelationScopePostgres(t *testing.T) {
 	f := newBeichenGatewayFixture(t, ctx)
 	var student, firstProject, organization, model, firstKey uuid.UUID
 	if err := f.db.QueryRowContext(ctx, `SELECT k.owner_user_id,k.project_id,p.organization_id,km.model_id,k.id
-		FROM api_keys k JOIN projects p ON p.id=k.project_id JOIN api_key_models km ON km.api_key_id=k.id`).
+		FROM api_keys k JOIN projects p ON p.id=k.project_id
+		JOIN student_project_model_grants km ON km.student_id=k.owner_user_id AND km.project_id=k.project_id`).
 		Scan(&student, &firstProject, &organization, &model, &firstKey); err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +39,7 @@ func TestGatewayClientTurnCorrelationScopePostgres(t *testing.T) {
 		{`INSERT INTO api_keys(id,owner_user_id,project_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at)
 			VALUES($1,$2,$3,'Second key','active',$4,'fixture',now(),now(),now())`,
 			[]any{secondKey, student, secondProject, f.gateway.security.HashAPIKey(secondSecret)}},
-		{`INSERT INTO api_key_models(id,api_key_id,model_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`,
+		{`INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at) SELECT gen_random_uuid(),owner_user_id,project_id,$2,now() FROM api_keys WHERE id=$1`,
 			[]any{secondKey, model}},
 	} {
 		if _, err := f.db.ExecContext(ctx, seed.sql, seed.args...); err != nil {

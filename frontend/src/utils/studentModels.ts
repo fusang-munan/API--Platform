@@ -1,23 +1,26 @@
-import type { Model, StudentModelPlaza } from '../api/types'
-import { sortModelsByRecency } from './modelSort'
+import type { StudentAllowedProject, StudentApplicationProject, StudentKey } from '../api/student'
+import type { Model, Organization } from '../api/types'
 
-export function mergeStudentPlazaModels(plaza: StudentModelPlaza): Model[] {
-  const seen = new Set<string>()
-  const result: Model[] = []
-  for (const model of [...plaza.common_models, ...plaza.library_models]) {
-    const key = model.model_id.toLowerCase()
-    if (seen.has(key)) continue
-    seen.add(key)
-    result.push(model)
-  }
-  return sortModelsByRecency(result)
+export function studentProjectLabel(project: StudentAllowedProject, organizations: Organization[]) {
+  const organization = organizations.find(item => item.id === project.organization_id)
+  return `${project.name} · ${organization?.name ?? `组织编号 ${project.organization_id}`}`
 }
 
-export function filterStudentModels(models: Model[], query: string, category: string, status: string) {
-  const normalized = query.trim().toLowerCase()
-  return models.filter(model =>
-    (!normalized || `${model.display_name} ${model.model_id} ${model.capabilities.join(' ')}`.toLowerCase().includes(normalized))
-    && (!category || model.category === category)
-    && (!status || model.status === status),
-  )
+export function studentProjectBlockNote(project: StudentApplicationProject) {
+  if (project.apply_blocked_reason === 'PROJECT_INACTIVE' || project.status !== 'active') return '项目已停用'
+  if (project.apply_blocked_reason === 'PROJECT_HAS_NO_MENTOR' || project.has_mentor === false) return '暂无有效导师'
+  if (project.can_apply !== true || !project.has_mentor || !project.mentors?.length) return '申请信息未确认'
+  return ''
+}
+
+export function usableStudentProtocols(model: Model): string[] {
+  if (model.status !== 'active' || !model.route_ready) return []
+  if (!model.student_offers) return model.available_protocols ?? []
+  if (model.student_offers.status !== 'stable' || model.student_offers.model_id !== model.model_id) return []
+  return (model.student_offers.quotes ?? []).filter(quote => quote.price_status === 'quoted').map(quote => quote.protocol)
+}
+
+export function usableStudentKeyModels(key: Pick<StudentKey, 'status' | 'access_active' | 'models'>) {
+  if (key.status !== 'active' || key.access_active !== true) return []
+  return (key.models ?? []).filter(model => usableStudentProtocols(model).length)
 }

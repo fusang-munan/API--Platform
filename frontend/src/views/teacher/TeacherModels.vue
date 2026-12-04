@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { teacherAPI } from '../../api/teacher'
 import type { Binding, BindingAdapter, BindingRouteProbeEndpoint, BindingRouteProbeStep, Model, ModelStatus, Provider } from '../../api/types'
@@ -87,11 +87,15 @@ const bindingForm = reactive({
 
 const schoolProviders = computed(() => providers.value.filter(provider => isBeichenProvider(provider.base_url)))
 const schoolProviderIds = computed(() => new Set(schoolProviders.value.map(provider => provider.id)))
+const modelProviderId = computed(() => typeof route.query.provider_id === 'string' ? route.query.provider_id : '')
+const selectedSchoolProvider = computed(() => schoolProviders.value.find(provider => provider.id === modelProviderId.value))
+const visibleSchoolProviders = computed(() => selectedSchoolProvider.value ? [selectedSchoolProvider.value] : schoolProviders.value)
+const providerHeading = ref<HTMLElement>()
 const commonIds = computed(() => new Set(rows.value.filter(model => model.is_common).map(model => model.model_id.toLowerCase())))
 const otherModels = computed(() => rows.value.filter(model => !schoolProviderIds.value.has(model.provider_id ?? '')))
-const retiredCount = computed(() => schoolProviders.value.reduce((count, provider) => count + (retiredInfo[provider.id]?.total ?? 0), 0))
-const retiredMatches = computed(() => schoolProviders.value.reduce((count, provider) => count + (retiredInfo[provider.id]?.matches ?? 0), 0))
-const filtered = computed(() => tab.value === 'retired' ? [] : sortModelsByRecency(otherModels.value
+const retiredCount = computed(() => visibleSchoolProviders.value.reduce((count, provider) => count + (retiredInfo[provider.id]?.total ?? 0), 0))
+const retiredMatches = computed(() => visibleSchoolProviders.value.reduce((count, provider) => count + (retiredInfo[provider.id]?.matches ?? 0), 0))
+const filtered = computed(() => tab.value === 'retired' || selectedSchoolProvider.value ? [] : sortModelsByRecency(otherModels.value
   .filter(model => (tab.value === 'all' || model.is_common) && (!query.value || `${model.display_name} ${model.model_id}`.toLowerCase().includes(query.value.toLowerCase())))))
 const activeProviders = computed(() => providers.value.filter(provider => provider.status === 'active' && !isBeichenProvider(provider.base_url)))
 
@@ -392,20 +396,25 @@ async function toggleStatus() {
 
 function msg(e: unknown) { return e instanceof APIError ? e.message : '请求失败' }
 
+watch([providerHeading, modelProviderId], ([heading]) => heading?.focus(), { flush: 'post' })
 onMounted(load)
 </script>
 
 <template>
   <section class="page">
-    <div class="page-heading">
+    <div class="page-heading" :class="{ 'school-page-heading': selectedSchoolProvider }">
       <div>
-        <p class="eyebrow">TEACHER</p>
         <h1>模型管理</h1>
       </div>
-      <button v-if="tab !== 'retired'" class="button primary" @click="reset">新增模型</button>
+      <button v-if="tab !== 'retired'" class="button" :class="selectedSchoolProvider ? 'ghost' : 'primary'" @click="reset">新增模型</button>
     </div>
     <p v-if="error" class="error banner">{{ error }}</p>
-    <section class="panel">
+    <div v-if="selectedSchoolProvider" class="model-provider-scope">
+      <h2 ref="providerHeading" tabindex="-1">{{ selectedSchoolProvider.name }}</h2>
+      <RouterLink class="button ghost" :to="{ name: 'teacher-models' }">查看全部供应商的模型</RouterLink>
+    </div>
+    <p v-else-if="modelProviderId && loadState.settled.value && !error" class="muted" role="status">找不到指定的北辰供应商。当前显示全部供应商的模型。</p>
+    <section class="panel" :class="{ 'school-model-filters': selectedSchoolProvider }">
       <div class="segmented">
         <button type="button" :aria-pressed="tab === 'common'" :class="{ active: tab === 'common' }" @click="tab = 'common'">常用模型</button>
         <button type="button" :aria-pressed="tab === 'all'" :class="{ active: tab === 'all' }" @click="tab = 'all'">全部模型</button>
@@ -417,8 +426,8 @@ onMounted(load)
         @click="tab = 'retired'">查看匹配的已作废型号（{{ retiredMatches }}）</button>
     </section>
     <LoadingRegion :initial-loading="loadState.initialLoading.value" :refreshing="loadState.refreshing.value" variant="cards" label="正在加载模型" style="margin-top:20px">
-      <section v-for="provider in schoolProviders" :key="provider.id" class="panel">
-        <h2>{{ provider.name }}</h2>
+      <section v-for="provider in visibleSchoolProviders" :key="provider.id" class="panel" :class="{ 'school-model-panel': selectedSchoolProvider }">
+        <h2 v-if="!selectedSchoolProvider">{{ provider.name }}</h2>
         <BeichenSchoolModels :provider-id="provider.id" :query="query" :common-ids="tab === 'common' ? commonIds : undefined"
           :retired-only="tab === 'retired'" @retired-change="retiredInfo[provider.id] = $event" />
       </section>
@@ -575,6 +584,15 @@ onMounted(load)
 </template>
 
 <style scoped>
+.school-page-heading { align-items: center; flex-direction: row; gap: 12px; margin-bottom: 12px; }
+.school-page-heading h1 { margin: 0; }
+.school-page-heading > .button { align-self: center; }
+.school-model-filters { padding: 14px 16px; }
+.school-model-filters .segmented { margin-block: 0 8px; }
+.school-model-filters input { margin-top: 4px; }
+.school-model-panel { padding: 16px; }
+.model-provider-scope { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+.model-provider-scope h2 { margin: 0; overflow-wrap: anywhere; }
 .route-panel { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border, #e5e7eb); }
 .route-panel h3 { margin: 0; font-size: 14px; }
 .route-row { align-items: flex-start; }

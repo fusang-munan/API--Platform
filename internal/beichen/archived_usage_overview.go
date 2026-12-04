@@ -63,7 +63,8 @@ func readArchivedUsage(ctx context.Context, tx *sql.Tx, provider uuid.UUID, star
 	rows, err := tx.QueryContext(ctx, `
 WITH observed AS (
  SELECT u.model,u.credential_id,`+archivedDebitSQL+` AS cost,
-   c.id AS call_id,coalesce(c.beichen_base_credits,c.beichen_credit_exact) AS base,
+   c.id AS call_id,CASE WHEN c.pricing_detail->>'amount_source' IS DISTINCT FROM 'insufficient_evidence_closed'
+     THEN coalesce(c.beichen_base_credits,c.beichen_credit_exact) END AS base,
    c.beichen_credit_exact AS charged`+archivedMatchesSQL+archivedDaySQL+`
 )
 SELECT model,credential_id,count(*),count(*) FILTER (WHERE call_id IS NULL),count(*)-count(cost),

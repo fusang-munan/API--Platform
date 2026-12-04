@@ -207,7 +207,7 @@ func TestGatewayErrorMessagesGiveChineseNextStep(t *testing.T) {
 		{http.StatusUnauthorized, "invalid_api_key", "申请密钥"},
 		{http.StatusForbidden, "forbidden", "核对该模型的授权"},
 		{http.StatusNotFound, "resource_not_found", "/v1"},
-		{http.StatusBadRequest, "model_not_allowed", "模型广场"},
+		{http.StatusBadRequest, "model_not_allowed", "模型申请"},
 	}
 	for _, test := range tests {
 		message := gatewayErrorMessage(test.status, test.code, "fallback")

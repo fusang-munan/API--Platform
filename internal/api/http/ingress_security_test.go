@@ -16,7 +16,7 @@ import (
 
 func TestSensitiveIngressRequiresHTTPS(t *testing.T) {
 	const control = "/api/v1/auth/refresh"
-	handler := NewServer(&controlplane.Service{}, nil, nil, dataplane.NewGateway(nil, nil, nil, nil, dataplane.Config{}),
+	handler := NewServer(&controlplane.Service{}, nil, nil, dataplane.NewGateway(nil, nil, nil, dataplane.Config{}),
 		HealthDependencies{}, Config{AllowLoopbackHTTP: true, TrustedHTTPSProxies: []netip.Prefix{netip.MustParsePrefix("172.30.10.4/32")}}).Handler()
 	for _, tc := range []struct {
 		name, method, target, peer string
@@ -98,7 +98,7 @@ func TestAuthCacheControlAndScopedKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gate := dataplane.NewGateway(nil, nil, nil, manager, dataplane.Config{})
+	gate := dataplane.NewGateway(nil, nil, manager, dataplane.Config{})
 	handler = NewServer(nil, manager, nil, gate, HealthDependencies{}, Config{}).Handler()
 	for path, status := range map[string]int{"/api/v1/me": 503, "/v1/models": 401, "/health/live": 200} {
 		req := httptest.NewRequest("GET", origin+path, nil)

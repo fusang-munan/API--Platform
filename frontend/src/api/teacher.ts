@@ -1,7 +1,8 @@
 import { del, get, page, patch, post, request } from './client'
 import type { BeichenModelAlias, BeichenModelAliasUpdate, BeichenRebindPlan } from './types'
-import type { BeichenWebsiteKeyInventory, PendingAuditReport } from './types'
-import type { MemberQuotaUpdate } from './types'
+import type { BeichenWebsiteKeyInventory } from './types'
+import { accessPageQuery, type ReviewReassignment } from './projectAccess'
+import type { KeyReview, LegacyProjectModelGrant, ModelReview, ProjectAccessAudit, TeacherMemberQuotaUpdate } from './types'
 import type { BeichenAccount, BeichenAccountLogin, BeichenBatchEnableResult, BeichenCapabilities, BeichenCrawlSummary, BeichenImport, BeichenModelPriceResult, BeichenModelPriceUpdate, BeichenModelUsage, BeichenOverview, BeichenPriceUpdate, BeichenProbeRun, BeichenProbes, BeichenReceiptPage, BeichenReconcile, BeichenUsageRange } from './types'
 import type { Application, Binding, BindingCreate, BindingRouteProbeEndpoint, BindingRouteProbeStep, BindingUpdate, MentorCandidate, Model, ModelCatalogPage, ModelCreate, ModelUpdate, Organization, OrganizationCreate, OrganizationUpdate, ProbeEndpoint, ProbeResponse, Project, ProjectBudget, ProjectBudgetUpdate, ProjectCreate, ProjectUpdate, Provider, ProviderCatalogSyncView, ProviderCreate, ProviderCredential, ProviderCredentialCreate, ProviderCredentialUpdate, ProviderUpdate, ProjectUsage, StudentAccount } from './types'
 interface BeichenPanelStatus { configured: boolean; group_id?: number; upstream_key_id?: number }
@@ -31,8 +32,22 @@ export const teacherAPI = {
   updateProjectBudget: (id: string, body: ProjectBudgetUpdate) => patch<ProjectBudget>(`/api/v1/teacher/project-budgets/${id}`, body),
   projectSpend: (query = '') => page<ProjectUsage[]>(`/api/v1/teacher/project-spend${query ? `?${query}` : ''}`),
   projectUsage: (id: string, month?: string) => get<ProjectUsage>(`/api/v1/teacher/projects/${id}/usage${month ? `?month=${month}` : ''}`),
-  updateMemberQuota: (project: string, user: string, body: MemberQuotaUpdate) =>
+  updateMemberQuota: (project: string, user: string, body: TeacherMemberQuotaUpdate) =>
     patch<void>(`/api/v1/teacher/projects/${encodeURIComponent(project)}/members/${encodeURIComponent(user)}/monthly-credit-quota`, body),
+  keyReviews: (before = '') => get<KeyReview[]>(`/api/v1/teacher/api-key-reviews?${accessPageQuery(before)}`),
+  keyReview: (id: string) => get<KeyReview>(`/api/v1/teacher/api-key-reviews/${id}`),
+  decideKeyReview: (id: string, action: 'approve' | 'reject', comment: string, monthlyCredits?: string) =>
+    post<void>(`/api/v1/teacher/api-key-reviews/${id}/${action}`, { comment, ...(monthlyCredits === undefined ? {} : { monthly_credits: monthlyCredits }) }),
+  reassignKeyReview: (id: string, body: ReviewReassignment) => post<void>(`/api/v1/teacher/api-key-reviews/${id}/reassign`, body),
+  modelReviews: (before = '') => get<ModelReview[]>(`/api/v1/teacher/model-reviews?${accessPageQuery(before)}`),
+  modelReview: (id: string) => get<ModelReview>(`/api/v1/teacher/model-reviews/${id}`),
+  decideModelReview: (id: string, action: 'approve' | 'reject', comment: string) =>
+    post<void>(`/api/v1/teacher/model-reviews/${id}/${action}`, { comment }),
+  reassignModelReview: (id: string, body: ReviewReassignment) => post<void>(`/api/v1/teacher/model-reviews/${id}/reassign`, body),
+  projectAccessAudits: (id: string, before = '') =>
+    get<ProjectAccessAudit[]>(`/api/v1/teacher/projects/${id}/access-audits?${accessPageQuery(before)}`),
+  legacyProjectModelGrants: (id: string, before = '') =>
+    get<LegacyProjectModelGrant[]>(`/api/v1/teacher/projects/${id}/legacy-model-grants?${accessPageQuery(before)}`),
   createProject: (body: ProjectCreate) => post<Project>('/api/v1/teacher/projects', body),
   updateProject: (id: string, body: ProjectUpdate) => patch<Project>(`/api/v1/teacher/projects/${id}`, body),
   mentorApplications: (status = 'pending') => get<Application[]>(`/api/v1/teacher/mentor-project-applications?status=${status}`),
@@ -80,16 +95,12 @@ export const teacherAPI = {
     const query = new URLSearchParams({ range, ...(providerID ? { provider_id: providerID } : {}) })
     return get<BeichenModelUsage>(`/api/v1/teacher/model-usage?${query}`)
   },
-  pendingAudit: (id: string, body: { apply: false; limit: number; offset?: number } | { apply: true; limit: number; offset?: number; preview_token: string }) =>
-    post<PendingAuditReport>(`/api/v1/teacher/providers/${encodeURIComponent(id)}/beichen/pending-audit`, body),
-  resolveTerminalPending: (id: string) =>
-    post<{ resolved: number; errors: number }>(`/api/v1/teacher/providers/${encodeURIComponent(id)}/beichen/resolve-terminal-pending`, { confirm: true }),
   beichenReconciliation: (id: string, range: BeichenUsageRange,
-    options?: { unmatchedScope?: 'observed' | 'comparable'; unmatchedCursor?: string }) => {
+    options?: { unmatchedScope?: 'observed' | 'comparable'; unmatchedCursor?: string; signal?: AbortSignal }) => {
     const query = new URLSearchParams({ range })
     if (options?.unmatchedScope) query.set('unmatched_scope', options.unmatchedScope)
     if (options?.unmatchedCursor) query.set('unmatched_cursor', options.unmatchedCursor)
-    return get<BeichenReconcile>(`/api/v1/teacher/providers/${encodeURIComponent(id)}/beichen/reconciliation?${query}`)
+    return request<BeichenReconcile>(`/api/v1/teacher/providers/${encodeURIComponent(id)}/beichen/reconciliation?${query}`, { signal: options?.signal })
   },
   syncBeichen: (id: string, credentialId?: string) =>
     post<{ synced: boolean }>(`/api/v1/teacher/providers/${id}/beichen/sync`, credentialId ? { credential_id: credentialId } : undefined),

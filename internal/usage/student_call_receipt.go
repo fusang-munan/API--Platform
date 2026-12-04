@@ -65,14 +65,17 @@ const studentCallReceiptSQL = `
 	         WHEN c.beichen_state='reserved' THEN 'pending'
 	         WHEN c.beichen_state='released' THEN 'released'
 	         ELSE c.billing_state END,
-	       CASE WHEN c.beichen_state='charged' OR (c.beichen_state IS NULL AND c.billing_state='charged')
+	       CASE WHEN c.pricing_detail->>'amount_source'='` + insufficientEvidence + `' THEN '` + insufficientEvidence + `'
+	         WHEN c.beichen_state='charged' OR (c.beichen_state IS NULL AND c.billing_state='charged')
 	         THEN COALESCE(c.beichen_base_source,'legacy') END,
-	       COALESCE(c.beichen_review_reason,c.usage_reason),
+	       CASE WHEN c.pricing_detail->>'amount_source'='` + insufficientEvidence + `' THEN '` + insufficientEvidence + `'
+	         ELSE COALESCE(c.beichen_review_reason,c.usage_reason) END,
 	       CASE WHEN c.beichen_state='charged' OR (c.beichen_state IS NULL AND c.billing_state='charged') THEN 'completed'
 	         WHEN c.beichen_state='pending_review' THEN 'automatic'
 	         ELSE 'none' END,
 	       trim_scale(` + beichenBaseCreditsSQL + `)::text,
-	       coalesce(` + beichenBaseSourceSQL + `,CASE WHEN c.beichen_state='charged' THEN 'legacy' END),
+	       coalesce(` + beichenBaseSourceSQL + `,CASE WHEN c.beichen_state='charged'
+	         AND c.pricing_detail->>'amount_source' IS DISTINCT FROM '` + insufficientEvidence + `' THEN 'legacy' END),
 	       coalesce(c.beichen_school_multiplier,1)::text,c.usage_state,c.pricing_detail->>'amount_source',c.usage_reason,
 	       parts.input_tokens::text,parts.output_tokens::text,parts.cache_read_tokens::text,
 	       parts.cache_write_tokens::text,token_evidence.known_total::text

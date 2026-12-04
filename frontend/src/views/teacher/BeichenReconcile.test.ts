@@ -1,24 +1,17 @@
-import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { BeichenReconcile as ReconcileData, BeichenReconcileSide, BeichenUsageRange, Provider } from '../../api/types'
+import type { BeichenReconcile as ReconcileData, BeichenReconcileSide, BeichenUsageRange } from '../../api/types'
 import { creditsToYuan } from '../../utils/credits'
 import { APIError } from '../../api/client'
 import CompareBars from '../../components/CompareBars.vue'
 import BeichenReconcile from './BeichenReconcile.vue'
-import TeacherProviders from './TeacherProviders.vue'
 
 const mocks = vi.hoisted(() => ({
   reconciliation: vi.fn(),
-  pendingAudit: vi.fn(),
-  resolveTerminalPending: vi.fn(),
-  providers: vi.fn(),
   charts: [] as Array<{ setOption: ReturnType<typeof vi.fn>; resize: ReturnType<typeof vi.fn>; dispose: ReturnType<typeof vi.fn> }>,
 }))
 vi.mock('../../api/teacher', () => ({ teacherAPI: {
   beichenReconciliation: mocks.reconciliation,
-  pendingAudit: mocks.pendingAudit,
-  resolveTerminalPending: mocks.resolveTerminalPending,
-  providers: mocks.providers,
 } }))
 vi.mock('echarts/core', () => ({
   use: vi.fn(),
@@ -140,6 +133,13 @@ function mountView() {
   return view
 }
 
+async function openModels(view: VueWrapper) {
+  const disclosure = view.get('details.model-reconciliation')
+  const element = disclosure.element as HTMLDetailsElement
+  element.open = true
+  await disclosure.trigger('toggle')
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void
   let reject!: (error: Error) => void
@@ -173,10 +173,9 @@ it('用公开日账对账时保留 USD 金额、来源和模型覆盖率', async
   expect(amount.attributes('data-source')).toBe('key_usage')
   expect(view.get('.model-details tbody').text()).toContain('0.0032 USD')
   expect(view.get('.key-details tbody').text()).toContain('0.004670784 USD')
-  expect(view.get('.key-details tbody').text()).toContain('官网 Key 41、42')
-  expect(view.get('.key-details details').text()).toContain('官网 Key 41 · 12 笔 · 0.0032 USD')
-  expect(view.get('.key-details details').text()).toContain('官网 Key 42 · 1 笔 · 0.001470784 USD')
-  expect(view.get('[aria-label="日账覆盖"]').text()).toContain('1 / 2（50%）')
+  expect(view.get('.key-details tbody').text()).toContain('官网 Key 41 · 12 笔 · 0.0032 USD')
+  expect(view.get('.key-details tbody').text()).toContain('官网 Key 42 · 1 笔 · 0.001470784 USD')
+  expect(view.get('[aria-label="范围与覆盖"]').text()).toContain('1 / 2（50%）')
   expect(button(view, '金额对比').attributes('disabled')).toBeDefined()
 })
 
@@ -199,13 +198,11 @@ it('USD 与北辰余额单位分项展示，不生成混合合计', async () => 
   expect(amount.text()).toContain('3.5346 USD')
   expect(amount.text()).toContain('0.25 CNY')
   expect(amount.text()).not.toContain('3.7846')
-  expect(view.text()).toContain('当前区间差额不可比')
+  expect(view.get('[aria-label="金额与可比状态"]').text()).toContain('差额不可比')
 })
 
 beforeEach(() => {
   mocks.reconciliation.mockReset().mockImplementation(async (_id: string, range: BeichenUsageRange) => response(range))
-  mocks.pendingAudit.mockReset()
-  mocks.providers.mockReset().mockResolvedValue([])
   mocks.charts.length = 0
   observers = []
   vi.stubGlobal('ResizeObserver', class {
@@ -223,17 +220,18 @@ afterEach(() => {
 })
 
 describe('北辰区间对账', () => {
-  it('默认读取总计，显示五项汇总、积分折合金额和按渠道明细', async () => {
+  it('默认读取总计，依次显示覆盖、两侧各自笔数和 Token、金额、模型及逐笔', async () => {
     const view = mountView()
     expect(view.get('[role="status"]').text()).toContain('正在读取北辰对账')
     await flushPromises()
-    expect(mocks.reconciliation).toHaveBeenCalledWith('beichen', 'all', { unmatchedScope: 'observed' })
+    expect(mocks.reconciliation).toHaveBeenCalledWith('beichen', 'all', { unmatchedScope: 'observed', signal: expect.any(AbortSignal) })
     expect(button(view, '总计').attributes('aria-pressed')).toBe('true')
     expect(view.get('[data-kpi="local-tokens"] strong').text()).toBe('3,000')
+    expect(view.get('[data-kpi="local-tokens"]').text()).toContain('已记录 1 笔')
     const upstream = view.get('[data-kpi="upstream-tokens"]')
-    expect(upstream.get('span').text()).toBe('北辰 Token 总量')
+    expect(upstream.get('span').text()).toBe('北辰账单')
     expect(upstream.get('strong').text()).toBe('2,000')
-    expect(upstream.get('small').text()).toBe('北辰回报 4 笔调用')
+    expect(upstream.text()).toContain('已观察 4 笔')
     expect(view.get('[data-kpi="student-yuan"] strong').text()).toBe('1.65')
     expect(view.get('[data-kpi="student-yuan"] small').text()).toContain('165 积分 ÷ 100 = 1.65 元')
     expect(view.get('[data-kpi="actual-yuan"] strong').text()).toBe('1.25')
@@ -243,7 +241,16 @@ describe('北辰区间对账', () => {
     expect(view.get('.model-details tbody').text()).toContain('1.05 积分')
     expect(view.text()).toContain('全部已记录数据')
     expect(view.text()).toContain('基础成本 1.5 元（北辰余额单位）')
-    expect(view.get('[aria-label="日账覆盖"]').text()).toContain('差额率 24.2%')
+    expect(view.get('[aria-label="金额与可比状态"]').text()).toContain('差额率 24.2%')
+    const ordered = ['[aria-label="范围与覆盖"]', '[aria-label="两侧 Token 与笔数"]', '[aria-label="金额与可比状态"]',
+      '.model-details', '.key-details', '[aria-label="尚未关联到已验证扣款的北辰流水"]', '[aria-label="近期逐笔对账"]']
+    const sections = view.findAll(ordered.join(', ')).map(section => section.element)
+    expect(sections).toEqual(ordered.map(selector => view.get(selector).element))
+    const tokens = view.get('[aria-label="两侧 Token 与笔数"]')
+    expect(tokens.text()).toContain('汇总 Token 也不能直接相减')
+    expect(tokens.findAll('[data-kpi]')).toHaveLength(2)
+    expect(view.get('[aria-label="对账结论"]').text()).toContain('金额差额 +0.4')
+    expect(view.find('details[open]').exists()).toBe(false)
   })
 
   it('切换当天和本月时重新请求并显示北京时间区间', async () => {
@@ -251,13 +258,13 @@ describe('北辰区间对账', () => {
     await flushPromises()
     await button(view, '当天').trigger('click')
     await flushPromises()
-    expect(mocks.reconciliation).toHaveBeenLastCalledWith('beichen', 'day', { unmatchedScope: 'observed' })
+    expect(mocks.reconciliation).toHaveBeenLastCalledWith('beichen', 'day', { unmatchedScope: 'observed', signal: expect.any(AbortSignal) })
     expect(button(view, '当天').attributes('aria-pressed')).toBe('true')
     expect(view.text()).toContain('2026-11-20 起')
     expect(view.text()).toContain('截至 2026-11-21 00:00')
     await button(view, '本月').trigger('click')
     await flushPromises()
-    expect(mocks.reconciliation).toHaveBeenLastCalledWith('beichen', 'month', { unmatchedScope: 'observed' })
+    expect(mocks.reconciliation).toHaveBeenLastCalledWith('beichen', 'month', { unmatchedScope: 'observed', signal: expect.any(AbortSignal) })
     expect(button(view, '本月').attributes('aria-pressed')).toBe('true')
   })
 
@@ -267,6 +274,7 @@ describe('北辰区间对账', () => {
     const view = mountView()
     await button(view, '当天').trigger('click')
     await flushPromises()
+    expect(mocks.reconciliation.mock.calls[0][2].signal.aborted).toBe(true)
     old.resolve({ ...response(), totals: { ...response().totals, local: side(9999) } })
     await flushPromises()
     expect(view.get('[data-kpi="local-tokens"] strong').text()).toBe('3,000')
@@ -287,7 +295,7 @@ describe('北辰区间对账', () => {
     const next = deferred<ReconcileData>()
     mocks.reconciliation.mockReturnValueOnce(next.promise)
     await view.setProps({ providerId: 'another' })
-    expect(mocks.reconciliation).toHaveBeenLastCalledWith('another', 'all', { unmatchedScope: 'observed' })
+    expect(mocks.reconciliation).toHaveBeenLastCalledWith('another', 'all', { unmatchedScope: 'observed', signal: expect.any(AbortSignal) })
     expect(view.find('[data-kpi="local-tokens"]').exists()).toBe(false)
     next.resolve(response())
     await flushPromises()
@@ -297,6 +305,7 @@ describe('北辰区间对账', () => {
   it('同名模型按渠道分行，区分双方和单边记录', async () => {
     const view = mountView()
     await flushPromises()
+    await openModels(view)
     const rows = view.findAll('.model-details tbody tr')
     expect(rows.map(row => row.get('.status-pill').text())).toEqual(['两边均有记录', '仅本地有记录', '仅北辰有记录'])
     expect(rows[0].get('th').text()).toBe('同名模型测试渠道')
@@ -328,32 +337,54 @@ describe('北辰区间对账', () => {
     mocks.reconciliation.mockResolvedValueOnce(result)
     const view = mountView()
     await flushPromises()
-    const card = view.get('[aria-label="日账覆盖"]')
-    const [completeDays, channelDays] = card.findAll('dl > div')
-    expect(completeDays.get('dt').text()).toBe('完整账日')
+    const card = view.get('[aria-label="范围与覆盖"]')
+    const [channelDays, completeDays] = card.findAll('dl > div')
+    expect(completeDays.get('dt').text()).toBe('渠道均已同步的日期')
     expect(completeDays.get('dd').text()).toContain('1 天')
-    expect(channelDays.get('dt').text()).toBe('渠道账日')
+    expect(channelDays.get('dt').text()).toContain('渠道账日')
     expect(channelDays.get('dd').text()).toContain('2 / 12')
     const coverage = card.text()
     expect(coverage).toContain('部分同步')
     expect(coverage).toContain('2026-11-10')
     expect(coverage).toContain('2026-11-19')
-    expect(coverage).not.toContain('可逐笔关联')
-    expect(coverage).toContain('当前区间差额不可比')
+    expect(coverage).toContain('可逐笔关联 7 笔，其中本地 Token 四项完整 5 笔')
+    expect(view.get('[aria-label="金额与可比状态"]').text()).toContain('部分账日尚未同步')
     expect(coverage).not.toContain('%')
     expect(coverage).not.toContain('差额率')
-    expect(coverage).toContain('不能统一按 1.10 倍推算差额')
-    const calls = view.get('[aria-label="调用核对"]').text()
-    expect(calls).toContain('可逐笔关联 7 笔，其中本地 Token 完整 5 笔')
-    expect(calls).toContain('待核账请求 3 笔')
+    expect(view.get('[aria-label="金额与可比状态"]').text()).toContain('不能统一按 1.10 倍推算差额')
+    const calls = card.get('.coverage-facts').text()
+    expect(calls).not.toContain('待核账请求')
     expect(calls).toContain('无报价调用 2 笔')
-    expect(view.get('[data-kpi="margin-yuan"] strong').text()).toBe('不可比')
-    expect(view.findAll('[data-label="差额"]').map(cell => cell.text())).toEqual(Array(4).fill('不可比'))
+    expect(view.get('[data-kpi="margin-yuan"] strong').text()).toBe('差额不可比')
+    expect(view.findAll('[data-label="金额差额"]').map(cell => cell.text())).toEqual(Array(4).fill('不可比'))
+  })
+
+  it('区分同步齐全的自然日和严格视图实际纳入的日期', async () => {
+    const result = response()
+    const eligibleDates = ['2026-11-19']
+    result.coverage.covered_dates = ['2026-11-19', '2026-11-20']
+    result.coverage.comparable_days = 2
+    result.coverage.eligible_dates = eligibleDates
+    result.comparable_only = {
+      coverage: { ...result.coverage, covered_dates: eligibleDates, comparable_days: 1 },
+      totals: result.totals, models: result.models, keys: result.keys,
+    }
+    mocks.reconciliation.mockResolvedValueOnce(result).mockResolvedValueOnce({ ...result, unmatched_scope: 'comparable' })
+    const view = mountView()
+    await flushPromises()
+    const card = view.get('[aria-label="范围与覆盖"]')
+    expect(card.findAll('dd')[1].text()).toBe('2 天')
+    expect(card.text()).toContain('渠道均已同步的日期 2026-11-19、2026-11-20')
+    await button(view, '仅完整可比账日').trigger('click')
+    await flushPromises()
+    expect(card.findAll('dd')[1].text()).toBe('1 天')
+    expect(card.text()).toContain('纳入严格汇总的账日（1 天）2026-11-19')
   })
 
   it('在柱状图下方按模型显示两侧的 Token 百分比和差额', async () => {
     const view = mountView()
     await flushPromises()
+    await openModels(view)
     const donuts = view.findAllComponents({ name: 'CreditDonut' })
     expect(donuts).toHaveLength(2)
     expect(donuts[0].props('segments')[0].displayValue).toBe('66.7%')
@@ -368,7 +399,7 @@ describe('北辰区间对账', () => {
     expect(first.get('[data-label="北辰占比"].numeric-cell').text()).toBe('90%')
     expect(third.get('[data-label="本地占比"].numeric-cell').text()).toBe('—')
     expect(third.get('[data-label="北辰占比"].numeric-cell').text()).toBe('10%')
-    expect(first.get('[data-label="差额"].numeric-cell').text()).toBe('+0.1')
+    expect(first.get('[data-label="金额差额"].numeric-cell').text()).toBe('+0.1')
   })
 
   it('学校承担区分超限金额、未触顶和历史未统计', async () => {
@@ -383,12 +414,13 @@ describe('北辰区间对账', () => {
     expect(view.get('.key-details thead').text()).toContain('学校承担')
     expect(view.findAll('.model-details [data-label="学校承担"].numeric-cell').map(cell => cell.text())).toEqual(['0.00000000000001', '未触顶', '未统计'])
     expect(view.get('.key-details [data-label="学校承担"].numeric-cell').text()).toBe('0.00000000000001')
-    expect(view.text()).toContain('学校承担只统计超过学生额度上限的部分')
+    expect(view.text()).toContain('学校承担含超过学生额度上限的部分和关账后核实的成本')
   })
 
   it('金额切换使用元，不重复将后端金额除以一百', async () => {
     const view = mountView()
     await flushPromises()
+    await openModels(view)
     expect(view.getComponent(CompareBars).props('left')).toEqual([2000, 1000, null])
     expect(view.getComponent(CompareBars).props('right')).toEqual([1800, null, 200])
     await button(view, '金额对比').trigger('click')
@@ -398,7 +430,7 @@ describe('北辰区间对账', () => {
     expect(bars.props('right')).toEqual([1, null, 0.25])
     expect(view.get('table.bars-data caption').text()).toContain('学生已扣与北辰实扣')
     expect(view.get('table.bars-data tbody').text()).toContain('0.25')
-    await button(view, 'Token 对比').trigger('click')
+    await button(view, '各侧 Token').trigger('click')
     expect(bars.props('unit')).toBe('Token')
     expect(mocks.reconciliation).toHaveBeenCalledTimes(1)
   })
@@ -407,12 +439,14 @@ describe('北辰区间对账', () => {
     const result = response()
     result.models[0].local = side()
     result.models[0].upstream = side()
-    const incomplete = side(0, '55', { completeness: 'missing', charged_tokens_missing_calls: 1, tokens_missing: 37 })
+    const incomplete = side(0, '55', { completeness: 'missing', charged_tokens_missing_calls: 1 })
     result.models[1] = { ...result.models[1], match_status: 'matched', local: incomplete, upstream: side(100) }
-    result.totals.local = { ...incomplete, requests: 2, completeness: 'partial' }
+    result.totals.local = { ...incomplete, requests: 2 }
+    result.totals.upstream = side(0, '0', { completeness: 'partial' })
     mocks.reconciliation.mockResolvedValueOnce(result)
     const view = mountView()
     await flushPromises()
+    await openModels(view)
     expect(view.getComponent(CompareBars).props('left')).toEqual([0, null, null])
     expect(view.getComponent(CompareBars).props('right')).toEqual([0, 100, 200])
     const [reported, missing] = view.findAll('.model-details tbody tr')
@@ -420,22 +454,30 @@ describe('北辰区间对账', () => {
     expect(missing.get('[data-label="本地 Token"]').text()).toBe('—')
     expect(missing.get('[data-label="记录情况"]').text()).toContain('已扣款但 Token 不完整 1 笔')
     expect(view.get('[data-kpi="local-tokens"] strong').text()).toBe('—')
-    expect(view.get('[aria-label="调用核对"]').text()).toContain('已计入本地总量、待归类 37 Token')
+    expect(view.get('[data-kpi="upstream-tokens"] strong').text()).toBe('0')
+    expect(view.get('[data-kpi="upstream-tokens"]').text()).toContain('已知 Token 小计')
+    expect(view.get('[data-kpi="upstream-tokens"]').text()).toContain('Token 部分回报')
   })
 
-  it('407,505 个待归类 Token 已含在 598,363 中，待核账请求单独计数', async () => {
+  it('407,505 个待归类 Token 已含在 598,363 中', async () => {
     const result = response()
     result.totals.local = side(598363, '0', {
       input_tokens: 190858, tokens_missing: 407505, completeness: 'partial',
     })
     result.coverage.pending_calls = 15
-    mocks.reconciliation.mockResolvedValueOnce(result)
+    const previous = response()
+    previous.totals.local = side(37, '0', { tokens_missing: 37, completeness: 'partial' })
+    mocks.reconciliation.mockResolvedValueOnce(previous).mockResolvedValueOnce(result)
     const view = mountView()
     await flushPromises()
+    expect(view.get('[data-kpi="local-tokens"] strong').text()).toBe('37')
+    expect(view.get('[data-kpi="local-tokens"]').text()).toContain('已计入本地总量、待归类 37 Token')
+    await button(view, '刷新对账').trigger('click')
+    await flushPromises()
     expect(view.get('[data-kpi="local-tokens"] strong').text()).toBe('598,363')
-    const calls = view.get('[aria-label="调用核对"]')
-    expect(calls.get('p').text()).toBe('已计入本地总量、待归类 407,505 Token。')
-    expect(calls.get('.coverage-facts').text()).toContain('待核账请求 15 笔')
+    const local = view.get('[data-kpi="local-tokens"]')
+    expect(local.text()).toContain('已计入本地总量、待归类 407,505 Token。')
+    expect(view.get('.coverage-facts').text()).not.toContain('待核账请求')
   })
 
   it('按所选账日同时切换汇总、模型和未关联流水，并保留未知与零', async () => {
@@ -460,19 +502,21 @@ describe('北辰区间对账', () => {
     mocks.reconciliation.mockResolvedValueOnce(result).mockResolvedValueOnce(strictResult).mockResolvedValueOnce(result)
     const view = mountView()
     await flushPromises()
-    const card = view.get('[aria-label="北辰有、本地无"]')
+    const card = view.get('[aria-label="尚未关联到已验证扣款的北辰流水"]')
     expect(card.findAll('tbody tr')).toHaveLength(2)
     await button(view, '仅完整可比账日').trigger('click')
     await flushPromises()
-    expect(mocks.reconciliation).toHaveBeenLastCalledWith('beichen', 'all', { unmatchedScope: 'comparable' })
+    expect(mocks.reconciliation).toHaveBeenLastCalledWith('beichen', 'all', { unmatchedScope: 'comparable', signal: expect.any(AbortSignal) })
     expect(card.findAll('tbody tr')).toHaveLength(1)
     expect(card.get('tbody').text()).toContain('2026-11-19 23:59:59')
     expect(card.get('[data-label="输出"]').text()).toBe('—')
     expect(card.get('[data-label="缓存读"]').text()).toBe('0')
     expect(card.findAll('[data-label="本地关联"]')[0].text()).toBe('唯一认领 · 本地待核')
     expect(view.get('[data-kpi="local-tokens"] strong').text()).toBe('150')
+    expect(view.get('[aria-label="两侧 Token 与笔数"]').text()).toContain('即使账日完整，汇总 Token 也不能直接相减')
+    expect(view.get('[data-kpi="margin-yuan"] strong').text()).toBe('+0.4')
     expect(view.findAll('.model-details tbody tr')).toHaveLength(1)
-    expect(view.get('[aria-label="调用核对"]').text()).toContain('待核账请求 0 笔')
+    expect(view.get('.coverage-facts').text()).not.toContain('待核账请求')
     await button(view, '全部已观察').trigger('click')
     await flushPromises()
     expect(card.findAll('tbody tr')).toHaveLength(2)
@@ -484,19 +528,19 @@ describe('北辰区间对账', () => {
     mocks.reconciliation.mockResolvedValueOnce(first).mockResolvedValueOnce(second).mockResolvedValueOnce(first)
     const view = mountView()
     await flushPromises()
-    const card = view.get('[aria-label="北辰有、本地无"]')
+    const card = view.get('[aria-label="尚未关联到已验证扣款的北辰流水"]')
     expect(card.findAll('tbody tr')).toHaveLength(50)
     expect(card.get('caption').text()).toContain('已归档未关联 51 笔')
     await card.findAll('button').find(item => item.text() === '下一页')!.trigger('click')
     await flushPromises()
     expect(mocks.reconciliation).toHaveBeenLastCalledWith('beichen', 'all', {
-      unmatchedScope: 'observed', unmatchedCursor: 'next-page',
+      unmatchedScope: 'observed', unmatchedCursor: 'next-page', signal: expect.any(AbortSignal),
     })
     expect(card.findAll('tbody tr')).toHaveLength(1)
     expect(card.get('tbody').text()).toContain('51')
     await card.findAll('button').find(item => item.text() === '上一页')!.trigger('click')
     await flushPromises()
-    expect(mocks.reconciliation).toHaveBeenLastCalledWith('beichen', 'all', { unmatchedScope: 'observed' })
+    expect(mocks.reconciliation).toHaveBeenLastCalledWith('beichen', 'all', { unmatchedScope: 'observed', signal: expect.any(AbortSignal) })
     expect(card.findAll('tbody tr')).toHaveLength(50)
   })
 
@@ -517,12 +561,12 @@ describe('北辰区间对账', () => {
     await button(view, '下一页').trigger('click')
     await flushPromises()
     expect(mocks.reconciliation).toHaveBeenLastCalledWith('beichen', 'month', {
-      unmatchedScope: 'observed', unmatchedCursor: 'month-next',
+      unmatchedScope: 'observed', unmatchedCursor: 'month-next', signal: expect.any(AbortSignal),
     })
     oldPage.resolve(response())
     await flushPromises()
     expect(view.get('[aria-label="未关联流水翻页"]').text()).toContain('第 2 / 2 页')
-    expect(view.get('[aria-label="北辰有、本地无"] tbody').text()).toContain('51')
+    expect(view.get('[aria-label="尚未关联到已验证扣款的北辰流水"] tbody').text()).toContain('51')
   })
 
   it('下一页失败后重试同一个游标，之后仍可回上一页', async () => {
@@ -540,14 +584,59 @@ describe('北辰区间对账', () => {
     await button(view, '重试本页').trigger('click')
     await flushPromises()
     expect(mocks.reconciliation).toHaveBeenLastCalledWith('beichen', 'all', {
-      unmatchedScope: 'observed', unmatchedCursor: 'next-page',
+      unmatchedScope: 'observed', unmatchedCursor: 'next-page', signal: expect.any(AbortSignal),
     })
     expect(view.get('[aria-label="未关联流水翻页"]').text()).toContain('第 2 / 2 页')
     expect(view.find('[role="alert"]').exists()).toBe(false)
     await button(view, '上一页').trigger('click')
     await flushPromises()
-    expect(mocks.reconciliation).toHaveBeenLastCalledWith('beichen', 'all', { unmatchedScope: 'observed' })
+    expect(mocks.reconciliation).toHaveBeenLastCalledWith('beichen', 'all', { unmatchedScope: 'observed', signal: expect.any(AbortSignal) })
     expect(view.get('[aria-label="未关联流水翻页"]').text()).toContain('第 1 / 2 页')
+  })
+
+  it('分页位置失效后从第一页同时刷新归档和汇总', async () => {
+    const first = firstUnmatchedPage('outdated-cursor')
+    const refreshed = firstUnmatchedPage('current-cursor')
+    refreshed.totals.local.tokens = 3_100
+    mocks.reconciliation.mockResolvedValueOnce(first)
+      .mockRejectedValueOnce(new APIError('', 400, 'VALIDATION_ERROR'))
+      .mockResolvedValueOnce(refreshed)
+    const view = mountView()
+    await flushPromises()
+    await button(view, '下一页').trigger('click')
+    await flushPromises()
+    expect(view.get('[role="alert"]').text()).toContain('分页位置已失效')
+    expect(button(view, '下一页').attributes('disabled')).toBeDefined()
+    await button(view, '从第一页刷新').trigger('click')
+    await flushPromises()
+    expect(mocks.reconciliation).toHaveBeenLastCalledWith('beichen', 'all', { unmatchedScope: 'observed', signal: expect.any(AbortSignal) })
+    expect(view.get('[aria-label="未关联流水翻页"]').text()).toContain('第 1 / 2 页')
+    expect(view.get('[data-kpi="local-tokens"] strong').text()).toBe('3,100')
+    expect(button(view, '下一页').attributes('disabled')).toBeUndefined()
+  })
+
+  it.each([
+    new APIError('', 401, 'UNAUTHORIZED'),
+    new APIError('', 403, 'FORBIDDEN'),
+    new APIError('', 409, 'SESSION_CHANGED'),
+  ])('翻页发生权限或会话错误时撤下旧逐笔，重试从第一页开始（$code）', async denial => {
+    const first = firstUnmatchedPage('next-page')
+    first.pending_settlement = workerStatus('running', 1)
+    mocks.reconciliation.mockResolvedValueOnce(first).mockRejectedValueOnce(denial).mockResolvedValueOnce(first)
+    const view = mountView()
+    await flushPromises()
+    const card = view.get('[aria-label="尚未关联到已验证扣款的北辰流水"]')
+    expect(card.findAll('tbody tr')).toHaveLength(50)
+    await button(view, '下一页').trigger('click')
+    await flushPromises()
+    expect(card.find('tbody').exists()).toBe(false)
+    expect(view.find('[aria-label="自动结算状态"]').exists()).toBe(false)
+    expect(card.get('[role="alert"]').text()).toContain('重试本页')
+    expect(view.get('[data-kpi="local-tokens"] strong').text()).toBe('3,000')
+    await button(view, '重试本页').trigger('click')
+    await flushPromises()
+    expect(mocks.reconciliation).toHaveBeenLastCalledWith('beichen', 'all', { unmatchedScope: 'observed', signal: expect.any(AbortSignal) })
+    expect(card.findAll('tbody tr')).toHaveLength(50)
   })
 
   it('严格视图读取中或失败时不显示空态，重试成功后才显示', async () => {
@@ -558,7 +647,7 @@ describe('北辰区间对账', () => {
       .mockResolvedValueOnce({ ...response(), unmatched_scope: 'comparable' })
     const view = mountView()
     await flushPromises()
-    const card = view.get('[aria-label="北辰有、本地无"]')
+    const card = view.get('[aria-label="尚未关联到已验证扣款的北辰流水"]')
     await button(view, '仅完整可比账日').trigger('click')
     expect(card.get('[role="status"]').text()).toContain('读取未关联流水中')
     expect(card.text()).not.toContain('暂无未关联记录')
@@ -568,7 +657,7 @@ describe('北辰区间对账', () => {
     expect(card.text()).not.toContain('暂无未关联记录')
     await button(view, '重试本页').trigger('click')
     await flushPromises()
-    expect(mocks.reconciliation).toHaveBeenLastCalledWith('beichen', 'all', { unmatchedScope: 'comparable' })
+    expect(mocks.reconciliation).toHaveBeenLastCalledWith('beichen', 'all', { unmatchedScope: 'comparable', signal: expect.any(AbortSignal) })
     expect(card.text()).toContain('暂无未关联记录')
   })
 
@@ -580,20 +669,22 @@ describe('北辰区间对账', () => {
     await flushPromises()
     await button(view, '仅完整可比账日').trigger('click')
     await flushPromises()
-    expect(view.text()).toContain('当前范围无完整可比账日，差额不可比')
+    expect(view.text()).toContain('当前范围无完整可比账日，金额差额不可比')
     expect(view.get('details').text()).toContain('2026-11-20 · 账日尚未结束、金额单位不可比')
     expect(view.find('[data-kpi="margin-yuan"]').exists()).toBe(false)
   })
 
-  it('展示被隔离的坏行及稳定原因码，合法金额保持不受影响', async () => {
+  it('首屏提示坏行隔离，覆盖详情用中文解释原因', async () => {
     const result = response()
     result.coverage.rejected_rows = 1
     result.coverage.rejection_reasons = ['invalid_actual_cost']
     mocks.reconciliation.mockResolvedValueOnce(result)
     const view = mountView()
     await flushPromises()
-    expect(view.text()).toContain('已隔离 1 条畸形官网流水')
-    expect(view.text()).toContain('invalid_actual_cost')
+    expect(view.get('[aria-label="对账结论"]').text()).toContain('已隔离 1 条异常流水')
+    expect(view.get('[aria-label="范围与覆盖"]').text()).toContain('实扣金额格式无效')
+    expect(view.text()).not.toContain('invalid_actual_cost')
+    expect(view.get('[data-kpi="actual-yuan"] strong').text()).toBe('1.25')
   })
 
   it('小于一积分的扣费正确换算为元，负差额使用红色', async () => {
@@ -622,14 +713,16 @@ describe('北辰区间对账', () => {
     expect(view.find('[data-kpi="local-tokens"]').exists()).toBe(true)
   })
 
-  it('空记录给出先同步后刷新的指引，未知金额保留空值', async () => {
+  it('空记录保留刷新入口和账日详情，未知金额保留空值', async () => {
     mocks.reconciliation.mockResolvedValueOnce(emptyResponse())
     const view = mountView()
     await flushPromises()
     expect(view.text()).toContain('当前范围暂无对账记录')
-    expect(view.get('[role="status"]').text()).toContain('先到「查看模型」同步北辰数据，完成后返回并点击「刷新对账」')
+    expect(button(view, '刷新对账').exists()).toBe(true)
+    expect(view.get('details summary').text()).toBe('账日范围与覆盖')
     expect(view.get('[data-kpi="local-tokens"] strong').text()).toBe('0')
-    expect(view.get('[data-kpi="margin-yuan"] strong').text()).toBe('不可比')
+    expect(view.get('[data-kpi="upstream-tokens"] strong').text()).toBe('—')
+    expect(view.get('[data-kpi="margin-yuan"] strong').text()).toBe('差额不可比')
     expect(view.text()).toContain('暂无已同步账日')
     expect(mocks.charts).toHaveLength(0)
   })
@@ -674,137 +767,70 @@ describe('分组柱状图', () => {
   })
 })
 
-describe('供应商行集成', () => {
-  const provider: Provider = {
-    id: 'beichen', name: '北辰', base_url: 'https://api.beichenapi.com', status: 'active', credential_configured: true, created_at: '', updated_at: '',
-    credentials: [
-      { id: 'channel-1', provider_id: 'beichen', label: '测试一', status: 'active', credential_configured: true, created_at: '', updated_at: '' },
-      { id: 'channel-2', provider_id: 'beichen', label: '测试二', status: 'inactive', credential_configured: true, created_at: '', updated_at: '' },
-    ],
-    last_catalog_sync: { provider_id: 'beichen', provider_name: '北辰', synced: 12, synced_at: '2026-11-20T09:00:00Z' },
+function workerStatus(state: NonNullable<ReconcileData['pending_settlement']>['state'] = 'running',
+  pending = 0): NonNullable<ReconcileData['pending_settlement']> {
+  return {
+    state, pending_calls: pending, overdue_calls: 0, retrying_calls: 0, window_seconds: 72 * 3600,
+    terminal_policy_paused: false, next_retry_at: null, last_scan_at: '2026-11-20T04:00:00Z',
   }
-  function mountProviders() {
-    const view = mount(TeacherProviders, { global: { stubs: {
-      AppDialog: { props: ['open'], template: '<div><slot v-if="open" /></div>' },
-      BeichenSchoolModels: { template: '<p>模型面板</p>' },
-    } } })
-    wrappers.push(view)
-    return view
-  }
+}
 
-  it('概览复用供应商字段，对账按需展开，查看模型入口仍可使用', async () => {
-    mocks.providers.mockResolvedValueOnce([provider])
-    const view = mountProviders()
-    await flushPromises()
-    expect(view.get('[aria-label="北辰供应商概览"]').text()).toContain('Key 数 2')
-    expect(view.get('[aria-label="北辰供应商概览"]').text()).toContain('启用 Key 1')
-    expect(view.get('[aria-label="北辰供应商概览"]').text()).toContain('17:00')
-    expect(mocks.reconciliation).not.toHaveBeenCalled()
-    await button(view, '北辰对账').trigger('click')
-    await flushPromises()
-    expect(button(view, '北辰对账').attributes('aria-expanded')).toBe('true')
-    expect(mocks.reconciliation).toHaveBeenCalledWith('beichen', 'all', { unmatchedScope: 'observed' })
-    expect(view.get('.provider-reconciliation').findComponent(BeichenReconcile).exists()).toBe(true)
-    await button(view, '查看模型').trigger('click')
-    expect(view.text()).toContain('模型面板')
-    await button(view, '北辰对账').trigger('click')
-    expect(view.findComponent(BeichenReconcile).exists()).toBe(false)
-  })
-
-  it('缺少供应商概览数据时显示未知，不伪造零或报价覆盖率', async () => {
-    mocks.providers.mockResolvedValueOnce([{ ...provider, credentials: undefined, last_catalog_sync: undefined }])
-    const view = mountProviders()
-    await flushPromises()
-    const text = view.get('[aria-label="北辰供应商概览"]').text()
-    expect(text).toContain('Key 数 —')
-    expect(text).toContain('启用 Key —')
-    expect(text).toContain('最近目录同步 —')
-    expect(mocks.reconciliation).not.toHaveBeenCalled()
-  })
-})
-
-describe('存量待核回放', () => {
-  async function openConfirmation(view: VueWrapper) {
-    await button(view, '批量结算可自动项').trigger('click')
-    const element = await vi.waitFor(() => {
-      const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]')
-      if (!dialog) throw new Error('未打开确认弹窗')
-      return dialog
-    })
-    return new DOMWrapper(element)
-  }
-  async function closeConfirmation(action: '取消' | '确认扣款' | 'Escape', view: VueWrapper) {
-    const dialog = await openConfirmation(view)
-    expect(dialog.text()).toContain('确认批量结算')
-    expect(dialog.text()).toContain('1 笔调用真实扣款')
-    if (action === 'Escape') await dialog.trigger('keydown', { key: 'Escape' })
-    else await dialog.findAll('button').find(node => node.text() === action)!.trigger('click')
-    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull())
-  }
-  const preview = {
-    provider_id: 'beichen', preview_token: 'preview-one', total: 3, backlog_total: 3,
-    terminal_missing: 2, terminal_enabled: true,
-    auto_settle: 1, exact: 0, narrow: 1, wide: 1, unknown: 1, max_error_yuan: 0.25, estimated_auto_yuan: 0.000142,
-    rows: [{ id: 'call-1', student: '张同学', model: '示例模型', protocol: 'anthropic', class: 'narrow',
-      min: 0.000022, max: 0.000262, recommended: 0.000142, student_credits: '0.01562', note: '符合结算阈值' }],
-  }
-  it('只读回放显示样本，取消不扣款，二次确认带令牌并显示实扣结果', async () => {
-    mocks.pendingAudit.mockResolvedValueOnce(preview).mockResolvedValueOnce({
-      ...preview, charged: 1, still_pending: 2, skipped: 0, errors: 0, credits_charged: '0.01562', remaining_pending: 2,
-    }).mockResolvedValueOnce({ ...preview, total: 2, backlog_total: 2, auto_settle: 0 })
+describe('自动结算状态', () => {
+  it.each([0, 3])('有 %i 笔待处理时首屏只给只读结论和一处后台状态', async pending => {
+    const result = pending ? response() : emptyResponse()
+    result.pending_settlement = workerStatus('running', pending)
+    mocks.reconciliation.mockResolvedValue(result)
     const view = mountView()
-    await button(view, '只读回放').trigger('click')
     await flushPromises()
-    expect(mocks.pendingAudit).toHaveBeenCalledWith('beichen', { apply: false, limit: 200, offset: 0 })
-    expect(view.text()).toContain('张同学')
-    expect(view.text()).toContain('已知区间最大误差 0.25 元')
-    await closeConfirmation('取消', view)
-    await closeConfirmation('Escape', view)
-    expect(mocks.pendingAudit).toHaveBeenCalledTimes(1)
-    await closeConfirmation('确认扣款', view)
-    await flushPromises()
-    expect(mocks.pendingAudit).toHaveBeenNthCalledWith(2, 'beichen', { apply: true, limit: 200, offset: 0, preview_token: 'preview-one' })
-    expect(view.text()).toContain('已结算 1 笔，仍待核 2 笔，跳过 0 笔，出错 0 笔。本次实扣 0.01562 积分，供应商剩余待核 2 笔')
-    expect(button(view, '批量结算可自动项').attributes('disabled')).toBeDefined()
+
+    const summaries = view.findAll('[aria-label="自动结算状态"]')
+    expect(summaries).toHaveLength(1)
+    expect(summaries[0].attributes('role')).toBe('status')
+    expect(summaries[0].text()).toContain(pending ? '待处理 3 笔' : '当前无待处理调用')
+    expect(summaries[0].find('button').exists()).toBe(false)
+    expect(view.get('.reconcile-header').findAll('button').map(node => node.text())).toEqual(['刷新对账'])
+    expect(view.find('details[open]').exists()).toBe(false)
+    expect(view.find('details details').exists()).toBe(false)
+    expect(view.get('[aria-label="对账结论"]').text()).toContain(pending ? '金额差额 +0.4' : '当前范围暂无对账记录')
+    expect(view.text()).not.toMatch(/只读回放|查看下一批|确认扣款|立即处理缺终态|待核账请求/)
+    expect(view.findComponent(CompareBars).exists()).toBe(false)
+    expect(mocks.reconciliation).toHaveBeenCalledTimes(1)
   })
-  it('缺终态显示全量计数，确认后只处理当前供应商并刷新', async () => {
-    mocks.pendingAudit.mockResolvedValueOnce(preview).mockResolvedValueOnce({ ...preview, terminal_missing: 0 })
-    mocks.resolveTerminalPending.mockResolvedValueOnce({ resolved: 2, errors: 0 })
-    const view = mountView()
-    await button(view, '只读回放').trigger('click')
-    await flushPromises()
-    expect(view.text()).toContain('其中 2 笔缺终态，超过宽限期按已知用量结清')
-    for (const action of ['取消', '确认处理']) {
-      await button(view, '立即处理缺终态').trigger('click')
-      await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeTruthy())
-      const dialog = new DOMWrapper(document.querySelector('[role="dialog"]')!)
-      expect(mocks.resolveTerminalPending).not.toHaveBeenCalled()
-      await dialog.findAll('button').find(node => node.text() === action)!.trigger('click')
-      await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull())
+
+  it('持续失败时就地告警，查看覆盖可追溯期限与排期，刷新后只显示最新状态', async () => {
+    const failed = response()
+    failed.pending_settlement = {
+      ...workerStatus('retrying', 3), overdue_calls: 2, retrying_calls: 1, next_retry_at: '2026-11-20T04:03:00Z',
     }
-    expect(mocks.resolveTerminalPending).toHaveBeenCalledExactlyOnceWith('beichen')
-    expect(view.text()).toContain('本次已结清缺终态 2 笔，出错 0 笔')
-    expect(view.text()).not.toContain('立即处理缺终态')
-  })
-  it('首批无可结算项时提示翻页，末批按自己的令牌确认，409 后要求重新回放', async () => {
-    mocks.pendingAudit.mockResolvedValueOnce({ ...preview, total: 200, backlog_total: 201, auto_settle: 0, next_offset: 200 })
-      .mockResolvedValueOnce({ ...preview, total: 1, backlog_total: 201, next_offset: null, preview_token: 'page-two' })
-      .mockRejectedValueOnce(new APIError('已变化', 409, 'pending_audit_changed'))
+    mocks.reconciliation.mockResolvedValueOnce(failed).mockResolvedValueOnce({ ...response(), pending_settlement: workerStatus() })
     const view = mountView()
-    await button(view, '只读回放').trigger('click')
     await flushPromises()
-    expect(view.text()).toContain('请继续查看下一批')
-    expect(button(view, '批量结算可自动项').attributes('disabled')).toBeDefined()
-    await button(view, '查看下一批').trigger('click')
+
+    const status = view.get('[aria-label="自动结算状态"]')
+    expect(status.attributes('role')).toBe('alert')
+    expect(status.text()).toContain('后台将重试 1 笔')
+    expect(status.text()).toContain('到期未结 2 笔')
+    expect(status.text()).not.toContain('最早重试')
+    const coverage = view.get('[aria-label="范围与覆盖"]')
+    expect(coverage.text()).toContain('证据等待期 72 小时')
+    expect(coverage.get('time[datetime="2026-11-20T04:03:00Z"]').text()).toBe('2026-11-20 12:03')
+    await button(view, '刷新对账').trigger('click')
     await flushPromises()
-    expect(mocks.pendingAudit).toHaveBeenNthCalledWith(2, 'beichen', { apply: false, limit: 200, offset: 200 })
-    expect(view.text()).toContain('第 201 至 201 笔')
-    expect(view.text()).not.toContain('查看下一批')
-    await closeConfirmation('确认扣款', view)
+    const recovered = view.get('[aria-label="自动结算状态"]')
+    expect(recovered.attributes('role')).toBe('status')
+    expect(recovered.text()).toContain('当前无待处理调用')
+    expect(recovered.text()).not.toMatch(/重试|到期未结/)
+  })
+
+  it.each([
+    ['paused', '自动收口已暂停'], ['configuration_error', '证据等待期限配置无效'],
+    ['stale', '未收到近期扫描状态'], ['failed', '最近一轮扫描失败'],
+  ] as const)('状态 %s 不会显示为运行中', async (state, message) => {
+    mocks.reconciliation.mockResolvedValueOnce({ ...response(), pending_settlement: workerStatus(state) })
+    const view = mountView()
     await flushPromises()
-    expect(mocks.pendingAudit).toHaveBeenNthCalledWith(3, 'beichen', { apply: true, limit: 200, offset: 200, preview_token: 'page-two' })
-    expect(view.get('[role="alert"]').text()).toBe('待核集合已变化，请重新回放')
-    expect(view.text()).not.toContain('批量结算可自动项')
-    expect(button(view, '只读回放').attributes('disabled')).toBeUndefined()
+    const status = view.get('[aria-label="自动结算状态"]')
+    expect(status.attributes('role')).toBe('alert')
+    expect(status.text()).toContain(message)
   })
 })

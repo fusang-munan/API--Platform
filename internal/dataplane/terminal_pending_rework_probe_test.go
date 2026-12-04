@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/starprince1234/Nebula-api/internal/domain"
 	"github.com/starprince1234/Nebula-api/internal/usage"
 )
 
@@ -142,7 +141,7 @@ func TestReworkTransports(t *testing.T) {
 				}
 				before := reviewRead(t, f, id)
 				reviewAge(t, f, id)
-				booked, err := usage.ResolveProviderTerminalPending(f.ctx, f.db, f.provider)
+				booked, err := usage.ResolveStaleTerminalPending(f.ctx, f.db, 0)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -175,7 +174,7 @@ func TestReworkSSEFailureFrame(t *testing.T) {
 		t.Fatalf("before=%+v", before)
 	}
 	reviewAge(t, f, "sse-failure-mismatch")
-	booked, err := usage.ResolveProviderTerminalPending(f.ctx, f.db, f.provider)
+	booked, err := usage.ResolveStaleTerminalPending(f.ctx, f.db, 0)
 	if err != nil || booked.Resolved != 0 || booked.Errors != 0 {
 		t.Fatalf("booked=%+v err=%v", booked, err)
 	}
@@ -185,70 +184,39 @@ func TestReworkSSEFailureFrame(t *testing.T) {
 	}
 }
 
-func TestReworkPreview(t *testing.T) {
+func TestReworkBackgroundRespectsGraceAndConflictingEvidence(t *testing.T) {
 	f := reworkGateway(t)
-	preview := func(limit int) usage.PendingBacklogReport {
-		t.Helper()
-		p, err := usage.PendingAuditBacklog(f.ctx, f.db, f.provider, false, limit, 0, "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
 	add := func(id, counters string) { reworkStart(t, f, id, upstreamModel, counters); reviewAge(t, f, id) }
 	add("good", `"input_tokens":1`)
 	reworkStart(t, f, "young", upstreamModel, `"input_tokens":1`)
-	first := preview(1)
 	add("parser-conflict", `"input_tokens":11,"output_tokens":2,"cache_creation_input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":1}`)
-	second := preview(1)
-	_, applyErr := usage.PendingAuditBacklog(f.ctx, f.db, f.provider, true, 1, 0, first.PreviewToken)
-	t.Logf("off-page blocked addition: total=%d->%d terminal=%d->%d page=%d token_changed=%t old_token_rejected=%t", first.BacklogTotal, second.BacklogTotal, first.TerminalMissing, second.TerminalMissing, second.Total, first.PreviewToken != second.PreviewToken, domain.ErrorCode(applyErr) == domain.CodePendingAuditChanged)
-	if first.Total != 1 || second.Total != 1 || first.Rows[0].ID != second.Rows[0].ID || first.TerminalMissing != 2 || second.TerminalMissing != 2 || second.BacklogTotal != 3 || first.PreviewToken == second.PreviewToken || domain.ErrorCode(applyErr) != domain.CodePendingAuditChanged {
-		t.Fatal("all-pending token or known conflict filter failed")
-	}
 	reworkStart(t, f, "wrong-model", "different-model-without-price", `"input_tokens":1`)
 	reviewAge(t, f, "wrong-model")
 	add("raw-conflict", `"input_tokens":11,"output_tokens":2,"total_tokens":4`)
-	p := preview(20)
-	a, err := usage.ResolveProviderTerminalPending(f.ctx, f.db, f.provider)
+	a, err := usage.ResolveStaleTerminalPending(f.ctx, f.db, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if a.Resolved != 1 || a.Errors != 0 || reviewRead(t, f, "good").state != "charged" || reviewRead(t, f, "young").state != "pending_review" {
 		t.Fatal("grace or normal row failed", a)
 	}
-	q := preview(20)
 	reviewAge(t, f, "young")
-	b, err := usage.ResolveProviderTerminalPending(f.ctx, f.db, f.provider)
+	b, err := usage.ResolveStaleTerminalPending(f.ctx, f.db, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := usage.ResolveProviderTerminalPending(f.ctx, f.db, f.provider)
+	c, err := usage.ResolveStaleTerminalPending(f.ctx, f.db, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	last := preview(20)
-	var notice string
-	var parserNote string
-	for _, x := range last.Rows {
-		var id string
-		if err := f.db.QueryRowContext(f.ctx, "SELECT request_id FROM gateway_calls WHERE id=$1", x.ID).Scan(&id); err != nil {
-			t.Fatal(err)
-		}
-		if id == "raw-conflict" {
-			notice = x.Note
-		}
-		if id == "parser-conflict" {
-			parserNote = x.Note
-		}
+	if b.Resolved != 1 || c.Resolved != 0 || b.Errors+c.Errors != 0 {
+		t.Fatalf("aged call should settle once: %+v / %+v", b, c)
 	}
-	raw := reviewRead(t, f, "raw-conflict")
-	t.Logf("terminal before=%d after first=%d after all eligible=%d; scans=%+v/%+v/%+v; remaining=%d; raw reason=%s/%s state=%s credits=%s note=%q; labelled note=%q", p.TerminalMissing, q.TerminalMissing, last.TerminalMissing, a, b, c, last.BacklogTotal, raw.review, raw.why, raw.state, raw.credits, notice, parserNote)
-	if b.Resolved != 1 || c.Resolved != 0 || b.Errors+c.Errors != 0 || last.BacklogTotal != 3 || raw.state != "pending_review" || raw.credits != "NULL" || !strings.Contains(parserNote, "人工待核") {
-		t.Fatal("wrong settled or remaining accounts")
-	}
-	if p.TerminalMissing != 2 || q.TerminalMissing != 1 || last.TerminalMissing != 0 || !strings.Contains(notice, "人工待核") {
-		t.Error("mathematically contradictory row still advertised as processable")
+	for _, id := range []string{"parser-conflict", "raw-conflict", "wrong-model"} {
+		row := reviewRead(t, f, id)
+		if row.state != "pending_review" || row.credits != "NULL" {
+			t.Fatalf("%s should retain its evidence without a debit: %+v", id, row)
+		}
 	}
 }
 
@@ -328,7 +296,7 @@ func TestReworkReportedTotals(t *testing.T) {
 		reviewHTTP(t, f, s.id, "application/json", resp, false, false)
 		reviewAge(t, f, s.id)
 	}
-	report, err := usage.ResolveProviderTerminalPending(f.ctx, f.db, f.provider)
+	report, err := usage.ResolveStaleTerminalPending(f.ctx, f.db, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -380,7 +348,7 @@ func TestReworkReportedCacheDuration(t *testing.T) {
 		}
 		reviewAge(t, f, s.id)
 	}
-	report, err := usage.ResolveProviderTerminalPending(f.ctx, f.db, f.provider)
+	report, err := usage.ResolveStaleTerminalPending(f.ctx, f.db, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

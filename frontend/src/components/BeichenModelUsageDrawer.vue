@@ -3,10 +3,10 @@ import { computed, ref, watch } from 'vue'
 import type { BeichenModelUsage, BeichenUsageRange } from '../api/types'
 import {
   schoolUsageCredits, schoolUsageModelLabel, schoolUsageModelLookup, schoolUsageModelReference,
-  schoolUsagePendingNote, schoolUsageSettlementNote, schoolUsageTokenNote, schoolUsageTokens,
+  schoolUsageSettlementNote, schoolUsageTokenNote, schoolUsageTokens,
   usageDispatchedCalls, usagePendingReviewCalls, type SchoolUsageMetrics,
 } from '../utils/beichenModels'
-import { formatTokens, shiftDecimal } from '../utils/credits'
+import { formatPercent, shiftDecimal } from '../utils/credits'
 import { calculateCredits } from '../utils/format'
 import AppDialog from './AppDialog.vue'
 
@@ -62,6 +62,10 @@ const focusedLookup = computed(() => schoolUsageModelLookup(props.usage?.models,
   { upstreamShared: focusedSharedUpstream.value }))
 const identityAmbiguous = computed(() => Boolean(focusedModel.value && focusedLookup.value.ambiguous))
 const totals = computed(() => focusedModel.value ? focusedLookup.value.model : props.usage?.totals)
+const cacheHitRate = computed(() => {
+  const rate = props.usage?.totals?.cache_hit_rate
+  return !focusedModel.value && rate != null && rate >= 0 && rate <= 1 ? formatPercent(rate) : ''
+})
 const noCalls = computed(() => Boolean(props.usage && !identityAmbiguous.value &&
   (focusedModel.value && !totals.value ||
     usageDispatchedCalls(totals.value) === 0 && !usagePendingReviewCalls(totals.value))))
@@ -145,6 +149,12 @@ function completenessLabel(metrics?: SchoolUsageMetrics) {
   return (metrics?.completeness && completenessLabels[metrics.completeness]) || '待确认'
 }
 
+function pendingReserve(metrics: SchoolUsageMetrics) {
+  const credits = shiftDecimal(metrics.pending_review_credits, 0)
+  if (credits !== '—') return credits + ' 积分'
+  return usagePendingReviewCalls(metrics) ? '未知' : '—'
+}
+
 </script>
 
 <template>
@@ -171,16 +181,20 @@ function completenessLabel(metrics?: SchoolUsageMetrics) {
         <dl v-if="!identityAmbiguous && totals && !noCalls" class="usage-totals" aria-label="用量汇总">
           <div>
             <dt>{{ period }}已扣积分</dt>
-            <dd>{{ schoolUsageCredits(totals) }}<small v-if="schoolUsageSettlementNote(totals)">{{ schoolUsageSettlementNote(totals) }}</small></dd>
+            <dd>
+              {{ schoolUsageCredits(totals) }}
+              <small v-if="schoolUsageSettlementNote(totals)">{{ schoolUsageSettlementNote(totals) }}</small>
+              <small v-if="usagePendingReviewCalls(totals)">待核预留 {{ pendingReserve(totals) }}</small>
+            </dd>
           </div>
           <div>
             <dt>Token 总数</dt>
             <dd>{{ schoolUsageTokens(totals) }}<small v-if="schoolUsageTokenNote(totals)">{{ schoolUsageTokenNote(totals) }}</small></dd>
           </div>
           <div><dt>完整性</dt><dd>{{ completenessLabel(totals) }}</dd></div>
-          <div>
-            <dt>待核笔数</dt>
-            <dd>{{ formatTokens(usagePendingReviewCalls(totals)) }}<small v-if="schoolUsagePendingNote(totals)">{{ schoolUsagePendingNote(totals) }}</small></dd>
+          <div v-if="cacheHitRate">
+            <dt>缓存命中率</dt>
+            <dd>{{ cacheHitRate }}<small>仅统计有完整 Token 明细的调用</small></dd>
           </div>
         </dl>
         <div class="usage-groups" role="group" aria-label="用量分组">
@@ -196,7 +210,7 @@ function completenessLabel(metrics?: SchoolUsageMetrics) {
           <caption class="sr-only">{{ period }}{{ columns }}用量</caption>
           <thead><tr>
             <th scope="col">{{ columns }}</th><th scope="col" class="numeric-cell">已扣积分</th>
-            <th scope="col" class="numeric-cell">Token</th><th scope="col">完整性</th><th scope="col">待核</th>
+            <th scope="col" class="numeric-cell">Token</th><th scope="col">完整性</th><th scope="col">待核预留</th>
           </tr></thead>
           <tbody>
             <template v-for="row in rows" :key="row.id">
@@ -219,10 +233,7 @@ function completenessLabel(metrics?: SchoolUsageMetrics) {
                   <small v-if="schoolUsageTokenNote(row.metrics)">{{ schoolUsageTokenNote(row.metrics) }}</small>
                 </td>
                 <td data-label="完整性" :data-completeness="row.metrics.completeness">{{ completenessLabel(row.metrics) }}</td>
-                <td data-label="待核">
-                  {{ usagePendingReviewCalls(row.metrics) == null ? '—' : formatTokens(usagePendingReviewCalls(row.metrics)) + ' 笔' }}
-                  <small v-if="schoolUsagePendingNote(row.metrics)">{{ schoolUsagePendingNote(row.metrics) }}</small>
-                </td>
+                <td data-label="待核预留">{{ pendingReserve(row.metrics) }}</td>
               </tr>
               <tr v-if="row.kind === 'model' && expandedModel === row.id && !expandedStudents.length">
                 <td colspan="5" class="beichen-note">暂无该模型的学生用量。</td>
@@ -242,7 +253,7 @@ function completenessLabel(metrics?: SchoolUsageMetrics) {
 
 <style scoped>
 .model-usage-panel { overflow-wrap: anywhere; }
-.usage-totals { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 0; }
+.usage-totals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 0; }
 .usage-totals > div { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; min-width: 0; }
 .usage-totals dt, .model-usage-table small { color: var(--ink-soft); font-size: 11px; font-weight: 400; }
 .usage-totals dd { margin: 4px 0 0; font-weight: 700; font-variant-numeric: tabular-nums; }

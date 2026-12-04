@@ -37,7 +37,7 @@ func (f lifecycleFixture) addGatewayModel(t *testing.T, baseURL, adapter string)
 
 func (f lifecycleFixture) addGrant(t *testing.T, key, model uuid.UUID) {
 	t.Helper()
-	f.exec(t, `INSERT INTO api_key_models(id,api_key_id,model_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, key, model)
+	f.exec(t, `INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at) SELECT gen_random_uuid(),owner_user_id,project_id,$2,now() FROM api_keys WHERE id=$1`, key, model)
 }
 
 func TestKeyGatewayAccessPostgres(t *testing.T) {
@@ -59,11 +59,13 @@ func TestKeyGatewayAccessPostgres(t *testing.T) {
 				}
 			}, false},
 		{"removed and re-added Responses grant", "openai_responses", "/v1/responses", `{"type":"response.create","model":"connection-model","input":"fixture"}`,
-			func(t *testing.T, f lifecycleFixture, key, model uuid.UUID) {
-				if _, err := f.service.RemoveStudentAPIKeyModels(f.ctx, f.student, key, []string{"connection-model"}); err != nil {
+			func(t *testing.T, f lifecycleFixture, _ uuid.UUID, model uuid.UUID) {
+				if err := f.service.SetProjectModelGrant(f.ctx, f.mentor, f.student, f.project, model, false, false, "fixture revocation"); err != nil {
 					t.Fatal(err)
 				}
-				f.addGrant(t, key, model)
+				if err := f.service.SetProjectModelGrant(f.ctx, f.mentor, f.student, f.project, model, false, true, "fixture regrant"); err != nil {
+					t.Fatal(err)
+				}
 			}, false},
 		{"disabled student identity on idle Realtime", "openai_realtime", "/v1/realtime?model=connection-model", `{"type":"session.update","session":{}}`,
 			func(t *testing.T, f lifecycleFixture, _, _ uuid.UUID) {
@@ -283,6 +285,9 @@ func TestKeyVideoResourceOwnershipPostgres(t *testing.T) {
 	const otherSecret, sameStudentOtherKey = "fixture-other-student", "fixture-same-student"
 	otherKey := f.addKey(t, otherProject, otherUser, "Other", domain.KeyActive, otherSecret)
 	secondKey := f.addKey(t, sameStudentProject, f.student, "Second", domain.KeyActive, sameStudentOtherKey)
+	const siblingSecret = "fixture-same-project-other-key"
+	f.exec(t, `DROP INDEX api_keys_owner_project_live, api_key_owner_user_id_project_id`)
+	f.addKey(t, f.project, f.student, "Sibling in the same project", domain.KeyActive, siblingSecret)
 	var hits atomic.Int64
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -298,7 +303,7 @@ func TestKeyVideoResourceOwnershipPostgres(t *testing.T) {
 	for _, id := range []uuid.UUID{key, otherKey, secondKey} {
 		f.addGrant(t, id, model)
 	}
-	gateway := f.gatewayWithResourceCache(t, newResourceRouteCache(t))
+	gateway := f.gateway
 	dataplane.SetGatewayFixtureHTTP(gateway, upstream)
 	assertStatus := func(method, path, secret, body string, want int) {
 		t.Helper()
@@ -315,7 +320,9 @@ func TestKeyVideoResourceOwnershipPostgres(t *testing.T) {
 		assertStatus(item.method, item.path, lifecycleLegacyKey, item.body, 200)
 		assertStatus(item.method, item.path, otherSecret, item.body, 404)
 		assertStatus(item.method, item.path, sameStudentOtherKey, item.body, 404)
+		assertStatus(item.method, item.path, siblingSecret, item.body, 404)
 	}
+	assertStatus(http.MethodPost, "/v1/videos/fixture-video/remix", siblingSecret, `{"prompt":"not the owner"}`, 404)
 	remix := serveLifecycleRequest(f.ctx, gateway, http.MethodPost, "/v1/videos/fixture-video/remix", lifecycleLegacyKey,
 		`{"prompt":"fixture variant"}`)
 	if remix.Code != http.StatusOK || !strings.Contains(remix.Body.String(), "fixture-derived-video") {
@@ -329,25 +336,57 @@ func TestKeyVideoResourceOwnershipPostgres(t *testing.T) {
 		t.Fatalf("video ledger create/remix/charged = %d/%d/%d: %v", creations, remixes, charged, err)
 	}
 	assertStatus(http.MethodGet, "/v1/videos/fixture-derived-video", lifecycleLegacyKey, "", 200)
-	withoutCache := f.gatewayWithResourceCache(t, nil)
-	dataplane.SetGatewayFixtureHTTP(withoutCache, upstream)
-	if got := serveLifecycleRequest(f.ctx, withoutCache, http.MethodGet, "/v1/videos/fixture-derived-video", lifecycleLegacyKey, ""); got.Code != http.StatusOK {
-		t.Fatalf("database did not preserve remix ownership without Redis: %d", got.Code)
-	}
 	assertStatus(http.MethodGet, "/v1/videos/fixture-derived-video", otherSecret, "", 404)
 	assertStatus(http.MethodGet, "/v1/videos/fixture-derived-video", sameStudentOtherKey, "", 404)
 	f.exec(t, `UPDATE project_members SET monthly_credit_quota_milli=$3 WHERE project_id=$1 AND user_id=$2`, f.project, f.student, 2500)
 	assertStatus(http.MethodPost, "/v1/videos/fixture-video/remix", lifecycleLegacyKey, `{"prompt":"fixture quota exhausted"}`, 429)
-	f.exec(t, `DELETE FROM api_key_models WHERE api_key_id=$1 AND model_id=$2`, key, model)
+	if err := f.service.SetProjectModelGrant(f.ctx, f.mentor, f.student, f.project, model, false, false, "fixture revocation"); err != nil {
+		t.Fatal(err)
+	}
 	assertStatus(http.MethodGet, "/v1/videos/fixture-video", lifecycleLegacyKey, "", 404)
 	assertStatus(http.MethodGet, "/v1/videos/fixture-derived-video", lifecycleLegacyKey, "", 404)
-	if got := hits.Load(); got != 6 {
+	if got := hits.Load(); got != 5 {
 		t.Fatalf("unexpected calls reached the upstream: %d", got)
 	}
 	f.exec(t, "ALTER TABLE gateway_calls RENAME TO fixture_video_ledger_unavailable")
 	if got := serveLifecycleRequest(f.ctx, gateway, http.MethodGet, "/v1/videos/fixture-video", lifecycleLegacyKey, ""); got.Code != http.StatusServiceUnavailable ||
 		!strings.Contains(got.Body.String(), "dependency_unavailable") {
 		t.Fatalf("video ledger failure was not a dependency error: %d %s", got.Code, got.Body.String())
+	}
+}
+
+func TestKeyVideoQueuedFinalizationOwnershipPostgres(t *testing.T) {
+	f := newLifecycleFixture(t)
+	key := f.addKey(t, f.project, f.student, "Queued video owner", domain.KeyActive, lifecycleLegacyKey)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"fixture-queued-video"}`))
+	}))
+	defer upstream.Close()
+	model, _, _, _ := f.addGatewayModel(t, upstream.URL, "openai_video")
+	f.addGrant(t, key, model)
+	dataplane.SetGatewayFixtureHTTP(f.gateway, upstream)
+	f.exec(t, `CREATE FUNCTION fixture_hold_video_finalization() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN IF NEW.request_path='/v1/videos' AND NEW.outcome='succeeded'
+			THEN RAISE EXCEPTION 'fixture cannot finalize yet'; END IF; RETURN NEW; END $$`)
+	f.exec(t, `CREATE TRIGGER fixture_hold_video_finalization BEFORE UPDATE ON gateway_calls
+		FOR EACH ROW EXECUTE FUNCTION fixture_hold_video_finalization()`)
+	creation := serveLifecycleRequest(f.ctx, f.gateway, http.MethodPost, "/v1/videos", lifecycleLegacyKey,
+		`{"model":"connection-model","prompt":"fixture"}`)
+	if creation.Code != 200 {
+		t.Fatalf("durable queueing did not preserve the successful result: %d %s", creation.Code, creation.Body.String())
+	}
+	f.assertBool(t, `SELECT EXISTS(SELECT 1 FROM gateway_calls c JOIN gateway_call_finalizations q ON q.call_id=c.id
+		WHERE c.api_key_id=$1 AND c.billing_state='pending' AND q.terminal->'Metrics'->>'UpstreamResponseID'='fixture-queued-video')`, key)
+	const video = "/v1/videos/fixture-queued-video"
+	if got := serveLifecycleRequest(f.ctx, f.gateway, http.MethodGet, video, lifecycleLegacyKey, ""); got.Code != 200 {
+		t.Fatalf("successful creation in the durable queue did not establish ownership: %d %s", got.Code, got.Body.String())
+	}
+	if err := f.service.SetProjectModelGrant(f.ctx, f.mentor, f.student, f.project, model, false, false, "fixture revocation"); err != nil {
+		t.Fatal(err)
+	}
+	if got := serveLifecycleRequest(f.ctx, f.gateway, http.MethodGet, video, lifecycleLegacyKey, ""); got.Code != 404 {
+		t.Fatalf("queued video survived model revocation: %d %s", got.Code, got.Body.String())
 	}
 }
 

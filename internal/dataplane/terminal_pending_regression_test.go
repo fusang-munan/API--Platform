@@ -53,7 +53,7 @@ func TestTerminalPendingModelMismatchStaysReview(t *testing.T) {
 		t.Fatalf("state=%s review=%s credits=%s", state, review, credits)
 	}
 	f.exec(t, `UPDATE gateway_calls SET finalized_at=now()-interval '301 seconds' WHERE request_id='wrong-model'`)
-	r, err := usage.ResolveProviderTerminalPending(f.ctx, f.db, f.provider)
+	r, err := usage.ResolveStaleTerminalPending(f.ctx, f.db, 0)
 	if err != nil || r.Resolved != 0 || r.Errors != 0 {
 		t.Fatalf("resolve=%+v err=%v", r, err)
 	}
@@ -71,12 +71,8 @@ func TestTerminalPendingCacheConflictStaysReview(t *testing.T) {
 	if state != "pending_review" || review != "missing_terminal_usage" || reason != "conflicting_cache_creation_counts" || credits != "NULL" {
 		t.Fatalf("state=%s review=%s reason=%s credits=%s", state, review, reason, credits)
 	}
-	preview, err := usage.PendingAuditBacklog(f.ctx, f.db, f.provider, false, 10, 0, "")
-	if err != nil || preview.TerminalMissing != 0 || preview.BacklogTotal != 1 {
-		t.Fatalf("preview=%+v err=%v", preview, err)
-	}
 	f.exec(t, `UPDATE gateway_calls SET finalized_at=now()-interval '301 seconds' WHERE request_id='cache-conflict'`)
-	r, err := usage.ResolveProviderTerminalPending(f.ctx, f.db, f.provider)
+	r, err := usage.ResolveStaleTerminalPending(f.ctx, f.db, 0)
 	if err != nil || r.Resolved != 0 || r.Errors != 0 {
 		t.Fatalf("resolve=%+v err=%v", r, err)
 	}
@@ -90,7 +86,7 @@ func TestTerminalPendingKnownCacheChild(t *testing.T) {
 	f := terminalRegressionGateway(t)
 	terminalStart(t, f, "single-child", upstreamModel, `"cache_creation":{"ephemeral_5m_input_tokens":4}`)
 	f.exec(t, `UPDATE gateway_calls SET finalized_at=now()-interval '301 seconds' WHERE request_id='single-child'`)
-	r, err := usage.ResolveProviderTerminalPending(f.ctx, f.db, f.provider)
+	r, err := usage.ResolveStaleTerminalPending(f.ctx, f.db, 0)
 	if err != nil || r.Resolved != 1 || r.Errors != 0 {
 		t.Fatalf("resolve=%+v err=%v", r, err)
 	}

@@ -21,7 +21,7 @@ vi.mock('../../api/teacher', () => ({
 }))
 
 const AppDialogStub = { props: ['open', 'title'], emits: ['update:open'], template: '<div v-if="open" role="dialog" :aria-label="title"><h2>{{title}}</h2><slot/></div>' }
-const mountView = () => mount(TeacherModels, { global: { stubs: { LoadingRegion: { template: '<div><slot/></div>' }, AppDialog: AppDialogStub, StatusBadge: true } } })
+const mountView = () => mount(TeacherModels, { global: { stubs: { LoadingRegion: { template: '<div><slot/></div>' }, AppDialog: AppDialogStub, StatusBadge: true, RouterLink: true } } })
 
 describe('TeacherModels', () => {
   beforeEach(() => {

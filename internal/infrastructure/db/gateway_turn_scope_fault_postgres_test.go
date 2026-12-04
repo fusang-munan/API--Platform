@@ -11,7 +11,7 @@ import (
 
 func TestGatewayTurnScopeFaultIsolatesOneAggregatePostgres(t *testing.T) {
 	ctx, database := openMigrationTestDB(t)
-	applyTurnScopeBaselineThrough0087(t, ctx, database)
+	applyChecksummedMigrationTestBaseline(t, ctx, database, "0088_")
 	exec := func(query string, args ...any) {
 		t.Helper()
 		if _, err := database.ExecContext(ctx, query, args...); err != nil {
@@ -128,7 +128,7 @@ func TestGatewayTurnScopeFaultIsolatesOneAggregatePostgres(t *testing.T) {
 	}
 }
 
-func applyTurnScopeBaselineThrough0087(t *testing.T, ctx context.Context, database *sql.DB) {
+func applyChecksummedMigrationTestBaseline(t *testing.T, ctx context.Context, database *sql.DB, before string) {
 	t.Helper()
 	if _, err := database.ExecContext(ctx, `CREATE TABLE schema_migrations(
 		version varchar(128) PRIMARY KEY,applied_at timestamptz NOT NULL DEFAULT now(),checksum_sha256 text)`); err != nil {
@@ -139,7 +139,7 @@ func applyTurnScopeBaselineThrough0087(t *testing.T, ctx context.Context, databa
 		t.Fatal(err)
 	}
 	for _, file := range files {
-		if file.name >= "0088_" {
+		if file.name >= before {
 			break
 		}
 		if _, err := database.ExecContext(ctx, file.script); err != nil {

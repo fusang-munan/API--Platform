@@ -37,9 +37,7 @@ func terminalSetting(name string, fallback int) int {
 	return value
 }
 
-// Parser conflicts are evidence problems, not "no known usage". They must stay
-// in the manual queue instead of being written off as zero by the terminal
-// policy.
+// The legacy terminal policy leaves parser conflicts for further review.
 const terminalBlockedUsageSQL = `('invalid_usage_payload','invalid_token_count','conflicting_usage_fields','conflicting_cache_creation_counts','inconsistent_token_total','inconsistent_token_breakdown')`
 
 // A failed booking is parked for just under one worker interval. The marker lives in the
@@ -48,12 +46,19 @@ const terminalBlockedUsageSQL = `('invalid_usage_payload','invalid_token_count',
 const terminalRetryEpochSQL = `CASE WHEN COALESCE(pricing_detail->>'terminal_retry_epoch','') ~ '^[0-9]+$'
 	THEN (pricing_detail->>'terminal_retry_epoch')::bigint END`
 
+const terminalPendingRetryDelay = 55 * time.Second
+
+func terminalPendingGraceSeconds() int {
+	return max(60, terminalSetting("NEBULA_TERMINAL_PENDING_GRACE_SECONDS", 300))
+}
+
 const staleTerminalFilter = `beichen_state='pending_review' AND beichen_review_reason='missing_terminal_usage'
+	AND NOT EXISTS (SELECT 1 FROM beichen_pending_settlements t WHERE t.call_id=gateway_calls.id)
+	AND NOT EXISTS (SELECT 1 FROM gateway_call_finalizations q WHERE q.call_id=gateway_calls.id)
 	AND COALESCE(usage_reason,'') NOT IN ` + terminalBlockedUsageSQL + `
-	AND (` + terminalRetryEpochSQL + ` IS NULL OR ` + terminalRetryEpochSQL + ` <= $3)
+	AND (` + terminalRetryEpochSQL + ` IS NULL OR ` + terminalRetryEpochSQL + ` <= $2)
 	AND COALESCE(pricing_detail->>'terminal_blocked','') <> 'true'
-	AND EXTRACT(EPOCH FROM (now()-COALESCE(finalized_at,created_at))) >= $1
-	AND ($2::uuid IS NULL OR provider_id=$2)`
+	AND EXTRACT(EPOCH FROM (now()-COALESCE(finalized_at,created_at))) >= $1`
 
 func terminalEvidenceBlocked(reason string) bool {
 	switch reason {
@@ -118,19 +123,31 @@ func terminalInputComplete(m CallMetrics, protocol string) bool {
 }
 
 func ResolveStaleTerminalPending(ctx context.Context, db *sql.DB, limit int) (TerminalPendingResult, error) {
-	return resolveTerminalPending(ctx, db, nil, limit)
+	window, err := pendingSettlementWindow()
+	if err != nil {
+		return TerminalPendingResult{}, err
+	}
+	if window > 0 {
+		batch := terminalPendingBatch()
+		if limit > 0 {
+			batch = min(batch, limit)
+		}
+		result, err := resolvePendingSettlements(ctx, db, window, batch)
+		return TerminalPendingResult{Resolved: result.Settled + result.Closed, Errors: result.Failed}, err
+	}
+	return resolveTerminalPending(ctx, db, limit)
 }
 
-func ResolveProviderTerminalPending(ctx context.Context, db *sql.DB, provider uuid.UUID) (TerminalPendingResult, error) {
-	return resolveTerminalPending(ctx, db, &provider, 0)
+func terminalPendingBatch() int {
+	return max(1, min(500, terminalSetting("NEBULA_TERMINAL_PENDING_BATCH", 100)))
 }
 
-func resolveTerminalPending(ctx context.Context, db *sql.DB, provider *uuid.UUID, limit int) (TerminalPendingResult, error) {
+func resolveTerminalPending(ctx context.Context, db *sql.DB, limit int) (TerminalPendingResult, error) {
 	var result TerminalPendingResult
 	if !terminalPendingEnabled() {
 		return result, nil
 	}
-	batch := max(1, min(500, terminalSetting("NEBULA_TERMINAL_PENDING_BATCH", 100)))
+	batch := terminalPendingBatch()
 	if limit <= 0 || limit > batch {
 		limit = batch
 	}
@@ -138,11 +155,11 @@ func resolveTerminalPending(ctx context.Context, db *sql.DB, provider *uuid.UUID
 	// wider candidate window and count only successful settlements toward the
 	// batch limit; errors stay in the queue for the next scan.
 	window := min(500, max(200, limit*8))
-	grace := max(60, terminalSetting("NEBULA_TERMINAL_PENDING_GRACE_SECONDS", 300))
-	retryBefore := time.Now().Add(-55 * time.Second).Unix()
+	grace := terminalPendingGraceSeconds()
+	retryBefore := time.Now().Add(-terminalPendingRetryDelay).Unix()
 	rows, err := db.QueryContext(ctx, `SELECT id FROM gateway_calls WHERE `+staleTerminalFilter+
-		` ORDER BY (`+terminalRetryEpochSQL+` IS NOT NULL),COALESCE(finalized_at,created_at),id LIMIT $4`,
-		grace, provider, retryBefore, window)
+		` ORDER BY (`+terminalRetryEpochSQL+` IS NOT NULL),COALESCE(finalized_at,created_at),id LIMIT $3`,
+		grace, retryBefore, window)
 	if err != nil {
 		return result, err
 	}
@@ -162,7 +179,7 @@ func resolveTerminalPending(ctx context.Context, db *sql.DB, provider *uuid.UUID
 		if result.Resolved >= limit {
 			break
 		}
-		resolved, err := resolveTerminalCall(ctx, db, provider, grace, retryBefore, id)
+		resolved, err := resolveTerminalCall(ctx, db, grace, retryBefore, id)
 		if err != nil {
 			if ctx.Err() != nil {
 				return result, ctx.Err()
@@ -181,7 +198,7 @@ func resolveTerminalPending(ctx context.Context, db *sql.DB, provider *uuid.UUID
 	return result, nil
 }
 
-func resolveTerminalCall(ctx context.Context, db *sql.DB, provider *uuid.UUID, grace int, retryBefore int64, id uuid.UUID) (bool, error) {
+func resolveTerminalCall(ctx context.Context, db *sql.DB, grace int, retryBefore int64, id uuid.UUID) (bool, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -197,7 +214,7 @@ func resolveTerminalCall(ctx context.Context, db *sql.DB, provider *uuid.UUID, g
 			THEN (pricing_detail->>'cache_write_5m_tokens')::bigint END,
 		CASE WHEN COALESCE(pricing_detail->>'cache_write_1h_tokens','') ~ '^[0-9]+$'
 			THEN (pricing_detail->>'cache_write_1h_tokens')::bigint END
-		FROM gateway_calls WHERE `+staleTerminalFilter+` AND id=$4 FOR UPDATE`, grace, provider, retryBefore, id).
+		FROM gateway_calls WHERE `+staleTerminalFilter+` AND id=$3 FOR UPDATE`, grace, retryBefore, id).
 		Scan(&protocol, &m.PromptTokens, &m.CompletionTokens, &m.TotalTokens, &m.CacheHitTokens, &m.CacheMissTokens, &m.CacheWriteTokens, &m.ReasoningTokens, &m.ToolPromptTokens, &m.UsageReason,
 			&m.cacheWrite5m, &m.cacheWrite1h)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -393,16 +410,13 @@ func knownTerminalMetrics(m *CallMetrics, protocol string) (input, output int64,
 }
 
 func RunTerminalPending(ctx context.Context, db *sql.DB) {
-	if !terminalPendingEnabled() {
-		return
-	}
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	draining := lifecycle.Draining(ctx)
 	for ctx.Err() == nil && draining.Err() == nil {
-		_, err := ResolveStaleTerminalPending(ctx, db, 0)
+		err := runPendingSettlementCycle(ctx, db)
 		if err != nil && ctx.Err() == nil {
-			slog.WarnContext(ctx, "缺终态待核扫描失败", "error", err)
+			slog.WarnContext(ctx, "北辰待核扫描失败", "error_code", pendingTrialErrorCode(err))
 		}
 		select {
 		case <-ctx.Done():
@@ -412,4 +426,35 @@ func RunTerminalPending(ctx context.Context, db *sql.DB) {
 		case <-ticker.C:
 		}
 	}
+}
+
+func runPendingSettlementCycle(ctx context.Context, db *sql.DB) error {
+	window, err := pendingSettlementWindow()
+	var result pendingSettlementResult
+	var heartbeat string
+	switch {
+	case err != nil:
+		heartbeat = "invalid_window_configuration"
+	case window == 0:
+		heartbeat = "disabled"
+		_, err = resolveTerminalPending(ctx, db, 0)
+	default:
+		result, err = resolvePendingSettlements(ctx, db, window, terminalPendingBatch())
+		if result.Failed > 0 {
+			heartbeat = "item_retry"
+		}
+	}
+	if lateErr := reconcileClosedPendingReceipts(ctx, db); lateErr != nil {
+		err = errors.Join(err, lateErr)
+	}
+	if err != nil && heartbeat != "invalid_window_configuration" {
+		heartbeat = pendingTrialErrorCode(err)
+	}
+	if result.Settled+result.Closed+result.Failed > 0 {
+		slog.InfoContext(ctx, "北辰待核自动处理", "settled", result.Settled, "closed", result.Closed, "retry", result.Failed)
+	}
+	record, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	_, heartbeatErr := db.ExecContext(record, recordMaintenanceCycle, pendingSettlementJob, heartbeat)
+	return errors.Join(err, heartbeatErr)
 }

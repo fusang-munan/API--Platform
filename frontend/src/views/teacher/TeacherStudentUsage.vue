@@ -170,7 +170,7 @@ onBeforeUnmount(() => {
 <template>
   <section class="page student-usage-report" aria-label="学生用量报表">
     <p class="muted scope-note">
-      按北京时间账月及调用时的学生归属统计。调用次数包含已结算扣费和零额调用，待核单列。Token 显示已知量及明细完整性。
+      按北京时间账月及调用时的学生归属统计。调用次数包含已结算扣费和零额调用。Token 显示已知量及明细完整性。
     </p>
     <form class="panel usage-filters" @submit.prevent="applyFilters">
       <label>账月 <input v-model="filters.month" type="month" :max="currentMonth" required /></label>
@@ -221,7 +221,7 @@ onBeforeUnmount(() => {
                 <th scope="col">已扣积分</th>
                 <th scope="col">调用次数</th>
                 <th scope="col">Token</th>
-                <th scope="col">待核</th>
+                <th scope="col">待核预留</th>
                 <th scope="col">最近调用</th>
               </tr>
             </thead>
@@ -254,8 +254,7 @@ onBeforeUnmount(() => {
                   <small class="muted">{{ usageCompletenessLabel[student.completeness] }}</small>
                 </td>
                 <td>
-                  <span class="mobile-label" aria-hidden="true">待核</span>{{ student.pending_review_calls }} 笔
-                  <small class="muted">{{ student.pending_review_credits }} 积分</small>
+                  <span class="mobile-label" aria-hidden="true">待核预留</span>{{ student.pending_review_credits }} 积分
                 </td>
                 <td>
                   <span class="mobile-label" aria-hidden="true">最近调用</span>
