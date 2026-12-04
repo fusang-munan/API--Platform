@@ -17,3 +17,7 @@ func (s *Service) UpdateTeacherMemberQuota(ctx context.Context, teacherID, proje
 	}
 	return err
 }
+
+func (s *Service) UpdateMentorMemberQuota(ctx context.Context, mentorID, projectID, userID uuid.UUID, change usage.MemberQuotaChange) error {
+	return accessOperationError(s.usage.UpdateMemberQuota(ctx, mentorID, projectID, userID, change))
+}

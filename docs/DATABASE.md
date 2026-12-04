@@ -255,6 +255,7 @@ Matrix 候选目录以 `model_id citext UNIQUE` 保存合并后的描述、owner
 | `key_ciphertext` | bytea | 是 | NULL | 加密后的学生 Key。旧版本可为空 |
 | `key_version` | bigint | 否 | 0 | 领取、重置与停用递增，用于防止并发写覆盖并使旧连接失效 |
 | `legacy_name_duplicate` | boolean | 否 | false | 迁移标记的历史同名 Key，可保留名称和恢复启用 |
+| `review_mentor_id` | uuid | 是 | NULL | 教师明确改派的导师，NULL 表示项目导师共同待办 |
 | `claimed_at` | timestamptz | 是 | NULL | 首次领取时间，不可变 |
 | `revoked_at` | timestamptz | 是 | NULL | 最近一次停用时间，恢复时清空 |
 | `created_at` | timestamptz | 否 | 当前时间 | 申请时间 |
@@ -273,9 +274,15 @@ Matrix 候选目录以 `model_id citext UNIQUE` 保存合并后的描述、owner
 | `model_id` | uuid | 否 | - | FK -> `models.id` |
 | `created_at` | timestamptz | 否 | 当前时间 | 关联创建时间 |
 
-索引：唯一索引 `(api_key_id, model_id)`；普通索引 `model_id`。该规范化关联替代旧 JSON 模型白名单。
+旧数据保留 `(api_key_id, model_id)` 唯一约束和原始关联。迁移 `0093` 的触发器拒绝写入、修改或清空。执行授权统一读取项目授权表。
 
-Key 申请和审批可在没有任何授权关联时完成。学生扩充授权时，事务锁定本人 Key 行，校验 Key 和项目访问状态、模型报价及发布线路。待验证线路可授权，维护中的模型暂停新增。学生移除授权时同样锁定本人 Key。每批新增或删除的关联和审计一起提交，同一 Key 的并发写入依次处理。个人模型库用于收藏。网关按请求直接读取授权关系。
+#### 项目授权和模型申请
+
+- `student_project_model_grants` 用 `(student_id, project_id, model_id)` 约束唯一关系，`model_id` 指向校内模型 UUID。保存 `id`、`granted_at` 与可空 `revoked_at`。撤权保留行，重新授权更新 `id`，已连接的旧 WebSocket 仍持有过期授权标识。学生和网关目录从 `active_student_project_model_grants` 取有效项目授权，网关预留与派发锁定相同授权和资格行。模型发布、学生档案、账号、项目成员、项目或组织状态都会影响关系是否有效。
+- `student_model_applications` 保存学生、项目、模型、指定导师、申请和决定意见、审核人及时间。状态是 `pending_mentor`、`approved`、`rejected` 或 `withdrawn`。同一学生项目模型最多一张待审申请。申请人与导师、审核人不得相同。申请可先提交，批准前要有有效项目成员资格。批准、授权和审计在同一事务提交。
+- `project_access_audits` 追加项目、学生、执行人、模型、对象类型和 ID、动作、前后状态、原导师、新导师、原因及时间。无导师提交失败写 `submission_blocked`，没有申请 ID。迁移来源写 `legacy_backfilled`，人工授权、撤权和重新授予均有记录。
+- `legacy_key_model_migration` 为每条旧关联记录 Key、学生、项目、模型和迁移结果。只有该学生项目恰有一个占位 Key 且为有效 `active`、有哈希、学生及项目资格可核实、在该组织有成员记录、模型启用且倍率为正时才回填。迁移标签为 `backfilled`、`multiple_live_keys`、`inactive_key`、`ineligible_project_student` 或 `inactive_model`。后四类仅供教师追溯。存在多个独立且已核实的项目时分别判断各项目。
+- `project_members.teacher_quota_ceiling_milli` 保存教师给成员的上限，NULL 表示仅受项目预算等约束，零表示明确的零上限。迁移从已标记为教师分配的当前额度初始化上限。项目有可独立处理的导师时，提高上限保留导师的实际分配，降低上限最多把分配收至新上限，并检查已扣、在途和待核约束。无有效导师时教师可兜底设置分配和上限。 `quota_adjustment_audits` 记录前后额度和前后上限。
 
 ### 4.12 `api_key_audits`
 
@@ -325,8 +332,10 @@ erDiagram
     MODELS ||--o{ MODEL_BINDINGS : routes_through
     USERS ||--o{ API_KEYS : owns
     PROJECTS ||--o{ API_KEYS : scopes
-    API_KEYS ||--o{ API_KEY_MODELS : allows
-    MODELS ||--o{ API_KEY_MODELS : selected_by
+    USERS ||--o{ STUDENT_PROJECT_MODEL_GRANTS : receives
+    PROJECTS ||--o{ STUDENT_PROJECT_MODEL_GRANTS : scopes
+    MODELS ||--o{ STUDENT_PROJECT_MODEL_GRANTS : grants
+    API_KEYS ||--o{ API_KEY_MODELS : legacy_history
     API_KEYS ||--o{ API_KEY_AUDITS : records
     USERS ||--o{ API_KEY_AUDITS : acts
 ```
@@ -338,12 +347,14 @@ erDiagram
 ```text
 pending_mentor --负责导师批准--> approved --学生领取--> active
 pending_mentor --导师驳回--> rejected
+pending_teacher --教师改派--> pending_mentor
+pending_mentor/pending_teacher --无独立导师时教师兜底--> approved/rejected
 pending_mentor/pending_teacher --学生带原因撤回--> rejected（进度 withdrawn）
 active --负责导师停用--> inactive --负责导师恢复--> active
 ```
 
-- 项目的负责导师只能对 `pending_mentor` 申请做出一次有效决定。通过与驳回均以条件更新保证单次状态变化，并写审核记录。
-- 批准事务校验组织、项目、申请状态及月额度，建立学生组织和项目成员关系，写审核审计并更新为 `approved`。允许零模型申请通过。
+- 项目的有效导师可审核项目待办，改派后由对应导师审核。教师兜底仅在项目无可独立审核的导师时可用。通过与驳回以旧状态条件更新，并写审核记录。
+- 批准事务校验组织、项目、申请状态和成员额度，建立学生组织和项目成员关系。额度须覆盖已扣、在途和待核，且在项目预算及教师上限内。允许零模型与零额度的 Key 获批。
 - 撤回以待审状态为条件更新，并在同一事务写入审计。Key、模型授权、额度和历史记录继续保留。
 - 领取和重置在同一事务校验项目资格，再按原状态及 `key_version` 更新哈希、密文和前缀，最后写审计。提交后发布状态事件。仅当解密结果与已保存哈希匹配时，详情才返回明文。
 - 停用仅允许 `active -> inactive`，同时写入 `revoked_at`、版本和审计。停用前尚未派发的调用释放预留。已派发调用沿原结算流程完成。
@@ -375,11 +386,10 @@ active --负责导师停用--> inactive --负责导师恢复--> active
 | 老师邀请 | 令牌哈希、邮箱、邀请人、受邀账号 ID、签发时账号版本 | 邀请 TTL，激活后删除。重发后旧版本即失效 |
 | 用户 SSE stream | Key 状态事件 | 有界 Redis Stream |
 | 全局模型 SSE stream | 常用模型变更事件 | 有界 Redis Stream |
-| 网关资源路由 | 以创建视频的校内 Key、资源类型和资源 ID 为范围，记录 binding 与凭据 | `GATEWAY_RESOURCE_ROUTE_TTL_HOURS` |
 
 Redis 不是业务权威数据源。客户端 SSE 断线重连后必须重新调用 REST API 获取权威状态。
 
-异步视频以成功创建或 remix 的 `gateway_calls.upstream_response_id`、Key、binding 和凭据确认归属。成功 remix 返回的新 ID 随调用终态保存，同步登记 Redis，可用于后续查询或再次 remix。迁移 0082 将上游响应 ID 列扩为 `varchar(256)`。旧版仅有 binding 的路由记录缺少归属证据时返回 404。
+异步视频用 `gateway_calls` 的成功创建或 remix 记录核实 Key、学生、项目、模型、原线路和凭据。结算待重试期间，`gateway_call_finalizations` 中的成功终态可以证明已创建。查询窗口由 `GATEWAY_RESOURCE_ROUTE_TTL_HOURS` 控制，查询、下载及 remix 均复核当前项目模型授权。旧 Redis 数据缺少完整归属证据时，只有数据库证据能恢复访问。
 
 ## 8. Docker 本地持久化
 

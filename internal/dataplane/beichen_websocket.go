@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"github.com/starprince1234/Nebula-api/internal/domain"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
 	"github.com/starprince1234/Nebula-api/internal/lifecycle"
 	"github.com/starprince1234/Nebula-api/internal/usage"
@@ -207,6 +208,19 @@ func (s *socketRelay) clientFrame(kind int, data []byte) error {
 			return writeSocketEvent(s.client, socketError("response_in_progress", "Wait for the current response to finish."))
 		}
 		return s.sendExplicit(data, nil)
+	}
+	// Realtime can start a response from audio or a session change without a
+	// response.create frame. Verify the pinned grant before forwarding input.
+	if s.adapter == modelbinding.AdapterOpenaiRealtime {
+		ctx, cancel := context.WithTimeout(s.ctx, webSocketAccessCheckInterval)
+		_, err := s.g.usage.ReadGatewayModelAccess(ctx, s.scope)
+		cancel()
+		if err != nil {
+			if domain.ErrorCode(err) == domain.CodeNotFound {
+				return err
+			}
+			return &socketRelayError{code: "dependency_unavailable", message: "Unable to verify gateway access."}
+		}
 	}
 	if s.adapter == modelbinding.AdapterOpenaiRealtime && kind == websocket.TextMessage {
 		if event == "session.update" {
@@ -560,6 +574,10 @@ type socketRelayError struct {
 func (e *socketRelayError) Error() string { return e.message }
 
 func (s *socketRelay) closeOnError(err error) {
+	if domain.ErrorCode(err) == domain.CodeNotFound {
+		closeSocket(s.client, websocket.ClosePolicyViolation, "Gateway access was revoked")
+		return
+	}
 	var failure *socketRelayError
 	if errors.As(err, &failure) {
 		_ = writeSocketEvent(s.client, socketError(failure.code, failure.message))

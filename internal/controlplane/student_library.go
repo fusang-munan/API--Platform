@@ -60,6 +60,8 @@ func modelMatchesStudentQuery(row *ent.Model, query string) bool {
 func modelCatalogCandidateFromPlatformModel(view ModelView) ModelCatalogCandidate {
 	item := ModelCatalogCandidate{
 		ModelID:          view.ModelID,
+		SchoolModelID:    view.SchoolModelID.String(),
+		AllowedProjects:  view.AllowedProjects,
 		ProviderName:     view.ProviderName,
 		CreditMultiplier: view.CreditMultiplier,
 		RawEntry: map[string]any{
@@ -174,6 +176,15 @@ func (s *Service) StudentModelPlaza(ctx context.Context, studentID uuid.UUID) (S
 		}
 		libraryOnly = append(libraryOnly, item)
 	}
+	grants, err := s.studentAllowedProjects(ctx, studentID)
+	if err != nil {
+		return StudentModelPlazaView{}, err
+	}
+	for _, models := range [][]ModelView{commonModels, libraryOnly} {
+		for i := range models {
+			setAllowedProjects(&models[i], grants)
+		}
+	}
 	return StudentModelPlazaView{
 		CommonModels:  commonModels,
 		LibraryModels: libraryOnly,
@@ -287,8 +298,8 @@ type studentCatalogDirectoryModel struct {
 	Addable      bool   `json:"addable"`
 }
 
-// The catalog endpoint has no student ID. Publish the two directory outcomes
-// without exposing any grants. The Key endpoint supplies the caller's grants.
+// Directory availability and the caller's current project grants are separate
+// fields so changes in upstream health do not hide a project authorization.
 func studentDirectoryModel(model ModelView) studentCatalogDirectoryModel {
 	item := studentCatalogDirectoryModel{
 		ModelCatalogCandidate: modelCatalogCandidateFromPlatformModel(model),
@@ -313,7 +324,7 @@ func studentDirectoryModel(model ModelView) studentCatalogDirectoryModel {
 	return item
 }
 
-func (s *Service) StudentCatalogSearch(ctx context.Context, query string, page, pageSize int) (StudentCatalogPage, error) {
+func (s *Service) StudentCatalogSearch(ctx context.Context, studentID uuid.UUID, query string, page, pageSize int) (StudentCatalogPage, error) {
 	if !utf8.ValidString(query) || utf8.RuneCountInString(query) > studentCatalogMaxQueryRunes || strings.ContainsRune(query, 0) {
 		return StudentCatalogPage{}, domain.NewError(domain.CodeValidation, "q 须为 128 字以内的有效文本")
 	}
@@ -328,12 +339,9 @@ func (s *Service) StudentCatalogSearch(ctx context.Context, query string, page, 
 	if query == "" && page == 1 {
 		result.Directory = &studentCatalogDirectory{Models: []studentCatalogDirectoryModel{}}
 	}
-	hasProvider, err := s.hasActiveProvider(ctx)
+	grants, err := s.studentAllowedProjects(ctx, studentID)
 	if err != nil {
-		return StudentCatalogPage{}, domain.WrapError(domain.CodeDependencyUnavailable, "query active providers", err)
-	}
-	if !hasProvider {
-		return result, nil
+		return StudentCatalogPage{}, err
 	}
 	rows, err := s.db.Model.Query().
 		Where(
@@ -369,7 +377,8 @@ func (s *Service) StudentCatalogSearch(ctx context.Context, query string, page, 
 		for _, row := range batch {
 			view := modelView(row)
 			view.setAvailability(catalog.SummarizeModelAvailability(row.ModelID, row.Status, protocols[row.ID]))
-			ready := modelViewEnabledForStudents(view)
+			setAllowedProjects(&view, grants)
+			ready := modelViewEnabledForStudents(view) || len(*view.AllowedProjects) > 0
 			if ready {
 				published = append(published, publishedModel{id: row.ID, index: len(models)})
 				models = append(models, view)
@@ -424,6 +433,14 @@ func (s *Service) StudentCatalogSearch(ctx context.Context, query string, page, 
 		result.Items = append(result.Items, modelCatalogCandidateFromPlatformModel(model))
 	}
 	return result, nil
+}
+
+func setAllowedProjects(view *ModelView, grants map[uuid.UUID][]AllowedProject) {
+	projects := grants[view.SchoolModelID]
+	if projects == nil {
+		projects = []AllowedProject{}
+	}
+	view.AllowedProjects = &projects
 }
 
 func (s *Service) AddStudentModel(ctx context.Context, studentID uuid.UUID, publicModelID string) (ModelView, error) {

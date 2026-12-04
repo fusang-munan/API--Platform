@@ -639,11 +639,12 @@ VALUES($1,'Fixture student','route-fixture@example.test','fixture','student',now
 VALUES($1,$2,'school','manual','teacher',$3,1000000,1000000)`, key, upstream, actor)
 	execCatalogTestSQL(t, ctx, db, `
 WITH issued AS (INSERT INTO api_keys(id,owner_user_id,project_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at)
-  VALUES(gen_random_uuid(),$1,$2,'fixture','active',$3,'fixture',now(),now(),now()) RETURNING id)
-INSERT INTO api_key_models(id,api_key_id,model_id,created_at) SELECT gen_random_uuid(),id,$4,now() FROM issued`,
+  VALUES(gen_random_uuid(),$1,$2,'fixture','active',$3,'fixture',now(),now(),now()) RETURNING owner_user_id,project_id)
+INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at)
+SELECT gen_random_uuid(),owner_user_id,project_id,$4,now() FROM issued`,
 		student, project, manager.HashAPIKey(studentKey), modelID)
 	// Denied routes stop before reserving usage or opening an upstream connection.
-	gateway := dataplane.NewGateway(client, nil, nil, manager, dataplane.Config{MaxRequestBytes: 4096})
+	gateway := dataplane.NewGateway(client, nil, manager, dataplane.Config{MaxRequestBytes: 4096})
 	checkRequestBlocked := func() {
 		t.Helper()
 		body := strings.NewReader(`{"model":"` + school + `","input":"fixture"}`)

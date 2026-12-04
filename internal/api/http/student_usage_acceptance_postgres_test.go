@@ -96,7 +96,7 @@ func newUsageHTTPFixture(t *testing.T, seedBeforeMigration ...func(*usageHTTPFix
 		t.Fatal(err)
 	}
 	client := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.Postgres, db)))
-	gateway := dataplane.NewGateway(client, usage.NewStore(db), nil, manager, dataplane.Config{})
+	gateway := dataplane.NewGateway(client, usage.NewStore(db), manager, dataplane.Config{})
 	server := NewServer(controlplane.NewService(client, db, nil, manager, nil, controlplane.Config{}),
 		manager, nil, gateway, HealthDependencies{}, Config{})
 	fixture := &usageHTTPFixture{ctx: ctx, db: db, trace: trace, manager: manager, gateway: gateway, handler: server.Handler()}
@@ -185,7 +185,7 @@ func TestStudentUsageEffectiveBalanceHTTPPostgres(t *testing.T) {
 		f.exec(t, `INSERT INTO api_keys(id,project_id,owner_user_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at)
 			VALUES ($1,$2,$3,$4,'active',digest($1::uuid::text,'sha256'),'fixture',now(),now(),now())`,
 			key, project, student, name)
-		f.exec(t, `INSERT INTO api_key_models(id,api_key_id,model_id,created_at) VALUES (gen_random_uuid(),$1,$2,now())`, key, model)
+		f.exec(t, `INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at) SELECT gen_random_uuid(),owner_user_id,project_id,$2,now() FROM api_keys WHERE id=$1`, key, model)
 		if _, err := store.Reserve(f.ctx, key, model, key.String(), "openai_responses",
 			"/v1/responses", "", "", usage.CallCorrelation{}); err != nil {
 			t.Fatalf("gateway rejected fixture Key %d: %v", i, err)

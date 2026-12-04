@@ -153,7 +153,7 @@ func run() error {
 	cancelProvision()
 
 	usageStore := usage.NewStore(sqlDB)
-	gateway := dataplane.NewGateway(dbClient, usageStore, cacheStore, securityManager, dataplane.Config{
+	gateway := dataplane.NewGateway(dbClient, usageStore, securityManager, dataplane.Config{
 		ConnectTimeout:        cfg.UpstreamConnectTimeout,
 		ResponseHeaderTimeout: cfg.UpstreamResponseHeaderTimeout,
 		MaxRequestBytes:       cfg.GatewayMaxRequestBytes,

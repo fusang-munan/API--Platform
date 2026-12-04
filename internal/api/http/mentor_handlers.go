@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/starprince1234/Nebula-api/internal/controlplane"
@@ -104,15 +103,15 @@ func (s *Server) mentorKeyReview(c *gin.Context) {
 	respond(c, http.StatusOK, view)
 }
 
-func (s *Server) reviewKeyAsMentor(approve bool) gin.HandlerFunc {
+func (s *Server) reviewKey(approve, asTeacher bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		keyID, ok := pathID(c, "api_key_id")
 		if !ok {
 			return
 		}
 		var input struct {
-			Comment        string `json:"comment"`
-			MonthlyCredits string `json:"monthly_credits"`
+			Comment        string  `json:"comment"`
+			MonthlyCredits *string `json:"monthly_credits"`
 		}
 		if c.Request.ContentLength != 0 {
 			if !bindJSON(c, &input) {
@@ -120,16 +119,16 @@ func (s *Server) reviewKeyAsMentor(approve bool) gin.HandlerFunc {
 			}
 		}
 		comment := input.Comment
-		var quota []int64
-		if approve && strings.TrimSpace(input.MonthlyCredits) != "" {
-			value, err := domain.ParseCredits(input.MonthlyCredits)
+		var quota *int64
+		if approve && input.MonthlyCredits != nil {
+			value, err := domain.ParseCredits(*input.MonthlyCredits)
 			if err != nil {
 				writeError(c, err)
 				return
 			}
-			quota = []int64{value}
+			quota = &value
 		}
-		if err := s.service.ReviewKeyAsMentor(c.Request.Context(), identity(c).UserID, keyID, approve, comment, quota...); err != nil {
+		if err := s.service.ReviewKey(c.Request.Context(), identity(c).UserID, keyID, approve, asTeacher, comment, quota); err != nil {
 			writeError(c, err)
 			return
 		}

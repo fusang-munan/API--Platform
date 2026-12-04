@@ -69,7 +69,7 @@ func newBeichenGatewayFixture(t *testing.T, ctx context.Context) beichenGatewayF
 		{"project_members", "(id,project_id,user_id,monthly_credit_quota_milli,created_at) VALUES(gen_random_uuid(),$1,$2,10000,now())", []any{project, student}},
 		{"api_keys", "(id,owner_user_id,project_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at) VALUES($1,$2,$3,'Fixture key','active',$4,'fixture',now(),now(),now())", []any{key, student, project, manager.HashAPIKey(studentKey)}},
 		{"models", "(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at) VALUES($1,$2,'Fixture model','active',1250,now(),now())", []any{model, publicModel}},
-		{"api_key_models", "(id,api_key_id,model_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())", []any{key, model}},
+		{"student_project_model_grants", "(id,student_id,project_id,model_id,granted_at) VALUES(gen_random_uuid(),$1,$2,$3,now())", []any{student, project, model}},
 		{"providers", "(id,name,base_url,created_at,updated_at) VALUES($1,'Fixture Beichen','https://api.beichenapi.com',now(),now())", []any{provider}},
 		{"provider_credentials", "(id,provider_id,label,credential_ciphertext,created_at,updated_at) VALUES($1,$2,'fixture',$3,now(),now())", []any{credential, provider, ciphertext}},
 		{"provider_model_catalog", "(id,provider_id,credential_id,model_id,last_seen_at,synced_at,created_at,updated_at) VALUES(gen_random_uuid(),$1,$2,$3,now(),now(),now(),now())", []any{provider, credential, upstreamModel}},
@@ -87,7 +87,7 @@ VALUES ($1,$2,'upstream','base','billing',2000000,10000000,100000,2500000)`, cre
 	}
 	client := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.Postgres, db)))
 	store := usage.NewStore(db)
-	gateway := NewGateway(client, store, nil, manager, Config{MaxRequestBytes: 4096})
+	gateway := NewGateway(client, store, manager, Config{MaxRequestBytes: 4096})
 	return beichenGatewayFixture{db, gateway, provider, credential, binding, teacher}
 }
 
@@ -697,7 +697,7 @@ func NewBeichenActivationFixture(t *testing.T, ctx context.Context, manager *sec
 	t.Helper()
 	db := openBeichenGatewayTestSchema(t, ctx)
 	client := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.Postgres, db)))
-	gateway := NewGateway(client, usage.NewStore(db), nil, manager, Config{MaxRequestBytes: 4096, ResourceRouteTTL: time.Hour})
+	gateway := NewGateway(client, usage.NewStore(db), manager, Config{MaxRequestBytes: 4096, ResourceRouteTTL: time.Hour})
 	gateway.client.Transport = beichenGatewayTestTransport(transport)
 	return db, client, gateway
 }

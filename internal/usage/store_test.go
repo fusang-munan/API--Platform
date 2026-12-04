@@ -72,8 +72,8 @@ func TestProjectUsageIncludesMemberPendingCredits(t *testing.T) {
 	mock.ExpectQuery(`SELECT name FROM projects WHERE id=\$1`).WithArgs(project).
 		WillReturnRows(sqlmock.NewRows([]string{"name"}).AddRow("测试项目"))
 	mock.ExpectQuery(`SELECT u.id,u.name,m.quota`).WithArgs(project, month, false, monthEnd, "8.050").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "quota", "available", "charged", "pending", "inflight", "review", "review_calls", "review_tokens", "student_status"}).
-			AddRow(member, "测试学生", 5000, "3.05", "1.25", "0.7", "0.2", "0.5", 1, nil, "active"))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "quota", "available", "charged", "pending", "inflight", "review", "review_calls", "review_tokens", "student_status", "teacher_ceiling"}).
+			AddRow(member, "测试学生", 5000, "3.05", "1.25", "0.7", "0.2", "0.5", 1, nil, "active", nil))
 	mock.ExpectQuery(`SELECT c.user_id,m.model_id,c.model_name,sum`).WithArgs(project, month).
 		WillReturnRows(sqlmock.NewRows([]string{"user", "model", "name", "calls"}))
 	mock.ExpectQuery(`SELECT k.owner_user_id,k.id,k.name,k.status`).WithArgs(project, month, false).
@@ -155,74 +155,6 @@ func TestMentorCallLogsDisplaysExactCreditsAndPendingReview(t *testing.T) {
 	if len(logs.Items) != 3 || logs.Items[0].Credits != "0.00000000000001" || logs.Items[2].Credits != "1.200" ||
 		logs.Items[1].Credits != "0.000" || logs.Items[1].BillingState != "pending_review" || logs.Items[1].Outcome != "pending_review" {
 		t.Fatalf("unexpected call logs: %#v", logs.Items)
-	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestApproveKeyBindsProjectBucketMonth(t *testing.T) {
-	database, mock, err := sqlmock.New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
-
-	store := NewStore(database)
-	teacherID, keyID, projectID, ownerID, organizationID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
-	month := Month(time.Now())
-
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT project_id FROM api_keys WHERE id=$1`)).
-		WithArgs(keyID).
-		WillReturnRows(sqlmock.NewRows([]string{"project_id"}).AddRow(projectID))
-	mock.ExpectBegin()
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT p.organization_id FROM projects p JOIN organizations o ON o.id=p.organization_id WHERE p.id=$1 AND p.status='active' AND o.status='active' FOR UPDATE OF p FOR SHARE OF o`)).
-		WithArgs(projectID).
-		WillReturnRows(sqlmock.NewRows([]string{"organization_id"}).AddRow(organizationID))
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT true FROM active_project_mentors WHERE project_id=$1 AND user_id=$2 FOR SHARE`)).
-		WithArgs(projectID, teacherID).
-		WillReturnRows(sqlmock.NewRows([]string{"allowed"}).AddRow(true))
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT owner_user_id FROM api_keys WHERE id=$1 AND project_id=$2 AND status='pending_mentor' FOR UPDATE`)).
-		WithArgs(keyID, projectID).
-		WillReturnRows(sqlmock.NewRows([]string{"owner_user_id"}).AddRow(ownerID))
-	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO project_month_credit_buckets`)).
-		WithArgs(projectID, month, sqlmock.AnyArg()).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT quota_milli,allocated_milli FROM project_month_credit_buckets WHERE project_id=$1 AND month=$2 FOR UPDATE`)).
-		WithArgs(projectID, month).
-		WillReturnRows(sqlmock.NewRows([]string{"quota_milli", "allocated_milli"}).AddRow(int64(20_000_000), int64(0)))
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT monthly_credit_quota_milli,teacher_quota_assigned FROM project_members WHERE project_id=$1 AND user_id=$2`)).
-		WithArgs(projectID, ownerID).
-		WillReturnRows(sqlmock.NewRows([]string{"monthly_credit_quota_milli", "teacher_quota_assigned"}).AddRow(int64(500000), true))
-	mock.ExpectExec(regexp.QuoteMeta(`UPDATE api_keys SET monthly_credit_quota_milli=0,mentor_monthly_credit_quota_milli=$1,status='approved',updated_at=$2 WHERE id=$3 AND status='pending_mentor'`)).
-		WithArgs(int64(500_000), sqlmock.AnyArg(), keyID).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO organization_members(id,organization_id,user_id,created_at) VALUES(gen_random_uuid(),$1,$2,$3) ON CONFLICT(organization_id,user_id) DO NOTHING`)).
-		WithArgs(organizationID, ownerID, sqlmock.AnyArg()).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO project_members(id,project_id,user_id,monthly_credit_quota_milli,created_at) VALUES(gen_random_uuid(),$1,$2,$3,$4) ON CONFLICT(project_id,user_id) DO UPDATE SET monthly_credit_quota_milli=EXCLUDED.monthly_credit_quota_milli`)).
-		WithArgs(projectID, ownerID, int64(500_000), sqlmock.AnyArg()).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec(regexp.QuoteMeta(`UPDATE project_month_credit_buckets pb`)).
-		WithArgs(projectID, month, sqlmock.AnyArg()).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO project_member_month_credit_buckets`)).
-		WithArgs(projectID, ownerID, month, sqlmock.AnyArg()).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO api_key_month_credit_buckets(id,api_key_id,project_id,month,quota_milli,allocation_active,charged_milli,pending_milli,created_at,updated_at) VALUES(gen_random_uuid(),$1,$2,$3,0,true,0,0,$4,$4) ON CONFLICT(api_key_id,month) DO UPDATE SET quota_milli=0,allocation_active=true,updated_at=EXCLUDED.updated_at`)).
-		WithArgs(keyID, projectID, month, sqlmock.AnyArg()).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO api_key_audits(id,api_key_id,actor_user_id,action,comment,created_at) VALUES(gen_random_uuid(),$1,$2,'mentor_approved',NULLIF($3,''),$4)`)).
-		WithArgs(keyID, teacherID, "", sqlmock.AnyArg()).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectCommit()
-
-	approvedOwnerID, err := store.ApproveKey(context.Background(), teacherID, keyID, 100_000, "")
-	if err != nil {
-		t.Fatalf("approve key: %v", err)
-	}
-	if approvedOwnerID != ownerID {
-		t.Fatalf("approved owner = %s, want %s", approvedOwnerID, ownerID)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)

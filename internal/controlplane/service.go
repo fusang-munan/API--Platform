@@ -126,9 +126,6 @@ func withKeyViewEdges(query *ent.APIKeyQuery) *ent.APIKeyQuery {
 		WithProject(func(projectQuery *ent.ProjectQuery) {
 			projectQuery.WithOrganization()
 		}).
-		WithModels(func(modelLinkQuery *ent.APIKeyModelQuery) {
-			modelLinkQuery.WithModel()
-		}).
 		WithAudits(func(auditQuery *ent.APIKeyAuditQuery) {
 			auditQuery.Order(ent.Asc(apikeyaudit.FieldCreatedAt), ent.Asc(apikeyaudit.FieldID))
 		})
@@ -154,11 +151,17 @@ func (s *Service) keyView(ctx context.Context, query *ent.APIKeyQuery) (APIKeyVi
 }
 
 func (s *Service) buildKeyView(ctx context.Context, key *ent.APIKey, includeStudentOffers bool) (APIKeyView, error) {
-	modelIDs := make([]uuid.UUID, 0, len(key.Edges.Models))
-	for _, link := range key.Edges.Models {
-		if link.Edges.Model != nil {
-			modelIDs = append(modelIDs, link.ModelID)
+	var models []*ent.Model
+	if keyShowsMemberQuota(string(key.Status)) && (!includeStudentOffers || key.Status == apikey.StatusActive) {
+		var err error
+		models, err = s.db.Model.Query().Where(catalog.ProjectModelGrant(key.OwnerUserID, key.ProjectID)).Order(ent.Asc("model_id")).All(ctx)
+		if err != nil {
+			return APIKeyView{}, accessOperationError(err)
 		}
+	}
+	modelIDs := make([]uuid.UUID, 0, len(models))
+	for _, model := range models {
+		modelIDs = append(modelIDs, model.ID)
 	}
 	loadProtocols := catalog.LoadPublishedProtocols
 	if includeStudentOffers {
@@ -168,16 +171,32 @@ func (s *Service) buildKeyView(ctx context.Context, key *ent.APIKey, includeStud
 	if err != nil {
 		return APIKeyView{}, domain.WrapError(domain.CodeDependencyUnavailable, "query API key model availability", err)
 	}
-	return makeAPIKeyView(key, protocols), nil
+	view := makeAPIKeyView(key, models, protocols)
+	var reviewer uuid.NullUUID
+	var reviewerName sql.NullString
+	err = s.sqlDB.QueryRowContext(ctx, `SELECT mentor.id,mentor.name,
+		p.status='active' AND o.status='active' AND EXISTS(
+			SELECT 1 FROM active_project_mentors am WHERE am.project_id=p.id AND am.user_id<>k.owner_user_id)
+		FROM api_keys k JOIN projects p ON p.id=k.project_id JOIN organizations o ON o.id=p.organization_id
+		LEFT JOIN users mentor ON mentor.id=k.review_mentor_id WHERE k.id=$1`, key.ID).
+		Scan(&reviewer, &reviewerName, &view.Project.HasMentor)
+	if err != nil {
+		return APIKeyView{}, accessOperationError(err)
+	}
+	if reviewer.Valid {
+		view.ReviewMentor = &ReviewMentor{ID: reviewer.UUID, Name: reviewerName.String}
+	}
+	return view, nil
 }
 
-func makeAPIKeyView(key *ent.APIKey, protocols map[uuid.UUID][]catalog.ProtocolCapability) APIKeyView {
+func makeAPIKeyView(key *ent.APIKey, models []*ent.Model, protocols map[uuid.UUID][]catalog.ProtocolCapability) APIKeyView {
 	view := APIKeyView{
 		ID: key.ID.String(), Name: key.Name, Status: string(key.Status),
+		Type: "key", AllowedActions: []string{},
 		KeyPrefix: key.KeyPrefix, ClaimedAt: key.ClaimedAt,
 		CreatedAt: key.CreatedAt, UpdatedAt: key.UpdatedAt,
 		RequestedMonthlyCredits: domain.FormatCredits(key.RequestedMonthlyCreditQuotaMilli),
-		Models:                  make([]ModelView, 0, len(key.Edges.Models)),
+		Models:                  make([]ModelView, 0, len(models)),
 	}
 	if key.MentorMonthlyCreditQuotaMilli != nil {
 		value := domain.FormatCredits(*key.MentorMonthlyCreditQuotaMilli)
@@ -196,17 +215,15 @@ func makeAPIKeyView(key *ent.APIKey, protocols map[uuid.UUID][]catalog.ProtocolC
 			view.Organization = organizationView(key.Edges.Project.Edges.Organization)
 		}
 	}
-	for _, link := range key.Edges.Models {
-		if row := link.Edges.Model; row != nil {
-			item := modelView(row)
-			item.setAvailability(catalog.SummarizeModelAvailability(row.ModelID, row.Status, protocols[row.ID]))
-			view.RouteReady = view.RouteReady || item.RouteReady
-			view.Models = append(view.Models, item)
-		}
+	for _, row := range models {
+		item := modelView(row)
+		item.setAvailability(catalog.SummarizeModelAvailability(row.ModelID, row.Status, protocols[row.ID]))
+		view.RouteReady = view.RouteReady || item.RouteReady
+		view.Models = append(view.Models, item)
 	}
 	for _, audit := range key.Edges.Audits {
 		item := AuditView{
-			Action: string(audit.Action), Comment: audit.Comment, CreatedAt: audit.CreatedAt,
+			Action: string(audit.Action), ActorUserID: audit.ActorUserID.String(), Comment: audit.Comment, CreatedAt: audit.CreatedAt,
 		}
 		item.ActorRole, _, _ = strings.Cut(item.Action, "_")
 		view.Audits = append(view.Audits, item)
@@ -373,6 +390,7 @@ func keyShowsMemberQuota(status string) bool {
 }
 
 func setKeyMemberQuota(view *APIKeyView, balance usage.MemberMonthBalance) {
+	view.TeacherQuotaCeiling = balance.TeacherCeiling
 	view.MemberMonthlyCredits = &balance.Quota
 	view.MemberUsedCredits = &balance.Charged
 	view.MemberPendingCredits = &balance.Pending

@@ -35,15 +35,14 @@ func TestTeacherMemberQuotaTopUpRejectsOutdatedAmount(t *testing.T) {
 	now := time.Now()
 	month := usage.Month(now)
 	mock.ExpectBegin()
-	mock.ExpectQuery(`SELECT true FROM projects p.*FOR NO KEY UPDATE OF p`).
-		WithArgs(projectID, teacherID, studentID).WillReturnRows(sqlmock.NewRows([]string{"allowed"}).AddRow(true))
+	expectTeacherMemberQuotaScope(mock, projectID, teacherID, studentID)
 	mock.ExpectExec(`INSERT INTO project_month_credit_buckets`).WithArgs(projectID, month, sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(`SELECT id FROM project_month_credit_buckets.*FOR UPDATE`).WithArgs(projectID, month).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(uuid.New()))
 	mock.ExpectQuery(`SELECT clock_timestamp`).WillReturnRows(sqlmock.NewRows([]string{"now"}).AddRow(now))
-	mock.ExpectQuery(`SELECT monthly_credit_quota_milli,teacher_quota_assigned FROM project_members.*FOR UPDATE`).
-		WithArgs(projectID, studentID).WillReturnRows(sqlmock.NewRows([]string{"quota", "teacher_assigned"}).AddRow(120000, true))
+	mock.ExpectQuery(`SELECT monthly_credit_quota_milli,teacher_quota_ceiling_milli FROM project_members.*FOR UPDATE`).
+		WithArgs(projectID, studentID).WillReturnRows(sqlmock.NewRows([]string{"quota", "teacher_ceiling"}).AddRow(120000, 120000))
 	mock.ExpectRollback()
 
 	s := &Server{service: controlplane.NewService(nil, db, nil, nil, nil, controlplane.Config{})}
@@ -73,9 +72,7 @@ func TestTeacherMemberQuotaRejectsMonthChangedWhileWaiting(t *testing.T) {
 	projectID, studentID, teacherID := uuid.New(), uuid.New(), uuid.New()
 	month := usage.Month(time.Now())
 	mock.ExpectBegin()
-	mock.ExpectQuery(`SELECT true FROM projects p.*FOR NO KEY UPDATE OF p`).
-		WithArgs(projectID, teacherID, studentID).
-		WillReturnRows(sqlmock.NewRows([]string{"allowed"}).AddRow(true))
+	expectTeacherMemberQuotaScope(mock, projectID, teacherID, studentID)
 	mock.ExpectExec(`INSERT INTO project_month_credit_buckets`).WithArgs(projectID, month, sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery(`SELECT id FROM project_month_credit_buckets.*FOR UPDATE`).WithArgs(projectID, month).
@@ -99,4 +96,13 @@ func TestTeacherMemberQuotaRejectsMonthChangedWhileWaiting(t *testing.T) {
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func expectTeacherMemberQuotaScope(mock sqlmock.Sqlmock, projectID, teacherID, studentID uuid.UUID) {
+	mock.ExpectQuery(`SELECT p.organization_id FROM projects p.*FOR NO KEY UPDATE OF p`).
+		WithArgs(projectID).WillReturnRows(sqlmock.NewRows([]string{"organization_id"}).AddRow(uuid.New()))
+	mock.ExpectQuery(`SELECT id FROM users .*role='teacher'.*FOR SHARE`).
+		WithArgs(teacherID).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(teacherID))
+	mock.ExpectQuery(`SELECT u.id FROM users u.*JOIN student_profiles.*FOR SHARE OF u,sp`).
+		WithArgs(studentID).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(studentID))
 }

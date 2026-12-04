@@ -289,6 +289,8 @@ func errorStatus(code string) int {
 		return http.StatusForbidden
 	case domain.CodeNotFound:
 		return http.StatusNotFound
+	case domain.CodeStudentModelWriteRetired:
+		return http.StatusGone
 	case domain.CodeRequestBodyTooLarge:
 		return http.StatusRequestEntityTooLarge
 	case domain.CodeRequestBodyTimeout:

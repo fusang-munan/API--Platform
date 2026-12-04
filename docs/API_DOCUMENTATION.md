@@ -2,7 +2,7 @@
 
 ## 1. 文档范围与状态
 
-额度设置以千分之一积分为单位。从 `0.10.0` 开始，北辰用量和调用金额返回精确十进制字符串，可能超过三位小数。待核账调用的状态值为 `pending_review`，计入已扣金额的部分为零。usage/call/input DTO 使用 snake_case。学生申请必填 `requested_monthly_credits`。审批可沿用已有成员额度，首次分配额度时需提供正数 `monthly_credits`。
+额度设置以千分之一积分为单位。从 `0.10.0` 开始，北辰用量和调用金额返回精确十进制字符串，可能超过三位小数。待核账调用的状态值为 `pending_review`，计入已扣金额的部分为零。usage/call/input DTO 使用 snake_case。Key 申请提交组织、项目和名称。审批可沿用成员已有额度，新成员可从零开始配置。
 
 导师项目用量响应同时返回顶层 `free_models` 项目汇总和 `members[].free_models` 成员明细；两者的每个模型均包含 `id`、`name`、固定 `credits: "0.000"` 与 `calls`。同一模型的项目 `calls` 必须等于全部成员对应 `calls` 之和。
 
@@ -258,25 +258,28 @@ data: {"revision":"01K2..."}
 | 方法 | 路由 | 用途 |
 | --- | --- | --- |
 | GET | `/api/v1/student/organizations` | 列出平台全部 ACTIVE 组织 |
-| GET | `/api/v1/student/organizations/{organization_id}/projects` | 列出该 ACTIVE 组织全部项目，并返回真实状态与 `has_mentor` |
+| GET | `/api/v1/student/organizations/{organization_id}/projects` | 列出该启用组织的项目、可申请状态和候选导师 |
 | GET | `/api/v1/student/models` | 模型广场 |
 | GET | `/api/v1/student/model-catalog` | 搜索可收藏的学校模型 |
 | POST | `/api/v1/student/api-keys` | 提交 Key 申请 |
 | GET | `/api/v1/student/api-keys` | 列出自己的申请和 Key |
-| GET | `/api/v1/student/api-keys/{api_key_id}` | 查看自己的审核详情与进度 |
-| POST | `/api/v1/student/api-keys/{api_key_id}/models` | 为自己的生效 Key 添加已开放的模型 |
-| POST | `/api/v1/student/api-keys/{api_key_id}/models/remove` | 移除自己 Key 上的模型授权 |
+| GET | `/api/v1/student/api-keys/{api_key_id}/review` | 查看本人 Key 审核及进度 |
+| GET | `/api/v1/student/api-keys/{api_key_id}` | 查看本人 Key 连接详情，符合条件时可见凭据 |
+| POST | `/api/v1/student/api-keys/{api_key_id}/models` 和 `/models/remove` | 旧写入口返回 HTTP 410 |
+| GET / POST | `/api/v1/student/model-applications` | 查看本人模型申请或提交新申请 |
+| GET | `/api/v1/student/model-applications/{application_id}` | 查看本人模型申请 |
+| POST | `/api/v1/student/model-applications/{application_id}/withdraw` | 带 `comment` 撤回待审模型申请 |
 | POST | `/api/v1/student/api-keys/{api_key_id}/claim` | 一次性领取已批准 Key |
 | POST | `/api/v1/student/api-keys/{api_key_id}/regenerate` | 为本人的已领取 Key 重置凭据 |
 | POST | `/api/v1/student/api-keys/{api_key_id}/withdraw` | 带原因撤回待审申请 |
 
-组织和项目列表可供学生浏览。项目列表返回真实状态和 `has_mentor`。提交申请时组织和项目须为 ACTIVE，项目须属于该组织。
+组织和项目列表可供学生浏览。项目返回 `id`、`organization_id`、`name`、`status`、`has_mentor`、`can_apply` 和 `mentors[]`。候选导师只含 `id` 与 `name`，来自当前有效的项目指派，已排除申请人本人。停用项目返回 `apply_blocked_reason=PROJECT_INACTIVE`，缺少可独立审核的导师时返回 `PROJECT_HAS_NO_MENTOR`。提交时重新检查项目、组织及导师。无可审核导师返回 409 并留审计。
 
 模型广场将预置模型与学生个人模型库去重展示。广场及目录搜索展示启用、有正数倍率且已配置线路的模型。目录搜索选中的非预置模型可通过 `POST /api/v1/student/models` 收藏。
 
 目录搜索的 `q` 可省略，最多接收 128 个 Unicode 字符。查询去除首尾空白并忽略大小写，在模型标识、显示名称和描述中做子串匹配。`page` 取 1 至 10000，缺省 1。`page_size` 取 1 至 50，缺省 20。超限、非法编码和非整数分页返回 `400 VALIDATION_ERROR`。响应的 `data` 包含 `items`、`total`、`page` 与 `page_size`，按模型标识排序。有效页码超出结果时返回空 `items` 和实际匹配总数。
 
-无搜索词的第一页还返回 `data.directory.models`，提供完整学校目录供状态统计。每行含 `with_grant`、`without_grant` 与 `addable`，由客户端按当前 Key 的本人授权计算展示状态。搜索项的 `raw_entry.addable` 使用同一资格规则。线路可用、近期降级仍可尝试或尚待验证时可新增授权，其他状态按已有授权显示原因。
+无搜索词的第一页还返回 `data.directory.models`。搜索项及首页每行均含 `school_model_id`（稳定 UUID）、`model_id`（调用时填写）和 `allowed_projects[]`（项目 ID、名称和组织 ID）。同名项目按 ID 识别。无有效授权时数组为空，数据库读取失败返回 503。目录保留已授权但暂时失去可派发线路的有效模型，线路状态以 `raw_entry` 的协议、探活和报价字段为准。`with_grant`、`without_grant` 和 `addable` 为旧版目录的线路展示字段。
 
 提交申请：
 
@@ -284,12 +287,11 @@ data: {"revision":"01K2..."}
 {
   "name": "research-key",
   "organization_id": "uuid",
-  "project_id": "uuid",
-  "requested_monthly_credits": "20.00"
+  "project_id": "uuid"
 }
 ```
 
-- 旧客户端可继续发送 `models`，服务端忽略该字段。新申请的模型授权为空。
+- 旧客户端传入的 `models` 和 `requested_monthly_credits` 会被忽略。新 Key 申请的历史额度字段为 `"0.000"`，实际额度由审批和项目分配决定。
 - 服务端校验组织归属并存储 `project_id`。
 - 同一学生的待审、已批准、已启用和已停用 Key 均占用名称，大小写不敏感。驳回或撤回后可复用。旧数据已有同名的 Key 保留当前名称，仍占用该名称。
 
@@ -313,7 +315,7 @@ data: {"revision":"01K2..."}
 }
 ```
 
-详情返回按时间升序的 `audits`，每项含 `action`、执行动作时对应的 `actor_role`、`comment` 和 `created_at`。不向学生返回审核人邮箱。详情返回本人仍有项目访问资格的已领取 Key 的可验证明文，列表只包含前缀。详情、领取、重置响应带 `Cache-Control: private, no-store`。
+Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间和 `allowed_actions[]`。项目共同待办的 `review_mentor` 为空，教师改派后含导师 ID 和名称。审核详情按时间返回 `audits`，含 `action`、`actor_role`、`actor_user_id`、`comment` 及 `created_at`。审核路由、列表与事件均省略 `api_key`。本人仍具项目资格且已领取时，连接详情可返回经哈希校验的明文，并给出 `connection.can_view_key`、`connection.can_regenerate` 与可选 `credential_unavailable_reason`。原因值为 `not_issued`、`project_access_inactive` 或 `credential_unavailable`。本人连接详情、审核详情、领取和重置响应带 `Cache-Control: private, no-store`。
 
 领取要求 Key 为 `approved`，学生账号、学生身份、项目和组织均为启用状态，且仍有该项目成员资格。成功时在一个事务中切换到 `active`、写入凭据和审计，返回以下字段。
 
@@ -334,33 +336,18 @@ data: {"revision":"01K2..."}
 
 本人 Key 列表和详情从同一项目成员月账读取 `member_monthly_credits`、`member_used_credits`、`member_pending_credits` 和 `available_effective`。最后一项是项目和个人两者的剩余额度中较小的数值，最低为零。字段使用十进制字符串，零值保留。
 
-### 5.1 查看和修改 Key 的模型授权
+### 5.1 模型申请和本人授权
 
-广场使用添加或移除响应中的完整 `model_ids` 刷新当前 Key，目录卡片与检索结果均展示模型倍率。
+提交模型申请需要三个 UUID，且可提供备注。
 
-学生 Key 列表和详情新增 `access_active`，表示 Key 行、学生身份、项目成员关系、项目和组织均允许调用。资格失效时保留原 Key 与模型授权。模型响应新增 `callable_protocols`，与 `available_protocols`（有当前成功探活的协议）配合区分可尝试、已验证和受阻协议。停用或缺价线路可以出现在诊断，缺价返回 `availability_state=price_missing`。明确的认证、分组拒绝、缺少当前北辰报价，以及没有近期成功证据的失败探活，都阻止相应线路派发和新增授权。目录陈旧时旧授权留待自动核验。
+```json
+{"project_id":"uuid","mentor_id":"uuid","school_model_id":"uuid","note":"项目用途"}
+```
 
-清理历史授权可在原 remove 请求中附加 `only_historical:true`，每次提交一个型号。服务端在写入前复核该项，正在核验、报价待恢复或已经恢复可用时返回 `409 MODEL_NOT_READY` 并保留授权。旧请求继续支持明确移除指定授权。
+返回 `201` 和申请对象。对象包括 `id`、`type=model`、学生、`project`、`mentor`、`school_model_id`、公开 `model_id`、`status`、意见、审核人和时间、`needs_reassignment` 及 `allowed_actions[]`。待审申请的 `approval_blocked_reason` 可为 `PROJECT_INACTIVE`、`STUDENT_PROJECT_ACCESS_INACTIVE` 或 `MODEL_NOT_READY`。状态是 `pending_mentor`、`approved`、`rejected` 或 `withdrawn`。学生在未领取 Key 时也可以申请。只有有效成员才能获批，学生可先通过独立的 Key 审批获得成员资格。相同待审申请或已有授权返回 `409 INVALID_STATE_TRANSITION`。项目外导师返回 404。双角色自审、自授返回 403。未启用的校内模型返回 `409 MODEL_NOT_READY`。学生、导师、教师的模型申请列表及教师 Key 待办列表可传 `limit`（默认 50，最多 100）和 `before`（上一页最后一项的 `id`），按 ID 降序读取。
 
-Key 列表和详情保留全部模型授权。Key 的授权模型和模型广场条目都返回 `protocols`、`available_protocols`、`recommended_protocol`、`probe_state`、`availability`、`availability_reason` 和 `last_probe_at`。`protocols` 是已配置且凭据有效的协议，`available_protocols` 是最近探活通过的协议。`availability` 为 `available`、`degraded`、`unverified` 或 `maintenance`，与网关的判断一致。`last_probe_at` 是当前线路最近一次探活的 UTC 时间，含失败结果，缺少有效探活记录时为 `null`。学生目录搜索在 `raw_entry` 中返回这些状态字段。
+旧学生添加和移除两条 POST 对已认证学生返回 `410 STUDENT_MODEL_WRITE_RETIRED`，调用不会产生授权、额度或派发变化。收藏模型继续使用 `/student/models`。本人 Key 的 `models[]` 是当前有效授权，`access_active` 表示 Key 与项目资格有效。模型列表里的 `callable_protocols` 表示可尝试，`available_protocols` 表示有当前成功探活。已获授权且线路波动时，`allowed_projects[]` 仍显示授予事实。适用模型保留 `student_offers` 的学校参考费率。目录的报价位于 `raw_entry.student_offers`。
 
-学生模型广场和 Key 的授权模型返回 `availability_state`，目录搜索在 `raw_entry.availability_state` 返回同一状态。`available` 和 `degraded` 表示可用及近期探活异常仍可尝试，`unverified` 表示证据尚未核验，`maintenance` 和 `probe_failed` 分别表示线路维护和已配置线路的探活均失败。`channel_unavailable` 表示可核实的渠道目录均未开放该型号，包含北辰分组明确拒绝、Key 未分组或成功扫描的目录未列出型号的情况。`disabled` 和 `not_published` 来自校内停用和待配置状态。北辰绑定线路和教师能力接口共用分组权限条件。凭据或分组变化后，旧分组的目录记录等待重新核验。历史导入的新鲜 Key 条目可证明该模型已列出，确认未列出需要当前目录的成功快照。
-
-`GET /api/v1/student/models`、`GET /api/v1/student/common-models` 和本人 Key 列表、详情在适用的模型对象上返回 `student_offers`。目录搜索的 `items[]` 和默认首页的 `directory.models[]` 在 `raw_entry.student_offers` 返回同一结构。字段省略时该条目没有北辰学生报价对象。该字段仅描述学校参考价和线路状态，个人可用资格仍以 Key、项目和模型授权为准。学生对象只公开校内模型 ID 和不透明线路引用等报价字段。
-
-`POST /api/v1/student/api-keys/{api_key_id}/models` 接受 `{"model_ids":["gpt-4.1-mini"],"protocol":"openai_responses"}`，每批 1 至 100 个公开模型 ID。可省略 `protocol`，此时任一符合条件的协议均可新增授权。提交协议时，服务端要求该协议在 `callable_protocols` 中且具备当前目录证据，响应中的 `addable_protocols` 列出满足线路条件的协议。目录搜索在 `raw_entry` 返回这两个字段。所选协议不可用或渠道目录待核验时，接口返回 `409 MODEL_NOT_READY`。添加还要求本人的 `active` Key、有效的项目访问权限及模型报价。收藏与授权各自独立。
-
-添加返回 HTTP 200。 `data.model_ids` 是当前完整授权列表，`data.added_model_ids` 是实际新增的模型。每个新加入的待验证模型在 `data.warnings` 中有一项 `{"model_id":"gpt-4.1-mini","code":"MODEL_UNVERIFIED","message":"已有绑定线路，当前还没有通过探活的协议。"}`。
-
-`POST /api/v1/student/api-keys/{api_key_id}/models/remove` 接受 `model_ids` 和可选的 `only_historical`。学生可移除自己 Key 的有效或历史授权，包括维护中的模型。HTTP 200 返回完整的 `data.model_ids` 和本次实际移除的 `data.removed_model_ids`。重复添加可用的协议和重复移除返回空的变更数组。整批关联与审计写入同时提交或回滚，原 Key 的下一次网关请求立即读取更新后的授权。
-
-| HTTP 状态 | 错误码 | 含义 |
-| --- | --- | --- |
-| 400 | `VALIDATION_ERROR` | Key ID 或请求体无效 |
-| 403 | `FORBIDDEN` | 当前账号没有学生接口权限 |
-| 404 | `RESOURCE_NOT_FOUND` | Key 不存在或不属于本人，或待添加模型不在平台目录 |
-| 409 | `INVALID_STATE_TRANSITION` | 添加模型时 Key 尚未生效或项目访问资格已失效 |
-| 409 | `MODEL_NOT_READY` | 新增授权的模型处于维护中或缺少报价，响应提供原因和模型 ID |
 
 ## 6. 导师接口
 
@@ -390,9 +377,26 @@ Key 列表和详情保留全部模型授权。Key 的授权模型和模型广场
 
 导师需要在该启用组织中已有有效项目指派，才可申请其启用项目。首次项目指派由教师完成。组织列表中的未负责项目和导师申请历史省略 `monthly_credit_quota`。同项目已有负责关系或待审申请时返回 `409 INVALID_STATE_TRANSITION`。
 
-审核列表和详情展示申请学生的 `id/name/email`、组织、项目、额度及创建时间。任一负责导师可处理 `pending_mentor` 申请。并发后续请求返回 `409 INVALID_STATE_TRANSITION`。
+审核列表和详情展示申请学生、组织、项目、额度及时间。项目待办由非申请人的有效项目导师审核，教师明确改派后仅目标导师可看和处理。并发后续请求返回 `409 INVALID_STATE_TRANSITION`。
 
-通过请求接受 `{"monthly_credits":"20.00","comment":"optional"}`。允许批准零模型申请，事务校验项目和额度，写入成员关系、额度和审核记录，再切换状态为 `approved`。依赖失败时返回 `503 DEPENDENCY_UNAVAILABLE`，详情含 `{"operation":"api_key_approval","state_changed":false}`。驳回须提供原因。导师停用的备注可选。停用保留 Key、授权、已派发记录和历史账，尚未派发的预留释放为零扣费。
+通过请求接受 `{"monthly_credits":"20.00","comment":"optional"}`。额度省略时沿用成员现有分配，新成员为零。显式零和零模型均可通过。批准事务检查项目余额约束、教师上限和账务承诺，写入成员关系、额度和审计。成功返回 204。依赖失败时返回 `503 DEPENDENCY_UNAVAILABLE`，详情含 `{"operation":"api_key_approval","state_changed":false}`。驳回须提供原因。停用保留项目授权和历史账，尚未派发的预留释放。
+
+### 6.1 项目模型审批和授权管理
+
+下表路径省略 `/api/v1`。教师可读取所有待审 Key 和模型申请、执行改派，且在项目没有可独立审核的导师时处理申请或项目授权。项目中存在有效导师时，教师写入兜底返回 409。
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/{mentor,teacher}/model-reviews` 和 `/{mentor,teacher}/model-reviews/{application_id}` | 查看模型申请。导师仅能读取当前有效指派内由本人审核的申请 |
+| POST | `/{mentor,teacher}/model-reviews/{application_id}/{approve,reject}` | 审核模型申请，驳回或教师兜底须填写 `comment` |
+| POST | `/teacher/model-reviews/{application_id}/reassign` | 使用 `mentor_id` 和 `comment` 改派给同项目的有效导师 |
+| GET | `/teacher/api-key-reviews` 和 `/teacher/api-key-reviews/{api_key_id}` | 查看待审 Key 或指定 Key 审核详情 |
+| POST | `/teacher/api-key-reviews/{api_key_id}/{approve,reject,reassign}` | 兜底审核或为含历史 `pending_teacher` 的待审 Key 改派。兜底和改派须填 `comment`，改派须填 `mentor_id` |
+| GET | `/{mentor,teacher}/projects/{project_id}/members/{user_id}/model-grants` | 读取该成员的项目授权，包括状态、有效性、公开模型与授予时间 |
+| POST | `/{mentor,teacher}/projects/{project_id}/members/{user_id}/model-grants/{school_model_id}/{grant,revoke}` | 直接授予或撤销。已有待审模型申请时走审批。撤销及教师兜底须给 `comment` |
+| GET | `/teacher/projects/{project_id}/{access-audits,legacy-model-grants}` | 查项目权限审计及旧授权回填结果。分页使用 `limit` 和 `before` |
+
+写入成功返回 204。跨项目或交由其他导师的申请返回 404，申请已终结时返回 409。导师也可通过 `PATCH /mentor/projects/{project_id}/members/{user_id}/monthly-credit-quota` 调额，兼容通过 Key ID 调额的入口。成员 DTO 的 `teacher_quota_ceiling` 是教师上限，当前账月设置为零时返回 `"0.000"`，无个人上限时省略。教师原调额入口设置上限。有效导师负责分配时，提高上限保留现有分配，降低上限可约束现有分配。无可独立处理的导师时教师也设置实际分配。可附 `expected_teacher_quota_ceiling`（积分字符串或 `null`）防止并发覆盖上限。导师在上限和项目预算内分配。实际分配的改变须覆盖已扣、在途和待核承诺。
 
 ## 7. 老师接口
 
@@ -904,14 +908,14 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 - Realtime 和 Responses WebSocket 接受 `Authorization: Bearer <nebula_api_key>`。浏览器可在 `Sec-WebSocket-Protocol` 提交 `nebula-api-key.<nebula_api_key>`。查询参数中的 API Key 会被拒绝。网关要求上下游应用子协议一致。Realtime 先与上游完成协商，再在客户端握手返回同一协议；上游没有选择客户端提供的应用协议时，客户端握手返回 502 `subprotocol_mismatch`。Responses 的首帧才能确定线路，因此先接受客户端协商，再仅向上游提交该协议；上游未选择同一协议时，网关在转发首帧前返回 `subprotocol_mismatch` 并以 1002 关闭。用于鉴权的子协议、Cookie、转发身份和由 `Connection` 列出的逐跳头只在本跳处理。
 - WebSocket 在上游拨号前检查 GET、HTTP/1.1 Upgrade、版本 13、握手 Key 与 Origin。同源校验同时比较协议和主机，配置的公开前端 Origin 也可使用。Responses 握手后 15 秒内须发首个 `response.create`。每名学生在一个网关进程内最多同时打开 `NEBULA_STUDENT_CONCURRENCY_LIMIT` 条 WebSocket，打开连接和生成分别检查名额。连接使用 Ping/Pong，读端在 90 秒内未收到 Pong 时关闭。
 - Responses WebSocket 使用同一个 `/v1/responses`，在首个 `response.create` frame 中提取公开 model 并改写为上游 model；`OpenAI-Beta`、Codex metadata Header、`previous_response_id`、`prompt_cache_key`、加密 reasoning/compaction item 和未知字段均透明保留。
-- Key 必须为 `active`，账号和学生身份必须启用。调用还要求有效的项目成员关系、项目和组织。项目资格失效时，`/v1/models` 和 Codex 目录返回空列表。所请求 `model` 必须位于 `api_key_models` 白名单，模型、binding 和 provider 均须为 `active`。
-- 已连接的 Responses 和 Realtime WebSocket 记录开连时的 Key 版本及模型授权。Responses 在 101 握手后立即启动后台巡检，即使客户端尚未发送首帧也检查 Key 版本、账号、学生身份和项目资格；收到首帧后再扩展到模型授权。WebSocket 连接本身不创建生成预留，也不占用生成并发；只有客户端 `response.create` 或已授权 VAD 的上游 `response.created` 才执行准入。普通数据帧读取最近校验结果，后台每秒重查一次。停用、重置、移除模型授权或项目和身份失效后，连接通常在一秒内关闭，普通帧权限最长约两秒失效。查询不可用时连接关闭，客户端可重连。
-- 异步视频查询、内容下载和 remix 仅接受创建该资源的同一把校内 Key，并检查实时模型授权。资源不存在或不属于该 Key 时返回 `404 resource_not_found`；账本或模型资料读取故障返回 `503 dependency_unavailable`。
-- `/v1/models` 和 `/v1/codex/model_catalog` 请求时读取当前 Key 授权，并返回 `Cache-Control: no-store`。默认保留可用、短暂降级和可尝试的待探活模型；Key 项目资格失效时返回空目录。加 `?include_unavailable=1` 可查询当前不可用的历史授权。`/v1/models` 返回完整协议与状态字段。Codex 目录沿用其客户端格式和模型族筛选。
+- Key 必须为 `active`，账号和学生身份必须启用。调用还要求有效的项目成员关系、项目和组织。项目资格失效时，`/v1/models` 和 Codex 目录返回空列表。调用模型取该学生在 Key 所属项目的当前授权。网关选路、预留及上游派发都复核授权，模型、binding 和 provider 均须为 `active`。
+- Responses 和 Realtime WebSocket 持有原 Key 版本和项目授权标识。后台每秒复核，Responses 在首帧前先复核 Key 资格。新生成执行即时准入，Realtime 的客户端输入帧转发前也即时复核，因为音频可触发自动生成。撤销后重新授予会产生新的授权标识，旧连接仍会失效。查询失败会关闭连接。
+- 异步视频查询、内容下载和 remix 用可核实的创建记录匹配原 Key、学生、项目、模型、线路和凭据。即使同学生同项目的另一把 Key 获准使用该模型，视频仍须通过创建该资源的 Key 访问。资源不存在、归属冲突或项目授权已失效时返回 `404 resource_not_found`。账本或模型资料读取失败返回 `503 dependency_unavailable`。
+- `/v1/models` 和 `/v1/codex/model_catalog` 返回 `Cache-Control: no-store`。默认保留可用、短暂降级及可尝试的待探活模型。使用 `?include_unavailable=1` 可查看仍有效授权但线路暂不可用的模型。Codex 目录沿用客户端格式和模型族筛选。
 
 网关仅受理已发布且倍率符合 `0.01` 至 `1000000000`、最多两位小数规则的模型，并按计费规则执行月度积分准入及调用记录。停止使用旧零倍率或旧非法倍率模型后，账本仍显示原记录。目录查询、视频状态查询和内容下载不计费。
 
-网关依赖不可用时返回 503。失效或无法匹配的 API Key 返回 401，已撤销的模型授权返回 403。Gemini 的空正文、畸形 JSON 和尾随数据在额度预留前返回 400。网关先拒绝查询参数中的凭据，再验证 Key。含正文的 POST 在通过鉴权后才检查正文大小，真正超限时返回 413。
+网关依赖不可用时返回 503。失效或无法匹配的 API Key 返回 401。选路时发现无模型授权返回 `400 model_not_allowed`，选路后的预留或派发复核发现授权已失效返回 `403 model_not_allowed`。额度不足返回 429。Gemini 的空正文、畸形 JSON 和尾随数据在额度预留前返回 400。含正文的 POST 在通过鉴权后才检查正文大小，真正超限时返回 413。
 
 受理时按首选路由检查，派发前再按实际路由检查。默认仅北辰路由检查待核金额，同学生跨 Key、跨项目共用额度。待核积分合计加本笔默认预留达到上限时返回 HTTP 429，响应头 `X-Nebula-Error-Code` 为 `unresolved_exposure_limit`。所有路由都检查并发，已达并发限制时优先返回 429 `student_concurrency_exceeded`。
 
@@ -960,7 +964,7 @@ Gemini 原生 `generateContent` 和 `streamGenerateContent` 的纯文本调用�
 - `/v1/responses/compact` 是独立无状态 compact：网关不得裁剪返回 `output`，也不得解析或替换 opaque `encrypted_content`；Codex CLI 使用的 tools、reasoning、text、prompt cache 与 service tier 字段仅改写顶层 model。
 - Responses WebSocket 的每个 `response.create` 单独受理。网关关联响应 ID，在对应终帧或断开后结算。北辰 Responses 同一连接只接受一笔在途生成。关联错误会结束这笔生成，客户端可以发下一轮。
 - Realtime 的显式发起和服务器语音检测（VAD）发起都需要生成预留。空连接和仅收发 session、音频输入、转写等控制事件不创建预留。显式 `response.create` 在转发前准入；VAD 或空闲检测生成在上游 `response.created` 到达时准入，准入成功后才把该事件和随后的生成帧转给客户端。没有 VAD 活动或不存在可关联预留的 `response.*` 业务帧返回 `untracked_response` 并以 1011 关闭，不写账、不透传计费。北辰 Realtime 逐笔保留用量供查账。活动调用每 5 分钟续租。
-- Videos 创建或 remix 成功后，账本保存新 ID、创建 Key、binding 和凭据。Redis 同步缓存归属。查询、内容下载和再次 remix 都回到该资源的原线路。视频状态与内容 GET 可省略请求正文和 Content-Type。
+- Videos 创建或 remix 成功后，账本或持久化调用终态保存新 ID、创建 Key、学生、项目、模型、线路和凭据。查询、内容下载和再次 remix 均回到原线路。视频状态与内容 GET 可省略请求正文和 Content-Type。
 - OpenAI 和 Cohere 请求体中的公共 `model` 会替换为 Binding 的上游模型名；Gemini 的路径模型会替换为上游模型名，`batchEmbedContents.requests[*].model` 同步改写为 `models/{upstream_model_name}`。
 - 候选 binding 按 `priority ASC, id ASC` 排序。
 - 按候选次序推进，最多尝试三次。确定未连接且未派发时可切换同协议备用线路。普通供应商明确返回 HTTP `429` 时允许安全重试，优先下一线路，单线路保留限流重试。遵守 `Retry-After`；超过 5 秒或客户端剩余时限时保留上游限流响应。

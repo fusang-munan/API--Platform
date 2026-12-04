@@ -93,8 +93,7 @@ func TestBeichenCapabilitiesAndGatewayPostgres(t *testing.T) {
 		school := uuid.New()
 		exec(`INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
  VALUES($1,$2::text,$2::text,'active',1000,now(),now())`, school, l.model)
-		exec(`INSERT INTO api_key_models(id,api_key_id,model_id,created_at)
- VALUES(gen_random_uuid(),$1,$2,now())`, keyID, school)
+		exec(`INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at) SELECT gen_random_uuid(),owner_user_id,project_id,$2,now() FROM api_keys WHERE id=$1`, keyID, school)
 		exec(`INSERT INTO beichen_price_versions(credential_id,model,track,basis,source,actor_id,input_rate,output_rate)
  VALUES($1,$2,'school','manual','teacher',$3,1000000,1000000)`, l.id, l.model, teacher)
 		for _, protocol := range l.protocols {

@@ -40,8 +40,8 @@ func TestGatewayQuotaPostgres(t *testing.T) {
 		      ($2,$4,$5,'Other key','active','other-quota-hash','fixture',now(),now(),now())`, key, otherKey, project, otherProject, student)
 	exec(`INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
 		VALUES($1,'quota-model','Quota model','active',1000,now(),now())`, model)
-	exec(`INSERT INTO api_key_models(id,api_key_id,model_id,created_at)
-		VALUES(gen_random_uuid(),$1,$3,now()),(gen_random_uuid(),$2,$3,now())`, key, otherKey, model)
+	exec(`INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at)
+		SELECT gen_random_uuid(),owner_user_id,project_id,$3,now() FROM api_keys WHERE id IN ($1,$2)`, key, otherKey, model)
 
 	route := CallRoute{Beichen: true, ProviderID: uuid.New(), BindingID: uuid.New(), CredentialID: uuid.New(), UpstreamModelName: "quota-model"}
 	reserve := func(keyID uuid.UUID) (Reservation, error) {
@@ -123,6 +123,24 @@ func TestGatewayQuotaPostgres(t *testing.T) {
 		defer release(t, request)
 		if _, err := store.StartAttempt(ctx, request, route, 0); domain.ErrorCode(err) != domain.CodeNotFound {
 			t.Fatalf("dispatch after membership removal: %v", err)
+		}
+	})
+
+	t.Run("reservation cannot use a replaced grant", func(t *testing.T) {
+		request := mustReserve(t, key)
+		defer release(t, request)
+		exec(`UPDATE student_project_model_grants SET revoked_at=now() WHERE id=$1`, request.modelGrantID)
+		if _, err := store.StartAttempt(ctx, request, route, 0); domain.ErrorCode(err) != domain.CodeNotFound {
+			t.Fatalf("dispatch after grant revocation: %v", err)
+		}
+		exec(`UPDATE student_project_model_grants SET id=gen_random_uuid(),revoked_at=NULL WHERE id=$1`, request.modelGrantID)
+		if _, err := store.StartAttempt(ctx, request, route, 0); domain.ErrorCode(err) != domain.CodeNotFound {
+			t.Fatalf("old reservation dispatched after re-grant: %v", err)
+		}
+		var attempts int
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM gateway_call_attempts WHERE call_id=$1`, request.CallID).
+			Scan(&attempts); err != nil || attempts != 0 {
+			t.Fatalf("rejected reservation created dispatch attempts: %d (%v)", attempts, err)
 		}
 	})
 
@@ -264,7 +282,7 @@ func TestGatewayQuotaPostgres(t *testing.T) {
 			VALUES(gen_random_uuid(),$1,$2,100,now())`, project, student2)
 		exec(`INSERT INTO api_keys(id,project_id,owner_user_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at)
 			VALUES($1,$2,$3,'Independent key','active','independent-hash','fixture',now(),now(),now())`, key2, project, student2)
-		exec(`INSERT INTO api_key_models(id,api_key_id,model_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, key2, model)
+		exec(`INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at) SELECT gen_random_uuid(),owner_user_id,project_id,$2,now() FROM api_keys WHERE id=$1`, key2, model)
 		release(t, mustReserve(t, key2))
 
 		t.Setenv("NEBULA_STUDENT_PENDING_RESERVE_CREDITS", "9")

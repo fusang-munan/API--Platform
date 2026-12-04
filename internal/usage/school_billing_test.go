@@ -14,21 +14,23 @@ import (
 func testSchoolBilling(t *testing.T, ctx context.Context, db *sql.DB, org, student, model, provider, credential uuid.UUID) {
 	store := NewStore(db)
 	exec := func(q string, args ...any) { t.Helper(); ledgerTestExec(t, ctx, db, q, args...) }
-	teacher, project, key := uuid.New(), uuid.New(), uuid.New()
+	teacher, otherTeacher, project, key := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	exec(`INSERT INTO beichen_provision_channels(credential_id,channel,key_fingerprint,discover_ids)
 		VALUES($1,'GM1',decode(repeat('12',32),'hex'),false)`, credential)
 	exec(`INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at)
-		VALUES($1,'Teacher','school-teacher@example.test','fixture','teacher',now(),now())`, teacher)
+		VALUES($1,'Teacher','school-teacher@example.test','fixture','teacher',now(),now()),
+		      ($2,'Other teacher','school-other-teacher@example.test','fixture','teacher',now(),now())`,
+		teacher, otherTeacher)
 	exec(`INSERT INTO student_profiles(id,user_id,created_at,updated_at) VALUES(gen_random_uuid(),$1,now(),now())
 		ON CONFLICT (user_id) DO NOTHING`, student)
 	exec(`INSERT INTO projects(id,organization_id,name,monthly_credit_quota_milli,created_at,updated_at)
 		VALUES($1,$2,'Billing lab',200000,now(),now())`, project, org)
 	exec(`INSERT INTO project_members(id,project_id,user_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, project, student)
 	month := Month(time.Now())
-	if err := store.UpdateStudentQuotaAsTeacher(ctx, student, project, student, MemberQuotaChange{Month: month, Quota: 100000, Reason: "fixture"}); domain.ErrorCode(err) != domain.CodeNotFound {
+	if err := store.UpdateStudentQuotaAsTeacher(ctx, student, project, student, MemberQuotaChange{Month: month, Quota: 100000, Reason: "fixture"}); domain.ErrorCode(err) != domain.CodeForbidden {
 		t.Fatalf("student set quota: %v", err)
 	}
-	if err := store.UpdateStudentQuotaAsTeacher(ctx, teacher, project, teacher, MemberQuotaChange{Month: month, Quota: 100000, Reason: "fixture"}); domain.ErrorCode(err) != domain.CodeNotFound {
+	if err := store.UpdateStudentQuotaAsTeacher(ctx, teacher, project, otherTeacher, MemberQuotaChange{Month: month, Quota: 100000, Reason: "fixture"}); domain.ErrorCode(err) != domain.CodeNotFound {
 		t.Fatalf("changed a non-student quota: %v", err)
 	}
 	if err := store.UpdateStudentQuotaAsTeacher(ctx, teacher, project, student, MemberQuotaChange{Month: month, Quota: 201000, Reason: "fixture"}); domain.ErrorCode(err) != domain.CodeProjectQuotaAllocation {
@@ -52,7 +54,7 @@ func testSchoolBilling(t *testing.T, ctx context.Context, db *sql.DB, org, stude
 
 	exec(`INSERT INTO api_keys(id,project_id,owner_user_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at)
 		VALUES($1,$2,$3,'Course key','active','school-billing-test','fixture',now(),now(),now())`, key, project, student)
-	exec(`INSERT INTO api_key_models(id,api_key_id,model_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, key, model)
+	exec(`INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at) SELECT gen_random_uuid(),owner_user_id,project_id,$2,now() FROM api_keys WHERE id=$1`, key, model)
 	const priced = "school-billing-model"
 	exec(`INSERT INTO beichen_price_versions(credential_id,model,track,basis,source,effective_at,input_rate,output_rate,cache_read_rate,cache_write_rate)
 		VALUES($1,$2,'upstream','effective','billing',now()-interval '1 hour',1000000,2000000,500000,0)`, credential, priced)

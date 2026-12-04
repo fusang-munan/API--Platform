@@ -61,6 +61,7 @@ const (
 	CodeMentorNotProjectMember     = "MENTOR_NOT_PROJECT_MEMBER"
 	CodeModelNotReady              = "MODEL_NOT_READY"
 	CodeModelRoutingRequired       = "MODEL_ROUTING_REQUIRED"
+	CodeStudentModelWriteRetired   = "STUDENT_MODEL_WRITE_RETIRED"
 	CodeKeyAlreadyClaimed          = "KEY_ALREADY_CLAIMED"
 	CodeProjectKeyAlreadyExists    = "PROJECT_KEY_ALREADY_EXISTS"
 	CodeProjectQuotaAllocation     = "PROJECT_QUOTA_ALLOCATION_EXCEEDED"

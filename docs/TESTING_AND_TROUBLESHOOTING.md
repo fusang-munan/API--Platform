@@ -173,7 +173,7 @@ npm run build
 ### 限额、调用日志与输入监控
 
 - 学生 `/student/usage`、导师项目用量、老师项目花费必须通过真实 HTTP JSON envelope 验证 snake_case 字段，禁止只构造前端对象。Go usage DTO 缺少 `json` tag 时，接口会返回 `ID/Quota/Models`，前端按 `id/quota/models` 读取后表现为空白或 `undefined.map`。
-- 模型广场展示 `credit_multiplier`。老师修改已有倍率时要求 `multiplier_change_reason`，首次设置默认倍率时可省略原因。Key 申请验证申请额度，导师批准验证项目分配额度。
+- 模型广场展示 `credit_multiplier`。老师修改已有倍率时要求 `multiplier_change_reason`，首次设置默认倍率时可省略原因。Key 审批和成员调额复核项目预算、教师上限及账务承诺。
 - 老师模型向导只通过顶部节点导航：填写模型 ID 和名称后第二节点解锁，第一步不显示“下一步”。进入第二步必须立即显示一次“一键填充”询问；选择否后保留描述、类别、文本模态、128K/128K/4K 容量和 1.00x 倍率默认值。选择是时模型 ID 与上游模型名默认来自第一步；Probe 必须自动请求 `/v1/models`，将真实 description、tags、model type、endpoint types 和按优先级推断的容量写回第二步，成功后关闭子弹窗且不渲染响应 body。Binding 加号和编辑按钮必须打开 Portal 居中弹窗。
 - 导师批准的测试验证项目月 bucket 更新同时绑定 `project_id` 与当前上海月份。SQL 参数数量不一致时 pgx 拒绝执行并回滚。接口返回的 `request_id` 可用于定位该事务的错误。
 - 调用日志无数据时先区分真实空集和渲染失败：检查 `/mentor/call-logs` 的 `items`，再通过 fake upstream 发一笔测试调用，确认 `gateway_calls`、`monthly_usage_cube` 和适用协议的 `monitored_inputs` 同时更新。
@@ -346,22 +346,22 @@ go test ./internal/infrastructure/db ./internal/usage -run 'TestConcurrentMigrat
 1. 学生和导师分别完成验证码注册，老师由 bootstrap 或邀请激活。
 2. 老师创建组织和项目，并将导师加入组织。
 3. 导师申请项目，老师批准。
-4. 学生填写组织、项目、Key 名称和申请额度，提交零模型申请。
+4. 学生填写组织、项目和 Key 名称，单独提交 Key 申请。
 5. 负责该项目的导师批准后，状态从 `pending_mentor` 变为 `approved`。
 6. 核对该项目的当月额度分配和审批审计。
 7. 确认学生已自动加入组织和项目。
 8. 学生首次领取，取得一次性明文并转为 `active`；重复领取必须失败。
-9. 使用 Key 调用 `GET /v1/models` 确认目录为空。添加模型后用假上游验证原 Key 可调用；移除后验证原 Key 无法再调用该模型。
+9. 先确认新 Key 的网关目录为空。选择项目和导师提交模型申请，批准后用假上游验证原 Key 可调用。导师撤权后复查两种目录、直接调用及已连接客户端。
 10. 导师撤销 Key，后续网关调用必须失败，但学生成员关系保留。
 
 ### 2.7 控制台人工验收
 
 1. 分别用学生、导师、老师账号登录，确认默认落点、侧栏权限、手机导航抽屉和退出登录；导师从“审核密钥”点击“项目管理”后必须保留完整工作台并显示项目列表或明确空状态。
 2. 学生选择组织后确认停用/无导师项目可见但禁选；切换组织确认会清空后续草稿。
-3. 没有生效 Key 时，从模型广场进入申请，填写组织、项目、Key 名称和额度。
+3. 学生在没有生效 Key 时可调用模型申请接口并指定导师。Key 申请仍从组织和项目开始。项目模型申请和师生管理表单接入后再走页面联验。
 4. 负责导师批准零模型申请，并验证带原因的驳回。
 5. 学生观察 SSE 状态变化：只有已有 Key 的状态真正变化时自动打开该 Key 详情；首次进入、普通刷新、SSE 重连和新提交不会自动弹窗。领取时验证未复制关闭二次确认、复制失败手动选择及关闭后 secret 清空。
-6. 用生效 Key 在模型广场点击「添加到我的 Key」，核对该模型显示「已同步」，并出现在「申请密钥」页的「已授权模型」列表。选择不同项目的 Key 时，核对授权列表与所选 Key 对应。
+6. 直接使用旧客户端的两条 Key 模型写请求，验证 HTTP 410。用学生目录的 `allowed_projects[]` 核对已允许项目，再对照本人 Key 的模型列表。
 6. 老师验证导师候选搜索分页、组织/项目启停、凭据独立替换、模型 nullable 数值和 Binding 编辑。
 7. 缩窄至 375px 宽度并仅使用键盘完成认证、申请、审核和弹层关闭；开启 reduced motion 后确认无位移、缩放、旋转或 shimmer 动画，但加载文字、禁用态和错误信息仍然可见。
 8. 对每个角色依次打开所有侧栏页面：GET 期间应显示顶部加载进度和数据骨架；使用局部 `LoadingRegion` 的复杂列表在初次加载时不得先闪现误导性的空状态，刷新时继续保留已有内容；登录、注册、退出及使用局部 pending 的写操作按钮应显示处理中并禁止重复提交。
@@ -384,15 +384,15 @@ go test -p 1 ./internal/dataplane ./internal/infrastructure/db ./internal/usage 
 
 用 `npm test -- StudentModels TeacherModels` 核对首屏请求失败的可读错误和重试、跨标签页完整授权名单、学生倍率，以及教师新增模型至配置首条线路、显式启用和独立编辑绑定的原页面入口。用 `go test ./internal/controlplane -run 'TestTeacherModelReadKeepsPendingModelUnpublishedPostgres|TestOrdinaryCatalogRefreshKeepsTeacherDisabledAndPinnedBindingsPostgres'` 核对 GET 保持待配置、后台扫描保留既有绑定。
 
-当已授权模型的某个协议突然不能用，先在本人 Key 详情核对 `access_active`，再核对该型号的 `available_protocols` 与 `callable_protocols`。过期目录或失败探活不会进入自动清理清单。局部失败保留原授权，待后台扫描或报价恢复后重新获得资格。新版历史清理逐项提交，单项失败显示该型号的原因。
+当已授权模型的某个协议无法使用时，先在本人 Key 详情核对 `access_active`，再检查 `available_protocols`、`callable_protocols` 和报价。目录或探活失败会降低派发可用性，授予仍可从项目范围核对。
 
-同一模型只有部分协议可用时，切换广场协议并核对卡片状态。失败协议会显示原因。向原添加接口提交该协议应返回 `409 MODEL_NOT_READY`，切到 `addable_protocols` 列出的协议后可以添加。若停用渠道返回 `MODEL_ROUTING_REQUIRED`，按 `details.model_ids` 为这些模型配置可用备用线路后再试。
+同一模型只有部分协议可用时，在网关目录核对协议及失败原因。已授权模型通过不匹配的协议访问时，可返回 `protocol_mismatch`。若停用渠道返回 `MODEL_ROUTING_REQUIRED`，按 `details.model_ids` 为这些模型配置可用备用线路后再试。
 
 若上游报告的型号和派发名仅大小写不同，核对账本的 `upstream_model_name`、`beichen_dispatch_model` 和 `beichen_price_at`。前两个字段分别用于查看实际派发名和原目录计价名。按派发时间查询不同拼写时应得到同一报价版本。有实际模型差异的请求仍需待核。
 
 ```powershell
 go test -p 1 ./internal/api/http -run '^TestProviderCredentialDeactivateProtectsLastUsableRouteHTTPPostgres$' -count=1
-go test -p 1 ./internal/dataplane -run 'TestStudentKeyModelAuthorizationPostgres/only_the_callable_selected_protocol' -count=1
+go test -p 1 ./internal/dataplane -run '^TestStudentKeyModelAuthorizationPostgres$' -count=1
 go test -p 1 ./internal/dataplane -run '^TestBeichen(ReportedModelCaseUsesDispatchQuote|GeminiIncompleteGenerationStaysPending)Postgres$' -count=1
 go test -p 1 ./internal/usage -run '^TestBeichenConditionalSnapshotAndSchoolPriceMatchModelCasePostgres$' -count=1
 npm --prefix frontend test -- StudentModels
@@ -402,7 +402,15 @@ npm --prefix frontend test -- StudentModels
 
 用 `go test ./internal/dataplane -run 'TestGatewayOnlyAdvancesToBackupWhenReplayIsSafe|TestUpstreamRetryAfterDateAndSeconds'` 核对首选连接失败后自动切线、限流等候和已派发时的错误保留。测试使用模拟上游。
 
-设置 `NEBULA_TEST_POSTGRES` 为隔离的本机测试库，运行 `go test ./internal/dataplane ./internal/infrastructure/db -run 'TestStudentKey(ApplicationWithoutModels|ModelAuthorization|ModelRemovalMigration)Postgres' -count=1`。测试覆盖零模型申请、批准和领取，九条旧授权中两条进入默认目录，待验证告警、原 Key 即时生效、越权拒绝、审计失败回滚及迁移保留历史。Key 列表和模型广场都验证最近探活时间，包括探活失败和 `null`。调用使用假上游。
+设置 `NEBULA_TEST_POSTGRES` 为独占的本机测试库，使用假密钥及回环模拟上游。
+
+```powershell
+go test -p 1 ./internal/dataplane ./internal/infrastructure/db ./internal/usage -run 'Test(ProjectAccessReviewHTTP|StudentKeyApplicationWithoutModels|StudentKeyModelAuthorization|StudentProjectModelAccessMigration|KeyGatewayAccess|KeyVideoResourceOwnership|GatewayQuota)Postgres' -count=1 -v
+```
+
+测试覆盖两种申请、无导师提交审计、教师改派和兜底、双角色自审、零上限及导师调额、同项目多 Key 继承、不同项目隔离、两种目录与真实转发、撤权和审计失败回滚。迁移测试从旧库结构出发，验证中途失败回滚、重试、可核实数据回填、歧义隔离和旧关联只读。视频测试核对同一把创建 Key 和真实模型授权。
+
+升级演练先停止测试实例的旧版授权写入，使用独立数据库运行 `cmd/migrate`。用教师 `legacy-model-grants` 对照每条旧关联的分类，检查数据库中的隔离对象及当前项目授权。重新执行迁移后核对行数和授权范围。若回填范围异常，暂停发布并复核原记录、成员关系和 `multiple_live_keys` 分类。恢复演练需保全新审批与撤权审计，并继续保持学生旧写入口关闭。
 
 - 模型显示维护中时，核对模型状态、供应商、凭据、目录条目和最近探活结果。
 - 用同一把 Key 分别请求 `GET /v1/models` 和 `GET /v1/models?include_unavailable=1`。前者是客户端默认目录，后者可核对维护中的授权。
@@ -860,9 +868,9 @@ ORDER BY j.channel;
 | 浏览器没有 refresh Cookie | 非 HTTPS 环境却设置 Secure，或跨站 Cookie 被阻止 | 本地环境关闭 Secure；生产使用 HTTPS 同源 | 检查 Set-Cookie、SameSite、Path 和浏览器存储策略 |
 | SSE 连接 401 | 浏览器 EventSource 无法附加 Authorization Header | 使用 fetch streaming 并携带 Bearer token | 检查请求 Header；禁止把 token 放在 URL |
 | SSE 已连接但状态不更新 | Redis stream 不可用、事件过期或客户端只监听未刷新 REST | 恢复 Redis并重新拉取权威 REST 状态 | 查看 heartbeat、Last-Event-ID 和用户 stream；事件不是权威数据 |
-| 学生看得到项目但提交失败 | 项目没有 ACTIVE 负责导师 | 导师申请该项目并由老师批准 | 查看项目 `has_mentor` 与 ACTIVE project member |
+| 学生提交 Key 或模型申请返回 `409 PROJECT_HAS_NO_MENTOR` | 项目没有非申请人的有效导师，服务端已写提交拦截审计 | 由教师为项目指派有效导师后重试；已有待审单可先改派 | 查看项目 `can_apply`、`mentors[]` 和 `project_access_audits` 的 `submission_blocked` |
 | 申请提示 Key 名称冲突 | 同一学生已有同名进行中/生效 Key，citext 不区分大小写 | 更换名称，或等待原申请进入 rejected/revoked | 查询自己的 Key 列表，核对状态和大小写 |
-| 添加模型返回 `MODEL_NOT_READY` | 模型暂停发布、缺报价、没有有效线路或线路探活均失败 | 根据响应原因检查模型配置、绑定和探活结果 | 通过 `details.model_id` 定位模型 |
+| 批准或直接授予模型返回 `MODEL_NOT_READY` | 校内模型暂停发布、已停用或正倍率缺失 | 由教师恢复模型发布后重试 | 通过错误中的模型 ID 检查模型状态和倍率 |
 | 首次保存模型默认倍率返回 `multiplier change reason is required` | 后端把 NULL -> 默认倍率误判为倍率变更 | 首次设置倍率不要求原因；只有已有倍率改为不同值时填写变更原因 | 用默认基础配置直接保存，应返回 200 并进入 Binding 节点 |
 | 老师新增模型搜不到 Matrix 候选 | `model-catalog` 未启动、`MATRIX_APIKEY` 缺失或最近同步失败 | 检查生产 worker 状态和日志；失败保留上次快照，不清表、不把目录暴露给学生 | `docker compose -p nebula-api -f compose.production.yaml ps model-catalog`；日志不得包含 API Key |
 | 一键配置拒绝测试地址 | 手写 Base URL 解析到 localhost、私网、链路本地或云元数据地址 | 使用公网 HTTP/HTTPS 上游，或先注册经审核的供应商 | 不得关闭连接阶段 DNS/IP 校验或允许重定向绕过 |
@@ -871,17 +879,19 @@ ORDER BY j.channel;
 | Binding 加号打开的表单仍出现在右下角 | Binding 仍使用旧 `.inline-editor` 页面面板，没有进入 Dialog Portal | 新增和编辑 Binding 统一使用 `AppDialog`，删除旧 inline editor 样式 | `cd frontend; npm run test -- src/views/teacher/TeacherModels.test.ts`；打开 Binding 后应存在主向导和居中的 Binding Dialog |
 | 学生 `0x` 模型显示 0 次而老师有记录 | 学生查询遗漏 `zero_cost_count` | 学生调用数使用 `charged_count + zero_cost_count`，0 credits 行仍返回 | `go test ./internal/usage`；对照学生个人用量与老师/导师免费模型汇总 |
 | 学生“选择模型广场模型”点击右上角关闭后立即重开 | 搜索框用 `focus` 自动开窗，Dialog 关闭后恢复焦点触发同一事件 | 仅在用户点击搜索框时打开；焦点恢复不得改变 Dialog 状态 | `npm run test -- src/views/student/StudentKeys.test.ts`；Playwright 点击叉号并等待 300ms，页面应无 Dialog |
-| 导师看不到待审 Key | 导师不是目标项目的 ACTIVE 负责成员，或已被其他导师处理 | 完成项目申请，或刷新状态 | 查项目成员关系和 Key 当前状态；首个有效初审胜出 |
+| 导师看不到待审 Key | 导师不是目标项目的有效成员、本人是申请人、申请已由教师改派或已经处理 | 由教师确认项目指派或改派，再刷新待办 | 查 `active_project_mentors`、`review_mentor_id` 和 Key 当前状态 |
 | 导师/老师重复审批得到 409 | 条件更新阻止并发重复状态迁移 | 刷新详情，不要重复提交 | 检查审计时间线和当前状态，不要直接改数据库 |
-| 导师审批返回 `503 DEPENDENCY_UNAVAILABLE` | 审批事务的数据库操作失败，项目月 bucket 更新必须绑定额度、时间、项目 ID 和月份 | 查看响应的 `request_id` 对应日志，处理事务错误并重试 | 运行 `go test ./internal/usage -run TestApproveKeyBindsProjectBucketMonth` |
+| 导师审批返回 `503 DEPENDENCY_UNAVAILABLE` | 项目、账月、成员或审计事务失败 | 检查 `request_id` 对应错误以及 `0093` 是否已迁移 | 在隔离库运行 `TestStudentKeyApplicationWithoutModelsPostgres` |
+| 提交申请返回 `409 PROJECT_HAS_NO_MENTOR` | 项目缺少有效且可独立审核的导师 | 由教师核对项目组织和导师指派，再重新提交 | 读取学生项目的 `can_apply` 及教师项目 `access-audits` |
+| 学生模型写入口返回 `410 STUDENT_MODEL_WRITE_RETIRED` | 客户端仍发送旧 Key 模型写入请求 | 通过独立模型申请由项目导师审核 | 验证项目授权及额度前后相同 |
 | 老师驳回申请返回原因缺失 | 驳回请求没有填写非空审核意见；通过请求的审核意见可以省略 | 在驳回弹窗填写具体原因；通过时可以留空意见 | 期望错误码为 `REJECTION_REASON_REQUIRED`；通过请求空 body 应返回 `204` |
 | 老师审批导师项目申请提示导师关系异常 | 审批时发现导师未加入项目所属组织，或导师已经是项目成员；空 body 则可能是请求体解析错误 | `MENTOR_NOT_IN_ORGANIZATION`：在“组织管理”重新分配导师；`MENTOR_ALREADY_PROJECT_MEMBER`：无需重复审批并刷新列表 | 查看响应 `error.code`；核对 `organization_members`、`project_members` 和申请状态 |
-| 老师看不到 ACTIVE Key | 这是首期权限边界，不是数据丢失 | 由负责导师查看和撤销 | 老师接口只暴露 `pending_teacher` 摘要 |
+| 老师待办列表没有 ACTIVE Key | 教师待办列表只列待审 Key，已生效 Key 的日常管理仍由项目导师负责 | 由负责导师查看、停用或恢复 Key | 教师仍可按 Key ID 读取审核详情、模型申请和项目审计 |
 | 批准申请后学生成员关系缺失 | 审批事务回滚或数据库约束失败 | 核对请求结果和事务错误，修复后重新批准 | 同时检查 Key、组织成员、项目成员和审计记录 |
 | 领取接口没有再次返回完整 Key | 明文只在首次领取返回一次 | 创建新申请，不支持找回 | 只能使用 prefix 定位；任何人都不应从数据库恢复明文 |
 | 领取时报 `KEY_ALREADY_CLAIMED` | Key 已是 ACTIVE 或并发请求已有一个成功 | 使用首次响应中的明文 | 检查 `claimed_at` 和 prefix，不要要求后台重显 |
 | 网关返回 invalid API key | Key 不存在、HMAC pepper 变化、状态非 ACTIVE | 使用正确 Key；恢复原 pepper 或重新申请 | 只记录 prefix；检查部署间 `API_KEY_HASH_PEPPER` 是否一致 |
-| 网关返回 model_not_allowed | 请求模型不在该 Key 的规范化白名单 | 使用 `GET /v1/models` 返回的模型 | 核对 `api_key_models`，不要依赖客户端缓存 |
+| 网关返回 `model_not_allowed` | 学生项目缺少当前有效授权，或授权在选路后变动 | 使用 `GET /v1/models` 核对当前 Key 的模型 | 核对 `active_student_project_model_grants` 与项目、账号和成员资格 |
 | 北辰返回 429 `unresolved_exposure_limit` | 同一学生待核预留加本笔默认预留达到上限 | 核对跨项目和 Key 的待核金额 | 按学生 ID 执行 `SELECT count(*), coalesce(sum(unresolved_credit_milli),0) FROM gateway_calls WHERE user_id=$1 AND beichen_state='pending_review'`；同一学生非北辰路由仍可受理 |
 | 网关返回 429 `student_concurrency_exceeded` | 同一学生派发中的调用已达上限，所有 Key 和项目共用名额 | 等已有调用结束后重试；直接运行或本地 Compose 可设置 `NEBULA_STUDENT_CONCURRENCY_LIMIT` 覆盖默认 5，生产 Compose 显式指定 5 | 设置本机测试库 `NEBULA_TEST_POSTGRES`，运行 `go test -p 1 ./internal/usage ./internal/dataplane -run 'TestGatewayQuotaPostgres\|TestStudentConcurrencyHTTPPostgres' -count=5`，核对第六笔被拒且未计费 |
 | 回退后返回 429 `pending_review_limit` | `NEBULA_UNRESOLVED_EXPOSURE=0`，待核笔数达到旧上限 | 核对待核行数，默认上限为 20 | 只想关闭推荐分项扣款时，保留额度开关默认值，设置 `NEBULA_PENDING_AUTO_SETTLE=0` |
@@ -1017,7 +1027,7 @@ go test -p 1 ./internal/dataplane ./internal/usage ./internal/infrastructure/db 
 | SSE 输出已出现，同学生下一笔返回 429 | 检查前笔的 `gateway_calls.billing_state` 与 `gateway_call_attempts.status`。出现首段输出时仍应为 `pending` 和 `connecting`，终帧或断流后才释放。客户端收到传输错误时，应对照 `usage_state` 和已保留的计数。 |
 | 正文中断或终态存储失败 | 正文读取在写出任何字节前失败时返回 502。已经开始传输时检查客户端读取错误。终态事务失败后，网关会重试写入 `gateway_call_finalizations`；成功时客户端流不受影响。只有该队列也写不进去才会出现 `retry_queued=false`。检查 `gateway_call_finalizations.retry_at` 与分钟维护回报，确认排队的调用重放后清除且只扣一次。 |
 | WebSocket 打不开或生成一直在途 | 检查版本 13、Origin 和首帧时限。核对响应 ID、`lease_expires_at` 与对应尝试状态。上游明确返回 401、403 或 429 时应有失败尝试，且没有北辰待核占用。 |
-| remix 新 ID 查询 404 | 以创建 Key 和新 ID 查询 `gateway_calls`，确认创建或 remix 的成功行、原 binding 和凭据。Redis 缓存缺失时由成功调用记录确认归属。 |
+| remix 新 ID 查询 404 | 在 `gateway_calls` 或 `gateway_call_finalizations` 核对原 Key、项目、学生、模型、线路、凭据和成功创建结果，再复核当前项目模型授权。 |
 | 已归属视频 GET 在账本故障时返回 404 | 资源不存在、Key 不匹配和依赖故障必须分开。检查日志 SQL 错误；账本、binding 或模型授权资料读取失败应返回 `503 dependency_unavailable`，只有无行或授权不符才返回 404。 |
 | 空 Realtime 连接导致后续 HTTP 返回 429 | `gateway_calls` 不应有开连占位行，`gateway_call_attempts` 不应有连接尝试。检查会话是否发送了 `response.create`，以及 VAD 的 `response.created` 是否在准入成功后转发。关闭 VAD 时收到无关联 `response.*` 应由 `untracked_response` 关闭连接且不产生调用。 |
 | WebSocket 两端子协议不同 | Realtime 应在客户端 101 前返回 502 `subprotocol_mismatch`。Responses 在首帧前无法确定上游，网关只在客户端已选协议上向上游协商；上游未选中同一协议时在首帧转发前返回错误并以 1002 关闭。检查请求与上游的 `Sec-WebSocket-Protocol` 日志和主动拨号记录。 |

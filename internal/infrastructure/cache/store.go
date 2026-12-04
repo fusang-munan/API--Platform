@@ -415,18 +415,6 @@ func (s *Store) ReadEvents(
 	return events, nil
 }
 
-func (s *Store) SetGatewayResourceRoute(ctx context.Context, resourceType, resourceID, bindingID string, ttl time.Duration) error {
-	return s.client.Set(ctx, gatewayResourceRouteKey(resourceType, resourceID), bindingID, ttl).Err()
-}
-
-func (s *Store) GetGatewayResourceRoute(ctx context.Context, resourceType, resourceID string) (string, error) {
-	value, err := s.client.Get(ctx, gatewayResourceRouteKey(resourceType, resourceID)).Result()
-	if errors.Is(err, redis.Nil) {
-		return "", ErrSessionMissing
-	}
-	return value, err
-}
-
 func (s *Store) publish(ctx context.Context, stream, eventType string, payload any) error {
 	data, err := json.Marshal(payload)
 	if err != nil {
@@ -474,10 +462,6 @@ func userEventStream(userID string) string {
 
 func globalEventStream() string {
 	return "events:global"
-}
-
-func gatewayResourceRouteKey(resourceType, resourceID string) string {
-	return "gateway:resource-route:" + resourceType + ":" + resourceID
 }
 
 func HashKey(hash []byte) string {

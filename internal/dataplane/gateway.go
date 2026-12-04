@@ -23,11 +23,9 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/starprince1234/Nebula-api/internal/catalog"
 	"github.com/starprince1234/Nebula-api/internal/domain"
-	"github.com/starprince1234/Nebula-api/internal/infrastructure/cache"
 	security "github.com/starprince1234/Nebula-api/internal/infrastructure/crypto"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/apikey"
-	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/apikeymodel"
 	entmodel "github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/model"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/provider"
@@ -52,7 +50,6 @@ type Config struct {
 
 type Gateway struct {
 	db              *ent.Client
-	cache           *cache.Store
 	security        *security.Manager
 	usage           *usage.Store
 	client          *http.Client
@@ -74,12 +71,15 @@ type route struct {
 	PriceModel   string
 }
 
-func NewGateway(db *ent.Client, usageStore *usage.Store, cacheStore *cache.Store, securityManager *security.Manager, cfg Config) *Gateway {
+func NewGateway(db *ent.Client, usageStore *usage.Store, securityManager *security.Manager, cfg Config) *Gateway {
 	if cfg.MaxRequestBytes <= 0 {
 		cfg.MaxRequestBytes = requestbody.GatewayBytes
 	}
 	if cfg.RequestBodyTimeout <= 0 {
 		cfg.RequestBodyTimeout = requestbody.GatewayTimeout
+	}
+	if cfg.ResourceRouteTTL <= 0 {
+		cfg.ResourceRouteTTL = 24 * time.Hour
 	}
 	dialer := &net.Dialer{Timeout: cfg.ConnectTimeout, KeepAlive: 30 * time.Second}
 	dialUpstream := func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -101,7 +101,7 @@ func NewGateway(db *ent.Client, usageStore *usage.Store, cacheStore *cache.Store
 		ExpectContinueTimeout: time.Second,
 	}
 	return &Gateway{
-		db: db, usage: usageStore, cache: cacheStore, security: securityManager,
+		db: db, usage: usageStore, security: securityManager,
 		client: &http.Client{Transport: transport, CheckRedirect: stopUpstreamRedirect},
 		dialer: &websocket.Dialer{
 			NetDialContext:    dialUpstream,
@@ -148,7 +148,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.serveCodexModelCatalog(w, r, key)
 		return
 	}
-	resourceType, resourceID, isResource := routedResource(r.Method, r.URL.Path)
+	_, resourceID, isResource := routedResource(r.Method, r.URL.Path)
 	if !isResource {
 		if err := g.requireStudentKeyAccess(r.Context(), key); err != nil {
 			writeGatewayAuthenticationError(w, r.URL.Path, err)
@@ -181,9 +181,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ensureAnthropicVersion(r.Header)
 	}
 	var routes []route
+	var scope usage.GatewayModelAccess
 	if isResource {
 		var routeErr error
-		routes, routeErr = g.resourceRoutes(r.Context(), key, resourceType, resourceID, adapter)
+		routes, scope, routeErr = g.resourceRoutes(r.Context(), key, resourceID, adapter)
 		if routeErr != nil && !errors.Is(routeErr, errResourceRouteUnavailable) {
 			writeProtocolError(w, r.URL.Path, http.StatusServiceUnavailable, "server_error", "dependency_unavailable", "Unable to verify resource ownership.", "")
 			return
@@ -193,7 +194,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if r.Method == http.MethodGet {
-			g.proxyHTTP(w, r, nil, routes, nil)
+			g.proxyHTTP(w, r, nil, routes, nil, &scope)
 			return
 		}
 	} else {
@@ -202,29 +203,21 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeProtocolError(w, r.URL.Path, http.StatusBadRequest, "invalid_request_error", "invalid_model", extractErr.Error(), "model")
 			return
 		}
-		if r.URL.Path == "/v1/messages" {
-			routes, err = g.routesForMessages(r.Context(), key.ID, modelID)
-		} else {
-			routes, err = g.routesForModel(r.Context(), key.ID, modelID, adapter)
-		}
+		routes, err = g.routesForModel(r.Context(), key, modelID, adapter)
 		if err != nil || len(routes) == 0 {
-			g.writeModelProtocolRejection(w, r, key.ID, modelID, adapter)
+			g.writeModelProtocolRejection(w, r, key, modelID, adapter)
 			return
 		}
+		scope = gatewayModelAccess(key, routes[0].Binding.ModelID)
 	}
 	prompt, promptSource := extractInputSnapshot(r.URL.Path, r.Header.Get("Content-Type"), replay)
 	prompt, usageCorrelation := turnCorrelation(prompt, extractCallCorrelation(r.URL.Path, r.Header.Get("Content-Type"), replay, r.Header), uuid.Nil)
-	scope := gatewayModelAccess(key, routes[0].Binding.ModelID)
 	reservation, reserveErr := g.usage.ReserveAuthorized(r.Context(), scope, requestIDFromContext(r), string(adapter), r.URL.Path, prompt, promptSource, usageCorrelation, beichenReservationRoutes(routes)...)
 	if reserveErr != nil {
 		writeModelCallRejection(w, r.URL.Path, reserveErr)
 		return
 	}
-	g.proxyHTTP(w, r, replay, routes, &reservation)
-}
-
-func (g *Gateway) routesForMessages(ctx context.Context, keyID uuid.UUID, modelID string) ([]route, error) {
-	return g.routesForModel(ctx, keyID, modelID, modelbinding.AdapterAnthropic)
+	g.proxyHTTP(w, r, replay, routes, &reservation, nil)
 }
 
 func requestIDFromContext(r *http.Request) string {
@@ -351,7 +344,7 @@ func (g *Gateway) listKeyModels(r *http.Request, key *ent.APIKey) ([]listedKeyMo
 		return nil, nil
 	}
 	rows, err := g.db.Model.Query().Where(
-		entmodel.HasAPIKeyModelsWith(apikeymodel.APIKeyIDEQ(key.ID)),
+		catalog.KeyModelGrant(key.ID, key.KeyVersion),
 	).Order(ent.Asc(entmodel.FieldModelID)).All(ctx)
 	if err != nil {
 		return nil, err
@@ -398,25 +391,41 @@ func (g *Gateway) serveModels(w http.ResponseWriter, r *http.Request, key *ent.A
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }
 
-func (g *Gateway) modelProtocolRejection(ctx context.Context, keyID uuid.UUID, modelID string, requested modelbinding.Adapter) (int, map[string]any) {
+func (g *Gateway) modelProtocolRejection(ctx context.Context, key *ent.APIKey, modelID string, requested modelbinding.Adapter) (int, map[string]any) {
 	fields := map[string]any{"type": "invalid_request_error", "code": "model_not_allowed", "param": "model", "message": gatewayMessageModelNotAllowed}
-	model, err := g.db.Model.Query().Where(
-		entmodel.ModelIDEQ(modelID),
-		entmodel.HasAPIKeyModelsWith(apikeymodel.APIKeyIDEQ(keyID)),
-	).Only(ctx)
-	if ent.IsNotFound(err) {
+	var schoolModelID uuid.UUID
+	var schoolStatus string
+	var err error
+	if g.usage != nil {
+		schoolModelID, schoolStatus, err = g.usage.ReadRecordedGatewayGrant(ctx, usage.GatewayKeyAccess{
+			KeyID: key.ID, KeyVersion: key.KeyVersion,
+		}, modelID)
+	} else {
+		var model *ent.Model
+		model, err = g.db.Model.Query().Where(
+			entmodel.ModelIDEQ(modelID),
+			catalog.KeyModelGrant(key.ID, key.KeyVersion),
+		).Only(ctx)
+		if ent.IsNotFound(err) {
+			err = domain.NewError(domain.CodeNotFound, "recorded gateway grant is unavailable")
+		}
+		if err == nil {
+			schoolModelID, schoolStatus = model.ID, string(model.Status)
+		}
+	}
+	if domain.ErrorCode(err) == domain.CodeNotFound {
 		return http.StatusBadRequest, fields
 	}
 	var options map[uuid.UUID][]catalog.ProtocolCapability
 	if err == nil {
-		options, err = catalog.LoadPublishedProtocols(ctx, g.db, []uuid.UUID{model.ID}, g.security)
+		options, err = catalog.LoadPublishedProtocols(ctx, g.db, []uuid.UUID{schoolModelID}, g.security)
 	}
 	if err != nil {
 		fields["type"], fields["code"], fields["message"] = "server_error", "dependency_unavailable", "暂时无法读取模型线路，请稍后重试。"
 		return http.StatusServiceUnavailable, fields
 	}
 
-	summary := catalog.SummarizeModelAvailability(model.ModelID, model.Status, options[model.ID])
+	summary := catalog.SummarizeModelAvailability(modelID, entmodel.Status(schoolStatus), options[schoolModelID])
 	paths := make(map[string]string, len(summary.Protocols))
 	names := make([]string, 0, len(summary.Protocols))
 	for _, protocol := range summary.Protocols {
@@ -450,8 +459,8 @@ func (g *Gateway) modelProtocolRejection(ctx context.Context, keyID uuid.UUID, m
 	return http.StatusBadRequest, fields
 }
 
-func (g *Gateway) writeModelProtocolRejection(w http.ResponseWriter, r *http.Request, keyID uuid.UUID, modelID string, requested modelbinding.Adapter) {
-	status, fields := g.modelProtocolRejection(r.Context(), keyID, modelID, requested)
+func (g *Gateway) writeModelProtocolRejection(w http.ResponseWriter, r *http.Request, key *ent.APIKey, modelID string, requested modelbinding.Adapter) {
+	status, fields := g.modelProtocolRejection(r.Context(), key, modelID, requested)
 	path := r.URL.Path
 	code := fields["code"].(string)
 	if fields["supported_protocols"] == nil {
@@ -507,23 +516,19 @@ func (g *Gateway) serveCodexModelCatalog(w http.ResponseWriter, r *http.Request,
 
 func (g *Gateway) routesForModel(
 	ctx context.Context,
-	keyID uuid.UUID,
+	key *ent.APIKey,
 	modelID string,
 	adapter modelbinding.Adapter,
 ) ([]route, error) {
-	allowed, err := g.db.APIKeyModel.Query().Where(
-		apikeymodel.APIKeyIDEQ(keyID),
-		apikeymodel.HasModelWith(
-			entmodel.ModelIDEQ(modelID),
-			entmodel.StatusEQ(entmodel.StatusActive),
-			entmodel.CreditMultiplierMilliGT(0),
-		),
-	).WithModel().Only(ctx)
-	if err != nil || allowed.Edges.Model == nil {
-		return nil, errors.New("model is not allowed")
+	allowed, err := g.db.Model.Query().Where(
+		entmodel.ModelIDEQ(modelID),
+		catalog.KeyModelGrant(key.ID, key.KeyVersion),
+	).Only(ctx)
+	if err != nil {
+		return nil, err
 	}
 	bindings, err := g.db.ModelBinding.Query().Where(
-		modelbinding.ModelIDEQ(allowed.ModelID),
+		modelbinding.ModelIDEQ(allowed.ID),
 		modelbinding.AdapterEQ(adapter),
 		modelbinding.StatusEQ(modelbinding.StatusActive),
 		modelbinding.HasProviderWith(provider.StatusEQ(provider.StatusActive)),
@@ -534,7 +539,7 @@ func (g *Gateway) routesForModel(
 	if err != nil {
 		return nil, err
 	}
-	evidence, err := catalog.LoadModelRoutes(ctx, g.db, []uuid.UUID{allowed.ModelID}, g.security)
+	evidence, err := catalog.LoadModelRoutes(ctx, g.db, []uuid.UUID{allowed.ID}, g.security)
 	if err != nil {
 		return nil, err
 	}
@@ -549,38 +554,36 @@ func (g *Gateway) routesForModel(
 	return routes, nil
 }
 
-func (g *Gateway) resourceRoutes(ctx context.Context, key *ent.APIKey, resourceType, resourceID string, adapter modelbinding.Adapter) ([]route, error) {
-	bindingID, credentialID, err := g.ownedResourceRoute(ctx, key.ID, resourceType, resourceID)
+func (g *Gateway) resourceRoutes(ctx context.Context, key *ent.APIKey, resourceID string, adapter modelbinding.Adapter) ([]route, usage.GatewayModelAccess, error) {
+	creation, err := g.ownedResourceRoute(ctx, key, resourceID)
 	if err != nil {
-		return nil, err
+		return nil, usage.GatewayModelAccess{}, err
 	}
 	binding, err := g.db.ModelBinding.Query().Where(
-		modelbinding.IDEQ(bindingID),
+		modelbinding.IDEQ(creation.BindingID),
+		modelbinding.ModelIDEQ(creation.ModelID),
 		modelbinding.AdapterEQ(adapter),
 		modelbinding.StatusEQ(modelbinding.StatusActive),
 		modelbinding.HasProviderWith(provider.StatusEQ(provider.StatusActive)),
-		modelbinding.HasModelWith(
-			entmodel.StatusEQ(entmodel.StatusActive),
-			entmodel.HasAPIKeyModelsWith(apikeymodel.APIKeyIDEQ(key.ID)),
-		),
 	).WithProvider().Only(ctx)
 	if ent.IsNotFound(err) {
-		return nil, errResourceRouteUnavailable
+		return nil, usage.GatewayModelAccess{}, errResourceRouteUnavailable
 	}
 	if err != nil {
-		return nil, err
+		return nil, usage.GatewayModelAccess{}, err
 	}
-	if _, err := g.usage.ReadGatewayModelAccess(ctx, gatewayModelAccess(key, binding.ModelID)); err != nil {
+	scope, err := g.usage.ReadGatewayModelAccess(ctx, gatewayModelAccess(key, creation.ModelID))
+	if err != nil {
 		if domain.ErrorCode(err) == domain.CodeNotFound {
-			return nil, errResourceRouteUnavailable
+			return nil, scope, errResourceRouteUnavailable
 		}
-		return nil, err
+		return nil, scope, err
 	}
 	routes := g.decryptRoutes(ctx, []*ent.ModelBinding{binding})
-	if len(routes) != 1 || routes[0].CredentialID != credentialID {
-		return nil, errResourceRouteUnavailable
+	if len(routes) != 1 || routes[0].CredentialID != creation.CredentialID {
+		return nil, scope, errResourceRouteUnavailable
 	}
-	return routes, nil
+	return routes, scope, nil
 }
 
 func (g *Gateway) decryptRoutes(ctx context.Context, bindings []*ent.ModelBinding) []route {
@@ -1492,7 +1495,7 @@ const (
 	gatewayMessageInvalidAPIKey   = "API Key 无效或已停用。请打开 Nebula 控制台「申请密钥」页确认 Key 状态，重新领取或重新生成 Key 后，再更新客户端配置。"
 	gatewayMessageForbidden       = "当前 Key 无权执行此操作。请确认使用的是本人已生效的 Key，并在 Nebula 控制台「模型广场」核对该模型的授权。"
 	gatewayMessageNotFound        = "请求的接口或资源不存在。请检查客户端 Base URL 不要重复带 /v1，并确认该模型仍在模型广场中。"
-	gatewayMessageModelNotAllowed = "当前 Key 未包含该模型。请打开 Nebula 控制台「模型广场」，把该模型添加到当前 Key，然后用同一把 Key 重试。"
+	gatewayMessageModelNotAllowed = "当前 Key 所属项目未授予该模型。请在 Nebula 控制台选择项目并向导师提交模型申请。"
 )
 
 func gatewayErrorMessage(status int, code, fallback string) string {

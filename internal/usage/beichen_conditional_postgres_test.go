@@ -35,7 +35,7 @@ func TestBeichenConditionalLedgerPostgres(t *testing.T) {
 		VALUES(gen_random_uuid(),$1,$2,1000000,now())`, project, student)
 	exec(`INSERT INTO api_keys(id,project_id,owner_user_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at)
 		VALUES($1,$2,$3,'Conditional Key','active','conditional-test-hash','fixture',now(),now(),now())`, key, project, student)
-	exec(`INSERT INTO api_key_models(id,api_key_id,model_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, key, model)
+	exec(`INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at) SELECT gen_random_uuid(),owner_user_id,project_id,$2,now() FROM api_keys WHERE id=$1`, key, model)
 
 	const conditional = `{"intervals":[
 		{"min_tokens":0,"max_tokens":100,"input_price":0.01,"output_price":0.01},
@@ -476,7 +476,8 @@ VALUES($1,$2,'Case project',1000000,now(),now())`, project, org)
 VALUES(gen_random_uuid(),$1,$2,1000000,now())`, project, student)
 	exec(`INSERT INTO api_keys(id,project_id,owner_user_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at)
 VALUES($1,$2,$3,'Case Key','active','case-price-hash','fixture',now(),now(),now())`, key, project, student)
-	exec(`INSERT INTO api_key_models(id,api_key_id,model_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, key, model)
+	exec(`INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at)
+		VALUES(gen_random_uuid(),$1,$2,$3,now())`, student, project, model)
 
 	terms := `{"billing_mode":"token","intervals":[{"min_tokens":0,"max_tokens":100,"input_price":0.01,"output_price":0.01},` +
 		`{"min_tokens":100,"max_tokens":null,"input_price":0.000001,"output_price":0.000002,"cache_read_price":0.0000005,"cache_write_price":0.00000025}],` +

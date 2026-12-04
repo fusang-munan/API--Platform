@@ -140,7 +140,7 @@ VALUES(gen_random_uuid(),$1,$2,1000000,now())`, project, student)
 VALUES($1,$2,$3,'Fixture','active','price-publish-fixture','fixture',now(),now(),now())`, studentKey, project, student)
 	exec(`INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
 VALUES($1,$2,'Fixture','active',1000,now(),now())`, schoolModel, model)
-	exec(`INSERT INTO api_key_models(id,api_key_id,model_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, studentKey, schoolModel)
+	exec(`INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at) SELECT gen_random_uuid(),owner_user_id,project_id,$2,now() FROM api_keys WHERE id=$1`, studentKey, schoolModel)
 	store := usage.NewStore(db)
 	route := usage.CallRoute{Beichen: true, ProviderID: provider, CredentialID: key, UpstreamModelName: model}
 	reserve := func() usage.Reservation {

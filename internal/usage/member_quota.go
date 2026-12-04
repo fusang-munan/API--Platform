@@ -13,11 +13,13 @@ import (
 )
 
 type MemberQuotaChange struct {
-	Month        time.Time
-	Expected     int64
-	Quota        int64
-	Reason       string
-	IncreaseOnly bool
+	Month                  time.Time
+	Expected               int64
+	Quota                  int64
+	Reason                 string
+	IncreaseOnly           bool
+	ExpectedTeacherCeiling *int64
+	CheckTeacherCeiling    bool
 }
 
 func (s *Store) MemberQuotaMilli(ctx context.Context, projectID, userID uuid.UUID) (int64, error) {
@@ -77,35 +79,31 @@ func (s *Store) updateMemberQuota(ctx context.Context, actorID, projectID, userI
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var allowed bool
-	if asTeacher {
-		err = tx.QueryRowContext(ctx, `SELECT true FROM projects p
-			JOIN users actor ON actor.id=$2 AND actor.role='teacher' AND actor.status='active'
-			JOIN users student ON student.id=$3 AND student.role='student' AND student.status='active'
-			JOIN student_profiles sp ON sp.user_id=student.id AND sp.status='active'
-			WHERE p.id=$1 AND p.status='active' FOR NO KEY UPDATE OF p FOR SHARE OF actor,student,sp`, projectID, actorID, userID).Scan(&allowed)
-	} else {
-		err = tx.QueryRowContext(ctx, `SELECT true FROM projects p JOIN organizations o ON o.id=p.organization_id
-			WHERE p.id=$1 AND p.status='active' AND o.status='active' FOR NO KEY UPDATE OF p FOR SHARE OF o`, projectID).Scan(&allowed)
-		if err == nil {
-			allowed, err = access.LockProjectMentor(ctx, tx, projectID, actorID)
-		}
+	if actorID == userID {
+		return domain.NewError(domain.CodeForbidden, "不能调整自己的项目额度")
 	}
-	if errors.Is(err, sql.ErrNoRows) {
-		return domain.NewError(domain.CodeNotFound, "project member not found")
-	}
-	if err != nil {
+	if _, err := access.LockActiveProject(ctx, tx, projectID); err != nil {
 		return err
 	}
-	if !allowed {
-		return domain.NewError(domain.CodeNotFound, "project member not found")
+	if asTeacher {
+		if err := access.LockTeacher(ctx, tx, actorID); err != nil {
+			return err
+		}
+	} else {
+		if err := access.LockReviewer(ctx, tx, projectID, userID, actorID, uuid.Nil, false); err != nil {
+			return err
+		}
+	}
+	if err := access.LockActiveStudent(ctx, tx, userID); err != nil {
+		return err
 	}
 	if err := lockProjectQuotaMonth(ctx, tx, projectID, month); err != nil {
 		return err
 	}
 	var oldQuota int64
-	var teacherAssigned bool
-	if err = tx.QueryRowContext(ctx, `SELECT monthly_credit_quota_milli,teacher_quota_assigned FROM project_members WHERE project_id=$1 AND user_id=$2 FOR UPDATE`, projectID, userID).Scan(&oldQuota, &teacherAssigned); errors.Is(err, sql.ErrNoRows) {
+	var ceiling sql.NullInt64
+	if err = tx.QueryRowContext(ctx, `SELECT monthly_credit_quota_milli,teacher_quota_ceiling_milli
+		FROM project_members WHERE project_id=$1 AND user_id=$2 FOR UPDATE`, projectID, userID).Scan(&oldQuota, &ceiling); errors.Is(err, sql.ErrNoRows) {
 		return domain.NewError(domain.CodeNotFound, "project member not found")
 	} else if err != nil {
 		return err
@@ -118,19 +116,91 @@ func (s *Store) updateMemberQuota(ctx context.Context, actorID, projectID, userI
 	if change.IncreaseOnly && quota < oldQuota {
 		return domain.NewError(domain.CodeInvalidTransition, "member quota is already higher")
 	}
-	now := time.Now().UTC()
-	if err = ensureMemberMonthBucketTx(ctx, tx, projectID, userID, month, now); err != nil {
-		return err
+	newCeiling := ceiling
+	var ceilingToCheck sql.NullInt64
+	if asTeacher {
+		if change.CheckTeacherCeiling && !quotaCeilingMatches(ceiling, change.ExpectedTeacherCeiling) {
+			conflict := domain.NewError(domain.CodeInvalidTransition, "教师额度上限已变化，请核对最新值后重试")
+			var current any
+			if ceiling.Valid {
+				current = domain.FormatCredits(ceiling.Int64)
+			}
+			conflict.Details = map[string]any{"teacher_quota_ceiling": current}
+			return conflict
+		}
+		newCeiling = sql.NullInt64{Int64: quota, Valid: true}
+		ceilingToCheck = newCeiling
+		hasMentor, err := access.IndependentMentorExists(ctx, tx, projectID, userID)
+		if err != nil {
+			return err
+		}
+		if hasMentor {
+			quota = min(oldQuota, quota)
+		}
+	} else {
+		if err := checkTeacherQuotaCeiling(ceiling, quota); err != nil {
+			return err
+		}
 	}
 	if err := requireCurrentQuotaMonth(ctx, tx, month); err != nil {
 		return err
 	}
+	minimumCoverage := quota
+	if asTeacher && quota == oldQuota && newCeiling.Int64 >= quota {
+		// A cap-only increase can give the mentor room to repair an existing
+		// under-allocation without assigning any additional project budget.
+		minimumCoverage = newCeiling.Int64
+	}
+	if err := checkMemberQuotaCommitment(ctx, tx, projectID, userID, month, quota, minimumCoverage, ceilingToCheck); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if _, err = tx.ExecContext(ctx, `UPDATE project_members SET monthly_credit_quota_milli=$1,
+		teacher_quota_assigned=(teacher_quota_assigned OR $4),
+		teacher_quota_ceiling_milli=$6
+		WHERE project_id=$2 AND user_id=$3 AND monthly_credit_quota_milli=$5`, quota, projectID, userID, asTeacher, change.Expected, newCeiling); err != nil {
+		return err
+	}
+	if err = ensureMemberMonthBucketTx(ctx, tx, projectID, userID, month, now); err != nil {
+		return err
+	}
+	if err = syncProjectAllocatedTx(ctx, tx, projectID, month, now); err != nil {
+		return err
+	}
+	if oldQuota == quota && newCeiling == ceiling {
+		return tx.Commit()
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO quota_adjustment_audits(id,owner_type,owner_id,actor_user_id,old_quota_milli,new_quota_milli,reason,created_at,project_id,old_teacher_ceiling_milli,new_teacher_ceiling_milli)
+		VALUES(gen_random_uuid(),'member',$1,$2,$3,$4,NULLIF($5,''),$6,$7,$8,$9)`,
+		userID, actorID, oldQuota, quota, reason, now, projectID, ceiling, newCeiling); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func quotaCeilingMatches(ceiling sql.NullInt64, expected *int64) bool {
+	if expected == nil {
+		return !ceiling.Valid
+	}
+	return ceiling.Valid && ceiling.Int64 == *expected
+}
+
+func checkTeacherQuotaCeiling(ceiling sql.NullInt64, quota int64) error {
+	if ceiling.Valid && quota > ceiling.Int64 {
+		appErr := domain.NewError(domain.CodeProjectQuotaAllocation, "成员额度超出教师设定的上限")
+		appErr.Details = map[string]any{"teacher_quota_ceiling": domain.FormatCredits(ceiling.Int64)}
+		return appErr
+	}
+	return nil
+}
+
+func checkMemberQuotaCommitment(ctx context.Context, tx *sql.Tx, projectID, userID uuid.UUID, month time.Time, quota, minimumCoverage int64, newCeiling sql.NullInt64) error {
 	var coversUsage, withinBudget bool
-	err = tx.QueryRowContext(ctx, projectMonthMembersSQL+`
-		SELECT COALESCE(bool_and($6::numeric>=charged+inflight+review) FILTER(WHERE user_id=$5),false),
+	err := tx.QueryRowContext(ctx, projectMonthMembersSQL+`
+		SELECT COALESCE(bool_and($7::numeric>=charged+inflight+review) FILTER(WHERE user_id=$5),false),
 		       (SELECT quota_milli FROM project_month_credit_buckets WHERE project_id=$1 AND month=$2)
-		         >= COALESCE(sum(GREATEST(CASE WHEN user_id=$5 THEN $6::numeric ELSE quota END,charged+inflight+review)),0)
-		FROM members`, projectID, month, true, MonthEnd(month), userID, quota).Scan(&coversUsage, &withinBudget)
+		         >= GREATEST(COALESCE(sum(GREATEST(CASE WHEN user_id=$5 THEN $6::numeric ELSE quota END,charged+inflight+review)),0),$8::bigint)
+		FROM members`, projectID, month, true, MonthEnd(month), userID, quota, minimumCoverage, newCeiling).Scan(&coversUsage, &withinBudget)
 	if err != nil {
 		return err
 	}
@@ -140,21 +210,5 @@ func (s *Store) updateMemberQuota(ctx context.Context, actorID, projectID, userI
 	if !withinBudget {
 		return domain.NewError(domain.CodeProjectQuotaAllocation, "project quota allocation exceeded")
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE project_members SET monthly_credit_quota_milli=$1,teacher_quota_assigned=(teacher_quota_assigned OR $4)
-		WHERE project_id=$2 AND user_id=$3 AND monthly_credit_quota_milli=$5`, quota, projectID, userID, asTeacher, change.Expected); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE project_member_month_credit_buckets SET quota_milli=$1,updated_at=$2 WHERE project_id=$3 AND user_id=$4 AND month=$5`, quota, now, projectID, userID, month); err != nil {
-		return err
-	}
-	if err = syncProjectAllocatedTx(ctx, tx, projectID, month, now); err != nil {
-		return err
-	}
-	if asTeacher && teacherAssigned && oldQuota == quota {
-		return tx.Commit()
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO quota_adjustment_audits(id,owner_type,owner_id,actor_user_id,old_quota_milli,new_quota_milli,reason,created_at,project_id) VALUES(gen_random_uuid(),'member',$1,$2,$3,$4,NULLIF($5,''),$6,$7)`, userID, actorID, oldQuota, quota, reason, now, projectID); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return nil
 }

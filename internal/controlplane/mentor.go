@@ -183,17 +183,22 @@ func (s *Service) MentorProjectApplications(ctx context.Context, mentorID uuid.U
 func (s *Service) MentorKeyReviews(ctx context.Context, mentorID uuid.UUID) ([]APIKeyView, error) {
 	rows, err := s.db.APIKey.Query().Where(
 		mentorKeyScope(mentorID),
-		apikey.StatusEQ(apikey.StatusPendingMentor),
+		mentorKeyReviewScope(mentorID),
 	).Order(ent.Asc(apikey.FieldCreatedAt)).All(ctx)
 	if err != nil {
 		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "list mentor key reviews", err)
 	}
-	return s.keyViews(ctx, rows)
+	views, err := s.keyViews(ctx, rows)
+	for i := range views {
+		views[i].AllowedActions = []string{"approve", "reject"}
+	}
+	return views, err
 }
 
 func (s *Service) MentorAPIKeys(ctx context.Context, mentorID uuid.UUID) ([]APIKeyView, error) {
 	rows, err := s.db.APIKey.Query().Where(
 		mentorKeyScope(mentorID),
+		apikey.Or(apikey.StatusNotIn(apikey.StatusPendingMentor, apikey.StatusPendingTeacher), mentorKeyReviewScope(mentorID)),
 		apikey.StatusIn(
 			apikey.StatusPendingMentor,
 			apikey.StatusPendingTeacher,
@@ -213,15 +218,20 @@ func (s *Service) MentorAPIKey(ctx context.Context, mentorID, keyID uuid.UUID) (
 	return s.keyView(ctx, s.db.APIKey.Query().Where(
 		apikey.IDEQ(keyID),
 		mentorKeyScope(mentorID),
+		apikey.Or(apikey.StatusNotIn(apikey.StatusPendingMentor, apikey.StatusPendingTeacher), mentorKeyReviewScope(mentorID)),
 	))
 }
 
 func (s *Service) MentorKeyReview(ctx context.Context, mentorID, keyID uuid.UUID) (APIKeyView, error) {
-	return s.keyView(ctx, s.db.APIKey.Query().Where(
+	view, err := s.keyView(ctx, s.db.APIKey.Query().Where(
 		apikey.IDEQ(keyID),
 		mentorKeyScope(mentorID),
-		apikey.StatusEQ(apikey.StatusPendingMentor),
+		mentorKeyReviewScope(mentorID),
 	))
+	if err == nil {
+		view.AllowedActions = []string{"approve", "reject"}
+	}
+	return view, err
 }
 
 func mentorKeyScope(mentorID uuid.UUID) predicate.APIKey {
@@ -234,74 +244,25 @@ func mentorKeyScope(mentorID uuid.UUID) predicate.APIKey {
 	}
 }
 
+func mentorKeyReviewScope(mentorID uuid.UUID) predicate.APIKey {
+	return apikey.And(
+		apikey.StatusEQ(apikey.StatusPendingMentor),
+		apikey.OwnerUserIDNEQ(mentorID),
+		apikey.HasProjectWith(project.StatusEQ(project.StatusActive),
+			project.HasOrganizationWith(organization.StatusEQ(organization.StatusActive))),
+		func(sel *entsql.Selector) {
+			column := sel.C("review_mentor_id")
+			sel.Where(entsql.Or(entsql.IsNull(column), entsql.EQ(column, mentorID)))
+		},
+	)
+}
+
 func (s *Service) ReviewKeyAsMentor(ctx context.Context, mentorID, keyID uuid.UUID, approve bool, comment string, monthly ...int64) error {
-	action := "mentor_approved"
-	if !approve {
-		action = "mentor_rejected"
+	var quota *int64
+	if len(monthly) > 0 {
+		quota = &monthly[0]
 	}
-	comment, err := ValidateComment(action, comment)
-	if err != nil {
-		return err
-	}
-	if approve {
-		var quota int64
-		if len(monthly) == 1 {
-			quota = monthly[0]
-			if quota < 0 || quota > 1_000_000_000_000 {
-				return domain.NewError(domain.CodeValidation, "monthly credits are out of range")
-			}
-		}
-		ownerID, approveErr := s.FinalizeKeyApproval(ctx, mentorID, keyID, quota, comment)
-		if approveErr != nil {
-			return approveErr
-		}
-		s.publishKeyStatus(ctx, ownerID, keyID, string(apikey.StatusApproved), s.now().UTC())
-		return nil
-	}
-	tx, err := s.sqlDB.BeginTx(ctx, nil)
-	if err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "start mentor review transaction", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	var projectID, ownerID uuid.UUID
-	err = tx.QueryRowContext(ctx, `SELECT project_id,owner_user_id FROM api_keys WHERE id=$1 AND status='pending_mentor'`, keyID).
-		Scan(&projectID, &ownerID)
-	if err == sql.ErrNoRows {
-		return domain.NewError(domain.CodeInvalidTransition, "API key is no longer pending mentor review")
-	}
-	if err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "query API key", err)
-	}
-	responsible, err := access.LockProjectMentor(ctx, tx, projectID, mentorID)
-	if err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "query mentor responsibility", err)
-	}
-	if !responsible {
-		return domain.NewError(domain.CodeNotFound, "API key application not found")
-	}
-	now := s.now().UTC()
-	result, err := tx.ExecContext(ctx, `UPDATE api_keys SET status='rejected',updated_at=$2 WHERE id=$1 AND status='pending_mentor'`, keyID, now)
-	if err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "update API key review", err)
-	}
-	updated, err := result.RowsAffected()
-	if err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "update API key review", err)
-	}
-	if updated != 1 {
-		return domain.NewError(domain.CodeInvalidTransition, "API key was reviewed concurrently")
-	}
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO api_key_audits(id,api_key_id,actor_user_id,action,comment,created_at)
-		VALUES(gen_random_uuid(),$1,$2,$3,NULLIF($4,''),$5)
-	`, keyID, mentorID, action, comment, now); err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "create key audit", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "commit mentor review", err)
-	}
-	s.publishKeyStatus(ctx, ownerID, keyID, string(apikey.StatusRejected), now)
-	return nil
+	return s.ReviewKey(ctx, mentorID, keyID, approve, false, comment, quota)
 }
 
 func (s *Service) MentorActiveKeys(ctx context.Context, mentorID, projectID uuid.UUID) ([]APIKeyView, error) {

@@ -57,6 +57,7 @@ SELECT gen_random_uuid(),k.id,k.project_id,$1,0,true,0,0,$2,$2 FROM api_keys k W
 
 type MemberMonthBalance struct {
 	Quota, Charged, Pending, Available string
+	TeacherCeiling                     *string
 }
 
 // MemberMonthCredits reads the requested memberships and their counters without
@@ -67,7 +68,7 @@ func (s *Store) MemberMonthCredits(ctx context.Context, userID uuid.UUID, projec
 		return balances, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT pm.project_id,pm.monthly_credit_quota_milli,
+SELECT pm.project_id,pm.monthly_credit_quota_milli,pm.teacher_quota_ceiling_milli,
        trim_scale((COALESCE(mb.charged_milli,0)+COALESCE(mb.charged_milli_remainder,0))*0.001)::text,
        COALESCE(mb.pending_milli,0),
        trim_scale(GREATEST(0,LEAST(
@@ -89,13 +90,19 @@ WHERE pm.user_id=$1 AND pm.project_id=ANY($2::uuid[])`, userID, projectIDs, Mont
 		var projectID uuid.UUID
 		var quota, pending int64
 		var charged, available string
-		if err := rows.Scan(&projectID, &quota, &charged, &pending, &available); err != nil {
+		var ceiling sql.NullInt64
+		if err := rows.Scan(&projectID, &quota, &ceiling, &charged, &pending, &available); err != nil {
 			return nil, err
 		}
-		balances[projectID] = MemberMonthBalance{
+		balance := MemberMonthBalance{
 			Quota: domain.FormatCredits(quota), Charged: displayCredits(charged),
 			Pending: domain.FormatCredits(pending), Available: displayCredits(available),
 		}
+		if ceiling.Valid {
+			formatted := domain.FormatCredits(ceiling.Int64)
+			balance.TeacherCeiling = &formatted
+		}
+		balances[projectID] = balance
 	}
 	return balances, rows.Err()
 }
@@ -367,96 +374,6 @@ func (s *Store) RenewLease(ctx context.Context, callID uuid.UUID) error {
 	return err
 }
 
-func (s *Store) ApproveKey(ctx context.Context, actorID, keyID uuid.UUID, quota int64, comment string) (uuid.UUID, error) {
-	if quota < 0 || quota > domain.MaxCreditMilli {
-		return uuid.Nil, domain.NewError(domain.CodeValidation, "monthly credits are out of range")
-	}
-	var projectID uuid.UUID
-	if err := s.db.QueryRowContext(ctx, `SELECT project_id FROM api_keys WHERE id=$1`, keyID).Scan(&projectID); errors.Is(err, sql.ErrNoRows) {
-		return uuid.Nil, domain.NewError(domain.CodeInvalidTransition, "API key is no longer pending mentor review")
-	} else if err != nil {
-		return uuid.Nil, err
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return uuid.Nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	var organizationID uuid.UUID
-	if err = tx.QueryRowContext(ctx, `SELECT p.organization_id FROM projects p JOIN organizations o ON o.id=p.organization_id WHERE p.id=$1 AND p.status='active' AND o.status='active' FOR UPDATE OF p FOR SHARE OF o`, projectID).Scan(&organizationID); errors.Is(err, sql.ErrNoRows) {
-		return uuid.Nil, domain.NewError(domain.CodeInvalidTransition, "API key project access is inactive")
-	} else if err != nil {
-		return uuid.Nil, err
-	}
-	responsible, err := access.LockProjectMentor(ctx, tx, projectID, actorID)
-	if err != nil {
-		return uuid.Nil, err
-	}
-	if !responsible {
-		return uuid.Nil, domain.NewError(domain.CodeNotFound, "API key application not found")
-	}
-	var ownerID uuid.UUID
-	if err = tx.QueryRowContext(ctx, `SELECT owner_user_id FROM api_keys WHERE id=$1 AND project_id=$2 AND status='pending_mentor' FOR UPDATE`, keyID, projectID).Scan(&ownerID); errors.Is(err, sql.ErrNoRows) {
-		return uuid.Nil, domain.NewError(domain.CodeInvalidTransition, "API key is no longer pending mentor review")
-	} else if err != nil {
-		return uuid.Nil, err
-	}
-	month, now := Month(time.Now()), time.Now().UTC()
-	if err = insertProjectMonthBucketTx(ctx, tx, projectID, month, now); err != nil {
-		return uuid.Nil, err
-	}
-	var bucketQuota, allocated int64
-	if err = tx.QueryRowContext(ctx, `SELECT quota_milli,allocated_milli FROM project_month_credit_buckets WHERE project_id=$1 AND month=$2 FOR UPDATE`, projectID, month).Scan(&bucketQuota, &allocated); err != nil {
-		return uuid.Nil, err
-	}
-	var currentMemberQuota int64
-	var teacherAssigned bool
-	err = tx.QueryRowContext(ctx, `SELECT monthly_credit_quota_milli,teacher_quota_assigned FROM project_members WHERE project_id=$1 AND user_id=$2`, projectID, ownerID).Scan(&currentMemberQuota, &teacherAssigned)
-	if errors.Is(err, sql.ErrNoRows) {
-		currentMemberQuota = 0
-	} else if err != nil {
-		return uuid.Nil, err
-	}
-	memberQuota := quota
-	if !teacherAssigned && currentMemberQuota == 0 && memberQuota <= 0 {
-		return uuid.Nil, domain.NewError(domain.CodeValidation, "monthly credits are required")
-	}
-	if teacherAssigned || (currentMemberQuota > 0 && memberQuota <= 0) {
-		memberQuota = currentMemberQuota
-	}
-	delta := memberQuota - currentMemberQuota
-	if allocated+delta > bucketQuota {
-		appErr := domain.NewError(domain.CodeProjectQuotaAllocation, "project quota allocation exceeded")
-		appErr.Details = map[string]any{"project_quota": domain.FormatCredits(bucketQuota), "allocated": domain.FormatCredits(allocated), "requested": domain.FormatCredits(memberQuota)}
-		return uuid.Nil, appErr
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE api_keys SET monthly_credit_quota_milli=0,mentor_monthly_credit_quota_milli=$1,status='approved',updated_at=$2 WHERE id=$3 AND status='pending_mentor'`, memberQuota, now, keyID); err != nil {
-		return uuid.Nil, err
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO organization_members(id,organization_id,user_id,created_at) VALUES(gen_random_uuid(),$1,$2,$3) ON CONFLICT(organization_id,user_id) DO NOTHING`, organizationID, ownerID, now); err != nil {
-		return uuid.Nil, err
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO project_members(id,project_id,user_id,monthly_credit_quota_milli,created_at) VALUES(gen_random_uuid(),$1,$2,$3,$4) ON CONFLICT(project_id,user_id) DO UPDATE SET monthly_credit_quota_milli=EXCLUDED.monthly_credit_quota_milli`, projectID, ownerID, memberQuota, now); err != nil {
-		return uuid.Nil, err
-	}
-	if err = syncProjectAllocatedTx(ctx, tx, projectID, month, now); err != nil {
-		return uuid.Nil, err
-	}
-	if err = ensureMemberMonthBucketTx(ctx, tx, projectID, ownerID, month, now); err != nil {
-		return uuid.Nil, err
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO api_key_month_credit_buckets(id,api_key_id,project_id,month,quota_milli,allocation_active,charged_milli,pending_milli,created_at,updated_at) VALUES(gen_random_uuid(),$1,$2,$3,0,true,0,0,$4,$4) ON CONFLICT(api_key_id,month) DO UPDATE SET quota_milli=0,allocation_active=true,updated_at=EXCLUDED.updated_at`, keyID, projectID, month, now); err != nil {
-		return uuid.Nil, err
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO api_key_audits(id,api_key_id,actor_user_id,action,comment,created_at) VALUES(gen_random_uuid(),$1,$2,'mentor_approved',NULLIF($3,''),$4)`, keyID, actorID, comment, now); err != nil {
-		return uuid.Nil, err
-	}
-	if err = tx.Commit(); err != nil {
-		return uuid.Nil, err
-	}
-	return ownerID, nil
-}
-
 func (s *Store) UpdateKeyQuota(ctx context.Context, mentorID, keyID uuid.UUID, change MemberQuotaChange) error {
 	var projectID, ownerID uuid.UUID
 	if err := s.db.QueryRowContext(ctx, `SELECT project_id,owner_user_id FROM api_keys WHERE id=$1 AND status IN ('approved','active','inactive')`, keyID).Scan(&projectID, &ownerID); errors.Is(err, sql.ErrNoRows) {
@@ -487,6 +404,9 @@ func (s *Store) DeactivateKey(ctx context.Context, mentorID, keyID uuid.UUID, co
 		return uuid.Nil, domain.NewError(domain.CodeInvalidTransition, "API key is not active")
 	} else if err != nil {
 		return uuid.Nil, err
+	}
+	if ownerID == mentorID {
+		return uuid.Nil, domain.NewError(domain.CodeForbidden, "不能通过导师身份停用自己的 Key")
 	}
 	responsible, err := access.LockProjectMentor(ctx, tx, projectID, mentorID)
 	if err != nil {
@@ -540,6 +460,9 @@ func (s *Store) ActivateKey(ctx context.Context, mentorID, keyID uuid.UUID) (uui
 		return uuid.Nil, domain.NewError(domain.CodeInvalidTransition, "API key is not inactive")
 	} else if err != nil {
 		return uuid.Nil, err
+	}
+	if ownerID == mentorID {
+		return uuid.Nil, domain.NewError(domain.CodeForbidden, "不能通过导师身份恢复自己的 Key")
 	}
 	responsible, err := access.LockProjectMentor(ctx, tx, projectID, mentorID)
 	if err != nil {
@@ -1002,17 +925,18 @@ type ProjectUsage struct {
 type MemberUsage struct {
 	BeichenSpend
 	ProjectPendingBreakdown
-	IsStudent     bool             `json:"is_student"`
-	StudentStatus string           `json:"student_status"`
-	PendingReview bool             `json:"pending_review,omitempty"`
-	UserID        string           `json:"user_id"`
-	UserName      string           `json:"user_name"`
-	Quota         string           `json:"quota"`
-	Pending       string           `json:"pending"`
-	Available     string           `json:"available"`
-	Credits       string           `json:"credits"`
-	Keys          []KeyMemberUsage `json:"keys"`
-	FreeModels    []UsageSlice     `json:"free_models"`
+	IsStudent           bool             `json:"is_student"`
+	StudentStatus       string           `json:"student_status"`
+	PendingReview       bool             `json:"pending_review,omitempty"`
+	UserID              string           `json:"user_id"`
+	UserName            string           `json:"user_name"`
+	Quota               string           `json:"quota"`
+	TeacherQuotaCeiling *string          `json:"teacher_quota_ceiling,omitempty"`
+	Pending             string           `json:"pending"`
+	Available           string           `json:"available"`
+	Credits             string           `json:"credits"`
+	Keys                []KeyMemberUsage `json:"keys"`
+	FreeModels          []UsageSlice     `json:"free_models"`
 }
 type KeyMemberUsage struct {
 	PendingReview bool                `json:"pending_review,omitempty"`
@@ -1047,8 +971,10 @@ func (s *Store) ProjectUsage(ctx context.Context, projectID uuid.UUID, month tim
 		       trim_scale((m.charged*0.001))::text,trim_scale((m.inflight+m.review)*0.001)::text,
 		       trim_scale(m.inflight*0.001)::text,trim_scale(m.review*0.001)::text,m.review_calls,m.review_tokens::text,
 		       CASE WHEN m.is_member AND u.role='student' AND u.status='active' AND sp.status='active' THEN 'active'
-		            WHEN m.is_member AND u.role='student' THEN 'disabled' ELSE 'historical' END
+		            WHEN m.is_member AND u.role='student' THEN 'disabled' ELSE 'historical' END,
+		       CASE WHEN $3 AND m.is_member THEN pm.teacher_quota_ceiling_milli END
 		FROM members m JOIN users u ON u.id=m.user_id LEFT JOIN student_profiles sp ON sp.user_id=u.id
+		LEFT JOIN project_members pm ON pm.project_id=$1 AND pm.user_id=m.user_id
 		WHERE u.role='student' OR m.quota>0 OR m.charged>0 OR m.inflight>0 OR m.review_calls>0
 		   OR EXISTS(SELECT 1 FROM monthly_usage_cube c WHERE c.project_id=$1 AND c.month=$2 AND c.user_id=u.id)
 		ORDER BY u.name,u.id`, projectID, month, current, MonthEnd(month), v.Spendable)
@@ -1060,13 +986,18 @@ func (s *Store) ProjectUsage(ctx context.Context, projectID uuid.UUID, month tim
 		var uid uuid.UUID
 		var m MemberUsage
 		var memberQuota int64
+		var ceiling sql.NullInt64
 		if err := rows.Scan(&uid, &m.UserName, &memberQuota, &m.Available, &m.Credits, &m.Pending,
-			&m.InFlightCredits, &m.PendingReviewCredits, &m.PendingReviewCalls, &m.PendingReviewTokens, &m.StudentStatus); err != nil {
+			&m.InFlightCredits, &m.PendingReviewCredits, &m.PendingReviewCalls, &m.PendingReviewTokens, &m.StudentStatus, &ceiling); err != nil {
 			rows.Close()
 			return v, err
 		}
 		m.UserID = uid.String()
 		m.Quota = domain.FormatCredits(memberQuota)
+		if ceiling.Valid {
+			formatted := domain.FormatCredits(ceiling.Int64)
+			m.TeacherQuotaCeiling = &formatted
+		}
 		m.IsStudent = m.StudentStatus == "active"
 		m.PendingReview = m.PendingReviewCalls > 0
 		m.Credits, m.Pending, m.Available = displayCredits(m.Credits), displayCredits(m.Pending), displayCredits(m.Available)

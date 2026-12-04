@@ -68,7 +68,7 @@ func TestGatewayOnlyAdvancesToBackupWhenReplayIsSafe(t *testing.T) {
 			}
 			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 			rec := httptest.NewRecorder()
-			g.proxyHTTP(rec, req, nil, []route{routeFor("primary.test"), routeFor("backup.test")}, nil)
+			g.proxyHTTP(rec, req, nil, []route{routeFor("primary.test"), routeFor("backup.test")}, nil, nil)
 			want := []string{"primary.test"}
 			if tc.backup {
 				want = append(want, "backup.test")

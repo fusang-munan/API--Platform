@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/catalog"
 	"github.com/starprince1234/Nebula-api/internal/domain"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
@@ -29,12 +30,15 @@ type OrganizationView struct {
 }
 
 type StudentProjectView struct {
-	ID             string  `json:"id"`
-	OrganizationID string  `json:"organization_id"`
-	Name           string  `json:"name"`
-	Description    *string `json:"description"`
-	Status         string  `json:"status"`
-	HasMentor      bool    `json:"has_mentor"`
+	ID                 string         `json:"id"`
+	OrganizationID     string         `json:"organization_id"`
+	Name               string         `json:"name"`
+	Description        *string        `json:"description"`
+	Status             string         `json:"status"`
+	HasMentor          bool           `json:"has_mentor"`
+	Mentors            []ReviewMentor `json:"mentors"`
+	CanApply           bool           `json:"can_apply"`
+	ApplyBlockedReason string         `json:"apply_blocked_reason,omitempty"`
 }
 
 type ProjectView struct {
@@ -58,6 +62,8 @@ type StudentModelPlazaView struct {
 
 type ModelView struct {
 	*catalog.ModelAvailability
+	SchoolModelID      uuid.UUID         `json:"school_model_id"`
+	AllowedProjects    *[]AllowedProject `json:"allowed_projects,omitempty"`
 	ModelID            string            `json:"model_id"`
 	DisplayName        string            `json:"display_name"`
 	Description        *string           `json:"description"`
@@ -101,10 +107,11 @@ type MentorCandidateView struct {
 }
 
 type AuditView struct {
-	Action    string    `json:"action"`
-	ActorRole string    `json:"actor_role"`
-	Comment   *string   `json:"comment"`
-	CreatedAt time.Time `json:"created_at"`
+	Action      string    `json:"action"`
+	ActorRole   string    `json:"actor_role"`
+	ActorUserID string    `json:"actor_user_id"`
+	Comment     *string   `json:"comment"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 type ProgressView struct {
@@ -112,30 +119,41 @@ type ProgressView struct {
 	CompletedSteps []string `json:"completed_steps"`
 }
 
+type KeyConnectionView struct {
+	CanViewKey                  bool   `json:"can_view_key"`
+	CanRegenerate               bool   `json:"can_regenerate"`
+	CredentialUnavailableReason string `json:"credential_unavailable_reason,omitempty"`
+}
+
 type APIKeyView struct {
-	ID                      string           `json:"id"`
-	Name                    string           `json:"name"`
-	Status                  string           `json:"status"`
-	Progress                ProgressView     `json:"progress"`
-	Applicant               UserView         `json:"applicant,omitempty"`
-	Organization            OrganizationView `json:"organization"`
-	Project                 ProjectView      `json:"project"`
-	Models                  []ModelView      `json:"models"`
-	RouteReady              bool             `json:"route_ready"`
-	AccessActive            *bool            `json:"access_active,omitempty"`
-	Audits                  []AuditView      `json:"audits,omitempty"`
-	KeyPrefix               *string          `json:"key_prefix"`
-	APIKey                  *string          `json:"api_key,omitempty"`
-	ClaimedAt               *time.Time       `json:"claimed_at"`
-	CreatedAt               time.Time        `json:"created_at"`
-	UpdatedAt               time.Time        `json:"updated_at"`
-	RequestedMonthlyCredits string           `json:"requested_monthly_credits"`
-	MentorMonthlyCredits    *string          `json:"mentor_monthly_credits"`
-	MonthlyCredits          *string          `json:"monthly_credits"`
-	MemberMonthlyCredits    *string          `json:"member_monthly_credits,omitempty"`
-	MemberUsedCredits       *string          `json:"member_used_credits,omitempty"`
-	MemberPendingCredits    *string          `json:"member_pending_credits,omitempty"`
-	AvailableEffective      *string          `json:"available_effective,omitempty"`
+	ID                      string             `json:"id"`
+	Type                    string             `json:"type"`
+	ReviewMentor            *ReviewMentor      `json:"review_mentor"`
+	AllowedActions          []string           `json:"allowed_actions"`
+	Name                    string             `json:"name"`
+	Status                  string             `json:"status"`
+	Progress                ProgressView       `json:"progress"`
+	Applicant               UserView           `json:"applicant,omitempty"`
+	Organization            OrganizationView   `json:"organization"`
+	Project                 ProjectView        `json:"project"`
+	Models                  []ModelView        `json:"models"`
+	RouteReady              bool               `json:"route_ready"`
+	AccessActive            *bool              `json:"access_active,omitempty"`
+	Audits                  []AuditView        `json:"audits,omitempty"`
+	KeyPrefix               *string            `json:"key_prefix"`
+	APIKey                  *string            `json:"api_key,omitempty"`
+	Connection              *KeyConnectionView `json:"connection,omitempty"`
+	ClaimedAt               *time.Time         `json:"claimed_at"`
+	CreatedAt               time.Time          `json:"created_at"`
+	UpdatedAt               time.Time          `json:"updated_at"`
+	RequestedMonthlyCredits string             `json:"requested_monthly_credits"`
+	MentorMonthlyCredits    *string            `json:"mentor_monthly_credits"`
+	MonthlyCredits          *string            `json:"monthly_credits"`
+	MemberMonthlyCredits    *string            `json:"member_monthly_credits,omitempty"`
+	MemberUsedCredits       *string            `json:"member_used_credits,omitempty"`
+	MemberPendingCredits    *string            `json:"member_pending_credits,omitempty"`
+	AvailableEffective      *string            `json:"available_effective,omitempty"`
+	TeacherQuotaCeiling     *string            `json:"teacher_quota_ceiling,omitempty"`
 }
 
 type SessionView struct {
@@ -250,7 +268,7 @@ func normalizeModelDescription(modelID, displayName string, description *string)
 
 func modelView(model *ent.Model) ModelView {
 	view := ModelView{
-		ModelID: model.ModelID, DisplayName: model.DisplayName,
+		SchoolModelID: model.ID, ModelID: model.ModelID, DisplayName: model.DisplayName,
 		Description: normalizeModelDescription(model.ModelID, model.DisplayName, model.Description), Category: string(model.Category),
 		Capabilities: model.Capabilities, InputModalities: model.InputModalities,
 		OutputModalities: model.OutputModalities, ContextWindow: model.ContextWindow, MaxInputTokens: model.MaxInputTokens,

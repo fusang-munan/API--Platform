@@ -229,7 +229,7 @@ func TestSSEForwardsFirstReadAndLongEventBeforeTail(t *testing.T) {
 		StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: reader,
 	}}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gateway.proxyHTTP(w, r, nil, []route{candidate}, &reservation)
+		gateway.proxyHTTP(w, r, nil, []route{candidate}, &reservation, nil)
 	}))
 	defer server.Close()
 	t.Cleanup(func() { _ = reader.Close() })
@@ -305,7 +305,7 @@ func TestResponsesSSEFlushesPreludeThenReleasesUnchargedReservation(t *testing.T
 			proxyDone := make(chan struct{})
 			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				defer close(proxyDone)
-				gateway.proxyHTTP(w, r, nil, []route{candidate}, &reservation)
+				gateway.proxyHTTP(w, r, nil, []route{candidate}, &reservation, nil)
 			}))
 			defer proxy.Close()
 
@@ -479,7 +479,7 @@ func TestGatewayFinalizesAtActualRetrySendTime(t *testing.T) {
 			completed := make(chan struct{})
 			go func() {
 				defer close(completed)
-				gateway.proxyHTTP(w, request, replay, []route{candidate}, &reservation)
+				gateway.proxyHTTP(w, request, replay, []route{candidate}, &reservation, nil)
 			}()
 			await := func(ch <-chan struct{}, stage string) {
 				t.Helper()

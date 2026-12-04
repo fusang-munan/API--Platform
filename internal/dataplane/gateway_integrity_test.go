@@ -27,7 +27,7 @@ func TestGatewayIntegrityPublicDialPolicy(t *testing.T) {
 			t.Errorf("outbound policy rejected public address %s", address)
 		}
 	}
-	gateway := NewGateway(nil, nil, nil, nil, Config{ConnectTimeout: time.Second})
+	gateway := NewGateway(nil, nil, nil, Config{ConnectTimeout: time.Second})
 	if _, err := gateway.client.Transport.(*http.Transport).DialContext(context.Background(), "tcp", "127.0.0.1:1"); !errors.Is(err, errUpstreamAddress) {
 		t.Fatalf("default HTTP dial returned %v, expected address refusal", err)
 	}
@@ -51,7 +51,7 @@ func TestGatewayIntegrityRedirectStopsBeforeForwarding(t *testing.T) {
 					Body: io.NopCloser(strings.NewReader(""))}, nil
 			})}}
 			w := httptest.NewRecorder()
-			gateway.proxyHTTP(w, httptest.NewRequest(http.MethodPost, path, nil), nil, []route{candidate}, nil)
+			gateway.proxyHTTP(w, httptest.NewRequest(http.MethodPost, path, nil), nil, []route{candidate}, nil, nil)
 			if calls != 1 || w.Code != http.StatusBadGateway || w.Header().Get("Location") != "" {
 				t.Fatalf("redirect policies: calls=%d status=%d location=%q", calls, w.Code, w.Header().Get("Location"))
 			}
@@ -71,7 +71,7 @@ func TestGatewayIntegrityResponseIdleAndReadError(t *testing.T) {
 		}}}
 		candidate := route{Binding: &ent.ModelBinding{Adapter: modelbinding.AdapterOpenaiVideo}, Provider: &ent.Provider{BaseURL: "https://provider.example.test"}}
 		w := httptest.NewRecorder()
-		gateway.proxyHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/videos/fixture", nil), nil, []route{candidate}, nil)
+		gateway.proxyHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/videos/fixture", nil), nil, []route{candidate}, nil, nil)
 		_ = writer.Close()
 		_ = reader.Close()
 		if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "upstream_response_interrupted") {

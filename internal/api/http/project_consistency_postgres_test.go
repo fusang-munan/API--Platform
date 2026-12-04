@@ -182,8 +182,7 @@ func TestProjectPendingReviewCreditsHTTPPostgres(t *testing.T) {
 		VALUES($1,$2,$3,'Pending fixture','active','pending-fixture-hash','fixture',now(),now(),now())`, keyID, project.ID, student)
 	f.exec(t, `INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
 		VALUES($1,'pending-fixture','Pending fixture','active',200,now(),now())`, modelID)
-	f.exec(t, `INSERT INTO api_key_models(id,api_key_id,model_id,created_at)
-		VALUES(gen_random_uuid(),$1,$2,now())`, keyID, modelID)
+	f.exec(t, `INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at) SELECT gen_random_uuid(),owner_user_id,project_id,$2,now() FROM api_keys WHERE id=$1`, keyID, modelID)
 
 	store := usage.NewStore(f.db)
 	reserve := func(requestID string, routes ...usage.CallRoute) usage.Reservation {
@@ -296,6 +295,10 @@ func TestProjectPendingReviewCreditsHTTPPostgres(t *testing.T) {
 			})
 		}
 		if i > 0 {
+			expectAuthStatus(t, change("11.451", "15.000"), http.StatusConflict)
+			expectAuthStatus(t, projectWrite(f, http.MethodPatch, projectPath+"/members/"+student.String()+"/monthly-credit-quota",
+				teacher, map[string]string{"month": month, "expected_monthly_credits": "11.451",
+					"expected_teacher_quota_ceiling": "11.451", "monthly_credits": "15.000"}), http.StatusNoContent)
 			expectAuthStatus(t, change("11.451", "15.000"), http.StatusNoContent)
 		}
 		below := change("15.000", "11.450")

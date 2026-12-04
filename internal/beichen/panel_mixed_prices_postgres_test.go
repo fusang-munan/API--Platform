@@ -96,8 +96,9 @@ VALUES(gen_random_uuid(),$1,$2,1000000,now())`, project, student)
 	exec(`INSERT INTO api_keys(id,project_id,owner_user_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at)
 VALUES($1,$2,$3,'Fixture','active','mixed-prices-fixture','fixture',now(),now(),now())`, key, project, student)
 	batchID := batch.Enabled[0].ModelID
-	exec(`INSERT INTO api_key_models(id,api_key_id,model_id,created_at)
-VALUES(gen_random_uuid(),$1,$2,now()),(gen_random_uuid(),$1,$3,now())`, key, flatID, batchID)
+	exec(`INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at)
+SELECT gen_random_uuid(),k.owner_user_id,k.project_id,m.id,now() FROM api_keys k
+CROSS JOIN models m WHERE k.id=$1 AND m.id IN ($2,$3)`, key, flatID, batchID)
 
 	store := usage.NewStore(db)
 	for _, tc := range []struct {

@@ -155,7 +155,7 @@ VALUES($1,$2,'line A',$3,now()-interval '1 hour',now()-interval '1 hour')`, key,
 		t.Fatal("publication granted an existing key access")
 	}
 	// Simulate the separate, approved key-model entitlement.
-	exec(`INSERT INTO api_key_models(id,api_key_id,model_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, studentKeyID, id)
+	exec(`INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at) SELECT gen_random_uuid(),owner_user_id,project_id,$2,now() FROM api_keys WHERE id=$1`, studentKeyID, id)
 	if !strings.Contains(request("GET", "/v1/models", studentKey, "", 200), model) {
 		t.Fatal("authorized model missing from student gateway")
 	}
