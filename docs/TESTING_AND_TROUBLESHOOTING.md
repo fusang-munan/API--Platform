@@ -530,6 +530,7 @@ Group 16 的渠道目录缺少正式价时，查看模型页是否标记「反�
 | 本机提示重新登录 | 打开本机登录窗口，重新登录后点「测试抓取」。北辰未发续期凭证时，Token 到期需再次登录 |
 | 窗口显示部分抓取失败 | 按失败项中的平台、字段位置和原因核对北辰渠道页。窗口仍会显示本轮可读的平台及去重模型数 |
 | 清除网页登录后所有渠道报价都提示「请先配置北辰网页账号或 Token」 | 清除登录会保留一条空记录，用来阻止旧的环境令牌或旧会话复活；随版本交付的学校网页会话仍应继续读取官网价。先核对教师接口 `GET /api/v1/teacher/providers/{provider_id}/beichen/account` 的 `web_session_configured=true` 和 `session_release_sha256`，确认已加载本轮交付文件，再刷新官网 Key 与同步北辰数据。仍失败时查看同一把 Key 的错误和「型号详情」里的分组 |
+| 学生 Key 页提示 `query API key model availability` | 学生报价快照读取失败时，后台会退回基础线路可用性并继续显示模型白名单，不再让整页失败。若仍出现，记录页面请求编号，核对后端日志中的同一请求编号、北辰报价函数和面板快照是否存在异常数据 |
 
 设置隔离的本机 `NEBULA_TEST_POSTGRES` 后运行 `go test ./internal/beichen -run '^Test(ReviewCleared|ClearedPanelAccount)' -count=1 -v`。用模拟学校会话核对清除后的定时目录、Key 清单、渠道发现、逐 Key 采价、账单归属和旧凭据拦截。
 
