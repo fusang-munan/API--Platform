@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -175,6 +176,174 @@ FROM provider_model_catalog WHERE provider_id=$1 AND credential_id=$2`, provider
 	}
 	if requests != 6 {
 		t.Fatalf("manual probe attempts = %d, want 6", requests)
+	}
+}
+
+func TestBeichenProbeRetryAfterByRoutePostgres(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		code   string
+	}{
+		{http.StatusPaymentRequired, "payment_required"},
+		{http.StatusRequestTimeout, "timeout"},
+		{http.StatusTooManyRequests, "rate_limited"},
+		{http.StatusInternalServerError, "upstream_error"},
+		{http.StatusServiceUnavailable, "upstream_error"},
+		{http.StatusGatewayTimeout, "upstream_error"},
+		{599, "upstream_error"},
+	} {
+		t.Run(fmt.Sprintf("%d_%s", tc.status, tc.code), func(t *testing.T) {
+			ctx, db, provider, _, keys := newActionsPostgres(t)
+			t.Setenv("BEICHEN_PROBE_DAILY_LIMIT", "50")
+			manager, err := security.NewManager([]byte(strings.Repeat("j", 32)), []byte(strings.Repeat("a", 32)),
+				[]byte(strings.Repeat("k", 32)), []byte(strings.Repeat("e", 32)), time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := keys[1]
+			cipher, err := manager.EncryptCredential("test-probe-key")
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec := func(query string, args ...any) {
+				t.Helper()
+				execCatalogTestSQL(t, ctx, db, query, args...)
+			}
+			exec("UPDATE provider_credentials SET credential_ciphertext=$1,updated_at=now()-interval '5 minutes' WHERE id=$2", cipher, key)
+			const modelA, modelB = "a-delayed", "z-unaffected"
+			const chat, responses = "openai_compatible", "openai_responses"
+			entries := []catalog.ProviderEntry{{ID: modelA, SupportedProtocols: []string{chat, responses}}}
+			for _, model := range []string{"b-padding", "c-padding", "d-padding", modelB} {
+				entries = append(entries, catalog.ProviderEntry{ID: model, SupportedProtocols: []string{chat}})
+			}
+			store := catalog.ProviderCatalogSyncer{DB: db}
+			if _, err := store.UpsertCredentialEntries(ctx, provider, key, entries, time.Now(), nil); err != nil {
+				t.Fatal(err)
+			}
+			exec(`
+INSERT INTO upstream_probes(provider_id,credential_id,model,protocol,status_code,duration_ms,checked_at,last_passed_at)
+SELECT m.provider_id,m.credential_id,m.model_id::text,p.protocol,200,0,now()-interval '1 minute',now()-interval '1 minute'
+FROM provider_model_catalog m CROSS JOIN LATERAL unnest(m.supported_protocols) AS p(protocol)
+WHERE m.provider_id=$1 AND m.credential_id=$2`, provider, key)
+			exec(`
+INSERT INTO beichen_probe_jobs(provider_id,started_at,finished_at,last_error,next_attempt)
+VALUES($1,now()-interval '1 minute',now(),'retry_after',now()+interval '1 hour')`, provider)
+
+			s := New(db, manager)
+			var mu sync.Mutex
+			calls := map[string]int{}
+			const chatPath, responsesPath = "/v1/chat/completions", "/v1/responses"
+			recovered := false
+			retryDeadline := time.Now().UTC().Add(15 * time.Minute).Truncate(time.Second)
+			s.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+				var payload struct{ Model string }
+				if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+					return nil, err
+				}
+				mu.Lock()
+				calls[payload.Model+req.URL.Path]++
+				mu.Unlock()
+				header := make(http.Header)
+				status, body := http.StatusOK, `{"choices":[{}]}`
+				if req.URL.Path == responsesPath {
+					body = `{"output":[]}`
+				}
+				if payload.Model == modelA && req.URL.Path == chatPath && !recovered {
+					status, body = tc.status, `{"error":{"type":"fixture"}}`
+					header.Set("Retry-After", retryDeadline.Format(http.TimeFormat))
+				}
+				return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			read := func() ProbesView {
+				t.Helper()
+				view, err := s.LatestProbes(ctx, provider)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return view
+			}
+			find := func(view ProbesView, model, protocol string) ProbeResult {
+				t.Helper()
+				for _, result := range view.Results {
+					if result.Model == model && result.Protocol == protocol {
+						return result
+					}
+				}
+				t.Fatalf("missing observation for %s/%s", model, protocol)
+				return ProbeResult{}
+			}
+			request := func() probeJob {
+				t.Helper()
+				run, err := s.RequestProbes(ctx, provider)
+				if err != nil || run.State != "queued" || run.ErrorCode != nil || run.NextAttempt != nil {
+					t.Fatalf("manual request should clear the task wait: %+v, %v", run, err)
+				}
+				job, err := s.claimProbeJob(ctx, false)
+				if err != nil || !job.force {
+					t.Fatalf("worker did not claim the new manual request: %+v, %v", job, err)
+				}
+				return job
+			}
+			waiting := func(view ProbesView, prior ProbeResult, deferred bool) ProbeResult {
+				t.Helper()
+				result := find(view, modelA, chat)
+				var detail struct {
+					RetryAt  time.Time `json:"retry_at"`
+					Deferred bool      `json:"deferred"`
+				}
+				if err := json.Unmarshal(result.Detail, &detail); err != nil {
+					t.Fatal(err)
+				}
+				if view.Run.State != "failed" || view.Run.ErrorCode == nil || *view.Run.ErrorCode != "retry_after" ||
+					view.Run.NextAttempt == nil || !view.Run.NextAttempt.Equal(retryDeadline) || !detail.RetryAt.Equal(retryDeadline) ||
+					result.StatusCode != tc.status || result.ErrorCode == nil || *result.ErrorCode != tc.code ||
+					!result.CheckedAt.After(prior.CheckedAt) || result.LastPassedAt == nil ||
+					!result.LastPassedAt.Equal(*prior.LastPassedAt) || detail.Deferred != deferred {
+					t.Fatalf("waiting state or latest observation incorrect: run=%+v result=%+v detail=%+v", view.Run, result, detail)
+				}
+				return result
+			}
+
+			if _, err := s.claimProbeJob(ctx, true); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("automatic worker ignored the old wait: %v", err)
+			}
+			prior := find(read(), modelA, chat)
+			s.runProbeJob(ctx, request())
+			first := read()
+			delayed := waiting(first, prior, false)
+			if other := find(first, modelB, chat); other.StatusCode != 200 || !other.CheckedAt.After(prior.CheckedAt) ||
+				calls[modelA+responsesPath] != 1 || calls[modelB+chatPath] != 1 {
+				t.Fatalf("the same Key's other protocol or a later model was skipped: %v", calls)
+			}
+			if _, err := s.claimProbeJob(ctx, false); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("an already handled manual request should wait before resuming: %v", err)
+			}
+
+			job := request()
+			s.runProbeJob(ctx, job)
+			second := read()
+			waiting(second, delayed, true)
+			if calls[modelA+chatPath] != 1 || calls[modelA+responsesPath] != 2 || calls[modelB+chatPath] != 2 ||
+				second.Run.Budget.Used-first.Run.Budget.Used != len(entries) {
+				t.Fatalf("waiting must neither dispatch nor consume another attempt: calls=%v budgets=%+v/%+v",
+					calls, first.Run.Budget, second.Run.Budget)
+			}
+
+			exec("UPDATE beichen_probe_usage SET retry_at=now()-interval '1 second' WHERE retry_at IS NOT NULL")
+			exec("UPDATE beichen_probe_jobs SET next_attempt=now()-interval '1 second' WHERE provider_id=$1", provider)
+			resumed, err := s.claimProbeJob(ctx, false)
+			if err != nil || resumed.id != job.id {
+				t.Fatalf("the delayed route should resume in the same sweep: %+v, %v", resumed, err)
+			}
+			recovered = true
+			s.runProbeJob(ctx, resumed)
+			done := read()
+			if result := find(done, modelA, chat); done.Run.State != "completed" || result.StatusCode != 200 ||
+				result.LastPassedAt == nil || !result.LastPassedAt.Equal(result.CheckedAt) ||
+				calls[modelA+chatPath] != 2 || calls[modelA+responsesPath] != 2 || calls[modelB+chatPath] != 2 {
+				t.Fatalf("the resume should verify only the delayed route: run=%+v result=%+v calls=%v", done.Run, result, calls)
+			}
+		})
 	}
 }
 

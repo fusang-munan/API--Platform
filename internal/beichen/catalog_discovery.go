@@ -184,6 +184,8 @@ func (row *CatalogModel) explainProbeFailures() {
 			reason = "学校服务无法读取渠道 Key"
 		case "endpoint_unsupported":
 			reason = "上游未提供该协议端点（HTTP 404）"
+		case "payment_required":
+			_, reason = catalog.DescribeProbeFailure(probe)
 		case "rate_limited":
 			reason = "上游暂时限流（HTTP 429）"
 		case "timeout":

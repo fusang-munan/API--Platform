@@ -347,7 +347,7 @@ describe('北辰模型管理', () => {
     expect(wrapper.get('[data-model="lab/higher"] [data-testid="student-reference"]').text()).toMatch(/500[\s,]?000/)
     expect(reason('stale')).toContain('探活结果已过期')
     expect(reason('blocked')).toContain('Key 分组受限')
-    expect(reason('maintenance')).toContain('维护中')
+    expect(reason('maintenance')).toBe('探活结果待确认')
     expect(reason('unpublished')).toBe('未发布')
     expect(reason('legacy-ready')).toBe('线路状态待核实')
     await group(wrapper, 'available').trigger('click')
@@ -1727,9 +1727,27 @@ describe('北辰模型管理', () => {
     await vi.advanceTimersByTimeAsync(5_000)
     await flushPromises()
     expect(api.beichenProbes).toHaveBeenCalledWith('north')
-    expect(wrapper.get('[data-model="lab/tiered"]').text()).toContain('探活失败')
+    expect(wrapper.get('[data-model="lab/tiered"] .model-probe').text()).toContain('探活待确认')
     expect(wrapper.get('[data-model="lab/tiered"] .model-probe').text()).toContain('11/20 08:01')
     expect(wrapper.get('[data-model="lab/tiered"]').text()).toContain('可启用')
+    expect(button(wrapper, '立即探活').attributes('disabled')).toBeUndefined()
+  })
+
+  it.each([
+    ['retry_after', '部分线路正在等待上游允许重试'],
+    ['budget_exhausted', '今日额度已用尽'],
+  ])('在探活按钮旁显示失败原因 %s 和下次尝试时间', async (errorCode, message) => {
+    api.beichenOverview.mockResolvedValue({
+      ...overview([{ model: 'lab/a' }]),
+      probe_run: { state: 'failed', started_at: '2026-12-06T01:10:00Z', finished_at: null,
+        error_code: errorCode, next_attempt: '2026-12-06T02:20:00Z' },
+    })
+    const wrapper = view()
+    await flushPromises()
+    const status = wrapper.get('[data-testid="probe-run-status"]').text()
+    expect(status).toContain(message)
+    expect(status).toContain(errorCode)
+    expect(status).toContain('12/06 10:20')
     expect(button(wrapper, '立即探活').attributes('disabled')).toBeUndefined()
   })
 
@@ -1779,8 +1797,78 @@ describe('北辰模型管理', () => {
     expect(row.get('[data-testid="model-availability"]').text()).toBe('短时降级')
     expect(row.get('[data-testid="model-availability"]').classes()).toContain('pending')
     expect(row.get('[data-testid="availability-reason"]').text()).toContain('请求可能失败')
-    expect(row.text()).toContain('探活失败')
+    expect(row.get('.model-probe').text()).toContain('探活短时异常')
     expect(row.text()).toContain('11/23 00:54')
+  })
+
+  it.each([
+    [0, 'timeout', '探活短时异常'],
+    [503, 'upstream_error', '探活短时异常'],
+    [402, 'payment_required', '渠道计费待核对'],
+    [401, 'credential_invalid', '探活确认失败'],
+    [403, 'credential_invalid', '探活确认失败'],
+    [404, 'endpoint_unsupported', '探活确认失败'],
+  ])('按上游状态 %s 为绑定线路展示探活诊断', async (status, code, label) => {
+    const route = boundRoute('lab/diagnostic', 'G3', 10, {
+      probe_state: 'failed', probe: { checked_at: '2026-12-06T00:10:00Z', status_code: status, error_code: code },
+    })
+    api.beichenOverview.mockResolvedValue(overview([{ model: 'lab/diagnostic', active: true, catalog: {
+      probe_state: 'failed', bound_routes: [route],
+      route_availability: { ...responsesAvailable, availability: 'maintenance' },
+    } }]))
+    const wrapper = view()
+    await flushPromises()
+    const row = wrapper.get('[data-model="lab/diagnostic"]')
+    expect(row.get('.model-probe .status-pill').text()).toBe(label)
+    expect(row.get('[aria-label="实际绑定线路"] li').text()).toContain(label)
+  })
+
+  it('通过的线路缺报价且另一条线路探活失败时，组内原因取失败线路', async () => {
+    const model = 'lab/mixed-probes'
+    const passing = studentRoute('passing', { stable: false, quote: undefined, reason_codes: ['price_missing'] })
+    const failed = studentRoute('failed', {
+      stable: false, dispatch_eligible: false, probe_state: 'failed', reason_codes: ['probe_failed'],
+    })
+    api.beichenOverview.mockResolvedValue(overview([{ model, active: true, catalog: {
+      probe_state: 'passed', route_availability: responsesAvailable, student_offer_routes: [passing, failed],
+      bound_routes: [
+        boundRoute(model, passing.credential_id, 10, { price_covered: false, price_state: 'missing',
+          probe: { checked_at: '2026-12-06T00:10:00Z', status_code: 200 } }),
+        boundRoute(model, failed.credential_id, 10, { probe_state: 'failed',
+          probe: { checked_at: '2026-12-06T01:25:00Z', status_code: 503, error_code: 'upstream_error' } }),
+      ],
+    } }]))
+    const wrapper = view()
+    await flushPromises()
+    expect(group(wrapper, 'unavailable').text()).toMatch(/^暂不可使用\s*1$/)
+    const row = wrapper.get(`[data-model="${model}"]`)
+    expect(row.get('[data-testid="model-group-reason"]').text()).toBe('探活短时异常')
+    expect(row.get('.model-probe').text()).toContain('探活通过')
+  })
+
+  it('合并线路后用缺报价线路的更新探活时间，存在学生线路证据时也显示时间', async () => {
+    const school = 'fixture-school'
+    const schoolId = '00000000-0000-4000-8000-000000000001'
+    const pricedAt = '2026-12-06T00:10:00Z'
+    const unpricedAt = '2026-12-06T01:25:00Z'
+    api.beichenOverview.mockResolvedValue(overview([
+      { model: 'fixture-priced', active: true, catalog: {
+        school_model: school, school_model_id: schoolId, ready_count: 1, last_probe_at: pricedAt,
+        student_offer_routes: [studentRoute('priced')], route_availability: responsesAvailable,
+        bound_routes: [boundRoute('fixture-priced', 'G3', 10, { school_model: school,
+          probe: { checked_at: pricedAt, status_code: 200 } })],
+      } },
+      { model: 'fixture-unpriced', active: true, priced: false, catalog: {
+        school_model: school, school_model_id: schoolId, ready_count: 1,
+        bound_routes: [boundRoute('fixture-unpriced', 'GM1', 12, { school_model: school,
+          price_covered: false, price_state: 'missing', probe_state: 'failed',
+          probe: { checked_at: unpricedAt, status_code: 503, error_code: 'upstream_error' } })],
+      } },
+    ]))
+    const wrapper = view()
+    await flushPromises()
+    const summary = wrapper.get(`[data-catalog-key="${schoolId}"] .model-probe`)
+    expect(summary.text()).toContain('12/06 09:25')
   })
 
   it('能力证据缺失或读取失败时，候选线路只显示待核实', async () => {
