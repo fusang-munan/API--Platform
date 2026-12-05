@@ -438,16 +438,23 @@ func TestProbeRecoveryPreservesNewerObservationPostgres(t *testing.T) {
 	const model = "fixture-terminal"
 	ctx, db, s, provider := probeRetryWorkerPostgres(t, []string{model})
 	job := queueProbeRetryTestJob(t, ctx, s, provider)
-	// An older worker recorded a terminal HTTP response before terminal_result
-	// was added to the usage table.
+	targets, _, err := s.listProbeTargets(ctx, job)
+	if err != nil || len(targets) != 1 {
+		t.Fatalf("expected one probe target: %v %v", targets, err)
+	}
 	execCatalogTestSQL(t, ctx, db, `
-INSERT INTO beichen_probe_usage(id,provider_id,credential_id,model,protocol,job_id,checked_at,credential_revision,status_code,error_code)
-SELECT gen_random_uuid(),p.provider_id,p.credential_id,p.model_id::text,'openai_compatible',$2,clock_timestamp(),c.updated_at,404,'endpoint_unsupported'
-FROM provider_model_catalog p JOIN provider_credentials c ON c.id=p.credential_id
-WHERE p.provider_id=$1 AND p.model_id=$3::citext`, provider, job.id, model)
+INSERT INTO beichen_probe_usage(id,provider_id,credential_id,model,protocol,job_id,checked_at,credential_revision,
+  status_code,error_code,terminal_result)
+VALUES (gen_random_uuid(),$1,$2,$3,'openai_compatible',$4,clock_timestamp(),$5,404,'endpoint_unsupported',
+  '{"error_code":"endpoint_unsupported","duration_ms":7}')`, provider, targets[0].credential, model, job.id, targets[0].revision)
+	if results, err := s.terminalProbeResults(ctx, job); err != nil || len(results) != 0 {
+		t.Fatalf("an attempt without its original group context must not be restored: %+v, %v", results, err)
+	}
+	execCatalogTestSQL(t, ctx, db, `UPDATE beichen_probe_usage SET evidence_since=$2,group_id=$3 WHERE job_id=$1`,
+		job.id, targets[0].evidenceAt, targets[0].groupID)
 	results, err := s.terminalProbeResults(ctx, job)
 	if err != nil || len(results) != 1 || results[0].statusCode != http.StatusNotFound {
-		t.Fatalf("legacy terminal attempt was not recoverable: %+v, %v", results, err)
+		t.Fatalf("terminal attempt with matching evidence was not recoverable: %+v, %v", results, err)
 	}
 	newerAt := results[0].checkedAt.Add(time.Microsecond)
 	execCatalogTestSQL(t, ctx, db, `
@@ -464,6 +471,155 @@ VALUES ($1,$2,$3,'openai_compatible',200,8,$4,$4)`, provider, results[0].target.
 		!view.Results[0].CheckedAt.Equal(newerAt) {
 		t.Fatalf("a repeated recovery must not overwrite newer evidence or consume budget: %+v, %v", view, err)
 	}
+}
+
+func TestProbeRecoverySkipsChangedGroupEvidencePostgres(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		initialGroup int64
+		groups       []int64
+	}{
+		{"group_changed", 11, []int64{12}},
+		{"group_returned_to_same_id", 11, []int64{12, 11}},
+		{"group_became_known", 0, []int64{12}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const model = "fixture-group-route"
+			ctx, db, s, provider := probeRetryWorkerPostgres(t, []string{model})
+			t.Setenv("BEICHEN_PROBE_DAILY_LIMIT", "50")
+			var key uuid.UUID
+			if err := db.QueryRowContext(ctx, `SELECT credential_id FROM provider_model_catalog WHERE provider_id=$1`,
+				provider).Scan(&key); err != nil {
+				t.Fatal(err)
+			}
+			if tc.initialGroup != 0 {
+				execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_multiplier_versions(credential_id,multiplier,group_id,effective_at)
+VALUES($1,1,$2,clock_timestamp()-interval '1 hour')`, key, tc.initialGroup)
+			}
+			job := queueProbeRetryTestJob(t, ctx, s, provider)
+			targets, _, err := s.listProbeTargets(ctx, job)
+			if err != nil || len(targets) != 1 {
+				t.Fatalf("expected one original probe target: %v %v", targets, err)
+			}
+			original := targets[0]
+			for _, group := range tc.groups {
+				execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_multiplier_versions(credential_id,multiplier,group_id,effective_at)
+VALUES($1,1,$2,clock_timestamp())`, key, group)
+			}
+			execCatalogTestSQL(t, ctx, db, "UPDATE provider_model_catalog SET last_seen_at=clock_timestamp() WHERE credential_id=$1", key)
+			var revision, currentEvidence time.Time
+			var currentGroup int64
+			if err := db.QueryRowContext(ctx, `SELECT e.revision,e.evidence_since,e.group_id
+FROM (`+catalog.BeichenKeyEvidenceSQL+` WHERE c.id=$1) e`, key).Scan(&revision, &currentEvidence, &currentGroup); err != nil ||
+				!revision.Equal(original.revision) || currentGroup != tc.groups[len(tc.groups)-1] ||
+				currentEvidence.Equal(original.evidenceAt) != (tc.initialGroup == 0) {
+				t.Fatalf("fixture did not change only the expected group evidence: group=%d evidence=%v revision=%v, %v",
+					currentGroup, currentEvidence, revision, err)
+			}
+
+			// The group changed after selection but before the attempt was
+			// reserved. A recent dispatch timestamp alone cannot identify it.
+			s.client.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
+				return scanResponse(http.StatusForbidden, `{"error":{"reason":"GROUP_NOT_ALLOWED"}}`), nil
+			})
+			observations, err := s.runProbeRound(ctx, job, targets)
+			if err != nil || len(observations) != 1 || observations[0].errorCode != "GROUP_NOT_ALLOWED" ||
+				observations[0].checkedAt.Before(currentEvidence) {
+				t.Fatalf("expected a terminal attempt selected under old group evidence: %+v, %v", observations, err)
+			}
+			var storedEvidence time.Time
+			var storedGroup sql.NullInt64
+			if err := db.QueryRowContext(ctx, "SELECT evidence_since,group_id FROM beichen_probe_usage WHERE job_id=$1",
+				job.id).Scan(&storedEvidence, &storedGroup); err != nil ||
+				!storedEvidence.Equal(original.evidenceAt) || storedGroup != original.groupID {
+				t.Fatalf("attempt did not preserve the original scope: %s %v %v", storedEvidence, storedGroup, err)
+			}
+			if results, err := s.terminalProbeResults(ctx, job); err != nil || len(results) != 0 {
+				t.Fatalf("old terminal result should not be recovered: %+v, %v", results, err)
+			}
+			execCatalogTestSQL(t, ctx, db, `UPDATE beichen_probe_jobs SET lease_until=clock_timestamp()-interval '1 second'
+WHERE provider_id=$1`, provider)
+			resumed, err := s.claimProbeJob(ctx, false)
+			if err != nil || resumed.id != job.id || !resumed.resumed {
+				t.Fatalf("expected to resume the original job: %+v, %v", resumed, err)
+			}
+			s.client.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
+				return scanResponse(http.StatusOK, `{"choices":[]}`), nil
+			})
+			s.runProbeJob(ctx, resumed)
+			view, err := s.LatestProbes(ctx, provider)
+			if err != nil || view.Run.State != "completed" || view.Run.Budget.Used != 2 ||
+				len(view.Results) != 1 || view.Results[0].StatusCode != http.StatusOK {
+				t.Fatalf("the updated group should get a fresh probe: %+v, %v", view, err)
+			}
+		})
+	}
+}
+
+func TestProbeRecoveryAppliesGroupDenialPostgres(t *testing.T) {
+	const denied, peer, group = "a-group-denied", "b-same-key", 11
+	ctx, db, s, provider := probeRetryWorkerPostgres(t, []string{denied, peer})
+	t.Setenv("BEICHEN_PROBE_DAILY_LIMIT", "50")
+	var key uuid.UUID
+	if err := db.QueryRowContext(ctx, `SELECT credential_id FROM provider_model_catalog
+WHERE provider_id=$1 AND model_id=$2::citext`, provider, denied).Scan(&key); err != nil {
+		t.Fatal(err)
+	}
+	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_multiplier_versions(credential_id,multiplier,group_id,effective_at)
+VALUES($1,1,$2,clock_timestamp()-interval '1 hour')`, key, group)
+	isDenied := true
+	s.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+		var payload struct{ Model string }
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			return nil, err
+		}
+		if isDenied && payload.Model == denied {
+			return scanResponse(http.StatusForbidden, `{"error":{"reason":"GROUP_NOT_ALLOWED"}}`), nil
+		}
+		return scanResponse(http.StatusOK, `{"choices":[]}`), nil
+	})
+	readAllowed := func() bool {
+		t.Helper()
+		var allowed bool
+		if err := db.QueryRowContext(ctx, "SELECT "+catalog.BeichenGroupAllowsRouteSQL+
+			" FROM ("+catalog.BeichenKeyEvidenceSQL+" WHERE c.id=$1) e", key).Scan(&allowed); err != nil {
+			t.Fatal(err)
+		}
+		return allowed
+	}
+	verifyRecovery := func(wantUsed int, wantAllowed bool) {
+		t.Helper()
+		execCatalogTestSQL(t, ctx, db, `ALTER TABLE upstream_probes ADD CONSTRAINT fixture_failed_write CHECK (model<>'a-group-denied') NOT VALID`)
+		job := queueProbeRetryTestJob(t, ctx, s, provider)
+		s.runProbeJob(ctx, job)
+		view, err := s.LatestProbes(ctx, provider)
+		if err != nil || view.Run.State != "failed" || view.Run.Budget.Used != wantUsed || readAllowed() == wantAllowed {
+			t.Fatalf("the failed write should defer the group verdict: %+v, %v", view, err)
+		}
+		execCatalogTestSQL(t, ctx, db, `ALTER TABLE upstream_probes DROP CONSTRAINT fixture_failed_write`)
+		execCatalogTestSQL(t, ctx, db, `UPDATE beichen_probe_jobs SET next_attempt=clock_timestamp()-interval '1 second'
+WHERE provider_id=$1`, provider)
+		resumed, err := s.claimProbeJob(ctx, false)
+		if err != nil || resumed.id != job.id || !resumed.resumed {
+			t.Fatalf("expected to resume the failed write: %+v, %v", resumed, err)
+		}
+		s.runProbeJob(ctx, resumed)
+		view, err = s.LatestProbes(ctx, provider)
+		if err != nil || view.Run.State != "completed" || view.Run.Budget.Used != wantUsed ||
+			len(view.Results) != 2 || readAllowed() != wantAllowed {
+			t.Fatalf("the restored result should change group readiness without dispatch: %+v, %v", view, err)
+		}
+	}
+	verifyRecovery(2, false)
+	var marked bool
+	if err := db.QueryRowContext(ctx, `
+SELECT (last_error::jsonb->>'group_id')::bigint=$2 AND last_error::jsonb->'probe_routes' ? $3
+FROM maintenance_state WHERE name=$1`, "beichen_group_denial/"+key.String(), group, "openai_compatible/"+denied).
+		Scan(&marked); err != nil || !marked {
+		t.Fatalf("group denial should include the original group and route: %t, %v", marked, err)
+	}
+	isDenied = false
+	verifyRecovery(4, true)
 }
 
 func TestProbeResumesWithNewSlotsAfterCooldownPostgres(t *testing.T) {

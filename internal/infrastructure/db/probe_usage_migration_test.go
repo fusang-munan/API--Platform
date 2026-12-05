@@ -1,8 +1,11 @@
 package db
 
 import (
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestProbeUsageMigration0066Postgres(t *testing.T) {
@@ -29,5 +32,40 @@ func TestProbeUsageMigration0066Postgres(t *testing.T) {
 		!strings.Contains(credentialIndex, "(credential_id, checked_at)") {
 		t.Fatalf("jobs=%d rows=%d versions=%d providerIndex=%q credentialIndex=%q err=%v",
 			jobs, rows, versions, providerIndex, credentialIndex, err)
+	}
+}
+
+func TestProbeTerminalResultsMigration0095Postgres(t *testing.T) {
+	ctx, conn := openIsolatedMigrationSchema(t)
+	if _, err := conn.ExecContext(ctx, `
+CREATE TABLE beichen_probe_usage (id integer PRIMARY KEY);
+INSERT INTO beichen_probe_usage VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+	migration, err := migrationFiles.ReadFile("migrations/0095_beichen_probe_terminal_results.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, string(migration)); err != nil {
+		t.Fatal(err)
+	}
+	var validated, originalEmpty bool
+	if err := conn.QueryRowContext(ctx, `
+SELECT convalidated,(SELECT terminal_result IS NULL AND evidence_since IS NULL AND group_id IS NULL
+  FROM beichen_probe_usage WHERE id=1)
+FROM pg_constraint WHERE conrelid='beichen_probe_usage'::regclass AND conname='beichen_probe_usage_terminal_result_object'`).
+		Scan(&validated, &originalEmpty); err != nil || validated || !originalEmpty {
+		t.Fatalf("expected an unvalidated constraint and unchanged historical row: validated=%t empty=%t err=%v",
+			validated, originalEmpty, err)
+	}
+	if _, err := conn.ExecContext(ctx, `
+INSERT INTO beichen_probe_usage (id,terminal_result,evidence_since,group_id)
+VALUES (2,'{"error_code":"endpoint_unsupported","duration_ms":1}',now(),11), (3,NULL,NULL,NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	_, err = conn.ExecContext(ctx, "INSERT INTO beichen_probe_usage (id,terminal_result) VALUES (4,'[]')")
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.ConstraintName != "beichen_probe_usage_terminal_result_object" {
+		t.Fatalf("the unvalidated constraint must still check new rows: %v", err)
 	}
 }

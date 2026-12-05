@@ -75,6 +75,7 @@ type probeTarget struct {
 	credential uuid.UUID
 	revision   time.Time
 	evidenceAt time.Time
+	groupID    sql.NullInt64
 	lastCheck  time.Time
 	retry      probeRetry
 	model      string
@@ -236,7 +237,8 @@ func (s *Service) executeProbeJob(ctx context.Context, job probeJob) (string, er
 		}
 		targets = slices.DeleteFunc(targets, func(target probeTarget) bool {
 			terminal, ok := terminalRoutes[routeKey{target.credential, target.model, target.protocol}]
-			return ok && terminal.revision.Equal(target.revision) && terminal.evidenceAt.Equal(target.evidenceAt)
+			return ok && terminal.revision.Equal(target.revision) && terminal.evidenceAt.Equal(target.evidenceAt) &&
+				terminal.groupID == target.groupID
 		})
 	}
 	var deferred time.Time
@@ -408,7 +410,7 @@ func (s *Service) listProbeTargets(ctx context.Context, job probeJob) ([]probeTa
 	// skip recent results. A retry_at in the ledger is an accepted upstream
 	// deadline, independent of whether the latest observation was saved.
 	rows, err := s.db.QueryContext(ctx, `
-SELECT c.id, c.updated_at, e.evidence_since, c.credential_ciphertext, m.model_id::text, m.raw_entry, to_json(m.supported_protocols),
+SELECT c.id, c.updated_at, e.evidence_since, e.group_id, c.credential_ciphertext, m.model_id::text, m.raw_entry, to_json(m.supported_protocols),
        prior.done, prior.checks, retry.delays
 FROM providers p JOIN provider_credentials c ON c.provider_id = p.id
 JOIN provider_model_catalog m ON m.provider_id = p.id AND m.credential_id = c.id
@@ -450,7 +452,8 @@ ORDER BY c.id, m.model_id`, job.provider, job.startedAt, job.force)
 	for rows.Next() {
 		var target probeTarget
 		var ciphertext, raw, protocols, done, priorChecks, retryDelays []byte
-		if err := rows.Scan(&target.credential, &target.revision, &target.evidenceAt, &ciphertext, &target.model, &raw, &protocols, &done, &priorChecks, &retryDelays); err != nil {
+		if err := rows.Scan(&target.credential, &target.revision, &target.evidenceAt, &target.groupID,
+			&ciphertext, &target.model, &raw, &protocols, &done, &priorChecks, &retryDelays); err != nil {
 			return nil, false, err
 		}
 		entry, err := storedCatalogEntry(target.model, raw, protocols)
@@ -649,17 +652,19 @@ FOR SHARE OF p FOR NO KEY UPDATE OF c`, job.provider, target.credential, target.
 		return err
 	}
 	var evidenceAt time.Time
+	var groupID sql.NullInt64
 	var enabled bool
 	if err := tx.QueryRowContext(ctx, `
-SELECT e.evidence_since,COALESCE(e.website_key_enabled,true) FROM (`+catalog.BeichenKeyEvidenceSQL+` WHERE c.id=$1) e`,
-		key).Scan(&evidenceAt, &enabled); err != nil {
+SELECT e.evidence_since,e.group_id,COALESCE(e.website_key_enabled,true) FROM (`+catalog.BeichenKeyEvidenceSQL+` WHERE c.id=$1) e`,
+		key).Scan(&evidenceAt, &groupID, &enabled); err != nil {
 		return err
 	}
 	expected := target.evidenceAt
 	if expected.IsZero() {
 		expected = target.revision
 	}
-	if !enabled || !evidenceAt.Equal(expected) || !result.checkedAt.IsZero() && result.checkedAt.Before(evidenceAt) {
+	if !enabled || !evidenceAt.Equal(expected) || groupID != target.groupID ||
+		!result.checkedAt.IsZero() && result.checkedAt.Before(evidenceAt) {
 		return tx.Commit()
 	}
 	var checkedAt, retryAt, deferredFrom *time.Time
@@ -713,7 +718,7 @@ SELECT EXISTS (SELECT 1 FROM saved)`,
 		return err
 	}
 	denied := result.errorCode == "GROUP_NOT_ALLOWED"
-	if saved && !result.recovered && (denied || result.passed()) {
+	if saved && (denied || result.passed()) {
 		if err := catalog.SaveBeichenProbeGroupDenial(ctx, tx, key, target.revision, target.model, target.protocol, denied); err != nil {
 			return err
 		}

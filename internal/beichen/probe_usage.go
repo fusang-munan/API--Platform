@@ -46,9 +46,15 @@ func (s *Service) reserveProbeAttempts(ctx context.Context, job probeJob, target
 			return nil, err
 		}
 		ids[i] = id
+		var evidenceSince *time.Time
+		if !target.evidenceAt.IsZero() {
+			evidenceSince = &target.evidenceAt
+		}
 		if _, err := tx.ExecContext(ctx, `
-INSERT INTO beichen_probe_usage(id, provider_id, credential_id, model, protocol, job_id, checked_at, error_code, credential_revision)
-VALUES ($1,$2,$3,$4,$5,$6,$7,'outcome_unknown',$8)`, id, job.provider, target.credential, target.model, target.protocol, job.id, now, target.revision); err != nil {
+INSERT INTO beichen_probe_usage(id, provider_id, credential_id, model, protocol, job_id, checked_at, error_code,
+  credential_revision, evidence_since, group_id)
+VALUES ($1,$2,$3,$4,$5,$6,$7,'outcome_unknown',$8,$9,$10)`, id, job.provider, target.credential, target.model,
+			target.protocol, job.id, now, target.revision, evidenceSince, target.groupID); err != nil {
 			return nil, err
 		}
 	}
@@ -132,8 +138,8 @@ WITH attempts AS (
   WHERE a.provider_id=$1 AND a.checked_at>=$2 AND a.job_id IS NOT NULL
   ORDER BY a.credential_id,a.model,a.protocol,a.checked_at DESC,a.id DESC
 )
-SELECT a.credential_id,a.credential_revision,e.evidence_since,a.model,a.protocol,
-       COALESCE(a.status_code,0),COALESCE(a.error_code,''),a.checked_at,a.terminal_result
+SELECT a.credential_id,a.credential_revision,a.evidence_since,a.group_id,a.model,a.protocol,
+       COALESCE(a.status_code,0),a.checked_at,a.terminal_result
 FROM attempts a
 JOIN provider_model_catalog m ON m.provider_id=a.provider_id AND m.credential_id=a.credential_id
   AND m.model_id=a.model::citext AND m.model_id::text=a.model AND m.status='active'
@@ -143,8 +149,9 @@ LEFT JOIN upstream_probes r ON r.provider_id=a.provider_id AND r.credential_id=a
 WHERE m.catalog_source IN `+catalog.BeichenKeyCatalogSourcesSQL+`
   AND m.last_seen_at>=e.evidence_since AND COALESCE(e.website_key_enabled,true) AND `+catalog.BeichenCatalogAuthReadySQL+`
   AND (cardinality(m.supported_protocols)=0 OR a.protocol=ANY(m.supported_protocols))
-  AND a.checked_at>=e.evidence_since AND (r.checked_at IS NULL OR r.checked_at<a.checked_at)
-  AND a.retry_at IS NULL AND (a.terminal_result IS NOT NULL OR a.status_code>=200)
+  AND a.evidence_since=e.evidence_since AND a.group_id IS NOT DISTINCT FROM e.group_id
+  AND a.checked_at>=a.evidence_since AND (r.checked_at IS NULL OR r.checked_at<a.checked_at)
+  AND a.retry_at IS NULL AND a.terminal_result IS NOT NULL
 ORDER BY a.credential_id,a.model,a.protocol`, job.provider, job.startedAt)
 	if err != nil {
 		return nil, err
@@ -153,36 +160,23 @@ ORDER BY a.credential_id,a.model,a.protocol`, job.provider, job.startedAt)
 	var results []probeObservation
 	for rows.Next() {
 		var result probeObservation
-		var accountingCode string
 		var terminal []byte
 		target := &result.target
-		if err := rows.Scan(&target.credential, &target.revision, &target.evidenceAt, &target.model, &target.protocol,
-			&result.statusCode, &accountingCode, &result.checkedAt, &terminal); err != nil {
+		if err := rows.Scan(&target.credential, &target.revision, &target.evidenceAt, &target.groupID,
+			&target.model, &target.protocol, &result.statusCode, &result.checkedAt, &terminal); err != nil {
 			return nil, err
 		}
 		if _, ok := catalog.TokenProbeEndpoint(target.protocol); !ok || !validModel(target.model) {
 			continue
 		}
-		if len(terminal) == 0 {
-			// Before terminal_result existed, a 2xx could carry an accounting
-			// error that obscured whether the protocol response was valid.
-			if result.statusCode < 300 && accountingCode != "" && accountingCode != "invalid_response" {
-				continue
-			}
-			result.errorCode = classifiedProbeFailure(result.statusCode, accountingCode)
-			if probeFailureRetryable(result) {
-				continue
-			}
-		} else {
-			var verdict struct {
-				ErrorCode  string `json:"error_code"`
-				DurationMS int64  `json:"duration_ms"`
-			}
-			if err := json.Unmarshal(terminal, &verdict); err != nil {
-				return nil, err
-			}
-			result.errorCode, result.durationMS = verdict.ErrorCode, verdict.DurationMS
+		var verdict struct {
+			ErrorCode  string `json:"error_code"`
+			DurationMS int64  `json:"duration_ms"`
 		}
+		if err := json.Unmarshal(terminal, &verdict); err != nil {
+			return nil, err
+		}
+		result.errorCode, result.durationMS = verdict.ErrorCode, verdict.DurationMS
 		result.recovered = true
 		results = append(results, result)
 	}
