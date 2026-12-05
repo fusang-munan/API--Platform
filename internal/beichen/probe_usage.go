@@ -112,7 +112,7 @@ UPDATE beichen_probe_usage SET status_code=NULLIF($2::integer,0), error_code=NUL
 		id, result.statusCode, usageError, input, output, cacheRead, cacheWrite, evidence, retryAt).Scan(&result.checkedAt); err != nil {
 		return err
 	}
-	if result.passed() {
+	if result.passed() || retryAt != nil {
 		if err := catalog.LockBeichenRouteEvidence(ctx, tx, job.provider); err != nil {
 			return err
 		}

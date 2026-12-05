@@ -41,6 +41,18 @@ func TestProbeFailureRetryable(t *testing.T) {
 	}
 }
 
+func TestProbeTransportTimeoutIsNotCredentialRejection(t *testing.T) {
+	client := &catalog.RouteProbe{BaseURL: origin, Credential: "test-key", Client: &http.Client{
+		Transport: panelTransport(func(*http.Request) (*http.Response, error) {
+			return nil, context.DeadlineExceeded
+		}),
+	}}
+	result := observeTarget(context.Background(), probeTarget{client: client, model: "example", protocol: "openai_compatible"})
+	if result.statusCode != 0 || result.errorCode != "timeout" || !probeFailureRetryable(result) {
+		t.Fatalf("a transport deadline should remain a temporary timeout: %+v", result)
+	}
+}
+
 func TestRetryFailedProbesStopsAfterSuccessOrPermanentFailure(t *testing.T) {
 	var mu sync.Mutex
 	calls := map[string]int{}

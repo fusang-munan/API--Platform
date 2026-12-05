@@ -55,7 +55,8 @@ const activeProbeCatalog = `EXISTS (
 )`
 
 // RequestProbes uses requested_at as the durable marker for a forced sweep.
-// Requests join an existing manual sweep or queue behind an automatic sweep.
+// Requests join a queued or running manual sweep. A new request wakes a
+// waiting job without changing any upstream retry deadline.
 func (s *Service) RequestProbes(ctx context.Context, providerID uuid.UUID) (ProbeRun, error) {
 	if s.db == nil || s.crypto == nil {
 		return ProbeRun{}, unavailable("北辰探活未配置", nil)
@@ -67,7 +68,10 @@ func (s *Service) RequestProbes(ctx context.Context, providerID uuid.UUID) (Prob
 INSERT INTO beichen_probe_jobs AS job(provider_id, requested_at)
 SELECT p.id, statement_timestamp() FROM providers p
 WHERE p.id = $1 AND `+beichenProvider+` AND p.status = 'active' AND `+activeProbeCatalog+`
-ON CONFLICT (provider_id) DO UPDATE SET requested_at = COALESCE(job.requested_at, clock_timestamp())`, providerID)
+ON CONFLICT (provider_id) DO UPDATE
+SET requested_at = CASE WHEN job.next_attempt IS NOT NULL THEN clock_timestamp()
+                        ELSE COALESCE(job.requested_at, clock_timestamp()) END,
+    next_attempt = NULL, last_error = NULL`, providerID)
 	if err != nil {
 		return ProbeRun{}, unavailable("提交北辰探活失败", err)
 	}
@@ -115,13 +119,14 @@ func readProbeRun(ctx context.Context, db rowQueryer, providerID uuid.UUID) (Pro
 	var run ProbeRun
 	err := db.QueryRowContext(ctx, `
 SELECT CASE WHEN lease_until > statement_timestamp() THEN 'running'
+            WHEN `+freshProbeRequestSQL+` THEN 'queued'
             WHEN next_attempt > statement_timestamp() AND last_error IS NOT NULL THEN 'failed'
             WHEN requested_at IS NOT NULL THEN 'queued'
             WHEN last_error IS NOT NULL THEN 'failed'
             WHEN finished_at IS NOT NULL THEN 'completed'
             ELSE 'idle' END,
        started_at, finished_at, last_error, next_attempt
-FROM beichen_probe_jobs WHERE provider_id = $1`, providerID).Scan(&run.State, &run.StartedAt, &run.FinishedAt, &run.ErrorCode, &run.NextAttempt)
+FROM beichen_probe_jobs q WHERE provider_id = $1`, providerID).Scan(&run.State, &run.StartedAt, &run.FinishedAt, &run.ErrorCode, &run.NextAttempt)
 	if errors.Is(err, sql.ErrNoRows) {
 		run = ProbeRun{State: "idle"}
 		err = nil

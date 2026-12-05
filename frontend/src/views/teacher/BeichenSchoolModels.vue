@@ -161,7 +161,7 @@ const offerReasonLabels: Record<string, string> = {
   probe_unprobed: '等待首次探活',
   probe_stale: '探活结果已过期',
   probe_degraded: '探活异常，线路短时降级',
-  probe_failed: '探活失败，线路维护中',
+  probe_failed: '探活结果待确认',
   limited_price: '仅特定档位有价',
   price_expired: '报价已过期',
   price_missing: '缺少可结算报价',
@@ -448,20 +448,33 @@ function boundGroupIssue(route: TeacherBoundRoute, keys: BeichenCatalogKey[]) {
   return ''
 }
 
+const probeLabels = {
+  passed: '探活通过', unprobed: '待探活', confirmed: '探活确认失败',
+  temporary: '探活短时异常', billing: '渠道计费待核对', unconfirmed: '探活待确认',
+} as const
+
+function probeFailureState(probe: TeacherBoundRoute['probe']) {
+  const status = probe?.status_code ?? 0
+  if (status === 402 || probe?.error_code === 'payment_required') return 'billing'
+  if (status === 401 || status === 403 || status === 404) return 'confirmed'
+  if (status === 408 || status === 429 || status >= 500 && status < 600 ||
+    probe?.error_code === 'timeout' || probe?.error_code === 'network_error') return 'temporary'
+  return 'unconfirmed'
+}
+
 function remainingRouteAvailability(routes: TeacherBoundRoute[], previousRecommendation?: string | null) {
   const passed = routes.filter(route => route.probe_state === 'passed')
   const unprobed = routes.filter(route => route.probe_state === 'unprobed')
   const candidates = passed.length ? passed : unprobed
   const recommended = candidates.find(route => route.protocol === previousRecommendation) ??
     candidates.sort((left, right) => left.priority - right.priority || left.protocol.localeCompare(right.protocol))[0]
-  const lastProbeAt = routes.flatMap(route => route.probe ? [route.probe.checked_at] : [])
-    .sort((left, right) => Date.parse(right) - Date.parse(left))[0]
-  const recentPass = routes.some(route => {
-    if (!route.probe?.last_passed_at || route.probe.error_code === 'credential_unreadable') return false
+  const temporary = routes.filter(route => route.probe_state === 'failed' && probeFailureState(route.probe) === 'temporary')
+  const recentPass = temporary.some(route => {
+    if (!route.probe?.last_passed_at) return false
     const age = Date.now() - Date.parse(route.probe.last_passed_at)
     return age >= 0 && age <= 7 * 24 * 60 * 60 * 1000
   })
-  const evidence = { recommendedProtocol: recommended?.protocol, lastProbeAt }
+  const evidence = { recommendedProtocol: recommended?.protocol }
   if (passed.length) return { ...evidence, probeState: 'passed' as const, availability: 'available',
     availabilityReason: '', actionHint: '可使用推荐协议接入。' }
   if (!routes.length) return { ...evidence, probeState: 'unprobed' as const, availability: 'unverified',
@@ -469,8 +482,10 @@ function remainingRouteAvailability(routes: TeacherBoundRoute[], previousRecomme
   if (unprobed.length) return { ...evidence, probeState: 'unprobed' as const, availability: 'unverified',
     availabilityReason: '已有绑定线路，当前还没有通过探活的协议。', actionHint: '发起探活以确认已发布协议。' }
   return { ...evidence, probeState: 'failed' as const, availability: recentPass ? 'degraded' : 'maintenance',
-    availabilityReason: recentPass ? '最近一次探活失败，过去 7 天内曾探活通过。仍可尝试调用，可能请求失败。'
-      : '维护中。当前线路的协议最近一次探活均失败。', actionHint: '请核对剩余线路并重新探活。' }
+    availabilityReason: recentPass ? '最近一次探活短时异常，过去 7 天内曾探活通过。仍可尝试调用，可能请求失败。'
+      : temporary.length ? '最近一次探活短时异常，线路可用性待确认。'
+        : routes.some(route => probeFailureState(route.probe) === 'billing') ? '渠道计费待核对（HTTP 402）。'
+          : '当前线路最近一次探活未通过。', actionHint: '请核对剩余线路并重新探活。' }
 }
 
 function routeHasSettlementPrice(route: TeacherBoundRoute) {
@@ -703,6 +718,17 @@ const catalog = computed(() => {
       readyRoutes.some(route => !routeGroupIssues.get(route)) &&
       boundRoutes.some(route => route.published && routeGroupIssues.get(route)))
     const availability = remaining?.availability ?? entry.route_availability?.availability
+    const probeState = remaining?.probeState ?? entry.probe_state
+    const probeFailures = boundRoutes.filter(route => route.probe_state === 'failed').map(route => probeFailureState(route.probe))
+    let probeDisplay: keyof typeof probeLabels | undefined = probeState === 'failed' ? 'unconfirmed' : probeState
+    if (probeState === 'failed') {
+      if (probeFailures.includes('temporary') || availability === 'degraded') probeDisplay = 'temporary'
+      else if (probeFailures.includes('billing')) probeDisplay = 'billing'
+      else if (probeFailures.length && probeFailures.every(state => state === 'confirmed')) probeDisplay = 'confirmed'
+    }
+    const probeTimes = boundRoutes.flatMap(route => route.probe ? [route.probe.checked_at] : [])
+    if (!changedGroup && entry.last_probe_at) probeTimes.push(entry.last_probe_at)
+    const lastProbeAt = probeTimes.sort((left, right) => Date.parse(right) - Date.parse(left))[0]
     const availabilityState = remaining ? undefined : entry.route_availability?.availability_state
     const routeState = routeProbe?.availability ?? entry.route_availability?.availability
     const reportedPriceUnavailable = availability === 'price_unavailable' || availabilityState === 'price_unavailable'
@@ -737,7 +763,7 @@ const catalog = computed(() => {
       catalogKeys, groupMismatch, deniedGroups, missingGroup, groupRateMismatch, partialGroupCheck, routeGroupIssues,
       upstreams: [...new Set((entry.upstreamEntries ?? [entry]).map(item => item.model))],
       protocolLabels: [...new Set(protocolNames)].map(protocolLabel),
-      probeState: remaining?.probeState ?? entry.probe_state,
+      probeDisplay, lastProbeAt,
       recommendedProtocol: priceUnavailable ? undefined : remaining ? remaining.recommendedProtocol : entry.route_availability?.recommended_protocol,
       availability, unavailable, priceUnavailable,
       routeState,
@@ -745,7 +771,6 @@ const catalog = computed(() => {
         (derivedOnly ? '历史反推价只作参考，当前没有可结算价。' : entry.route_availability?.availability_reason),
       actionHint: priceUnavailable && availability === 'available' ? '请同步价格或设置手动价。' : remaining?.actionHint ?? entry.action_hint,
       protocolMissing: !primaryGroupDenial && !catalogPending && (routeCount === 0 || entry.protocols?.length === 0 && !availableProtocols.length),
-      lastProbeAt: remaining ? remaining.lastProbeAt : entry.last_probe_at,
       bindingIssue, primaryGroupDenial,
     }
   })
@@ -765,22 +790,24 @@ const websiteOnlyModels = computed(() => catalog.value.filter(row => row.website
 const probeRun = computed<ProbeRunWithBudget | undefined>(() => probeOverride.value ?? overview.value?.probe_run as ProbeRunWithBudget | undefined)
 const probeBudget = computed(() => probeRun.value?.budget)
 const probeInProgress = computed(() => probeRun.value?.state === 'queued' || probeRun.value?.state === 'running')
-const probeLabels = { passed: '探活通过', failed: '探活失败', unprobed: '待探活' } as const
 const probeRunLabel = computed(() => {
-  switch (probeRun.value?.state) {
+  const run = probeRun.value
+  switch (run?.state) {
     case 'queued': return '探活已排队'
     case 'running': return '探活进行中'
     case 'completed': return '最近一轮探活已完成'
-    case 'failed':
-      switch (probeRun.value.error_code) {
-        case 'no_token_protocols': return '当前目录没有可进行 1 Token 探活的模型协议'
-        case 'budget_exhausted': return '本轮探活未完成，今日额度已用尽'
-        case 'sweep_limit_reached': return '本轮达到探活次数上限，剩余线路等待下一轮'
-        case 'retry_after': return probeRun.value.next_attempt
-          ? `部分渠道探活需等待，将在 ${syncTime(probeRun.value.next_attempt)} 后重试`
-          : '部分渠道探活需等待，后台将重试'
-        default: return '探活未完成，可重新提交'
+    case 'failed': {
+      const messages: Record<string, string> = {
+        no_token_protocols: '当前目录没有可进行 1 Token 探活的模型协议',
+        budget_exhausted: '本轮探活未完成，今日额度已用尽',
+        sweep_limit_reached: '本轮达到探活次数上限，剩余线路等待下一轮',
+        retry_after: '部分线路正在等待上游允许重试',
       }
+      const message = messages[run.error_code ?? ''] ?? '探活未完成，可重新提交'
+      const code = run.error_code ? `（${run.error_code}）` : ''
+      const next = run.next_attempt ? ` · 下次尝试 ${syncTime(run.next_attempt)}（北京时间）` : ''
+      return message + code + next
+    }
     default: return ''
   }
 })
@@ -1115,11 +1142,15 @@ function rowAvailability(row: CatalogRow) {
 }
 function availabilityLabel(row: CatalogRow) {
   const state = rowAvailability(row)
+  if (state === 'maintenance' && !row.bindingIssue && (row.probeDisplay === 'temporary' || row.probeDisplay === 'billing')) {
+    return probeLabels[row.probeDisplay]
+  }
   return state === 'available' && row.partialGroupCheck ? '部分线路待核' : availabilityLabels[state] ?? '状态待同步'
 }
 function availabilityTone(row: CatalogRow) {
   const state = rowAvailability(row)
-  if (state === 'degraded') return 'pending'
+  if (state === 'degraded' || state === 'maintenance' && !row.bindingIssue &&
+    (row.probeDisplay === 'temporary' || row.probeDisplay === 'billing')) return 'pending'
   return state === 'available' ? 'active' : state === 'maintenance' || state === 'unavailable' ? 'danger' : 'pending'
 }
 
@@ -1129,11 +1160,15 @@ function modelGroupReason(row: CatalogRow) {
   if (row.offerRoutes) {
     const codes = new Set(row.offerRoutes.flatMap(route => route.reason_codes))
     const reason = Object.keys(offerReasonLabels).find(code => codes.has(code))
+    if (reason === 'probe_failed' && row.probeDisplay) return probeLabels[row.probeDisplay]
     return offerReasonLabels[reason ?? row.offerReason ?? 'route_unavailable'] ?? offerReasonLabels.route_unavailable
   }
   if (row.primaryGroupDenial) return 'Key 分组无权限'
   if (row.catalogPending && !row.readyCount) return offerReasonLabels.catalog_unverified
   if (row.routeState === 'degraded') return offerReasonLabels.probe_degraded
+  if (row.routeState === 'maintenance' && (row.probeDisplay === 'temporary' || row.probeDisplay === 'billing')) {
+    return probeLabels[row.probeDisplay]
+  }
   if (row.routeState === 'maintenance') return '线路维护中'
   if (row.priceMissing) return missingPriceLabel(row)
   return offerReasonLabels.route_unavailable
@@ -1673,7 +1708,7 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
             <li v-if="probeRun">
               <div>
                 <p class="beichen-note">检查已发布线路的协议，会消耗上游用量。</p>
-                <p v-if="probeRunLabel && probeRun.state !== 'failed'" class="beichen-note" role="status">{{ probeRunLabel }}</p>
+                <p v-if="probeRunLabel" class="beichen-note" role="status" data-testid="probe-run-status">{{ probeRunLabel }}</p>
                 <p v-if="probeBudget" class="beichen-note" data-testid="probe-budget" role="status">
                   今日已探线路协议 {{ probeBudget.used }}/{{ probeBudget.limit }} 条 · 剩余 {{ probeBudget.remaining }} 条<template v-if="probeBudget.exhausted"> · 已达上限，今日已探线路仍可重探</template>
                 </p>
@@ -1962,7 +1997,8 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
                       · {{ row.routeGroupIssues.get(route) }}
                     </template>
                     · {{ boundPriceLabel(route) }} · {{ route.price_covered ? '报价已覆盖' : '报价未覆盖' }}
-                    · {{ route.binding_ready ? '已发布' : route.published ? '线路待核对' : '未发布' }} · {{ probeLabels[route.probe_state as keyof typeof probeLabels] ?? '待探活' }}
+                    · {{ route.binding_ready ? '已发布' : route.published ? '线路待核对' : '未发布' }}
+                    · {{ probeLabels[route.probe_state === 'failed' ? probeFailureState(route.probe) : route.probe_state === 'passed' ? 'passed' : 'unprobed'] }}
                     <small v-if="route.student_price" class="row-note" :data-status="route.student_price.status">
                       学生价 {{ studentPriceLabels[route.student_price.status] }} · {{ route.student_price.reason }}
                     </small>
@@ -1981,11 +2017,12 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
                   <small v-if="row.bindingIssue && !row.partialGroupCheck && (!row.primaryGroupDenial || !row.deniedGroups.length)" class="row-note binding-issue">{{ row.bindingIssue.message }}</small>
                   <small v-if="row.published && row.authBlockerMessage" class="row-note binding-issue">{{ row.authBlockerMessage }}</small>
                   <small v-if="row.protocolLabels.length" class="row-note">{{ row.protocolLabels.join(' · ') }}</small>
-                  <div v-if="!row.websiteOnly && row.probeState" class="model-probe">
-                    <span class="status-pill" :class="{ active: row.probeState === 'passed', danger: row.probeState === 'failed', pending: row.probeState === 'unprobed' }">{{ probeLabels[row.probeState] }}</span>
-                    <small v-if="row.lastProbeAt">{{ syncTime(row.lastProbeAt) }}（北京时间）</small>
-                  </div>
                 </template>
+                <div v-if="!row.websiteOnly && (row.probeDisplay || row.lastProbeAt)" class="model-probe">
+                  <span v-if="row.probeDisplay" class="status-pill"
+                    :class="row.probeDisplay === 'passed' ? 'active' : row.probeDisplay === 'confirmed' ? 'danger' : 'pending'">{{ probeLabels[row.probeDisplay] }}</span>
+                  <small v-if="row.lastProbeAt">上次探活 {{ syncTime(row.lastProbeAt) }}（北京时间）</small>
+                </div>
                 <h4>渠道定价记录</h4>
                 <div class="model-price-content">
                   <span v-if="row.mode !== 'follow'" class="status-pill manual model-price-mode">

@@ -551,13 +551,13 @@ Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式�
 
 教师概览的目录身份来自 `model_bindings.model_id` 对应的 `models.id`。同一原始上游名分别绑定多个校内模型时，概览按 `models.id` 拆成多行，返回各自的 `school_model` 与同名 UUID 字段 `school_model_id`；绑定证据和启用预览仍按原始上游名聚合，以保持单个启用动作和 Key 线路检查。目录合并以原始上游名到行号数组建立关联，把同一 Key 和官网证据分发给所有同名校内行。各行再按 `preferred_routes`、`bound_routes` 的渠道集合过滤 `catalog_keys`，并从剩余 Key 证据生成 `credential_ids`，避免把其他校内模型的 Key 混入。没有绑定或别名证据的官网目录没有可确认的校内 UUID，该字段省略。库存、价格和 Key 证据查询不新增表或列。
 
-`beichen_probe_jobs` 为每个供应商保留请求、开始、完成时间、错误代码和可续期的执行租约。手动提交写入排队时间。多实例通过同一租约领取，执行过程中分批保存，恢复被中断的任务时跳过本轮已经记录的组合。`beichen_website_catalogs` 按凭据保存最近核实的官网分组型号清单、Key 版本和时间，供按 Key 核对和能力诊断使用。
+`beichen_probe_jobs` 为每个供应商保留请求、开始、完成时间、错误代码和可续期的执行租约。新的手动请求清除任务级错误及等待时间。执行期间收到的后续手动请求可在租约释放后领取。等待重试的手动任务保留原开始时间和请求，后台到期后继续该轮并跳过已有终态结果的组合。`beichen_website_catalogs` 按凭据保存最近核实的官网分组型号清单、Key 版本和时间，供按 Key 核对和能力诊断使用。
 
 迁移 `0079_scan_progress_and_retry.sql` 记录普通供应商的 `provider_catalog_retries`、网页会话代号 `session_generation`、探活延期时间及逐笔回执进度。普通目录同步保存前复核地址、供应商版本、Key 版本和扫描顺序。目录失败只推进重试时间。供应商及其 Key 批量写入共用同一事务和供应商行锁，保存后仍需至少有一把 Key。探活用量外键继续保护历史。
 
 迁移 `0081_beichen_scan_evidence.sql` 增加 `beichen_datasets.catalog_complete_at`，只记录最近成功且有完整分页证据的 Key 清单。没有该时间的旧目录仍能证明已观察到的型号。目录比对还要求当前分组和凭据版本一致、没有未确认的型号缺席。官网 Key 分组历史中的无组记录同样参与失效时间计算，因此 A → 无组 → A 后不会重新采用第一次 A 组的目录或探活。
 
-探活尝试保留派发时的凭据版本、派发时间及上游 `retry_at`。通过的线路结果与这次尝试的用量在同一事务提交。写入前在凭据锁内复核分组证据时间，过期尝试只留下用量。受 `Retry-After` 约束的 Key 在截止时间前暂停，其他 Key 可继续使用同一轮预算。账户倍率表返回 402、429 或带 `Retry-After` 的暂时错误时，本轮 billing 不推进 `last_success`，保留上次倍率，`last_error` 记录 `rate_limited` 或 `budget_exhausted`，`next_attempt` 取上游截止时间。
+探活尝试保留派发时的凭据版本、派发时间及上游 `retry_at`。探活通过和带 `Retry-After` 的结果与该次尝试的用量在同一事务提交。写入前在凭据锁内复核分组证据时间，过期尝试只留下用量。按当前凭据版本、型号和协议取仍生效的最晚 `retry_at`。等待期间检查该组合时，最近结果保留上游状态和等待截止时间，并在 `detail` 记为 `deferred`。该检查无上游派发或用量，已有更新的上游结果时优先使用新的证据。临时错误和 HTTP 402 保留当前 Key 与分组范围内上次通过的 `last_passed_at`，成功时将它推进到本次探活时间。账户倍率表返回 402、429 或带 `Retry-After` 的暂时错误时，本轮 billing 不推进 `last_success`，保留上次倍率，`last_error` 记录 `rate_limited` 或 `budget_exhausted`，`next_attempt` 取上游截止时间。
 
 迁移 `0048_beichen_website_directory.sql` 新增 `beichen_website_directories`，以 `provider_id` 为主键，外键指向供应商并随其删除。`platforms` 为 JSONB 数组，每项保存渠道编号与名称、渠道状态、平台、分组资料、型号原名、原始计价条件和采集时间。价格未知时保留 JSON `null`。一次完整采集原子替换快照并更新 `last_success`。部分解析失败或平台覆盖待核验时，按渠道和平台保留未重新核实的片段及原采集时间。分组可带 `observed_at` 和 `retained`，旧快照使用平台的采集时间。`beichen_crawl_runs.failures` 保存片段失败、沿用标记和各疑似缩水平台的确认记录。超时、授权失败或未返回可读型号时保留快照。`last_error` 记录可公开错误，`failure_count` 和 `next_attempt` 保存退避进度，自动重试间隔从 1 分钟逐步增加到 32 分钟。`lease_id` 和 `lease_until` 防止多实例重复执行和失效任务覆盖新快照。
 

@@ -77,6 +77,7 @@ func TestStudentAvailabilityClassifiesHistoricalProbeFailures(t *testing.T) {
 		{"legacy rate limit", 429, "http_error", AvailabilityDegraded, AvailabilityDegraded, "暂时限流"},
 		{"legacy HTTP timeout", 408, "http_error", AvailabilityDegraded, AvailabilityDegraded, "HTTP 408"},
 		{"transport timeout", 0, "timeout", AvailabilityDegraded, AvailabilityDegraded, "请求超时"},
+		{"channel billing", 402, "http_error", AvailabilityMaintenance, "probe_failed", "渠道计费待核对"},
 		{"legacy credential failure", 401, "http_error", AvailabilityMaintenance, "probe_failed", "未通过上游认证"},
 		{"legacy forbidden", 403, "http_error", AvailabilityMaintenance, "probe_failed", "未通过上游认证"},
 		{"confirmed group denial", 403, "GROUP_NOT_ALLOWED", AvailabilityMaintenance, "probe_failed", "无分组权限"},

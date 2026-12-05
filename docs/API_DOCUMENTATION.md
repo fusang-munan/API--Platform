@@ -586,9 +586,9 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 探活 POST 返回任务对象，GET 返回 `{run, results}`。概览中的 `probe_run` 使用相同任务对象。任务对象含 `state`（`idle`、`queued`、`running`、`completed` 或 `failed`）、`started_at`、`finished_at` 和 `error_code`。同一供应商在排队或执行时收到重复 POST 会合并。没有启用且已同步目录的 Key 时 POST 返回 400，供应商不存在或并非北辰时返回 404。未登录返回 401，角色不符返回 403。两个接口均返回 `Cache-Control: private, no-store`。
 
-`budget_exhausted` 表示仍有探活未派发且当日预算用尽。`sweep_limit_reached` 表示达到单轮尝试上限。`retry_after` 表示上游要求延迟该 Key 的下一次请求。等待期间返回 `state=failed` 和可选的 `next_attempt`。日预算在北京时间零点恢复。
+`budget_exhausted` 表示仍有探活未派发且当日预算用尽。`sweep_limit_reached` 表示达到单轮尝试上限。`retry_after` 表示上游要求延迟特定 Key、型号和协议的下一次探活。等待期间返回 `state=failed` 和可选的 `next_attempt`。手动提交可提前重新排队，仍处于上游等待期的组合继续等候。日预算在北京时间零点恢复。
 
-`results` 按 `checked_at` 倒序，每个当前组合只保留最新结果。每项包括 `provider_id`、`credential_id`、`model`、`protocol`、`status_code`、`error_code`、`duration_ms`、`checked_at` 和 `detail`。尚未收到 HTTP 状态时 `status_code=0`，通过时 `error_code=null`。`detail` 只记录输出限制 `max_output_tokens: 1`。
+`results` 按 `checked_at` 倒序，每个当前组合只保留最新结果。每项包括 `provider_id`、`credential_id`、`model`、`protocol`、`status_code`、`error_code`、`duration_ms`、`checked_at` 和 `detail`。尚未收到 HTTP 状态时 `status_code=0`，通过时 `error_code=null`。HTTP 402 的探活错误为 `payment_required`，表示渠道计费待核对。`detail` 记录输出限制 `max_output_tokens: 1` 和适用的失败分类 `failure_code`。有上游等待时间时提供 `retry_at`，仅检查等待状态而无实际派发时同时记录 `deferred: true` 和新的 `checked_at`，沿用上游返回的 HTTP 状态。临时错误或 402 的结果可带仍属于当前 Key 的 `last_passed_at`。
 
 维护用的 `beichen/access/{credential_id}` 可读该凭据的同步状态、分组与北辰 Key 数字 ID。学校自动部署通过官网普通账号建立这些关联。旧版专用读取凭据的接口保留兼容。
 

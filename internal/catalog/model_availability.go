@@ -251,6 +251,8 @@ func availabilityProbeFailure(probe ProbeEvidence) (temporary bool, reason strin
 		return false, "渠道 Key 未通过上游认证"
 	case code == "endpoint_unsupported" || status == http.StatusNotFound:
 		return false, "上游未提供该协议端点（HTTP 404）"
+	case status == http.StatusPaymentRequired || code == "payment_required":
+		return false, "渠道计费待核对（HTTP 402）"
 	case status == http.StatusRequestTimeout:
 		return true, "上游请求超时（HTTP 408）"
 	case status == http.StatusTooManyRequests:
