@@ -1823,6 +1823,29 @@ describe('北辰模型管理', () => {
     expect(row.get('[aria-label="实际绑定线路"] li').text()).toContain(label)
   })
 
+  it('通过的线路缺报价且另一条线路探活失败时，组内原因取失败线路', async () => {
+    const model = 'lab/mixed-probes'
+    const passing = studentRoute('passing', { stable: false, quote: undefined, reason_codes: ['price_missing'] })
+    const failed = studentRoute('failed', {
+      stable: false, dispatch_eligible: false, probe_state: 'failed', reason_codes: ['probe_failed'],
+    })
+    api.beichenOverview.mockResolvedValue(overview([{ model, active: true, catalog: {
+      probe_state: 'passed', route_availability: responsesAvailable, student_offer_routes: [passing, failed],
+      bound_routes: [
+        boundRoute(model, passing.credential_id, 10, { price_covered: false, price_state: 'missing',
+          probe: { checked_at: '2026-12-06T00:10:00Z', status_code: 200 } }),
+        boundRoute(model, failed.credential_id, 10, { probe_state: 'failed',
+          probe: { checked_at: '2026-12-06T01:25:00Z', status_code: 503, error_code: 'upstream_error' } }),
+      ],
+    } }]))
+    const wrapper = view()
+    await flushPromises()
+    expect(group(wrapper, 'unavailable').text()).toMatch(/^暂不可使用\s*1$/)
+    const row = wrapper.get(`[data-model="${model}"]`)
+    expect(row.get('[data-testid="model-group-reason"]').text()).toBe('探活短时异常')
+    expect(row.get('.model-probe').text()).toContain('探活通过')
+  })
+
   it('合并线路后用缺报价线路的更新探活时间，存在学生线路证据时也显示时间', async () => {
     const school = 'fixture-school'
     const schoolId = '00000000-0000-4000-8000-000000000001'

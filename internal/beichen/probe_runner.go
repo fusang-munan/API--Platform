@@ -68,6 +68,7 @@ type probeJob struct {
 	provider, lease, id uuid.UUID
 	startedAt           time.Time
 	force               bool
+	resumed             bool
 }
 
 type probeTarget struct {
@@ -136,6 +137,8 @@ const freshProbeRequestSQL = `(q.requested_at IS NOT NULL AND (q.started_at IS N
 
 func (s *Service) claimProbeJob(ctx context.Context, automatic bool) (probeJob, error) {
 	job := probeJob{lease: uuid.New()}
+	// A due retry gets new reservation slots when the previous job ID used all
+	// of its slots. The original start still identifies completed observations.
 	err := s.db.QueryRowContext(ctx, `
 WITH candidate AS (
   SELECT p.id FROM providers p LEFT JOIN beichen_probe_jobs q ON q.provider_id = p.id
@@ -152,14 +155,16 @@ ON CONFLICT (provider_id) DO UPDATE
 SET started_at = CASE WHEN q.finished_at IS NULL AND q.started_at IS NOT NULL AND NOT `+freshProbeRequestSQL+`
                       THEN q.started_at ELSE GREATEST(EXCLUDED.started_at,q.requested_at) END,
     job_id = CASE WHEN q.finished_at IS NULL AND q.started_at IS NOT NULL AND NOT `+freshProbeRequestSQL+`
+                    AND (q.next_attempt IS NULL OR (SELECT count(*) FROM beichen_probe_usage a WHERE a.job_id=q.job_id) < $3)
                   THEN q.job_id ELSE EXCLUDED.job_id END,
     finished_at = NULL, last_error = NULL, next_attempt = NULL, lease_id = EXCLUDED.lease_id, lease_until = EXCLUDED.lease_until
 WHERE (q.lease_until IS NULL OR q.lease_until <= clock_timestamp())
   AND (`+freshProbeRequestSQL+` OR q.next_attempt IS NULL OR q.next_attempt<=clock_timestamp())
   AND (q.requested_at IS NOT NULL OR ($1 AND
     (q.finished_at IS NULL OR q.next_attempt IS NOT NULL OR q.finished_at <= clock_timestamp() - interval '1 hour')))
-RETURNING provider_id, started_at, job_id, COALESCE(requested_at <= started_at, false)`, automatic, job.lease).
-		Scan(&job.provider, &job.startedAt, &job.id, &job.force)
+RETURNING provider_id, started_at, job_id, COALESCE(requested_at <= started_at, false),
+          started_at < statement_timestamp()`, automatic, job.lease, probeSweepLimit).
+		Scan(&job.provider, &job.startedAt, &job.id, &job.force, &job.resumed)
 	return job, err
 }
 
@@ -228,31 +233,33 @@ func (s *Service) executeProbeJob(ctx context.Context, job probeJob) (string, er
 		err := s.saveProbeBatch(saveCtx, job, localResults)
 		cancel()
 		if err != nil {
-			return "", err
+			return "", catalog.WithRetryDeadline(err, deferred)
 		}
 	}
 	shortage := false
 	runRound := func(ctx context.Context, batch []probeTarget) ([]probeObservation, error) {
 		results, err := s.runProbeRound(ctx, job, batch)
 		shortage = shortage || len(results) < len(batch)
+		for _, result := range results {
+			rememberDelay(result.retryAt)
+		}
 		return results, err
 	}
 	for len(targets) > 0 {
 		n := min(len(targets), probeParallelism)
 		observations, err := runRound(ctx, targets[:n])
 		if err != nil {
-			return "", err
+			return "", catalog.WithRetryDeadline(err, deferred)
 		}
 		if len(observations) == 0 {
 			break
 		}
 		targets = targets[n:]
 		if err := retryFailedProbes(ctx, observations, probeRetryDelay, runRound); err != nil {
-			return "", err
+			return "", catalog.WithRetryDeadline(err, deferred)
 		}
 		final := slices.DeleteFunc(observations, func(result probeObservation) bool {
-			rememberDelay(result.retryAt)
-			return result.passed() || !result.retryAt.IsZero() // Already saved with the attempt.
+			return result.passed() || !result.retryAt.IsZero() // Already saved by runProbeRound.
 		})
 		saveCtx, cancel := context.WithTimeout(ctx, probeDBTimeout)
 		if len(final) != 0 {
@@ -260,7 +267,7 @@ func (s *Service) executeProbeJob(ctx context.Context, job probeJob) (string, er
 		}
 		cancel()
 		if err != nil {
-			return "", err
+			return "", catalog.WithRetryDeadline(err, deferred)
 		}
 		if shortage {
 			break
@@ -270,11 +277,18 @@ func (s *Service) executeProbeJob(ctx context.Context, job probeJob) (string, er
 		now := time.Now().In(beijing)
 		budget, err := readProbeBudget(ctx, s.db, now)
 		if err != nil {
-			return "", err
+			return "", catalog.WithRetryDeadline(err, deferred)
 		}
 		if budget.Exhausted {
 			tomorrow := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, beijing)
 			return "budget_exhausted", catalog.WithRetryDeadline(errors.New("当日探活额度已用完"), tomorrow)
+		}
+		// A continuation may need another batch even after all cooldowns expire.
+		if deferred.IsZero() && job.resumed {
+			deferred = time.Now().Add(probePollInterval)
+		}
+		if !deferred.IsZero() {
+			return "sweep_limit_reached", catalog.WithRetryDeadline(errors.New("本轮探活次数已达上限"), deferred)
 		}
 		return "sweep_limit_reached", nil
 	}
@@ -361,8 +375,10 @@ func classifiedProbeFailure(status int, code string) string {
 }
 
 func (s *Service) listProbeTargets(ctx context.Context, job probeJob) ([]probeTarget, bool, error) {
-	// A manual request only de-duplicates results saved by the same sweep
-	// before its worker was interrupted. Automatic sweeps also skip recent results.
+	// A resumed request skips terminal observations since its original start,
+	// even if a new job ID is needed for reservations. Automatic sweeps also
+	// skip recent results. A retry_at in the ledger is an accepted upstream
+	// deadline, independent of whether the latest observation was saved.
 	rows, err := s.db.QueryContext(ctx, `
 SELECT c.id, c.updated_at, e.evidence_since, c.credential_ciphertext, m.model_id::text, m.raw_entry, to_json(m.supported_protocols),
        prior.done, prior.checks, retry.delays
@@ -386,7 +402,7 @@ CROSS JOIN LATERAL (
     FROM beichen_probe_usage a
     WHERE a.provider_id=p.id AND a.credential_id=c.id AND a.credential_revision=c.updated_at
       AND a.model=m.model_id::text AND a.checked_at>=e.evidence_since
-      AND a.retry_at>statement_timestamp() AND a.status_code IN (402,429,503)
+      AND a.retry_at>statement_timestamp() AND a.status_code IS NOT NULL
     ORDER BY a.protocol, a.retry_at DESC, a.checked_at DESC
   ) wait
 ) retry
@@ -520,8 +536,12 @@ func (c *probeResponseCapture) RoundTrip(req *http.Request) (*http.Response, err
 	if err != nil || resp == nil || req.URL.Host != "api.beichenapi.com" {
 		return resp, err
 	}
-	if at := catalog.BeichenRetryAt(catalog.BeichenStatusError(resp.StatusCode, resp.Header.Get("Retry-After"))); at.After(time.Now()) {
-		c.retryAt = at
+	switch classifiedProbeFailure(resp.StatusCode, "") {
+	case "payment_required", "timeout", "rate_limited", "upstream_error":
+		now := time.Now()
+		if at := catalog.RetryAfter(resp.Header.Get("Retry-After"), now); at.After(now) {
+			c.retryAt = at
+		}
 	}
 	if resp.StatusCode != http.StatusForbidden || resp.Body == nil {
 		return resp, err

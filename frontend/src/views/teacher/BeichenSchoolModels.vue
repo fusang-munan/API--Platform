@@ -453,7 +453,7 @@ const probeLabels = {
   temporary: '探活短时异常', billing: '渠道计费待核对', unconfirmed: '探活待确认',
 } as const
 
-function probeFailureState(probe: TeacherBoundRoute['probe']) {
+function probeFailureState(probe: TeacherBoundRoute['probe']): Exclude<keyof typeof probeLabels, 'passed' | 'unprobed'> {
   const status = probe?.status_code ?? 0
   if (status === 402 || probe?.error_code === 'payment_required') return 'billing'
   if (status === 401 || status === 403 || status === 404) return 'confirmed'
@@ -720,12 +720,12 @@ const catalog = computed(() => {
     const availability = remaining?.availability ?? entry.route_availability?.availability
     const probeState = remaining?.probeState ?? entry.probe_state
     const probeFailures = boundRoutes.filter(route => route.probe_state === 'failed').map(route => probeFailureState(route.probe))
-    let probeDisplay: keyof typeof probeLabels | undefined = probeState === 'failed' ? 'unconfirmed' : probeState
-    if (probeState === 'failed') {
-      if (probeFailures.includes('temporary') || availability === 'degraded') probeDisplay = 'temporary'
-      else if (probeFailures.includes('billing')) probeDisplay = 'billing'
-      else if (probeFailures.length && probeFailures.every(state => state === 'confirmed')) probeDisplay = 'confirmed'
-    }
+    let failedProbeState: ReturnType<typeof probeFailureState> | undefined
+    if (probeFailures.includes('temporary')) failedProbeState = 'temporary'
+    else if (probeFailures.includes('billing')) failedProbeState = 'billing'
+    else if (probeFailures.length && probeFailures.every(state => state === 'confirmed')) failedProbeState = 'confirmed'
+    const probeDisplay = probeState === 'failed'
+      ? (availability === 'degraded' ? 'temporary' : failedProbeState ?? 'unconfirmed') : probeState
     const probeTimes = boundRoutes.flatMap(route => route.probe ? [route.probe.checked_at] : [])
     if (!changedGroup && entry.last_probe_at) probeTimes.push(entry.last_probe_at)
     const lastProbeAt = probeTimes.sort((left, right) => Date.parse(right) - Date.parse(left))[0]
@@ -763,7 +763,7 @@ const catalog = computed(() => {
       catalogKeys, groupMismatch, deniedGroups, missingGroup, groupRateMismatch, partialGroupCheck, routeGroupIssues,
       upstreams: [...new Set((entry.upstreamEntries ?? [entry]).map(item => item.model))],
       protocolLabels: [...new Set(protocolNames)].map(protocolLabel),
-      probeDisplay, lastProbeAt,
+      probeDisplay, failedProbeState, lastProbeAt,
       recommendedProtocol: priceUnavailable ? undefined : remaining ? remaining.recommendedProtocol : entry.route_availability?.recommended_protocol,
       availability, unavailable, priceUnavailable,
       routeState,
@@ -1160,7 +1160,7 @@ function modelGroupReason(row: CatalogRow) {
   if (row.offerRoutes) {
     const codes = new Set(row.offerRoutes.flatMap(route => route.reason_codes))
     const reason = Object.keys(offerReasonLabels).find(code => codes.has(code))
-    if (reason === 'probe_failed' && row.probeDisplay) return probeLabels[row.probeDisplay]
+    if (reason === 'probe_failed' && row.failedProbeState) return probeLabels[row.failedProbeState]
     return offerReasonLabels[reason ?? row.offerReason ?? 'route_unavailable'] ?? offerReasonLabels.route_unavailable
   }
   if (row.primaryGroupDenial) return 'Key 分组无权限'

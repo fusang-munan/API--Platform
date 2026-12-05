@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/starprince1234/Nebula-api/internal/catalog"
 )
 
 // reserveProbeAttempts persists a slot before dispatch. A worker that dies between
@@ -71,20 +70,35 @@ func (s *Service) runProbeRound(ctx context.Context, job probeJob, targets []pro
 			result := observeTarget(ctx, targets[i])
 			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), probeDBTimeout)
 			defer cancel()
-			errs[i] = s.saveProbeAttempt(saveCtx, job, id, &result)
-			results[i] = result
+			errs[i] = s.saveProbeAttempt(saveCtx, id, &result)
+			if errs[i] == nil {
+				results[i] = result
+			}
 		}()
 	}
 	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return nil, err
+	if err := errors.Join(errs...); err != nil {
+		return results, err
+	}
+	// The attempt ledger, including any Retry-After deadline, is committed
+	// before taking the locks for updating the latest route observations.
+	var observations []probeObservation
+	for _, result := range results {
+		if result.passed() || !result.retryAt.IsZero() {
+			observations = append(observations, result)
+		}
+	}
+	if len(observations) > 0 {
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), probeDBTimeout)
+		defer cancel()
+		if err := s.saveProbeBatch(saveCtx, job, observations); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return results, err
 		}
 	}
 	return results, nil
 }
 
-func (s *Service) saveProbeAttempt(ctx context.Context, job probeJob, id uuid.UUID, result *probeObservation) error {
+func (s *Service) saveProbeAttempt(ctx context.Context, id uuid.UUID, result *probeObservation) error {
 	usageError := result.errorCode
 	input, output := result.usage.InputTokens, result.usage.OutputTokens
 	cacheRead, cacheWrite := result.usage.CacheReadTokens, result.usage.CacheWriteTokens
@@ -100,33 +114,11 @@ func (s *Service) saveProbeAttempt(ctx context.Context, job probeJob, id uuid.UU
 	if !result.retryAt.IsZero() {
 		retryAt = &result.retryAt
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := tx.QueryRowContext(ctx, `
+	return s.db.QueryRowContext(ctx, `
 UPDATE beichen_probe_usage SET status_code=NULLIF($2::integer,0), error_code=NULLIF($3,''),
   input_tokens=$4, output_tokens=$5, cache_read_tokens=$6, cache_write_tokens=$7,
   raw_usage=$8::jsonb,retry_at=$9 WHERE id=$1 RETURNING checked_at`,
-		id, result.statusCode, usageError, input, output, cacheRead, cacheWrite, evidence, retryAt).Scan(&result.checkedAt); err != nil {
-		return err
-	}
-	if result.passed() || retryAt != nil {
-		if err := catalog.LockBeichenRouteEvidence(ctx, tx, job.provider); err != nil {
-			return err
-		}
-		err := renewProbeLease(ctx, tx, job)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		if err == nil {
-			if err := saveProbeObservations(ctx, tx, job, []probeObservation{*result}); err != nil {
-				return err
-			}
-		}
-	}
-	return tx.Commit()
+		id, result.statusCode, usageError, input, output, cacheRead, cacheWrite, evidence, retryAt).Scan(&result.checkedAt)
 }
 
 // ProbeTokenTotal sums reported counts only. Reported counts rows with an explicit

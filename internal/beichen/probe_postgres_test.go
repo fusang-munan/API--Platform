@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -184,10 +185,14 @@ func TestBeichenProbeRetryAfterByRoutePostgres(t *testing.T) {
 		code   string
 	}{
 		{http.StatusPaymentRequired, "payment_required"},
+		{http.StatusRequestTimeout, "timeout"},
 		{http.StatusTooManyRequests, "rate_limited"},
+		{http.StatusInternalServerError, "upstream_error"},
 		{http.StatusServiceUnavailable, "upstream_error"},
+		{http.StatusGatewayTimeout, "upstream_error"},
+		{599, "upstream_error"},
 	} {
-		t.Run(tc.code, func(t *testing.T) {
+		t.Run(fmt.Sprintf("%d_%s", tc.status, tc.code), func(t *testing.T) {
 			ctx, db, provider, _, keys := newActionsPostgres(t)
 			t.Setenv("BEICHEN_PROBE_DAILY_LIMIT", "50")
 			manager, err := security.NewManager([]byte(strings.Repeat("j", 32)), []byte(strings.Repeat("a", 32)),
@@ -229,6 +234,7 @@ VALUES($1,now()-interval '1 minute',now(),'retry_after',now()+interval '1 hour')
 			calls := map[string]int{}
 			const chatPath, responsesPath = "/v1/chat/completions", "/v1/responses"
 			recovered := false
+			retryDeadline := time.Now().UTC().Add(15 * time.Minute).Truncate(time.Second)
 			s.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
 				var payload struct{ Model string }
 				if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
@@ -244,7 +250,7 @@ VALUES($1,now()-interval '1 minute',now(),'retry_after',now()+interval '1 hour')
 				}
 				if payload.Model == modelA && req.URL.Path == chatPath && !recovered {
 					status, body = tc.status, `{"error":{"type":"fixture"}}`
-					header.Set("Retry-After", "900")
+					header.Set("Retry-After", retryDeadline.Format(http.TimeFormat))
 				}
 				return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})
@@ -289,7 +295,7 @@ VALUES($1,now()-interval '1 minute',now(),'retry_after',now()+interval '1 hour')
 					t.Fatal(err)
 				}
 				if view.Run.State != "failed" || view.Run.ErrorCode == nil || *view.Run.ErrorCode != "retry_after" ||
-					view.Run.NextAttempt == nil || !view.Run.NextAttempt.Equal(detail.RetryAt) ||
+					view.Run.NextAttempt == nil || !view.Run.NextAttempt.Equal(retryDeadline) || !detail.RetryAt.Equal(retryDeadline) ||
 					result.StatusCode != tc.status || result.ErrorCode == nil || *result.ErrorCode != tc.code ||
 					!result.CheckedAt.After(prior.CheckedAt) || result.LastPassedAt == nil ||
 					!result.LastPassedAt.Equal(*prior.LastPassedAt) || detail.Deferred != deferred {
