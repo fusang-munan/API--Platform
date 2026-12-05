@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
 	"math/big"
 	"slices"
@@ -323,7 +322,7 @@ func (s *Service) Overview(ctx context.Context, providerID uuid.UUID, day string
 		err = tx.Commit()
 	}
 	if err != nil {
-		return Overview{}, unavailable(fmt.Sprintf("读取北辰概览失败：%v", err), err)
+		return Overview{}, unavailable("读取北辰概览失败", err)
 	}
 	return view, nil
 }

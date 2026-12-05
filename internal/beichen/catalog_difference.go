@@ -60,8 +60,11 @@ type CatalogKey struct {
 
 const keyCatalogCompleteSQL = `(COALESCE(d.catalog_complete_at=d.last_success,false)
   AND ` + catalog.BeichenGroupAllowsRouteSQL + ` AND NOT EXISTS (
-    SELECT 1 FROM maintenance_state ms WHERE ms.name='beichen_catalog_shrink/'||c.id::text
-      AND (ms.last_error::jsonb->>'revision')::timestamptz=c.updated_at
+    SELECT 1 FROM maintenance_state ms
+    CROSS JOIN LATERAL (SELECT beichen_try_json(ms.last_error)->>'revision' AS revision) evidence
+    WHERE ms.name='beichen_catalog_shrink/'||c.id::text
+      AND CASE WHEN pg_input_is_valid(evidence.revision,'timestamptz')
+        THEN evidence.revision::timestamptz END=c.updated_at
   ))`
 
 func saveWebsiteCatalog(ctx context.Context, tx *sql.Tx, credentialID uuid.UUID, revision time.Time, quote panelQuote) error {

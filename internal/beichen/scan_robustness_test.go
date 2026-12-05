@@ -270,8 +270,8 @@ SELECT gen_random_uuid(),id,$1,$2,model_id::text,'openai_responses',10,now(),now
 SELECT EXISTS (
  SELECT 1 FROM maintenance_state state JOIN provider_credentials c ON c.id=$1
  WHERE state.name='beichen_group_denial/'||c.id::text
-   AND state.last_error::jsonb->>'code'='GROUP_NOT_ALLOWED'
-   AND (state.last_error::jsonb->>'credential_revision')::timestamptz=c.updated_at
+   AND beichen_try_json(state.last_error)->>'code'='GROUP_NOT_ALLOWED'
+   AND (beichen_try_json(state.last_error)->>'credential_revision')::timestamptz=c.updated_at
 )`, job.credential).Scan(&current)
 		if err != nil || current != want {
 			t.Fatalf("current group denial = %v, want %v (%v)", current, want, err)

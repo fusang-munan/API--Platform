@@ -116,12 +116,19 @@ const BeichenKeyEvidenceSQL = `SELECT c.id AS credential_id, c.updated_at AS rev
  LEFT JOIN beichen_datasets cat ON cat.credential_id=c.id AND cat.kind='catalog'
  LEFT JOIN beichen_datasets billing ON billing.credential_id=c.id AND billing.kind='billing'
  LEFT JOIN LATERAL (
-   SELECT state.updated_at AS checked_at,NULLIF(state.last_error::jsonb->>'group_id','')::bigint AS group_id
+   SELECT state.updated_at AS checked_at,
+     CASE WHEN pg_input_is_valid(denial.group_id,'bigint') THEN denial.group_id::bigint END AS group_id
    FROM maintenance_state state
+   CROSS JOIN LATERAL (SELECT beichen_try_json(state.last_error) AS data) evidence
+   CROSS JOIN LATERAL (
+     SELECT evidence.data->>'credential_revision' AS revision,NULLIF(evidence.data->>'group_id','') AS group_id
+   ) denial
    WHERE state.name='` + beichenGroupDenialKey + `'||c.id::text
      AND CASE WHEN starts_with(state.name,'` + beichenGroupDenialKey + `') THEN
-       state.last_error::jsonb->>'code'='GROUP_NOT_ALLOWED'
-       AND (state.last_error::jsonb->>'credential_revision')::timestamptz=c.updated_at
+       evidence.data->>'code'='GROUP_NOT_ALLOWED'
+       AND CASE WHEN pg_input_is_valid(denial.revision,'timestamptz')
+         THEN denial.revision::timestamptz END=c.updated_at
+       AND (denial.group_id IS NULL OR pg_input_is_valid(denial.group_id,'bigint'))
      END
  ) scan_denial ON true
  LEFT JOIN beichen_panel_access access ON access.credential_id=c.id AND access.updated_at=c.updated_at
@@ -381,7 +388,7 @@ func ReadBeichenCapabilities(ctx context.Context, db *sql.DB, providerID uuid.UU
 	}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {
-		return view, domain.WrapError(domain.CodeDependencyUnavailable, fmt.Sprintf("读取北辰能力目录失败：%v", err), err)
+		return view, domain.WrapError(domain.CodeDependencyUnavailable, "读取北辰能力目录失败", err)
 	}
 	defer tx.Rollback()
 	var baseURL string
@@ -396,7 +403,7 @@ func ReadBeichenCapabilities(ctx context.Context, db *sql.DB, providerID uuid.UU
 		err = tx.Commit()
 	}
 	if err != nil {
-		return BeichenCapabilities{}, domain.WrapError(domain.CodeDependencyUnavailable, fmt.Sprintf("读取北辰能力目录失败：%v", err), err)
+		return BeichenCapabilities{}, domain.WrapError(domain.CodeDependencyUnavailable, "读取北辰能力目录失败", err)
 	}
 	return view, nil
 }

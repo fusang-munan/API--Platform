@@ -118,8 +118,10 @@ const BeichenProbeDisallowsDispatchSQL = `(
 // These predicates use the same Key evidence (e) in gateway routing.
 const BeichenCatalogAuthFailureSQL = `EXISTS (
   SELECT 1 FROM maintenance_state s
+  CROSS JOIN LATERAL (SELECT beichen_try_json(s.last_error)->>'credential_revision' AS revision) evidence
   WHERE s.name='` + beichenCatalogAuthKey + `'||e.credential_id::text
-    AND (s.last_error::jsonb->>'credential_revision')::timestamptz=e.revision
+    AND CASE WHEN pg_input_is_valid(evidence.revision,'timestamptz')
+      THEN evidence.revision::timestamptz END=e.revision
 )`
 
 const BeichenCatalogAuthReadySQL = `NOT (` + BeichenCatalogAuthFailureSQL + `)`

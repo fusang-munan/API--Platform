@@ -467,7 +467,9 @@ go test ./internal/dataplane ./internal/usage -run 'TestBeichenGemini' -count=1
 
 教师页若显示「目录待复核」，从「型号详情」核对实际绑定线路的 Key、分组、目录和探活。目录超过 30 分钟、最近扫描失败或早于已知的换组轮次时，原证据不计入覆盖。同步所选渠道后，报价和探活分别随各自证据恢复。官网清单待刷新取决于清单时效及校内已启用 Key 是否有匹配，官网仍启用的未匹配 Key 单列。
 
-0.30.2 临时在读取失败消息后追加底层原因，例如「读取北辰能力目录失败：…」「读取北辰概览失败：…」，用于暂时拿不到服务器日志时直接看到 SQL、事务或凭据解密错误；定位完成后移除该诊断信息。
+学生 Key 页、教师模型页和教师供应商概览同时读取失败时，记录页面请求编号并在后端日志中按编号定位。`SQLSTATE 22P02` 且原因为 `invalid input syntax for type json` 时，检查部署是否已应用 `0094_beichen_try_json.sql`。旧查询直接将共享的 `maintenance_state.last_error` 转成 JSON，PostgreSQL 可能在按名称筛选前解析待核结算的 `item_retry` 等状态文本。0094 提供安全解析，原有任务状态可照常保留。可在部署日志核对 0094，再重新打开三个页面。底层原因按请求编号在服务日志中查询。
+
+将 `NEBULA_TEST_POSTGRES` 指向独占的本机测试库，运行 `go test ./internal/infrastructure/db ./internal/dataplane -run 'TestBeichenTryJSONMigrationPostgres|TestBeichenCapabilitiesAndGatewayPostgres' -count=1 -v`。回归覆盖普通状态文本和损坏证据共存时的学生 Key、学生模型目录、教师能力目录和概览，核对有效认证、分组拒绝和目录缩减证据仍生效，以及部分模型读取成功和全部失败时的响应。
 
 设置 `NEBULA_TEST_POSTGRES` 后执行 `go test ./internal/beichen ./internal/dataplane -run 'TestBeichenTeacherCoveragePostgres|TestBeichenOverviewRetiredCatalogPostgres|TestBeichenCapabilitiesAndGatewayPostgres' -count=1`。前端执行 `npm run test -- BeichenSchoolModels TeacherModels BeichenPriceDrawer`。回归覆盖 G3 / GM1 六个型号、绑定 Key 去重、原始上游名和校内别名、条件价、换组及目录过期、能力不可读和作废型号历史用量入口。
 
@@ -532,7 +534,7 @@ Group 16 的渠道目录缺少正式价时，查看模型页是否标记「反�
 | 本机提示重新登录 | 打开本机登录窗口，重新登录后点「测试抓取」。北辰未发续期凭证时，Token 到期需再次登录 |
 | 窗口显示部分抓取失败 | 按失败项中的平台、字段位置和原因核对北辰渠道页。窗口仍会显示本轮可读的平台及去重模型数 |
 | 清除网页登录后所有渠道报价都提示「请先配置北辰网页账号或 Token」 | 清除登录会保留一条空记录，用来阻止旧的环境令牌或旧会话复活；随版本交付的学校网页会话仍应继续读取官网价。先核对教师接口 `GET /api/v1/teacher/providers/{provider_id}/beichen/account` 的 `web_session_configured=true` 和 `session_release_sha256`，确认已加载本轮交付文件，再刷新官网 Key 与同步北辰数据。仍失败时查看同一把 Key 的错误和「型号详情」里的分组 |
-| 学生 Key 页提示 `query API key model availability` | 学生报价快照读取失败时，后台会退回基础线路可用性并继续显示模型白名单，不再让整页失败。若两种降级都失败，错误消息会临时附带底层原因。记录页面请求编号，核对后端日志中的同一请求编号、北辰报价函数和面板快照是否存在异常数据 |
+| 学生 Key 页提示 `query API key model availability` | 学生报价快照读取失败时，后台重试基础线路可用性。批量读取失败后逐个重试，至少一个模型成功才返回部分结果。全部失败时页面显示请求编号，按编号核对后端日志、0094 迁移和北辰报价快照 |
 
 设置隔离的本机 `NEBULA_TEST_POSTGRES` 后运行 `go test ./internal/beichen -run '^Test(ReviewCleared|ClearedPanelAccount)' -count=1 -v`。用模拟学校会话核对清除后的定时目录、Key 清单、渠道发现、逐 Key 采价、账单归属和旧凭据拦截。
 

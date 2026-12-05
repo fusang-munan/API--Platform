@@ -169,42 +169,35 @@ func (s *Service) buildKeyView(ctx context.Context, key *ent.APIKey, includeStud
 		loadProtocols = catalog.LoadPublishedProtocolsWithStudentOffers
 	}
 	protocols, err := loadProtocols(ctx, s.db, modelIDs, s.security)
-	var fallbackDetail error
 	if err != nil && includeStudentOffers {
 		// A student-price snapshot can fail on one upstream row. The Key list
 		// still needs route availability, so retry without the optional quote
 		// evidence instead of failing the whole page.
-		quoteErr := err
 		slog.Warn("student model quotes unavailable; using route availability only", "error", err)
 		protocols, err = catalog.LoadPublishedProtocols(ctx, s.db, modelIDs, s.security)
 		if err != nil && len(modelIDs) > 1 {
 			// A single model's route evidence must not hide every other model.
 			slog.Warn("bulk route availability failed; retrying per model", "error", err)
 			merged := make(map[uuid.UUID][]catalog.ProtocolCapability, len(modelIDs))
+			loadedModel := false
 			for _, modelID := range modelIDs {
 				one, oneErr := catalog.LoadPublishedProtocols(ctx, s.db, []uuid.UUID{modelID}, s.security)
 				if oneErr != nil {
 					slog.Warn("route availability unavailable for model", "model_id", modelID, "error", oneErr)
 					continue
 				}
+				loadedModel = true
 				for id, options := range one {
 					merged[id] = options
 				}
 			}
-			protocols, err = merged, nil
-		}
-		if err != nil {
-			// Temporary diagnostic for 0.30.2: include both failed attempts so the
-			// page shows the SQL/decryption cause; remove after diagnosis.
-			fallbackDetail = fmt.Errorf("学生报价读取失败：%v；线路可用性读取失败：%v", quoteErr, err)
+			if loadedModel {
+				protocols, err = merged, nil
+			}
 		}
 	}
 	if err != nil {
-		message := "query API key model availability"
-		if fallbackDetail != nil {
-			message = fmt.Sprintf("%s：%v", message, fallbackDetail)
-		}
-		return APIKeyView{}, domain.WrapError(domain.CodeDependencyUnavailable, message, err)
+		return APIKeyView{}, domain.WrapError(domain.CodeDependencyUnavailable, "query API key model availability", err)
 	}
 	view := makeAPIKeyView(key, models, protocols)
 	var reviewer uuid.NullUUID
