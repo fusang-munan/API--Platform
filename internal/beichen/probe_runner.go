@@ -174,7 +174,11 @@ func (s *Service) runProbeJob(ctx context.Context, job probeJob) {
 		code = "incomplete"
 	}
 	var retryAt *time.Time
-	if at := catalog.BeichenRetryAt(err); !at.IsZero() && ctx.Err() == nil {
+	if err != nil {
+		at := catalog.BeichenRetryAt(err)
+		if at.IsZero() {
+			at = time.Now().Add(probePollInterval)
+		}
 		retryAt = &at
 	}
 	resume := ctx.Err() != nil || retryAt != nil
@@ -189,7 +193,7 @@ SET requested_at = CASE WHEN $4 OR NOT $5 THEN requested_at END,
     last_error = CASE WHEN $6::timestamptz IS NOT NULL OR NOT $4 THEN NULLIF($3, '') END,
     next_attempt=$6, lease_id = NULL, lease_until = NULL
 WHERE provider_id = $1 AND lease_id = $2`, job.provider, job.lease, code, resume, job.force, retryAt)
-	if finishErr != nil || (err != nil && retryAt == nil && ctx.Err() == nil) {
+	if finishErr != nil || (code == "incomplete" && ctx.Err() == nil) {
 		slog.Warn("北辰探活任务未完成")
 	}
 }
@@ -228,13 +232,8 @@ func (s *Service) executeProbeJob(ctx context.Context, job probeJob) (string, er
 			return false
 		}
 	})
-	if len(localResults) > 0 {
-		saveCtx, cancel := context.WithTimeout(ctx, probeDBTimeout)
-		err := s.saveProbeBatch(saveCtx, job, localResults)
-		cancel()
-		if err != nil {
-			return "", catalog.WithRetryDeadline(err, deferred)
-		}
+	if err := s.saveProbeBatch(ctx, job, localResults); err != nil {
+		return "", catalog.WithRetryDeadline(err, deferred)
 	}
 	shortage := false
 	runRound := func(ctx context.Context, batch []probeTarget) ([]probeObservation, error) {
@@ -261,12 +260,7 @@ func (s *Service) executeProbeJob(ctx context.Context, job probeJob) (string, er
 		final := slices.DeleteFunc(observations, func(result probeObservation) bool {
 			return result.passed() || !result.retryAt.IsZero() // Already saved by runProbeRound.
 		})
-		saveCtx, cancel := context.WithTimeout(ctx, probeDBTimeout)
-		if len(final) != 0 {
-			err = s.saveProbeBatch(saveCtx, job, final)
-		}
-		cancel()
-		if err != nil {
+		if err := s.saveProbeBatch(ctx, job, final); err != nil {
 			return "", catalog.WithRetryDeadline(err, deferred)
 		}
 		if shortage {
@@ -564,7 +558,25 @@ WHERE provider_id = $1 AND lease_id = $2 AND lease_until > clock_timestamp()
 RETURNING provider_id`, job.provider, job.lease).Scan(&owner)
 }
 
+// Commit each route independently, since a resumed job uses those commits to
+// skip completed observations. Continue saving the other routes after a failure.
 func (s *Service) saveProbeBatch(ctx context.Context, job probeJob, observations []probeObservation) error {
+	var failures []error
+	for _, result := range observations {
+		if err := ctx.Err(); err != nil {
+			failures = append(failures, err)
+			break
+		}
+		if err := s.saveProbeResult(ctx, job, result); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (s *Service) saveProbeResult(ctx context.Context, job probeJob, result probeObservation) error {
+	ctx, cancel := context.WithTimeout(ctx, probeDBTimeout)
+	defer cancel()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -576,63 +588,55 @@ func (s *Service) saveProbeBatch(ctx context.Context, job probeJob, observations
 	if err := renewProbeLease(ctx, tx, job); err != nil {
 		return err
 	}
-	if err := saveProbeObservations(ctx, tx, job, observations); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-func saveProbeObservations(ctx context.Context, tx *sql.Tx, job probeJob, observations []probeObservation) error {
-	for _, result := range observations {
-		target := result.target
-		var key uuid.UUID
-		// Check the current evidence boundary after locking the Key row. A Key
-		// update and a website group change both serialize on this row.
-		err := tx.QueryRowContext(ctx, `
+	target := result.target
+	var key uuid.UUID
+	// Check the current evidence boundary after locking the Key row. A Key
+	// update and a website group change both serialize on this row.
+	err = tx.QueryRowContext(ctx, `
 SELECT c.id FROM provider_credentials c JOIN providers p ON p.id = c.provider_id
 WHERE p.id = $1 AND `+beichenProvider+` AND p.status = 'active' AND c.id = $2 AND c.status = 'active' AND c.updated_at = $3
   AND EXISTS (SELECT 1 FROM provider_model_catalog m
     WHERE m.provider_id=p.id AND m.credential_id=c.id AND m.model_id::text=$4
       AND m.status='active' AND m.catalog_source IN `+catalog.BeichenKeyCatalogSourcesSQL+` AND m.last_seen_at>=c.updated_at)
 FOR SHARE OF p FOR NO KEY UPDATE OF c`, job.provider, target.credential, target.revision, target.model).Scan(&key)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		var evidenceAt time.Time
-		var enabled bool
-		if err := tx.QueryRowContext(ctx, `
+	if errors.Is(err, sql.ErrNoRows) {
+		return tx.Commit()
+	}
+	if err != nil {
+		return err
+	}
+	var evidenceAt time.Time
+	var enabled bool
+	if err := tx.QueryRowContext(ctx, `
 SELECT e.evidence_since,COALESCE(e.website_key_enabled,true) FROM (`+catalog.BeichenKeyEvidenceSQL+` WHERE c.id=$1) e`,
-			key).Scan(&evidenceAt, &enabled); err != nil {
-			return err
-		}
-		expected := target.evidenceAt
-		if expected.IsZero() {
-			expected = target.revision
-		}
-		if !enabled || !evidenceAt.Equal(expected) || !result.checkedAt.IsZero() && result.checkedAt.Before(evidenceAt) {
-			continue
-		}
-		var checkedAt, retryAt, deferredFrom *time.Time
-		if !result.checkedAt.IsZero() {
-			checkedAt = &result.checkedAt
-		}
-		if !result.retryAt.IsZero() {
-			retryAt = &result.retryAt
-		}
-		if !result.deferredFrom.IsZero() {
-			deferredFrom = &result.deferredFrom
-		}
-		storedCode := result.errorCode
-		if result.statusCode >= 300 {
-			// The legacy column has a closed set of codes. Keep the specific
-			// attribution in the probe detail without a schema change.
-			storedCode = "http_error"
-		}
-		var saved bool
-		if err := tx.QueryRowContext(ctx, `
+		key).Scan(&evidenceAt, &enabled); err != nil {
+		return err
+	}
+	expected := target.evidenceAt
+	if expected.IsZero() {
+		expected = target.revision
+	}
+	if !enabled || !evidenceAt.Equal(expected) || !result.checkedAt.IsZero() && result.checkedAt.Before(evidenceAt) {
+		return tx.Commit()
+	}
+	var checkedAt, retryAt, deferredFrom *time.Time
+	if !result.checkedAt.IsZero() {
+		checkedAt = &result.checkedAt
+	}
+	if !result.retryAt.IsZero() {
+		retryAt = &result.retryAt
+	}
+	if !result.deferredFrom.IsZero() {
+		deferredFrom = &result.deferredFrom
+	}
+	storedCode := result.errorCode
+	if result.statusCode >= 300 {
+		// The legacy column has a closed set of codes. Keep the specific
+		// attribution in the probe detail without a schema change.
+		storedCode = "http_error"
+	}
+	var saved bool
+	if err := tx.QueryRowContext(ctx, `
 WITH saved AS (
   INSERT INTO upstream_probes(provider_id, credential_id, model, protocol, status_code, error_code, duration_ms, checked_at, detail, last_passed_at)
   SELECT $1, $2, m.model_id::text, $4, $5, NULLIF($6, ''), $7, COALESCE($12::timestamptz,statement_timestamp()),
@@ -659,17 +663,16 @@ WHERE m.provider_id = $1 AND m.credential_id = $2 AND m.model_id = $3::citext
   AND NOT ($4 = ANY(m.supported_protocols)) AND EXISTS (SELECT 1 FROM saved WHERE error_code IS NULL)
 )
 SELECT EXISTS (SELECT 1 FROM saved)`,
-			job.provider, key, target.model, target.protocol, result.statusCode, storedCode, result.durationMS,
-			target.registered, evidenceAt, probeFailureRetryable(result) || result.statusCode == http.StatusPaymentRequired,
-			result.errorCode, checkedAt, retryAt, deferredFrom).Scan(&saved); err != nil {
+		job.provider, key, target.model, target.protocol, result.statusCode, storedCode, result.durationMS,
+		target.registered, evidenceAt, probeFailureRetryable(result) || result.statusCode == http.StatusPaymentRequired,
+		result.errorCode, checkedAt, retryAt, deferredFrom).Scan(&saved); err != nil {
+		return err
+	}
+	denied := result.errorCode == "GROUP_NOT_ALLOWED"
+	if saved && (denied || result.passed()) {
+		if err := catalog.SaveBeichenProbeGroupDenial(ctx, tx, key, target.revision, target.model, target.protocol, denied); err != nil {
 			return err
 		}
-		denied := result.errorCode == "GROUP_NOT_ALLOWED"
-		if saved && (denied || result.passed()) {
-			if err := catalog.SaveBeichenProbeGroupDenial(ctx, tx, key, target.revision, target.model, target.protocol, denied); err != nil {
-				return err
-			}
-		}
 	}
-	return nil
+	return tx.Commit()
 }

@@ -77,9 +77,6 @@ func (s *Service) runProbeRound(ctx context.Context, job probeJob, targets []pro
 		}()
 	}
 	wg.Wait()
-	if err := errors.Join(errs...); err != nil {
-		return results, err
-	}
 	// The attempt ledger, including any Retry-After deadline, is committed
 	// before taking the locks for updating the latest route observations.
 	var observations []probeObservation
@@ -88,14 +85,9 @@ func (s *Service) runProbeRound(ctx context.Context, job probeJob, targets []pro
 			observations = append(observations, result)
 		}
 	}
-	if len(observations) > 0 {
-		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), probeDBTimeout)
-		defer cancel()
-		if err := s.saveProbeBatch(saveCtx, job, observations); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return results, err
-		}
-	}
-	return results, nil
+	usageErr := errors.Join(errs...)
+	observationErr := s.saveProbeBatch(context.WithoutCancel(ctx), job, observations)
+	return results, errors.Join(usageErr, observationErr)
 }
 
 func (s *Service) saveProbeAttempt(ctx context.Context, id uuid.UUID, result *probeObservation) error {

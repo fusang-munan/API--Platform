@@ -305,6 +305,108 @@ func TestProbeRetryDeadlineSurvivesObservationWriteFailurePostgres(t *testing.T)
 	}
 }
 
+func TestProbeMixedBatchPreservesSuccessfulObservationPostgres(t *testing.T) {
+	const passed, delayed = "a-passed", "b-delayed"
+	ctx, db, s, provider := probeRetryWorkerPostgres(t, []string{passed, delayed})
+	t.Setenv("BEICHEN_PROBE_DAILY_LIMIT", "50")
+	execCatalogTestSQL(t, ctx, db, `ALTER TABLE upstream_probes ADD CONSTRAINT fixture_failed_write CHECK (status_code<>502)`)
+	deadline := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	var mu sync.Mutex
+	calls := make(map[string]int)
+	s.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+		var payload struct{ Model string }
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		calls[payload.Model]++
+		count := calls[payload.Model]
+		mu.Unlock()
+		if payload.Model == delayed && count == 1 {
+			header := http.Header{"Retry-After": []string{deadline.Format(http.TimeFormat)}}
+			return &http.Response{StatusCode: http.StatusBadGateway, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"choices":[]}`))}, nil
+	})
+	job := queueProbeRetryTestJob(t, ctx, s, provider)
+	s.runProbeJob(ctx, job)
+	view, err := s.LatestProbes(ctx, provider)
+	if err != nil || view.Run.State != "failed" || view.Run.NextAttempt == nil || !view.Run.NextAttempt.Equal(deadline) ||
+		view.Run.Budget.Used != 2 || len(view.Results) != 1 || view.Results[0].Model != passed ||
+		view.Results[0].StatusCode != http.StatusOK {
+		t.Fatalf("the successful route should be committed while the failed observation waits: %+v, %v", view, err)
+	}
+	passedAt := view.Results[0].CheckedAt
+	if _, err := s.claimProbeJob(ctx, false); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("worker resumed before the upstream deadline: %v", err)
+	}
+	execCatalogTestSQL(t, ctx, db, `ALTER TABLE upstream_probes DROP CONSTRAINT fixture_failed_write`)
+	execCatalogTestSQL(t, ctx, db, `UPDATE beichen_probe_usage SET retry_at=clock_timestamp()-interval '1 second'
+WHERE job_id=$1 AND retry_at IS NOT NULL`, job.id)
+	execCatalogTestSQL(t, ctx, db, `UPDATE beichen_probe_jobs SET next_attempt=clock_timestamp()-interval '1 second'
+WHERE provider_id=$1`, provider)
+	resumed, err := s.claimProbeJob(ctx, false)
+	if err != nil || resumed.id != job.id || !resumed.force || !resumed.startedAt.Equal(job.startedAt) {
+		t.Fatalf("expected the original manual job to resume: %+v, %v", resumed, err)
+	}
+	s.runProbeJob(ctx, resumed)
+	view, err = s.LatestProbes(ctx, provider)
+	if err != nil || view.Run.State != "completed" || view.Run.Budget.Used != 3 ||
+		calls[passed] != 1 || calls[delayed] != 2 || len(view.Results) != 2 ||
+		view.Results[0].Model != delayed || view.Results[0].StatusCode != http.StatusOK ||
+		view.Results[1].Model != passed || !view.Results[1].CheckedAt.Equal(passedAt) {
+		t.Fatalf("only the delayed route should dispatch again: %+v, %v, calls=%v", view, err, calls)
+	}
+}
+
+func TestProbeObservationWriteFailureWithoutCooldownResumesPostgres(t *testing.T) {
+	const failed, other, pending = "a-failed", "b-not-found", "e-pending"
+	models := []string{failed, other, "c-passed", "d-passed", pending}
+	ctx, db, s, provider := probeRetryWorkerPostgres(t, models)
+	t.Setenv("BEICHEN_PROBE_DAILY_LIMIT", "50")
+	execCatalogTestSQL(t, ctx, db, `ALTER TABLE upstream_probes ADD CONSTRAINT fixture_failed_write CHECK (model<>'a-failed')`)
+	var mu sync.Mutex
+	calls := make(map[string]int)
+	s.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+		var payload struct{ Model string }
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		calls[payload.Model]++
+		mu.Unlock()
+		if payload.Model == failed || payload.Model == other {
+			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"choices":[]}`))}, nil
+	})
+	job := queueProbeRetryTestJob(t, ctx, s, provider)
+	beforeRun := time.Now()
+	s.runProbeJob(ctx, job)
+	afterRun := time.Now()
+	view, err := s.LatestProbes(ctx, provider)
+	if err != nil || view.Run.State != "failed" || view.Run.ErrorCode == nil || *view.Run.ErrorCode != "incomplete" ||
+		view.Run.NextAttempt == nil || view.Run.NextAttempt.Before(beforeRun.Add(probePollInterval-time.Millisecond)) ||
+		view.Run.NextAttempt.After(afterRun.Add(probePollInterval+time.Millisecond)) ||
+		view.Run.Budget.Used != probeParallelism || len(view.Results) != probeParallelism-1 || calls[pending] != 0 {
+		t.Fatalf("a failed write without Retry-After should schedule a short retry and keep the other results: %+v, %v, calls=%v",
+			view, err, calls)
+	}
+	execCatalogTestSQL(t, ctx, db, `ALTER TABLE upstream_probes DROP CONSTRAINT fixture_failed_write`)
+	execCatalogTestSQL(t, ctx, db, `UPDATE beichen_probe_jobs SET next_attempt=clock_timestamp()-interval '1 second'
+WHERE provider_id=$1`, provider)
+	resumed, err := s.claimProbeJob(ctx, false)
+	if err != nil || resumed.id != job.id || !resumed.force || !resumed.startedAt.Equal(job.startedAt) {
+		t.Fatalf("the remaining manual work should be claimable without another click: %+v, %v", resumed, err)
+	}
+	s.runProbeJob(ctx, resumed)
+	view, err = s.LatestProbes(ctx, provider)
+	if err != nil || view.Run.State != "completed" || view.Run.Budget.Used != len(models)+1 ||
+		calls[failed] != 2 || calls[other] != 1 || calls[pending] != 1 || len(view.Results) != len(models) {
+		t.Fatalf("resumption should check only the unsaved and unvisited routes: %+v, %v, calls=%v", view, err, calls)
+	}
+}
+
 func TestProbeResumesWithNewSlotsAfterCooldownPostgres(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
