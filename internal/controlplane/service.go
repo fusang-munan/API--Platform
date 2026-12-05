@@ -169,10 +169,12 @@ func (s *Service) buildKeyView(ctx context.Context, key *ent.APIKey, includeStud
 		loadProtocols = catalog.LoadPublishedProtocolsWithStudentOffers
 	}
 	protocols, err := loadProtocols(ctx, s.db, modelIDs, s.security)
+	var fallbackDetail error
 	if err != nil && includeStudentOffers {
 		// A student-price snapshot can fail on one upstream row. The Key list
 		// still needs route availability, so retry without the optional quote
 		// evidence instead of failing the whole page.
+		quoteErr := err
 		slog.Warn("student model quotes unavailable; using route availability only", "error", err)
 		protocols, err = catalog.LoadPublishedProtocols(ctx, s.db, modelIDs, s.security)
 		if err != nil && len(modelIDs) > 1 {
@@ -191,9 +193,18 @@ func (s *Service) buildKeyView(ctx context.Context, key *ent.APIKey, includeStud
 			}
 			protocols, err = merged, nil
 		}
+		if err != nil {
+			// Temporary diagnostic for 0.30.2: include both failed attempts so the
+			// page shows the SQL/decryption cause; remove after diagnosis.
+			fallbackDetail = fmt.Errorf("学生报价读取失败：%v；线路可用性读取失败：%v", quoteErr, err)
+		}
 	}
 	if err != nil {
-		return APIKeyView{}, domain.WrapError(domain.CodeDependencyUnavailable, "query API key model availability", err)
+		message := "query API key model availability"
+		if fallbackDetail != nil {
+			message = fmt.Sprintf("%s：%v", message, fallbackDetail)
+		}
+		return APIKeyView{}, domain.WrapError(domain.CodeDependencyUnavailable, message, err)
 	}
 	view := makeAPIKeyView(key, models, protocols)
 	var reviewer uuid.NullUUID

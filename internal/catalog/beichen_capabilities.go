@@ -381,7 +381,7 @@ func ReadBeichenCapabilities(ctx context.Context, db *sql.DB, providerID uuid.UU
 	}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {
-		return view, domain.WrapError(domain.CodeDependencyUnavailable, "读取北辰能力目录失败", err)
+		return view, domain.WrapError(domain.CodeDependencyUnavailable, fmt.Sprintf("读取北辰能力目录失败：%v", err), err)
 	}
 	defer tx.Rollback()
 	var baseURL string
@@ -396,7 +396,7 @@ func ReadBeichenCapabilities(ctx context.Context, db *sql.DB, providerID uuid.UU
 		err = tx.Commit()
 	}
 	if err != nil {
-		return BeichenCapabilities{}, domain.WrapError(domain.CodeDependencyUnavailable, "读取北辰能力目录失败", err)
+		return BeichenCapabilities{}, domain.WrapError(domain.CodeDependencyUnavailable, fmt.Sprintf("读取北辰能力目录失败：%v", err), err)
 	}
 	return view, nil
 }
