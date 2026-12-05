@@ -13,9 +13,11 @@ import (
 
 	"github.com/google/uuid"
 	httpapi "github.com/starprince1234/Nebula-api/internal/api/http"
+	"github.com/starprince1234/Nebula-api/internal/beichen"
 	"github.com/starprince1234/Nebula-api/internal/catalog"
 	"github.com/starprince1234/Nebula-api/internal/controlplane"
 	"github.com/starprince1234/Nebula-api/internal/dataplane"
+	"github.com/starprince1234/Nebula-api/internal/domain"
 	security "github.com/starprince1234/Nebula-api/internal/infrastructure/crypto"
 )
 
@@ -130,8 +132,11 @@ func TestBeichenCapabilitiesAndGatewayPostgres(t *testing.T) {
 		return res
 	}
 	teacherToken := jwt(teacher, "teacher")
+	studentToken := jwt(student, "student")
 	pathPrefix := "/api/v1/teacher/providers/"
-	path := pathPrefix + provider.String() + "/beichen/capabilities"
+	overviewPath := pathPrefix + provider.String() + "/beichen"
+	path := overviewPath + "/capabilities"
+	const studentKeysPath = "/api/v1/student/api-keys"
 	read := func() catalog.BeichenCapabilities {
 		t.Helper()
 		res := serve("GET", path, teacherToken, "", 200)
@@ -150,6 +155,22 @@ func TestBeichenCapabilitiesAndGatewayPostgres(t *testing.T) {
 		}
 		t.Fatalf("missing %s", model)
 		return catalog.ModelCapability{}
+	}
+	readStudentModels := func(t *testing.T) map[string]controlplane.ModelView {
+		t.Helper()
+		res := serve("GET", studentKeysPath, studentToken, "", http.StatusOK)
+		var envelope struct{ Data []controlplane.APIKeyView }
+		if err := json.Unmarshal(res.Body.Bytes(), &envelope); err != nil {
+			t.Fatal(err)
+		}
+		if len(envelope.Data) != 1 || envelope.Data[0].ID != keyID.String() {
+			t.Fatalf("expected the student Key, got %+v", envelope.Data)
+		}
+		models := make(map[string]controlplane.ModelView)
+		for _, model := range envelope.Data[0].Models {
+			models[model.ModelID] = model
+		}
+		return models
 	}
 	type modelItem struct {
 		ID string `json:"id"`
@@ -249,6 +270,92 @@ func TestBeichenCapabilitiesAndGatewayPostgres(t *testing.T) {
 			t.Fatalf("protocol details leaked for a model outside whitelist: %+v", denied)
 		}
 	})
+	t.Run("malformed maintenance state and current evidence", func(t *testing.T) {
+		auth, group, shrink, healthy := lines[0], lines[1], lines[2], lines[3]
+		authName := "beichen_catalog_auth/" + auth.id.String()
+		groupName := "beichen_group_denial/" + group.id.String()
+		shrinkName := "beichen_catalog_shrink/" + shrink.id.String()
+		exec(`INSERT INTO maintenance_state(id,name,last_error,created_at,updated_at)
+ VALUES(gen_random_uuid(),'beichen-pending-settlement','item_retry',now(),now()),
+       (gen_random_uuid(),$1,'{',now(),now()),
+       (gen_random_uuid(),$2,'{',now(),now()),
+       (gen_random_uuid(),$3,'{',now(),now())`, authName, groupName, shrinkName)
+		defer exec("DELETE FROM maintenance_state WHERE name IN ($1,$2,$3)", authName, groupName, shrinkName)
+
+		exec(`INSERT INTO beichen_datasets(credential_id,kind,last_success,catalog_complete_at)
+ VALUES($1,'catalog',now(),now())`, shrink.id)
+		exec(`INSERT INTO beichen_website_catalogs(credential_id,credential_revision,group_id,checked_at,models)
+ SELECT id,updated_at,42,now(),ARRAY[$2::text] FROM provider_credentials WHERE id=$1`, shrink.id, shrink.model)
+
+		check := func(deny bool, diffState string) {
+			t.Helper()
+			models := readStudentModels(t)
+			if model := models[auth.model]; model.ModelAvailability == nil || (model.RecommendedProtocol == nil) != deny {
+				t.Fatalf("unexpected student authentication decision: %+v", model.ModelAvailability)
+			}
+			if model := models[healthy.model]; model.ModelAvailability == nil || model.RecommendedProtocol == nil {
+				t.Fatalf("healthy student route was lost: %+v", model.ModelAvailability)
+			}
+			channels, err := beichen.ReadStudentModelCatalog(ctx, db, []string{group.model, healthy.model})
+			if err != nil {
+				t.Fatalf("read student model catalog evidence: %v", err)
+			}
+			groupChannels, healthyChannels := channels[group.model], channels[healthy.model]
+			if len(groupChannels) != 1 || !groupChannels[0].Current || groupChannels[0].Listed == deny ||
+				len(healthyChannels) != 1 || !healthyChannels[0].Current || !healthyChannels[0].Listed {
+				t.Fatalf("unexpected student catalog evidence: %+v", channels)
+			}
+			caps := read().Capabilities
+			i := slices.IndexFunc(caps, func(row catalog.ModelCapability) bool { return row.Model == group.model })
+			if i < 0 || (caps[i].GroupStatus == "not_allowed") != deny {
+				t.Fatalf("unexpected group decision in capabilities: %+v", caps)
+			}
+			res := serve("GET", overviewPath, teacherToken, "", http.StatusOK)
+			var envelope struct{ Data beichen.Overview }
+			if err := json.Unmarshal(res.Body.Bytes(), &envelope); err != nil {
+				t.Fatal(err)
+			}
+			diffs := envelope.Data.CatalogDifferences
+			i = slices.IndexFunc(diffs, func(row beichen.CatalogDifference) bool { return row.CredentialID == shrink.id })
+			if i < 0 || diffs[i].State != diffState {
+				t.Fatalf("expected %s catalog difference, got %+v", diffState, diffs)
+			}
+		}
+		check(false, "compared")
+		serve("GET", "/api/v1/student/model-catalog", studentToken, "", http.StatusOK)
+		serve("GET", "/api/v1/teacher/models", teacherToken, "", http.StatusOK)
+
+		exec("UPDATE maintenance_state SET last_error=$2 WHERE name=$1", authName, `{"credential_revision":"bad timestamp"}`)
+		exec(`UPDATE maintenance_state m SET last_error=jsonb_build_object('code','GROUP_NOT_ALLOWED',
+  'credential_revision',c.updated_at,'group_id','bad group')::text
+ FROM provider_credentials c WHERE m.name=$1 AND c.id=$2`, groupName, group.id)
+		exec("UPDATE maintenance_state SET last_error=$2 WHERE name=$1", shrinkName, `{"revision":"bad timestamp"}`)
+		check(false, "compared")
+
+		exec(`UPDATE maintenance_state m SET last_error=jsonb_build_object('credential_revision',c.updated_at)::text
+ FROM provider_credentials c WHERE m.name=$1 AND c.id=$2`, authName, auth.id)
+		exec(`UPDATE maintenance_state m SET last_error=jsonb_build_object('code','GROUP_NOT_ALLOWED',
+  'credential_revision',c.updated_at,'group_id',42)::text
+ FROM provider_credentials c WHERE m.name=$1 AND c.id=$2`, groupName, group.id)
+		exec(`UPDATE maintenance_state m SET last_error=jsonb_build_object('revision',c.updated_at)::text
+ FROM provider_credentials c WHERE m.name=$1 AND c.id=$2`, shrinkName, shrink.id)
+		check(true, "unverified")
+	})
+	t.Run("partial model availability", func(t *testing.T) {
+		broken, healthy := lines[3], lines[2]
+		// The probe timestamp cannot be decoded as a Go time. Only the model
+		// with this probe fails when route availability is retried per model.
+		exec(`INSERT INTO upstream_probes(provider_id,credential_id,model,protocol,status_code,duration_ms,checked_at)
+ VALUES($1,$2,$3,$4,200,1,'infinity')`, provider, broken.id, broken.model, broken.preferred)
+		defer exec("DELETE FROM upstream_probes WHERE credential_id=$1 AND model=$2", broken.id, broken.model)
+		models := readStudentModels(t)
+		if model := models[healthy.model]; model.ModelAvailability == nil || model.RecommendedProtocol == nil {
+			t.Fatalf("lost healthy model during per-model retry: %+v", model.ModelAvailability)
+		}
+		if model := models[broken.model]; model.ModelAvailability == nil || model.RecommendedProtocol != nil {
+			t.Fatalf("failed model had an unexpected recommendation: %+v", model.ModelAvailability)
+		}
+	})
 	t.Run("B/failed Messages falls back to verified Chat", func(t *testing.T) {
 		claude := lines[0]
 		probe := func(protocol string, status int, code string) {
@@ -340,6 +447,28 @@ func TestBeichenCapabilitiesAndGatewayPostgres(t *testing.T) {
 		}
 		if len(want) > 0 {
 			t.Fatalf("missing actionable report rows: %v", want)
+		}
+	})
+	t.Run("all reads fail with public messages and request IDs", func(t *testing.T) {
+		// This schema is disposable. Removing the function forces every model
+		// lookup to fail, including the individual retries.
+		exec("DROP FUNCTION beichen_try_json(text)")
+		for _, check := range []struct{ route, token, message string }{
+			{studentKeysPath, studentToken, "query API key model availability"},
+			{path, teacherToken, "读取北辰能力目录失败"},
+			{overviewPath, teacherToken, "读取北辰概览失败"},
+		} {
+			res := serve("GET", check.route, check.token, "", http.StatusServiceUnavailable)
+			var envelope struct {
+				Error     struct{ Code, Message string }
+				RequestID string `json:"request_id"`
+			}
+			if err := json.Unmarshal(res.Body.Bytes(), &envelope); err != nil {
+				t.Fatal(err)
+			}
+			if envelope.Error.Code != domain.CodeDependencyUnavailable || envelope.Error.Message != check.message || envelope.RequestID == "" {
+				t.Fatalf("unexpected error for %s: %s", check.route, res.Body.String())
+			}
 		}
 	})
 	if sends != 0 {

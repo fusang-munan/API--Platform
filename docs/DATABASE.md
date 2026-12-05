@@ -409,6 +409,8 @@ Redis 不是业务权威数据源。客户端 SSE 断线重连后必须重新调
 
 维护服务把每分钟的额度恢复与每小时的清理和对账诊断分别记入 `maintenance_state` 的 `credit-maintenance-recovery` 和 `credit-maintenance-hourly`。成功时间和最近错误各自更新。容器健康要求两类任务都在本次进程启动后成功，最近无错误，而且分钟记录在 3 分钟内、小时记录在 70 分钟内。
 
+`maintenance_state.last_error` 是文本，维护任务可以保存 `item_retry`、`disabled` 等状态。迁移 `0094_beichen_try_json.sql` 新增 `beichen_try_json(text)`，返回可解析的 JSON 对象，输入为空、普通文本、其他 JSON 类型或损坏对象时返回 SQL `NULL`。北辰按原有状态名称、凭据版本和分组读取认证失败、分组拒绝和目录缩减证据。损坏的版本时间或分组编号视为无证据。迁移只新增函数，原有状态行无需回填。
+
 `repair-call-turns --dry-run` 执行同一修复事务并回滚。每批候选查询结束后才读取或更新同一事务的其他数据。合并只接受调用明细齐全且已结束的轮次，并重新统计调用序号及精确积分。
 
 迁移 `0088_gateway_turn_scope.sql` 为 `gateway_calls` 增加指向轮次的复合外键，核对 `(turn_id, project_id, user_id, api_key_id)`，删除轮次时只将引用中的 `turn_id` 置空。`gateway_call_turn_correlations` 以项目、学生、Key 和客户端关联值的 SHA-256 摘要为主键，指向该归属的轮次。这保证同一归属的续轮只查到一个结果，客户端原始关联值无需入库。预留事务按已锁定的学生行串行登记关联和调用序号。历史合并工具按相同范围合并并保留客户端关联。
