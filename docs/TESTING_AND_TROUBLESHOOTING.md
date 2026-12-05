@@ -605,12 +605,12 @@ go test -p 1 ./internal/beichen -run 'Test(Review|BeichenPanelAccount|CapturedWe
 | 目录仍显示上次记录 | 核对 `last_success`、`last_error` 和 `next_attempt`。普通供应商查看 `provider_catalog_retries`。Key 清单的 `failed_page` 指出读取失败的位置。 |
 | 探活显示本轮未完成 | 在「读取与维护」的探活按钮旁查看错误代码和下次尝试时间。日预算不足时等北京时间零点。单轮 32 次用尽且存在上游等待时间时，后台在到期后继续剩余线路。 |
 | 重提探活后线路仍在等待 | HTTP 402、408、429 或 5xx 带有效 `Retry-After` 时，对照 `detail.retry_at` 与尝试表 `beichen_probe_usage.retry_at`。最近结果写入失败时以尝试表的截止时间为准。同一把 Key 的其他型号或协议可继续探活。 |
-| 探活因写入故障待续跑 | 核对 `probe_run.error_code=incomplete` 和 `next_attempt`。同批各线路结果独立保存，后台到期跳过本轮已经保存的终态线路，继续检查写入失败或尚未探活的线路。 |
+| 探活因写入故障待续跑 | 核对 `probe_run.error_code=incomplete` 和 `next_attempt`。在 `beichen_probe_usage.terminal_result` 查看本轮已确认的终态。后台对比实际派发时间与 `upstream_probes.checked_at`，优先补写最近结果，再派发尚未确认终态的线路。 |
 | 探活时间已更新，线路仍待确认 | 查看该组合的 `status_code`、`error_code` 与 `detail.deferred`。等待中再次检查会刷新时间并保留上次通过时间。402 核对渠道计费，超时或 5xx 等待复测，401 或 403 核对 Key 和分组，404 核对绑定的上游型号及协议。 |
 | 官网目录有型号但仍待对比 | 核对 Key 当前分组及 `catalog_complete_at`。官网分组有歧义、仅收到部分型号或疑似缩水等待确认时保留待核对。 |
 | 独立账单正在重扫 | 对照 `beichen_usage_checkpoints.confirmed_through`、当前页和 `last_error`。已确认的历史账日仍可参与对账，逐笔回执可从持久化页码继续处理。 |
 
-在同一隔离测试库运行 `go test ./internal/beichen -run 'TestBeichenProbeAndCatalogPostgres|TestBeichenProbeRetryAfterByRoutePostgres|TestProbeRetryDeadlineSurvivesObservationWriteFailurePostgres|TestProbeMixedBatchPreservesSuccessfulObservationPostgres|TestProbeObservationWriteFailureWithoutCooldownResumesPostgres|TestProbeResumesWithNewSlotsAfterCooldownPostgres|TestProbeTransportTimeoutIsNotCredentialRejection|TestSingleAndBatchEnableUseSamePricesPostgres' -count=1`。探活测试使用模拟 HTTP 响应，核对手动唤醒、同 Key 的型号和协议隔离、408 和 5xx 的真实截止时间、同批 200 和 502 的写入隔离及三次预算、无等待截止时间的写入故障续跑，以及 32 次封顶后的到期续跑和日预算。前端运行 `npm test -- BeichenSchoolModels TeacherProviders` 验证混合线路的不可用原因、失败和等待提示及所有绑定线路中的最新时间。
+在同一隔离测试库运行 `go test ./internal/beichen -run 'TestBeichenProbeAndCatalogPostgres|TestBeichenProbeRetryAfterByRoutePostgres|TestProbeRetryDeadlineSurvivesObservationWriteFailurePostgres|TestProbeMixedBatchPreservesSuccessfulObservationPostgres|TestProbeObservationWriteFailureWithoutCooldownResumesPostgres|TestProbeRecoveryPreservesNewerObservationPostgres|TestProbeResumesWithNewSlotsAfterCooldownPostgres|TestProbeTransportTimeoutIsNotCredentialRejection|TestSingleAndBatchEnableUseSamePricesPostgres' -count=1`。探活测试使用模拟 HTTP 响应，核对手动唤醒、同 Key 的型号和协议隔离、408 和 5xx 的截止时间、200 和 502 混合批次的三次预算、404 在持续写入故障下仅派发一次、旧终态补写时保留更新的结果，以及 32 次封顶后的续跑和日预算。前端运行 `npm test -- BeichenSchoolModels TeacherProviders` 验证混合线路的不可用原因、失败和等待提示及所有绑定线路中的最新时间。
 
 - 「待探活」时先核对该 Key 是否启用、目录是否已同步，以及模型是否登记了可限制为 1 个输出 Token 的生成协议。检查 `BEICHEN_PROBES_ENABLED` 后可点「立即探活」，再用教师探活 GET 查看状态、错误代码及 HTTP 状态。北辰若拒绝 1 Token 限制，失败结果会保留，方便核实当前协议及其参数要求。
 - 已发布型号出现在「暂不可使用」时，先查看型号主行原因，再用「型号详情」核对同一线路的目录、报价和探活。目录差异显示「待核对」时，在模型页的诊断中核实网页登录授权和渠道分组。缺价时可从型号详情定价，或从诊断主动同步数据。

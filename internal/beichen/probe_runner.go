@@ -92,12 +92,14 @@ type probeRetry struct {
 type probeObservation struct {
 	usage        catalog.ProbeUsage
 	target       probeTarget
+	attemptID    uuid.UUID
 	statusCode   int
 	errorCode    string
 	durationMS   int64
 	checkedAt    time.Time
 	retryAt      time.Time
 	deferredFrom time.Time
+	recovered    bool
 }
 
 func (o probeObservation) passed() bool {
@@ -199,6 +201,18 @@ WHERE provider_id = $1 AND lease_id = $2`, job.provider, job.lease, code, resume
 }
 
 func (s *Service) executeProbeJob(ctx context.Context, job probeJob) (string, error) {
+	var terminalResults []probeObservation
+	var recoveryErr error
+	if job.resumed {
+		recoveryCtx, cancel := context.WithTimeout(ctx, probeDBTimeout)
+		results, err := s.terminalProbeResults(recoveryCtx, job)
+		cancel()
+		if err != nil {
+			return "", err
+		}
+		terminalResults = results
+		recoveryErr = s.saveProbeBatch(ctx, job, terminalResults)
+	}
 	listCtx, cancel := context.WithTimeout(ctx, probeDBTimeout)
 	targets, hasTargets, err := s.listProbeTargets(listCtx, job)
 	cancel()
@@ -207,6 +221,23 @@ func (s *Service) executeProbeJob(ctx context.Context, job probeJob) (string, er
 	}
 	if !hasTargets {
 		return "no_token_protocols", nil
+	}
+	if recoveryErr != nil {
+		// A route whose terminal result still cannot be written only needs
+		// another database write. Other pending routes can still be dispatched.
+		type routeKey struct {
+			credential      uuid.UUID
+			model, protocol string
+		}
+		terminalRoutes := make(map[routeKey]probeTarget, len(terminalResults))
+		for _, result := range terminalResults {
+			target := result.target
+			terminalRoutes[routeKey{target.credential, target.model, target.protocol}] = target
+		}
+		targets = slices.DeleteFunc(targets, func(target probeTarget) bool {
+			terminal, ok := terminalRoutes[routeKey{target.credential, target.model, target.protocol}]
+			return ok && terminal.revision.Equal(target.revision) && terminal.evidenceAt.Equal(target.evidenceAt)
+		})
 	}
 	var deferred time.Time
 	rememberDelay := func(at time.Time) {
@@ -266,6 +297,9 @@ func (s *Service) executeProbeJob(ctx context.Context, job probeJob) (string, er
 		if shortage {
 			break
 		}
+	}
+	if recoveryErr != nil {
+		return "", catalog.WithRetryDeadline(recoveryErr, deferred)
 	}
 	if shortage {
 		now := time.Now().In(beijing)
@@ -577,6 +611,15 @@ func (s *Service) saveProbeBatch(ctx context.Context, job probeJob, observations
 func (s *Service) saveProbeResult(ctx context.Context, job probeJob, result probeObservation) error {
 	ctx, cancel := context.WithTimeout(ctx, probeDBTimeout)
 	defer cancel()
+	if result.attemptID != uuid.Nil && result.retryAt.IsZero() && probeFailureRetryable(result) {
+		// A transient response becomes terminal when the round stops retrying.
+		// Commit that verdict before opening the independent observation transaction.
+		if _, err := s.db.ExecContext(ctx, `
+UPDATE beichen_probe_usage SET terminal_result=jsonb_build_object('error_code',$2::text,'duration_ms',$3::bigint)
+WHERE id=$1 AND terminal_result IS NULL`, result.attemptID, result.errorCode, result.durationMS); err != nil {
+			return err
+		}
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -660,16 +703,17 @@ UPDATE provider_model_catalog m SET supported_protocols = CASE
     THEN ARRAY(SELECT jsonb_array_elements_text(NULLIF($8::text, '')::jsonb))
   ELSE array_append(m.supported_protocols, $4) END
 WHERE m.provider_id = $1 AND m.credential_id = $2 AND m.model_id = $3::citext
-  AND NOT ($4 = ANY(m.supported_protocols)) AND EXISTS (SELECT 1 FROM saved WHERE error_code IS NULL)
+  AND NOT $15::boolean AND NOT ($4 = ANY(m.supported_protocols))
+  AND EXISTS (SELECT 1 FROM saved WHERE error_code IS NULL)
 )
 SELECT EXISTS (SELECT 1 FROM saved)`,
 		job.provider, key, target.model, target.protocol, result.statusCode, storedCode, result.durationMS,
 		target.registered, evidenceAt, probeFailureRetryable(result) || result.statusCode == http.StatusPaymentRequired,
-		result.errorCode, checkedAt, retryAt, deferredFrom).Scan(&saved); err != nil {
+		result.errorCode, checkedAt, retryAt, deferredFrom, result.recovered).Scan(&saved); err != nil {
 		return err
 	}
 	denied := result.errorCode == "GROUP_NOT_ALLOWED"
-	if saved && (denied || result.passed()) {
+	if saved && !result.recovered && (denied || result.passed()) {
 		if err := catalog.SaveBeichenProbeGroupDenial(ctx, tx, key, target.revision, target.model, target.protocol, denied); err != nil {
 			return err
 		}

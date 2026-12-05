@@ -3,11 +3,13 @@ package beichen
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/catalog"
 )
 
 // reserveProbeAttempts persists a slot before dispatch. A worker that dies between
@@ -68,6 +70,7 @@ func (s *Service) runProbeRound(ctx context.Context, job probeJob, targets []pro
 		go func() {
 			defer wg.Done()
 			result := observeTarget(ctx, targets[i])
+			result.attemptID = id
 			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), probeDBTimeout)
 			defer cancel()
 			errs[i] = s.saveProbeAttempt(saveCtx, id, &result)
@@ -109,8 +112,81 @@ func (s *Service) saveProbeAttempt(ctx context.Context, id uuid.UUID, result *pr
 	return s.db.QueryRowContext(ctx, `
 UPDATE beichen_probe_usage SET status_code=NULLIF($2::integer,0), error_code=NULLIF($3,''),
   input_tokens=$4, output_tokens=$5, cache_read_tokens=$6, cache_write_tokens=$7,
-  raw_usage=$8::jsonb,retry_at=$9 WHERE id=$1 RETURNING checked_at`,
-		id, result.statusCode, usageError, input, output, cacheRead, cacheWrite, evidence, retryAt).Scan(&result.checkedAt)
+  raw_usage=$8::jsonb,retry_at=$9,
+  terminal_result=CASE WHEN $10::boolean THEN jsonb_build_object('error_code',$11::text,'duration_ms',$12::bigint) END
+WHERE id=$1 RETURNING checked_at`, id, result.statusCode, usageError, input, output, cacheRead, cacheWrite, evidence, retryAt,
+		retryAt == nil && !probeFailureRetryable(*result), result.errorCode, result.durationMS).Scan(&result.checkedAt)
+}
+
+func (s *Service) terminalProbeResults(ctx context.Context, job probeJob) ([]probeObservation, error) {
+	// Use the original start because a resumed sweep can have a fresh budget ID.
+	// Select the latest attempt before filtering for terminal results so that a
+	// newer pending or deferred attempt cannot be hidden by an older verdict.
+	rows, err := s.db.QueryContext(ctx, `
+WITH attempts AS (
+  SELECT DISTINCT ON (a.credential_id,a.model,a.protocol) a.*
+  FROM beichen_probe_usage a
+  JOIN provider_credentials c ON c.id=a.credential_id AND c.provider_id=a.provider_id
+    AND c.updated_at=a.credential_revision AND c.status='active'
+  JOIN providers p ON p.id=a.provider_id AND p.status='active' AND `+beichenProvider+`
+  WHERE a.provider_id=$1 AND a.checked_at>=$2 AND a.job_id IS NOT NULL
+  ORDER BY a.credential_id,a.model,a.protocol,a.checked_at DESC,a.id DESC
+)
+SELECT a.credential_id,a.credential_revision,e.evidence_since,a.model,a.protocol,
+       COALESCE(a.status_code,0),COALESCE(a.error_code,''),a.checked_at,a.terminal_result
+FROM attempts a
+JOIN provider_model_catalog m ON m.provider_id=a.provider_id AND m.credential_id=a.credential_id
+  AND m.model_id=a.model::citext AND m.model_id::text=a.model AND m.status='active'
+JOIN LATERAL (`+catalog.BeichenKeyEvidenceSQL+` WHERE c.id=a.credential_id) e ON true
+LEFT JOIN upstream_probes r ON r.provider_id=a.provider_id AND r.credential_id=a.credential_id
+  AND r.model=a.model AND r.protocol=a.protocol
+WHERE m.catalog_source IN `+catalog.BeichenKeyCatalogSourcesSQL+`
+  AND m.last_seen_at>=e.evidence_since AND COALESCE(e.website_key_enabled,true) AND `+catalog.BeichenCatalogAuthReadySQL+`
+  AND (cardinality(m.supported_protocols)=0 OR a.protocol=ANY(m.supported_protocols))
+  AND a.checked_at>=e.evidence_since AND (r.checked_at IS NULL OR r.checked_at<a.checked_at)
+  AND a.retry_at IS NULL AND (a.terminal_result IS NOT NULL OR a.status_code>=200)
+ORDER BY a.credential_id,a.model,a.protocol`, job.provider, job.startedAt)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var results []probeObservation
+	for rows.Next() {
+		var result probeObservation
+		var accountingCode string
+		var terminal []byte
+		target := &result.target
+		if err := rows.Scan(&target.credential, &target.revision, &target.evidenceAt, &target.model, &target.protocol,
+			&result.statusCode, &accountingCode, &result.checkedAt, &terminal); err != nil {
+			return nil, err
+		}
+		if _, ok := catalog.TokenProbeEndpoint(target.protocol); !ok || !validModel(target.model) {
+			continue
+		}
+		if len(terminal) == 0 {
+			// Before terminal_result existed, a 2xx could carry an accounting
+			// error that obscured whether the protocol response was valid.
+			if result.statusCode < 300 && accountingCode != "" && accountingCode != "invalid_response" {
+				continue
+			}
+			result.errorCode = classifiedProbeFailure(result.statusCode, accountingCode)
+			if probeFailureRetryable(result) {
+				continue
+			}
+		} else {
+			var verdict struct {
+				ErrorCode  string `json:"error_code"`
+				DurationMS int64  `json:"duration_ms"`
+			}
+			if err := json.Unmarshal(terminal, &verdict); err != nil {
+				return nil, err
+			}
+			result.errorCode, result.durationMS = verdict.ErrorCode, verdict.DurationMS
+		}
+		result.recovered = true
+		results = append(results, result)
+	}
+	return results, rows.Err()
 }
 
 // ProbeTokenTotal sums reported counts only. Reported counts rows with an explicit

@@ -588,7 +588,7 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 `budget_exhausted` 表示仍有探活未派发且当日预算用尽。`sweep_limit_reached` 表示达到单轮尝试上限。有等待中的组合时，返回 `next_attempt` 并在到期后用新一轮额度续跑。`retry_after` 表示上游要求延迟特定 Key、型号和协议的下一次探活，适用于带未来截止时间的 HTTP 402、408、429 和 5xx。等待期间返回 `state=failed` 和可选的 `next_attempt`。手动提交可提前重新排队，仍处于上游等待期的组合继续等候。日预算在北京时间零点恢复。
 
-写入故障导致本轮待续跑时，`error_code` 为 `incomplete`，`next_attempt` 取已知的上游等待时间或短重试时间。已成功保存的线路可在 `results` 中继续查看。
+写入故障导致本轮待续跑时，`error_code` 为 `incomplete`，`next_attempt` 取已知的上游等待时间或短重试时间。已成功保存的线路可在 `results` 中继续查看。续跑补写的终态沿用原始派发时间 `checked_at`，此操作不占探活预算。
 
 `results` 按 `checked_at` 倒序，每个当前组合只保留最新结果。每项包括 `provider_id`、`credential_id`、`model`、`protocol`、`status_code`、`error_code`、`duration_ms`、`checked_at` 和 `detail`。尚未收到 HTTP 状态时 `status_code=0`，通过时 `error_code=null`。HTTP 402 的探活错误为 `payment_required`，表示渠道计费待核对。`detail` 记录输出限制 `max_output_tokens: 1` 和适用的失败分类 `failure_code`。有上游等待时间时提供 `retry_at`，仅检查等待状态而无实际派发时同时记录 `deferred: true` 和新的 `checked_at`，沿用上游返回的 HTTP 状态。临时错误或 402 的结果可带仍属于当前 Key 的 `last_passed_at`。
 

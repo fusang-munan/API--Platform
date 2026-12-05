@@ -137,13 +137,16 @@ func TestProbeUsageConflictRemainsReachableButUnknownPostgres(t *testing.T) {
 	var conflictCode sql.NullString
 	var conflictUnknown bool
 	var conflictEvidence bool
+	var conflictVerdict string
 	if err := db.QueryRowContext(ctx, `SELECT status_code,error_code,
 		input_tokens IS NULL AND output_tokens IS NULL AND cache_read_tokens IS NULL AND cache_write_tokens IS NULL,
-		raw_usage @> '{"prompt_tokens_details":{"cached_tokens":2},"prompt_cache_hit_tokens":8}'::jsonb
-		FROM beichen_probe_usage WHERE job_id=$1 AND model='conflict'`, job.id).Scan(&conflictStatus, &conflictCode, &conflictUnknown, &conflictEvidence); err != nil {
+		raw_usage @> '{"prompt_tokens_details":{"cached_tokens":2},"prompt_cache_hit_tokens":8}'::jsonb, terminal_result->>'error_code'
+		FROM beichen_probe_usage WHERE job_id=$1 AND model='conflict'`, job.id).Scan(
+		&conflictStatus, &conflictCode, &conflictUnknown, &conflictEvidence, &conflictVerdict); err != nil {
 		t.Fatal(err)
 	}
-	if conflictStatus != http.StatusOK || !conflictCode.Valid || conflictCode.String != "probe_usage_conflict" || !conflictUnknown || !conflictEvidence {
+	if conflictStatus != http.StatusOK || !conflictCode.Valid || conflictCode.String != "probe_usage_conflict" ||
+		!conflictUnknown || !conflictEvidence || conflictVerdict != "" {
 		t.Fatalf("conflicting usage was recorded as reported: status=%d code=%v unknown=%t evidence=%t", conflictStatus, conflictCode, conflictUnknown, conflictEvidence)
 	}
 	var agreeingStatus int
@@ -392,18 +395,74 @@ func TestProbeObservationWriteFailureWithoutCooldownResumesPostgres(t *testing.T
 		t.Fatalf("a failed write without Retry-After should schedule a short retry and keep the other results: %+v, %v, calls=%v",
 			view, err, calls)
 	}
-	execCatalogTestSQL(t, ctx, db, `ALTER TABLE upstream_probes DROP CONSTRAINT fixture_failed_write`)
-	execCatalogTestSQL(t, ctx, db, `UPDATE beichen_probe_jobs SET next_attempt=clock_timestamp()-interval '1 second'
-WHERE provider_id=$1`, provider)
-	resumed, err := s.claimProbeJob(ctx, false)
-	if err != nil || resumed.id != job.id || !resumed.force || !resumed.startedAt.Equal(job.startedAt) {
-		t.Fatalf("the remaining manual work should be claimable without another click: %+v, %v", resumed, err)
+	var attemptedAt time.Time
+	if err := db.QueryRowContext(ctx, `SELECT checked_at FROM beichen_probe_usage WHERE job_id=$1 AND model=$2`,
+		job.id, failed).Scan(&attemptedAt); err != nil {
+		t.Fatal(err)
 	}
-	s.runProbeJob(ctx, resumed)
+	resume := func() {
+		t.Helper()
+		execCatalogTestSQL(t, ctx, db, `UPDATE beichen_probe_jobs SET next_attempt=clock_timestamp()-interval '1 second'
+WHERE provider_id=$1`, provider)
+		resumed, err := s.claimProbeJob(ctx, false)
+		if err != nil || resumed.id != job.id || !resumed.force || !resumed.startedAt.Equal(job.startedAt) {
+			t.Fatalf("the remaining manual work should be claimable without another click: %+v, %v", resumed, err)
+		}
+		s.runProbeJob(ctx, resumed)
+	}
+	resume()
 	view, err = s.LatestProbes(ctx, provider)
-	if err != nil || view.Run.State != "completed" || view.Run.Budget.Used != len(models)+1 ||
-		calls[failed] != 2 || calls[other] != 1 || calls[pending] != 1 || len(view.Results) != len(models) {
-		t.Fatalf("resumption should check only the unsaved and unvisited routes: %+v, %v, calls=%v", view, err, calls)
+	if err != nil || view.Run.State != "failed" || view.Run.NextAttempt == nil || view.Run.Budget.Used != len(models) ||
+		calls[failed] != 1 || calls[pending] != 1 || len(view.Results) != len(models)-1 {
+		t.Fatalf("a persistent write error must not repeat the 404 or stop unvisited routes: %+v, %v, calls=%v", view, err, calls)
+	}
+	execCatalogTestSQL(t, ctx, db, `ALTER TABLE upstream_probes DROP CONSTRAINT fixture_failed_write`)
+	execCatalogTestSQL(t, ctx, db, `
+INSERT INTO upstream_probes(provider_id,credential_id,model,protocol,status_code,duration_ms,checked_at,last_passed_at)
+SELECT provider_id,credential_id,model,protocol,200,0,checked_at-interval '1 microsecond',checked_at-interval '1 microsecond'
+FROM beichen_probe_usage WHERE job_id=$1 AND model=$2`, job.id, failed)
+	resume()
+	view, err = s.LatestProbes(ctx, provider)
+	if err != nil || view.Run.State != "completed" || view.Run.Budget.Used != len(models) ||
+		calls[failed] != 1 || calls[other] != 1 || calls[pending] != 1 || len(view.Results) != len(models) {
+		t.Fatalf("the terminal result should be restored without another dispatch: %+v, %v, calls=%v", view, err, calls)
+	}
+	for _, result := range view.Results {
+		if result.Model == failed && (result.StatusCode != http.StatusNotFound || !result.CheckedAt.Equal(attemptedAt)) {
+			t.Fatalf("recovery should update the stale observation with the original attempt: %+v", result)
+		}
+	}
+}
+
+func TestProbeRecoveryPreservesNewerObservationPostgres(t *testing.T) {
+	const model = "fixture-terminal"
+	ctx, db, s, provider := probeRetryWorkerPostgres(t, []string{model})
+	job := queueProbeRetryTestJob(t, ctx, s, provider)
+	// An older worker recorded a terminal HTTP response before terminal_result
+	// was added to the usage table.
+	execCatalogTestSQL(t, ctx, db, `
+INSERT INTO beichen_probe_usage(id,provider_id,credential_id,model,protocol,job_id,checked_at,credential_revision,status_code,error_code)
+SELECT gen_random_uuid(),p.provider_id,p.credential_id,p.model_id::text,'openai_compatible',$2,clock_timestamp(),c.updated_at,404,'endpoint_unsupported'
+FROM provider_model_catalog p JOIN provider_credentials c ON c.id=p.credential_id
+WHERE p.provider_id=$1 AND p.model_id=$3::citext`, provider, job.id, model)
+	results, err := s.terminalProbeResults(ctx, job)
+	if err != nil || len(results) != 1 || results[0].statusCode != http.StatusNotFound {
+		t.Fatalf("legacy terminal attempt was not recoverable: %+v, %v", results, err)
+	}
+	newerAt := results[0].checkedAt.Add(time.Microsecond)
+	execCatalogTestSQL(t, ctx, db, `
+INSERT INTO upstream_probes(provider_id,credential_id,model,protocol,status_code,duration_ms,checked_at,last_passed_at)
+VALUES ($1,$2,$3,'openai_compatible',200,8,$4,$4)`, provider, results[0].target.credential, model, newerAt)
+	for range 2 {
+		if err := s.saveProbeBatch(ctx, job, results); err != nil {
+			t.Fatal(err)
+		}
+	}
+	view, err := s.LatestProbes(ctx, provider)
+	if err != nil || view.Run.Budget.Used != 1 || len(view.Results) != 1 ||
+		view.Results[0].StatusCode != http.StatusOK || view.Results[0].DurationMS != 8 ||
+		!view.Results[0].CheckedAt.Equal(newerAt) {
+		t.Fatalf("a repeated recovery must not overwrite newer evidence or consume budget: %+v, %v", view, err)
 	}
 }
 
