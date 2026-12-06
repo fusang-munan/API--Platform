@@ -416,6 +416,39 @@ func (s *Service) DeleteProvider(ctx context.Context, id uuid.UUID) error {
 	return nil
 }
 
+// quoteProviderUnknown marks a published student quote whose owning provider
+// could not be resolved in this read. Clients must not fall back to the model's
+// primary provider_id when this marker is present.
+const quoteProviderUnknown = "unknown"
+
+func resolveQuoteProviderID(view ModelView, bindings []*ent.ModelBinding,
+	routes map[uuid.UUID]catalog.ModelRoute, routeErr error) string {
+	if view.StudentOffers == nil {
+		return quoteProviderUnknown
+	}
+	// The listing snapshot already carries the provider for each quote route.
+	for _, quote := range view.StudentOffers.Quotes {
+		if view.ModelAvailability != nil {
+			if providerID, ok := view.ModelAvailability.StudentQuoteProvider(quote.RouteRef); ok {
+				return providerID.String()
+			}
+		}
+	}
+	if routeErr != nil {
+		return quoteProviderUnknown
+	}
+	for _, quote := range view.StudentOffers.Quotes {
+		for _, binding := range bindings {
+			route := routes[binding.ID]
+			if route.RouteRef == quote.RouteRef && route.DispatchCredential() != "" &&
+				binding.Edges.Provider != nil && route.ProviderID == binding.Edges.Provider.ID {
+				return binding.Edges.Provider.ID.String()
+			}
+		}
+	}
+	return quoteProviderUnknown
+}
+
 func (s *Service) TeacherModels(ctx context.Context) ([]ModelView, error) {
 	models, err := s.publishedModels().
 		WithBindings(func(q *ent.ModelBindingQuery) {
@@ -446,22 +479,10 @@ func (s *Service) TeacherModels(ctx context.Context) ([]ModelView, error) {
 					break
 				}
 			}
-			routes, routeErr := catalog.LoadModelRoutesWithStudentOffers(ctx, s.db, []uuid.UUID{view.SchoolModelID}, s.security)
-			if routeErr == nil {
-				for _, quote := range view.StudentOffers.Quotes {
-					for _, binding := range bindings {
-						route := routes[binding.ID]
-						if route.RouteRef != quote.RouteRef || route.DispatchCredential() == "" ||
-							binding.Edges.Provider == nil || route.ProviderID != binding.Edges.Provider.ID {
-							continue
-						}
-						view.QuoteProviderID = binding.Edges.Provider.ID.String()
-						break
-					}
-					if view.QuoteProviderID != "" {
-						break
-					}
-				}
+			view.QuoteProviderID = resolveQuoteProviderID(view, bindings, nil, nil)
+			if view.QuoteProviderID == quoteProviderUnknown {
+				routes, routeErr := catalog.LoadModelRoutesWithStudentOffers(ctx, s.db, []uuid.UUID{view.SchoolModelID}, s.security)
+				view.QuoteProviderID = resolveQuoteProviderID(view, bindings, routes, routeErr)
 			}
 			result = append(result, view)
 			continue

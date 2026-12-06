@@ -1144,8 +1144,12 @@ async function load(refreshedInventory?: BeichenWebsiteKeyInventory) {
         websiteKeyInventory.value = undefined
         availableModels.value = undefined
       } else {
-        const fallback = (availableModels.value ?? []).filter(model =>
-          (model.quote_provider_id || model.provider_id) === providerId && model.addable && model.student_offers)
+        const fallback = (availableModels.value ?? []).filter(model => {
+          // An explicit unknown quote owner must never fall back to the
+          // primary supplier, or a backup price could move to the wrong page.
+          if (model.quote_provider_id === 'unknown') return false
+          return (model.quote_provider_id || model.provider_id) === providerId && model.addable && model.student_offers
+        })
         if (fallback.length) {
           overview.value = { datasets: [], comparison: [], models: [], model_catalog: fallback.map(model => ({
             model: model.model_id, school_model: model.model_id, school_model_id: model.school_model_id,

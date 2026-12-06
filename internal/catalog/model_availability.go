@@ -61,6 +61,32 @@ func (view ModelAvailability) AddableForProtocol(protocol string) bool {
 	return slices.Contains(view.AddableProtocols, protocol)
 }
 
+// StudentQuoteProvider returns the provider that owns the route behind a
+// published student quote. It reads the same snapshot that produced
+// StudentOffers, so callers do not need a second database read just to find
+// the quote's supplier. A missing or ambiguous match returns false.
+func (view ModelAvailability) StudentQuoteProvider(routeRef string) (uuid.UUID, bool) {
+	if routeRef == "" {
+		return uuid.Nil, false
+	}
+	var providerID uuid.UUID
+	for _, route := range view.routes {
+		offer := route.studentOffer
+		if offer == nil {
+			continue
+		}
+		current := offer.evidence.studentOffer(route, offer.bindingID, offer.priority, offer.revision)
+		if current.RouteRef != routeRef {
+			continue
+		}
+		if route.providerID == uuid.Nil || (providerID != uuid.Nil && providerID != route.providerID) {
+			return uuid.Nil, false
+		}
+		providerID = route.providerID
+	}
+	return providerID, providerID != uuid.Nil
+}
+
 // OrdinaryPriceFallbackProtocols exposes dispatchable non-Beichen routes that
 // do not share a protocol with a dispatchable Beichen route. A mixed model can
 // keep its published per-call multiplier without risking a token-priced route.

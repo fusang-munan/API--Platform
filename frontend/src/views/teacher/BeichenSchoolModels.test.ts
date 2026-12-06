@@ -368,6 +368,31 @@ describe('北辰模型管理', () => {
     expect(wrapper.get('[data-model="lab/cross-backup"] [data-testid="student-reference"]').text()).toContain('输入 2.123456')
   })
 
+  it('报价供应商未知时不把备用价挂到主供应商页', async () => {
+    const unknown = studentRoute('key-unknown')
+    const known = studentRoute('key-known')
+    api.beichenOverview.mockRejectedValue(new APIError('read failed', 503))
+    api.models.mockResolvedValue([{
+      provider_id: 'north', quote_provider_id: 'unknown', school_model_id: 'unknown-backup',
+      model_id: 'lab/unknown-backup', status: 'active', addable: true,
+      student_offers: { model_id: 'lab/unknown-backup', scope: 'school_reference', status: 'stable', quotes: [unknown.quote!] },
+    }, {
+      provider_id: 'north', quote_provider_id: 'north-backup', school_model_id: 'known-backup',
+      model_id: 'lab/known-backup', status: 'active', addable: true,
+      student_offers: { model_id: 'lab/known-backup', scope: 'school_reference', status: 'stable', quotes: [known.quote!] },
+    }])
+    const primary = mountModelPage({ providerId: 'north' })
+    await flushPromises()
+    expect(primary.findAll('.model-table [data-model]')).toHaveLength(0)
+    expect(primary.text()).not.toContain('输入 2.123456')
+
+    const backup = mountModelPage({ providerId: 'north-backup' })
+    await flushPromises()
+    expect(backup.findAll('.model-table [data-model]').map(card => card.attributes('data-model')))
+      .toEqual(['lab/known-backup'])
+    expect(backup.text()).not.toContain('lab/unknown-backup')
+  })
+
   it('默认行采用更新的 Key 证据，报价路线找不到时撤下主价，全部失效时退出可使用', async () => {
     const primary = studentRoute('key-a')
     primary.quote = { ...primary.quote!, route_ref: 'old-primary-quote' }

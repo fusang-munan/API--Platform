@@ -437,7 +437,7 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 | 供应商 | PATCH | `/api/v1/teacher/providers/{provider_id}` | 修改名称、URL、状态；可替换凭据 |
 | 供应商 | DELETE | `/api/v1/teacher/providers/{provider_id}` | 北辰停用供应商及其 Key。普通供应商仍检查历史和线路约束后执行删除 |
 | 供应商凭据 | POST / PATCH / DELETE | `/api/v1/teacher/providers/{provider_id}/credentials[/{credential_id}]` | 新增、修改或移除单把 Key。北辰的移除请求执行停用 |
-| 模型 | GET | `/api/v1/teacher/models` | 通过当前 Key 覆盖、派发和计费资格的默认列表；`quote_provider_id` 标明合格参考价的实际供应商 |
+| 模型 | GET | `/api/v1/teacher/models` | 通过当前 Key 覆盖、派发和计费资格的默认列表；`quote_provider_id` 标明合格参考价的实际供应商，读取失败或无法唯一匹配时为 `unknown`，客户端不得回退主 `provider_id` |
 | 模型 | POST | `/api/v1/teacher/models` | 主动添加模型 |
 | 模型 | GET | `/api/v1/teacher/models/detail?model_id=...` | 按业务模型 ID 查询模型及 binding 详情 |
 | 模型 | PATCH | `/api/v1/teacher/models/configuration` | 请求体携带 `model_id`，配置模型元数据、常用标记和状态 |
