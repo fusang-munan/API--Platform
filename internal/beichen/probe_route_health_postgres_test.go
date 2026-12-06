@@ -168,12 +168,80 @@ FROM provider_model_catalog WHERE provider_id=$1 AND credential_id=$2`, provider
 	s.runProbeJob(ctx, next)
 	view, err := s.LatestProbes(ctx, provider)
 	if err != nil || view.Run.State != "completed" || view.Run.Budget.Used != len(models) {
-		t.Fatalf("sweep did not complete after one batch per route: %+v, %v", view.Run, err)
+		t.Fatalf("sweep did not complete after one batch per route: %+v, %v, calls=%v", view.Run, err, calls)
 	}
 	for _, model := range models {
 		if calls[model] != 1 {
 			t.Fatalf("%s dispatched %d times; persistent rejection must be retested once per route, calls=%v",
 				model, calls[model], calls)
+		}
+	}
+}
+
+func TestKeyRotationDoesNotReusePriorKeyAttemptAsRetestedPostgres(t *testing.T) {
+	models := make([]string, probeSweepLimit+1)
+	for i := range models {
+		models[i] = fmt.Sprintf("rotation-fixture-%02d", i+1)
+	}
+	ctx, db, s, provider := probeRetryWorkerPostgres(t, models)
+	t.Setenv("BEICHEN_PROBE_DAILY_LIMIT", "50")
+	var key uuid.UUID
+	var oldRevision time.Time
+	if err := db.QueryRowContext(ctx, `SELECT id,updated_at FROM provider_credentials
+WHERE provider_id=$1 ORDER BY id LIMIT 1`, provider).Scan(&key, &oldRevision); err != nil {
+		t.Fatal(err)
+	}
+	first := queueProbeRetryTestJob(t, ctx, s, provider)
+	// A previous-Key request completed after the sweep began. It must not count
+	// as a retest for the replacement Key's evidence boundary.
+	execCatalogTestSQL(t, ctx, db, `
+INSERT INTO beichen_probe_usage(id,provider_id,credential_id,model,protocol,job_id,checked_at,dispatched_at,
+  status_code,error_code,terminal_result,credential_revision,evidence_since)
+VALUES(gen_random_uuid(),$1,$2,$3,'openai_compatible',$4,$5,$5,401,'credential_invalid',
+  '{"error_code":"credential_invalid","duration_ms":1}'::jsonb,$6,$6)`,
+		provider, key, models[0], first.id, first.startedAt.Add(time.Second), oldRevision)
+	execCatalogTestSQL(t, ctx, db, "UPDATE provider_credentials SET updated_at=clock_timestamp() WHERE id=$1", key)
+	execCatalogTestSQL(t, ctx, db, "UPDATE provider_model_catalog SET last_seen_at=clock_timestamp() WHERE credential_id=$1", key)
+	execCatalogTestSQL(t, ctx, db, `
+INSERT INTO upstream_probes(provider_id,credential_id,model,protocol,status_code,error_code,duration_ms,checked_at,detail)
+SELECT $1,$2,model_id::text,'openai_compatible',401,'http_error',1,clock_timestamp(),
+  '{"failure_code":"credential_invalid","gateway_rejected":true}'::jsonb
+FROM provider_model_catalog WHERE provider_id=$1 AND credential_id=$2`, provider, key)
+	replacementJob, replacementLease := uuid.New(), uuid.New()
+	execCatalogTestSQL(t, ctx, db, `
+UPDATE beichen_probe_jobs SET job_id=$2,lease_id=$3,lease_until=clock_timestamp()+interval '1 minute',
+  finished_at=NULL,next_attempt=NULL,last_error=NULL,started_at=$4
+WHERE provider_id=$1`, provider, replacementJob, replacementLease, first.startedAt)
+	calls := make(map[string]int)
+	var mu sync.Mutex
+	s.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+		var payload struct{ Model string }
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		calls[payload.Model]++
+		mu.Unlock()
+		return scanResponse(http.StatusOK, `{"choices":[]}`), nil
+	})
+	s.runProbeJob(ctx, probeJob{provider: provider, lease: replacementLease, id: replacementJob,
+		startedAt: first.startedAt, force: true})
+	run, err := readProbeRun(ctx, db, provider)
+	if err == nil && run.State == "queued" {
+		execCatalogTestSQL(t, ctx, db, "UPDATE beichen_probe_jobs SET next_attempt=clock_timestamp() WHERE provider_id=$1", provider)
+		next, claimErr := s.claimProbeJob(ctx, false)
+		if claimErr != nil || next.id == replacementJob || !next.startedAt.Equal(first.startedAt) {
+			t.Fatalf("replacement Key continuation: %+v, %v", next, claimErr)
+		}
+		s.runProbeJob(ctx, next)
+	}
+	view, err := s.LatestProbes(ctx, provider)
+	if err != nil || view.Run.State != "completed" || view.Run.Budget.Used != len(models)+1 {
+		t.Fatalf("replacement Key sweep completed without covering all models: %+v, %v", view.Run, err)
+	}
+	for _, model := range models {
+		if calls[model] != 1 {
+			t.Fatalf("replacement Key dispatched %s %d times, want exactly once; calls=%v", model, calls[model], calls)
 		}
 	}
 }

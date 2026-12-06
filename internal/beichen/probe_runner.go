@@ -410,6 +410,9 @@ CROSS JOIN LATERAL (
       WHERE a.provider_id=r.provider_id AND a.credential_id=r.credential_id
         AND a.model=r.model AND a.protocol=r.protocol AND a.job_id IS NOT NULL
         AND COALESCE(a.dispatched_at,a.checked_at)>=$2::timestamptz
+        AND a.credential_revision=e.revision AND a.evidence_since=e.evidence_since
+        AND a.group_id IS NOT DISTINCT FROM e.group_id
+        AND COALESCE(a.dispatched_at,a.checked_at)>=e.evidence_since
         AND a.status_code IS NOT NULL AND a.terminal_result IS NOT NULL
     ))
     AND (r.checked_at >= $2::timestamptz OR (NOT $3::boolean AND r.checked_at > statement_timestamp() -
