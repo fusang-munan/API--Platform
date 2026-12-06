@@ -99,6 +99,12 @@ WHERE id=$1 AND receipt_sent_at IS NOT NULL AND receipt_finished_at IS NULL`, id
 // The archive and probe jobs can finish in either order. A bounded scan picks
 // up new evidence from either side without reopening any student ledger.
 func (s *Service) reconcileProbeExpenses(ctx context.Context) error {
+	// A receipt transaction can commit after the archive page already tried to
+	// bind accounts. Retry before selecting candidates; evidence missed by one
+	// commit order waits at most until this next scan.
+	if err := backfillReceiptAccounts(ctx, s.db); err != nil {
+		return err
+	}
 	rows, err := s.db.QueryContext(ctx, `
 SELECT p.response_id FROM beichen_probe_receipt_candidates p
 WHERE NOT EXISTS (SELECT 1 FROM beichen_probe_expenses e WHERE e.probe_id=p.probe_id)

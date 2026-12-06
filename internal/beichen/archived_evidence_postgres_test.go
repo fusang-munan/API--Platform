@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -40,7 +41,8 @@ VALUES($1::uuid,$1::uuid::text,$2,gen_random_uuid(),gen_random_uuid(),$3,gen_ran
 	}
 	_, capped := call("capped", "charged", `{"base_credits":"6.75"}`, at, at.Add(2*time.Second))
 	settled, verified := call("verified", "charged", `{"base_credits":"invalid older annotation"}`, at, at.Add(2*time.Second))
-	_, pending := call("pending", "pending_review", `{}`, at, at.Add(2*time.Second))
+	pendingCall, pending := call("pending", "pending_review", `{}`, at, at.Add(2*time.Second))
+	execCatalogTestSQL(t, ctx, db, "UPDATE gateway_calls SET beichen_school_multiplier=1.10 WHERE id=$1", pendingCall)
 	_, mismatch := call("mismatch", "charged", `{}`, at, at)
 	_, outside := call("outside", "charged", `{}`, at.Add(-3*time.Minute), at.Add(-3*time.Minute))
 	_, duplicate := call("duplicate", "charged", `{}`, at, at)
@@ -64,6 +66,11 @@ VALUES($1::uuid,$1::uuid::text,$2,gen_random_uuid(),gen_random_uuid(),$3,gen_ran
 		}
 		insertLedgerArchive(t, ctx, db, provider, key, 13, f.row, f.model, afterMidnight, request, f.cost)
 	}
+	pendingAt := afterMidnight.Add(10 * time.Second)
+	execCatalogTestSQL(t, ctx, db, `UPDATE gateway_calls SET sent_at=$2,finalized_at=$2+interval '2 seconds'
+ WHERE id=$1`, pendingCall, pendingAt)
+	execCatalogTestSQL(t, ctx, db, `UPDATE beichen_upstream_usage_rows SET occurred_at=$3
+ WHERE upstream_user_id=13 AND row_id=3`, pendingAt)
 	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_call_receipts(row_id,call_id,credential_id,response_id,api_key_id,model,occurred_at,
  actual_cost,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,credits_booked,applied)
  VALUES(2,$1,$2,$3,41,'verified',$4,0,0,0,0,0,2,false)`, settled, key, verified, afterMidnight)
@@ -233,6 +240,10 @@ VALUES($1::uuid,$1::uuid::text,$2,gen_random_uuid(),gen_random_uuid(),$3,gen_ran
 	call13 := insert("shared-row", 13, 501, response13, "2")
 	insert("shared-row", 14, 501, response14, "2")
 	conflictCall := insert("student-probe-conflict", 14, 601, responseConflict, "3")
+	pendingCall := insert("pending", 13, 701, uuid.New(), "2")
+	execCatalogTestSQL(t, ctx, db, `UPDATE gateway_calls SET
+ beichen_state='pending_review',billing_state='pending',beichen_credit_exact=NULL,beichen_review_reason='missing_terminal_usage',
+ student_credits=NULL,actual_credits=NULL,beichen_school_multiplier=1.10 WHERE id=$1`, pendingCall)
 	insertReceipt := func(row int64, account int64, callID uuid.UUID, response uuid.UUID, model string) {
 		t.Helper()
 		execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_call_receipts(row_id,call_id,credential_id,response_id,
@@ -277,7 +288,7 @@ VALUES($1::uuid,$1::uuid::text,$2,gen_random_uuid(),gen_random_uuid(),$3,gen_ran
 	if err != nil {
 		t.Fatal(err)
 	}
-	var degradedLocal, degradedConflict bool
+	var degradedLocal, degradedPending, degradedConflict bool
 	for _, row := range fallback.Items {
 		switch row.Model {
 		case "shared-row":
@@ -292,8 +303,9 @@ VALUES($1::uuid,$1::uuid::text,$2,gen_random_uuid(),gen_random_uuid(),$3,gen_ran
 				}
 			}
 		case "pending":
+			degradedPending = true
 			if row.SchoolStatus != "pending" || row.ChargedCredits != nil ||
-				row.SchoolMultiplier == nil || *row.SchoolMultiplier != "1" {
+				row.SchoolMultiplier == nil || *row.SchoolMultiplier != "1.10" {
 				t.Fatalf("降级页丢失待入账状态: %+v", row)
 			}
 		case "student-probe-conflict":
@@ -303,8 +315,13 @@ VALUES($1::uuid,$1::uuid::text,$2,gen_random_uuid(),gen_random_uuid(),$3,gen_ran
 			}
 		}
 	}
-	if !degradedLocal || !degradedConflict {
-		t.Fatalf("降级页缺少唯一调用或冲突流水: local=%t conflict=%t", degradedLocal, degradedConflict)
+	if !degradedLocal || !degradedPending || !degradedConflict {
+		models := make([]string, 0, len(fallback.Items))
+		for _, row := range fallback.Items {
+			models = append(models, row.Model+":"+row.UpstreamUserID)
+		}
+		t.Fatalf("降级页缺少唯一调用、待入账或冲突流水: local=%t pending=%t conflict=%t models=%v",
+			degradedLocal, degradedPending, degradedConflict, models)
 	}
 }
 
@@ -360,12 +377,45 @@ VALUES($1::uuid,$1::uuid::text,$2,gen_random_uuid(),gen_random_uuid(),$3,gen_ran
  WHERE e.upstream_user_id=14 AND e.row_id=21 AND e.probe_id=$1`, probe).Scan(&confirmed); err != nil || confirmed != 1 {
 		t.Fatalf("新官网账号探活被旧账号同号回执挡住: confirmed=%d, %v", confirmed, err)
 	}
-	var confirmedAmount *string
-	if err := db.QueryRowContext(ctx, `SELECT trim_scale(u.actual_cost)::text FROM beichen_probe_expenses e
- JOIN beichen_upstream_usage_rows u USING(upstream_user_id,row_id)
- WHERE u.upstream_user_id=14 AND u.row_id=21 AND e.probe_id=$1`, probe).Scan(&confirmedAmount); err != nil ||
-		confirmedAmount == nil || reportDecimal(confirmedAmount) != "0.04" {
-		t.Fatalf("新账号探活确认金额错误: amount=%v, %v", confirmedAmount, err)
+	confirmedAmount, currentAmount, err := probeExpenseAmounts(ctx, db, provider, 14, 21, probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyProbeExpenseAmounts(confirmedAmount, currentAmount); err != nil {
+		t.Fatalf("新账号探活金额错误: %v", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE beichen_probe_expenses SET confirmed_actual_cost=NULL WHERE probe_id=$1", probe); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	confirmedAmount, currentAmount, err = probeExpenseAmounts(ctx, tx, provider, 14, 21, probe)
+	if err != nil || verifyProbeExpenseAmounts(confirmedAmount, currentAmount) == nil {
+		_ = tx.Rollback()
+		t.Fatalf("确认金额为空时断言未失败: confirmed=%v current=%v, %v", confirmedAmount, currentAmount, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	tx, err = db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE beichen_upstream_usage_rows SET actual_cost=NULL
+ WHERE upstream_user_id=14 AND row_id=21`); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	confirmedAmount, currentAmount, err = probeExpenseAmounts(ctx, tx, provider, 14, 21, probe)
+	if err != nil || verifyProbeExpenseAmounts(confirmedAmount, currentAmount) == nil {
+		_ = tx.Rollback()
+		t.Fatalf("当前金额为空时断言未失败: confirmed=%v current=%v, %v", confirmedAmount, currentAmount, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -514,16 +564,113 @@ VALUES($1::uuid,$1::uuid::text,$2,gen_random_uuid(),gen_random_uuid(),$3,gen_ran
 	if err := svc.reconcileProbeExpenses(ctx); err != nil {
 		t.Fatal(err)
 	}
-	var probeAmount *string
-	if err := db.QueryRowContext(ctx, `SELECT trim_scale(u.actual_cost)::text FROM beichen_probe_expenses e
- JOIN beichen_upstream_usage_rows u USING(upstream_user_id,row_id)
- WHERE e.upstream_user_id=13 AND e.row_id=33`).Scan(&probeAmount); err != nil ||
-		probeAmount == nil || reportDecimal(probeAmount) != "0.04" {
-		t.Fatalf("跨渠道同号回执挡住了 G3 探活费用: amount=%v, %v", probeAmount, err)
+	confirmedAmount, currentAmount, err := probeExpenseAmounts(ctx, db, provider, 13, 33, uuid.Nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyProbeExpenseAmounts(confirmedAmount, currentAmount); err != nil {
+		t.Fatalf("跨渠道同号回执挡住了 G3 探活费用: %v", err)
+	}
+}
+
+func TestReceiptAccountAmbiguousStaysUnboundPostgres(t *testing.T) {
+	ctx, db, provider, _, keys := newActionsPostgres(t)
+	key := keys[0]
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	response := uuid.New()
+	insertLedgerArchive(t, ctx, db, provider, key, 13, 51, "ambiguous-account", at,
+		"client:"+response.String(), ptr("0.04"))
+	insertLedgerArchive(t, ctx, db, provider, key, 14, 51, "ambiguous-account", at,
+		"client:"+response.String(), ptr("0.04"))
+	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_call_receipts(row_id,call_id,credential_id,response_id,
+ api_key_id,model,occurred_at,actual_cost,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,credits_booked,applied)
+ VALUES(51,$1,$2,$3,41,'ambiguous-account',$4,0.04,0,0,0,0,4,false)`,
+		uuid.New(), key, response, at)
+	if err := New(db, nil).reconcileProbeExpenses(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var account *int64
+	var ambiguous bool
+	if err := db.QueryRowContext(ctx, `SELECT upstream_user_id,upstream_user_ambiguous
+ FROM beichen_call_receipts WHERE row_id=51`).Scan(&account, &ambiguous); err != nil ||
+		account != nil || !ambiguous {
+		t.Fatalf("多候选回执必须保持空账号并标记歧义: account=%v ambiguous=%t, %v", account, ambiguous, err)
+	}
+	page, err := New(db, nil).ArchivedReceipts(ctx, provider, at.In(beijing).Format(dayLayout), "")
+	if err != nil || !slices.ContainsFunc(page.Items, func(row ArchivedReceipt) bool {
+		return row.UpstreamUserID == "13" && slices.Contains(row.ReasonCodes, "receipt_account_ambiguous")
+	}) {
+		t.Fatalf("逐笔页缺少回执账号歧义原因: %+v, %v", page, err)
+	}
+	var candidates int
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM beichen_probe_receipt_candidates").Scan(&candidates); err != nil ||
+		candidates != 0 {
+		t.Fatalf("回执账号歧义时探活候选应留待核: candidates=%d, %v", candidates, err)
+	}
+}
+
+func TestReceiptAccountBackfillRetriesOnNextScanPostgres(t *testing.T) {
+	ctx, db, provider, _, keys := newActionsPostgres(t)
+	key := keys[0]
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	response := uuid.New()
+	insertLedgerArchive(t, ctx, db, provider, key, 13, 61, "retry-backfill", at,
+		"client:"+response.String(), ptr("0.04"))
+	// The archive transaction ran before the receipt committed, so its first
+	// backfill could not see this row.
+	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_call_receipts(row_id,call_id,credential_id,response_id,
+ api_key_id,model,occurred_at,actual_cost,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,credits_booked,applied)
+ VALUES(61,$1,$2,$3,41,'retry-backfill',$4,0.04,0,0,0,0,4,false)`,
+		uuid.New(), key, response, at)
+	var account *int64
+	if err := db.QueryRowContext(ctx, "SELECT upstream_user_id FROM beichen_call_receipts WHERE row_id=61").Scan(&account); err != nil ||
+		account != nil {
+		t.Fatalf("interleaved receipt should start unbound: account=%v, %v", account, err)
+	}
+	if err := New(db, nil).reconcileProbeExpenses(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var ambiguous bool
+	if err := db.QueryRowContext(ctx, `SELECT upstream_user_id,upstream_user_ambiguous
+ FROM beichen_call_receipts WHERE row_id=61`).Scan(&account, &ambiguous); err != nil ||
+		account == nil || *account != 13 || ambiguous {
+		t.Fatalf("next scan did not uniquely backfill the receipt: account=%v ambiguous=%t, %v", account, ambiguous, err)
 	}
 }
 
 func ptr(value string) *string { return &value }
+
+type rowQuery interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func probeExpenseAmounts(ctx context.Context, db rowQuery, provider uuid.UUID, account, row int64,
+	probe uuid.UUID) (*string, *string, error) {
+	var confirmed, current *string
+	var probeFilter any
+	if probe != uuid.Nil {
+		probeFilter = probe
+	}
+	err := db.QueryRowContext(ctx, `SELECT trim_scale(e.confirmed_actual_cost)::text,
+ trim_scale(expense.actual_cost)::text
+ FROM beichen_probe_expenses e
+ JOIN beichen_probe_expenses_current expense USING(upstream_user_id,row_id,probe_id)
+ JOIN beichen_upstream_usage_rows u USING(upstream_user_id,row_id)
+ WHERE e.upstream_user_id=$1 AND e.row_id=$2 AND u.provider_id=$3
+   AND ($4::uuid IS NULL OR e.probe_id=$4)`, account, row, provider, probeFilter).
+		Scan(&confirmed, &current)
+	return confirmed, current, err
+}
+
+func verifyProbeExpenseAmounts(confirmed, current *string) error {
+	if confirmed == nil || reportDecimal(confirmed) != "0.04" {
+		return errors.New("探活费用首次确认金额缺失或不等于 0.04")
+	}
+	if current == nil || reportDecimal(current) != "0.04" {
+		return errors.New("探活费用当前金额缺失或不等于 0.04")
+	}
+	return nil
+}
 
 func insertLedgerArchive(t *testing.T, ctx context.Context, db *sql.DB, provider, key uuid.UUID,
 	account, row int64, model string, at time.Time, request any, cost *string) {

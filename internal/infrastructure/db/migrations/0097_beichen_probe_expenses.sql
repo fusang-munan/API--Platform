@@ -23,17 +23,22 @@ CREATE INDEX gateway_calls_beichen_diagnosis_time
 -- unique inside one website account, so later conflict checks need the account
 -- beside the row. Backfill only unambiguous archive matches.
 ALTER TABLE beichen_call_receipts
-  ADD COLUMN upstream_user_id bigint CHECK (upstream_user_id > 0);
-UPDATE beichen_call_receipts receipt SET upstream_user_id=match.account
-FROM (
-  SELECT r.row_id,r.credential_id,min(u.upstream_user_id) AS account
+  ADD COLUMN upstream_user_id bigint CHECK (upstream_user_id > 0),
+  ADD COLUMN upstream_user_ambiguous boolean NOT NULL DEFAULT false;
+WITH candidates AS (
+  SELECT r.row_id,r.credential_id,min(u.upstream_user_id) AS account,count(*) AS matches
   FROM beichen_call_receipts r
   JOIN beichen_upstream_usage_rows u ON u.row_id=r.row_id AND u.credential_id=r.credential_id
     AND u.upstream_key_id=r.api_key_id AND u.occurred_at=r.occurred_at
     AND lower(u.model)=lower(r.model) AND u.request_id='client:'||r.response_id::text
-  GROUP BY r.row_id,r.credential_id HAVING count(*)=1
-) match
-WHERE receipt.row_id=match.row_id AND receipt.credential_id=match.credential_id;
+  WHERE r.upstream_user_id IS NULL
+  GROUP BY r.row_id,r.credential_id
+)
+UPDATE beichen_call_receipts receipt
+SET upstream_user_id=CASE WHEN candidate.matches=1 THEN candidate.account END,
+  upstream_user_ambiguous=candidate.matches>1
+FROM candidates candidate
+WHERE receipt.row_id=candidate.row_id AND receipt.credential_id=candidate.credential_id;
 
 CREATE TABLE beichen_probe_expenses (
   upstream_user_id bigint NOT NULL,
@@ -70,6 +75,10 @@ WHERE p.receipt_response_id IS NOT NULL
       OR (r.row_id=u.row_id AND r.credential_id=u.credential_id AND r.upstream_user_id=u.upstream_user_id
         AND r.api_key_id=u.upstream_key_id AND lower(r.model)=lower(u.model)
         AND r.occurred_at=u.occurred_at))
+  AND NOT EXISTS (SELECT 1 FROM beichen_call_receipts unresolved
+    WHERE unresolved.upstream_user_id IS NULL AND unresolved.row_id=u.row_id
+      AND unresolved.credential_id=u.credential_id AND unresolved.api_key_id=u.upstream_key_id
+      AND lower(unresolved.model)=lower(u.model) AND unresolved.occurred_at=u.occurred_at)
   AND NOT EXISTS (SELECT 1 FROM beichen_upstream_usage_rows other
     WHERE other.provider_id=u.provider_id AND other.upstream_key_id=u.upstream_key_id
       AND other.request_id=u.request_id AND lower(other.model)=lower(u.model)

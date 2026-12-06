@@ -43,6 +43,13 @@ const archiveEvidenceSQL = archivedMatchJoinsSQL + `
    AND row_receipt.upstream_user_id=u.upstream_user_id AND row_receipt.credential_id=u.credential_id
    AND row_receipt.api_key_id=u.upstream_key_id AND lower(row_receipt.model)=lower(u.model)
    AND row_receipt.occurred_at=u.occurred_at
+ LEFT JOIN LATERAL (
+   SELECT receipt.* FROM beichen_call_receipts receipt
+   WHERE receipt.upstream_user_id IS NULL AND receipt.row_id=u.row_id
+     AND receipt.credential_id=u.credential_id AND receipt.api_key_id=u.upstream_key_id
+     AND lower(receipt.model)=lower(u.model) AND receipt.occurred_at=u.occurred_at
+   ORDER BY receipt.upstream_user_ambiguous DESC,receipt.response_id LIMIT 1
+ ) unresolved_receipt ON true
  LEFT JOIN gateway_calls candidate_call ON candidate_call.id=COALESCE(same_call.id,id_receipt.call_id,claim.first_call_id)
  LEFT JOIN beichen_call_receipts call_receipt ON call_receipt.call_id=candidate_call.id
  LEFT JOIN beichen_pending_settlements task ON task.call_id=claimed_call.id
@@ -142,6 +149,9 @@ const archiveEvidenceSQL = archivedMatchJoinsSQL + `
    CASE WHEN identity.cross_source THEN 'student_probe_conflict' END,
    CASE WHEN flags.duplicate_rows THEN 'duplicate_archive_rows' END,
    CASE WHEN flags.used_receipt THEN 'receipt_row_conflict' END,
+   CASE WHEN unresolved_receipt.upstream_user_ambiguous THEN 'receipt_account_ambiguous' END,
+   CASE WHEN unresolved_receipt.call_id IS NOT NULL AND NOT unresolved_receipt.upstream_user_ambiguous
+     THEN 'receipt_account_unresolved' END,
    CASE WHEN booked_probe.probe_id IS NOT NULL AND expense.probe_id IS NULL THEN 'probe_attribution_conflict' END,
    CASE WHEN flags.provider_mismatch THEN 'provider_mismatch' END,
    CASE WHEN flags.channel_mismatch THEN 'channel_mismatch' END,

@@ -774,12 +774,12 @@ go test -p 1 ./internal/beichen ./internal/api/http -run 'Test(Reconciliation|Up
 **隔离验证。** 在独占的本机 PostgreSQL 测试库设置 `NEBULA_TEST_POSTGRES` 后执行下列定向用例。使用合成账单和模拟探活，验证五类计数、日期和类别筛选、跨北京时间零点的调用、原始封顶价格、真实零、坏金额隔离、状态读取降级、探活重复匹配与官网更正、学生账桶不受探活影响。
 
 ```powershell
-go test ./internal/beichen ./internal/api/http -run 'Test(ArchivedEvidenceCategoriesAndAmountsPostgres|ArchivedReceiptAccountScopedConflictAndFallbackPostgres|ArchivedReceiptKeepsSameNumberOnAnotherChannelPostgres|ReboundWebsiteAccountDoesNotBlockProbeExpensePostgres|SameAccountReceiptOccupiesProbeRowPostgres|SchoolProbeExpensesPostgres|ReceiptSweepPostgresG3|BeichenReconciliationReadContractHTTPPostgres)' -count=1 -v
+go test ./internal/beichen ./internal/api/http -run 'Test(ArchivedEvidenceCategoriesAndAmountsPostgres|ArchivedReceiptAccountScopedConflictAndFallbackPostgres|ArchivedReceiptKeepsSameNumberOnAnotherChannelPostgres|ReceiptAccountAmbiguousStaysUnboundPostgres|ReceiptAccountBackfillRetriesOnNextScanPostgres|ReboundWebsiteAccountDoesNotBlockProbeExpensePostgres|SameAccountReceiptOccupiesProbeRowPostgres|SchoolProbeExpensesPostgres|ReceiptSweepPostgresG3|BeichenReconciliationReadContractHTTPPostgres)' -count=1 -v
 ```
 
 在 `frontend` 运行 `npm run typecheck` 与 `npm test -- BeichenReconcile BeichenRecentReceipts`，核对类别筛选、已扣与待入账提示、学校探活费用、状态降级，以及金额与 Token、模型与渠道明细默认展开。近期逐笔对账和未关联流水保持收起。
 
-合成分支还逐笔核对降级页保留的已扣积分、基础积分、倍率和待入账状态；换绑新账号探活的 0.04 余额单位实扣；同账号不同响应号仍被旧回执占用的行不会进入探活费用。31 行用例先通过真实回执写入生成空账号，再由归档事务回填并验证探活费用为零。另一用例确认同号回执在 Gemini、当前归档在 G3 时保留校内 2 积分。倍率字段保持原始字符串精度，并由 G3 档案回归核对 1.10。
+合成分支还逐笔核对降级页保留的已扣积分、基础积分、倍率和待入账状态；换绑新账号探活的 0.04 余额单位实扣；同账号不同响应号仍被旧回执占用的行不会进入探活费用。31 行用例先通过真实回执写入生成空账号，再由归档事务回填并验证探活费用为零。另一用例确认同号回执在 Gemini、当前归档在 G3 时保留校内 2 积分。双账号候选用例确认回执账号保持空、歧义标记可见且探活不登记；交错提交用例确认下一次探活扫描可幂等补齐账号。探活金额断言读取首次确认值与当前值，并分别把两列置空确认断言会失败。倍率字段保持原始字符串精度，并由 G3 档案回归核对 1.10。
 
 **需线上数据验证。** 在授权的只读脱敏快照中，沿原账日口径核对存量未关联流水的实际类别分布、官网是否对各探测协议回传可关联响应号、Key 或账号切换记录，以及暂停开关和后台心跳。合成测试可证明处理规则，不能给出线上 1,534 笔的构成。
 

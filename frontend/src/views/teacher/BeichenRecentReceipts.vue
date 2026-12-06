@@ -4,6 +4,8 @@ const reasonLabels: Record<string, string> = {
   duplicate_response: '同一响应号对应多次尝试或调用',
   duplicate_archive_rows: '时间窗内存在多条同号流水',
   receipt_row_conflict: '正式回执已关联其他流水或调用',
+  receipt_account_ambiguous: '回执原官网账号存在多个候选，待核',
+  receipt_account_unresolved: '回执原官网账号尚未核实，待核',
   student_probe_conflict: '响应号同时有学生调用和探活证据',
   probe_attribution_conflict: '先前确认的探活归属出现冲突',
   provider_mismatch: '供应商不一致',
