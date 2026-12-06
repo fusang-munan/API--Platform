@@ -1107,7 +1107,7 @@ go test -p 1 ./internal/dataplane ./internal/usage ./internal/infrastructure/db 
 
 受理前的拒绝没有派发用量。派发后连接失败、响应头超时和非 2xx 响应可能有未知用量，原尝试状态和原因仍可查。已写用量的新调用应同时有校内 `model_id` 和派发时的 `upstream_model_name`。上游漏报实际模型时，检查 `error_category` 或 `beichen_review_reason`，以及原派发快照。旧行继续按原有读侧规则处理。总量已知但四项拆不开时，查看 `usage_state` 和 `usage_reason`，例如 `token_breakdown_unconfirmed`。可由协议恒等式唯一确定的输入分项直接写入该笔。
 
-SSE 可观察开头 512 字节来识别误标格式，每行、每个事件最多观察 256 KiB。客户端断开或终态需要补读时，旁路预算为 500 毫秒和 256 KiB，硬截止从补读入口起算，上游读取是否及时返回都不延长该时限。Responses WebSocket 在读取分片时扣减同一预算，单帧超过上限即停止并保留此前已收到的证据。已关闭的上游连接只保留收到的证据。普通 JSON 观察前 8 MiB，超限或截断时保留已读完的用量字段，正文按原协议处理。压缩响应可以正常透传，用量观察标为 `unsupported_usage_encoding`。已知终态的持久写入延后期间，可按 `call_id` 检查 `gateway_call_finalizations`。终态和队列都不可用时，每个网关进程最多保留 32 笔，最多 30 秒用于有限的内存重试。持续故障、名额耗尽和进程退出可能留下只有受理记录的调用。
+SSE 可观察开头 512 字节来识别误标格式，每行、每个事件最多观察 256 KiB。只有已确认的 SSE 响应在客户端断开或终态需要补读时使用 500 毫秒和 256 KiB 旁路预算，硬截止从补读入口起算，上游读取是否及时返回都不延长该时限。真实非流式 JSON 保留原取消宽限，慢正文仍可完整结算。Responses WebSocket 在读取分片时扣减同一预算，单帧恰好等于上限可以成功，超过上限即停止并保留此前已收到的证据。已关闭的上游连接只保留收到的证据，Close 在后台收尾，不阻塞终态落库。普通 JSON 观察前 8 MiB，超限或截断时保留已读完的用量字段，正文按原协议处理。压缩响应可以正常透传，用量观察标为 `unsupported_usage_encoding`。已知终态的持久写入延后期间，可按 `call_id` 检查 `gateway_call_finalizations`。终态和队列都不可用时，每个网关进程最多保留 32 笔，最多 30 秒用于有限的内存重试。持续故障、名额耗尽和进程退出可能留下只有受理记录的调用。
 
 用隔离的本机 PostgreSQL 和模拟上游复查落库、末帧、断流、缺项和重放。两个参考实现分别展示了从流中提取终态计数、以及按每次调用去重入库的做法。 [sub2api 的 SSE 用量处理](https://github.com/Wei-Shaw/sub2api/blob/8cd45b9990521fbf343bc9eb0dfbd40b76b0ad81/backend/internal/service/openai_gateway_response_handling.go#L1275-L1303) · [Agent2API 的请求写入](https://github.com/aimod-cc/Agent2API/blob/9ffe62cff0f12247ea53e13822451bb4a63e53b3/desktop-tauri/src-tauri/server/src/server/request_stats/writer.rs#L53-L91)
 

@@ -300,11 +300,7 @@ func (g *Gateway) proxyHTTP(w http.ResponseWriter, original *http.Request, repla
 				}
 			}
 			grace := time.Duration(0)
-			generation := generatedUsage(candidate.Binding.Adapter, original.URL.Path)
-			if generation {
-				grace = usageTailGrace
-			}
-			if north && !generation && beichenNonStreamingRequest(original, replay) {
+			if north && beichenNonStreamingRequest(original, replay) {
 				grace = g.disconnectGrace
 			}
 			if grace > 0 {
@@ -445,7 +441,12 @@ func (g *Gateway) proxyHTTP(w http.ResponseWriter, original *http.Request, repla
 			g.recordBeichenReceipt(ctx, reservation.CallID, attempted.CredentialID, response.Header)
 		}
 		observeGeneration := generatedUsage(candidate.Binding.Adapter, original.URL.Path)
-		if reservation != nil && success && observeAsSSE(response, observeGeneration) {
+		streamResponse := reservation != nil && success && observeAsSSE(response, observeGeneration)
+		if cancelAttempt != nil && streamResponse {
+			stop := limitSSECancellation(ctx, attemptCtx, cancelAttempt)
+			defer stop()
+		}
+		if streamResponse {
 			observer := sseObserver{adapter: candidate.Binding.Adapter, beichen: north, expectedModel: attempted.UpstreamModelName, review: review}
 			buffer := make([]byte, 32<<10)
 			n, readErr := response.Body.Read(buffer)
@@ -711,7 +712,7 @@ func (g *Gateway) proxySSE(w http.ResponseWriter, original *http.Request, respon
 		readErr = observeSSETail(ctx, response.Body, observer, buffer)
 	}
 	observer.finish(readErr == io.EOF)
-	_ = response.Body.Close()
+	closeUpstreamBody(response.Body)
 	if observer.adapter == modelbinding.AdapterOpenaiResponses && observer.terminal &&
 		!observer.terminalUsage && observer.metrics.HasTokenUsage() && observer.metrics.UsageReason == "" {
 		observer.metrics.UsageReason = "terminal_usage_incomplete"

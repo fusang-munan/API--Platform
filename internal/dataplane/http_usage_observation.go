@@ -135,3 +135,38 @@ func observeSSETail(ctx context.Context, body io.ReadCloser, observer *sseObserv
 	go body.Close()
 	return errUsageTailLimit
 }
+
+// Closing an upstream body must not hold the terminal-usage transaction.
+// The background closer itself is bounded even if Close never returns.
+func closeUpstreamBody(body io.Closer) {
+	if body == nil {
+		return
+	}
+	go func() {
+		done := make(chan struct{})
+		go func() {
+			_ = body.Close()
+			close(done)
+		}()
+		timer := time.NewTimer(usageTailGrace)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+		}
+	}()
+}
+
+func limitSSECancellation(client, attempt context.Context, cancel context.CancelFunc) func() {
+	stop := context.AfterFunc(client, func() {
+		timer := time.NewTimer(usageTailGrace)
+		defer timer.Stop()
+		select {
+		case <-attempt.Done():
+		case <-lifecycle.Forced(client):
+		case <-timer.C:
+			cancel()
+		}
+	})
+	return func() { stop() }
+}

@@ -140,7 +140,8 @@ func (s *sseObserver) endLine() {
 	case bytes.Equal(field, []byte("event")):
 		s.eventName = ""
 		switch string(value) {
-		case "error", "response.failed", "response.completed", "response.done", "response.incomplete", "message_stop", "message_delta",
+		case "error", "response.failed", "response.completed", "response.done", "response.incomplete", "response.usage",
+			"message_start", "message_stop", "message_delta",
 			"image_generation.completed", "image_edit.completed", "transcript.text.done",
 			"image_generation.partial_image", "image_edit.partial_image", "transcript.text.delta":
 			s.eventName = string(value)
@@ -219,6 +220,7 @@ func (s *sseObserver) endEvent() {
 	eventError := jsonObject(payload["error"])
 	anthropicStart := s.adapter == modelbinding.AdapterAnthropic &&
 		(eventType == "message_start" || s.eventName == "message_start")
+	completionBeforeStart, totalBeforeStart := s.metrics.CompletionTokens, s.metrics.TotalTokens
 	if s.adapter == modelbinding.AdapterAnthropic && !anthropicStart &&
 		anthropicOutputUsage(payload, eventType, s.eventName) {
 		s.anthropicFinal = true
@@ -291,10 +293,16 @@ func (s *sseObserver) endEvent() {
 	if conflictingResponseID {
 		s.metrics.UsageReason = "conflicting_response_id"
 	}
-	if anthropicStart && !s.anthropicFinal {
-		// message_start can advertise a provisional output count (including
-		// zero). Only message_delta or a usage-bearing terminal makes it final.
-		s.metrics.CompletionTokens, s.metrics.TotalTokens = nil, nil
+	if anthropicStart {
+		if s.anthropicFinal {
+			// A repeated start frame cannot erase output already confirmed by
+			// message_delta or a usage-bearing terminal event.
+			s.metrics.CompletionTokens, s.metrics.TotalTokens = completionBeforeStart, totalBeforeStart
+		} else {
+			// message_start can advertise a provisional output count (including
+			// zero). Only message_delta or a usage-bearing terminal makes it final.
+			s.metrics.CompletionTokens, s.metrics.TotalTokens = nil, nil
+		}
 	}
 	s.noteTerminal(eventType)
 	s.noteTerminal(s.eventName)

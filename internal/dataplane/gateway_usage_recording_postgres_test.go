@@ -319,6 +319,120 @@ func TestGatewayUsageResponsesWebSocketTailPostgres(t *testing.T) {
 	}
 }
 
+func TestGatewayUsageDeclaredJSONResponseKeepsBaselineGracePostgres(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	f := newBeichenGatewayFixture(t, ctx)
+	seedIntegrityBeichenPrice(t, ctx, f)
+	f.gateway.disconnectGrace = 15 * time.Second
+	const body = `{"model":"fixture-g3","status":"completed","usage":{"input_tokens":4415,"output_tokens":2326,"total_tokens":6741,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0}}}`
+	started := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body[:20])
+		w.(http.Flusher).Flush()
+		close(started)
+		time.Sleep(800 * time.Millisecond)
+		_, _ = io.WriteString(w, body[20:])
+	}))
+	defer upstream.Close()
+	address, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.gateway.client.Transport = beichenGatewayTestTransport(func(r *http.Request) (*http.Response, error) {
+		request := r.Clone(r.Context())
+		request.URL.Scheme, request.URL.Host, request.Host = address.Scheme, address.Host, address.Host
+		return upstream.Client().Transport.RoundTrip(request)
+	})
+	front := httptest.NewServer(f.gateway)
+	defer front.Close()
+	clientCtx, disconnect := context.WithCancel(ctx)
+	defer disconnect()
+	request, err := http.NewRequestWithContext(clientCtx, http.MethodPost, front.URL+"/v1/responses",
+		strings.NewReader(`{"model":"fixture-public","stream":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Authorization", "Bearer "+studentKey)
+	request.Header.Set("X-Request-ID", "usage-json-baseline")
+	result := make(chan error, 1)
+	go func() {
+		response, err := front.Client().Do(request)
+		if err == nil {
+			_ = response.Body.Close()
+		}
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("upstream JSON prefix did not start")
+	}
+	disconnect()
+	<-result
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		var charged bool
+		err := f.db.QueryRowContext(ctx, `SELECT billing_state='charged' AND outcome='succeeded'
+			AND prompt_tokens=4415 AND completion_tokens=2326 AND total_tokens=6741
+			FROM gateway_calls WHERE request_id='usage-json-baseline'`).Scan(&charged)
+		if err == nil && charged {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("real JSON lost its baseline cancellation grace: charged=%t err=%v", charged, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+type slowCloseBody struct {
+	io.Reader
+	delay time.Duration
+}
+
+func (b *slowCloseBody) Close() error {
+	time.Sleep(b.delay)
+	return nil
+}
+
+func TestGatewayUsageTerminalWriteDoesNotWaitForBodyClosePostgres(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	f := newBeichenGatewayFixture(t, ctx)
+	seedIntegrityBeichenPrice(t, ctx, f)
+	const body = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_slow_close\",\"status\":\"completed\",\"model\":\"fixture-g3\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":1,\"cache_write_tokens\":0}}}}\n\n"
+	f.gateway.client.Transport = beichenGatewayTestTransport(func(r *http.Request) (*http.Response, error) {
+		_ = r.Body.Close()
+		return &http.Response{StatusCode: http.StatusOK,
+			Header: http.Header{"Content-Type": {"text/event-stream"}},
+			Body:   &slowCloseBody{Reader: strings.NewReader(body), delay: 700 * time.Millisecond}}, nil
+	})
+	request := usageGatewayRequest(ctx, "/v1/responses", "usage-slow-close", `{"model":"fixture-public","stream":true}`)
+	recorded := httptest.NewRecorder()
+	start := time.Now()
+	serveGatewayFixture(t, f.gateway, recorded, request, false)
+	elapsed := time.Since(start)
+	if elapsed >= 600*time.Millisecond {
+		t.Fatalf("terminal write waited for upstream Close: %s", elapsed)
+	}
+	var charged bool
+	err := f.db.QueryRowContext(ctx, `SELECT usage_state='reported' AND completion_tokens=2
+		FROM gateway_calls WHERE request_id='usage-slow-close'`).Scan(&charged)
+	if err != nil || !charged {
+		var state, reason, counters, category, message string
+		_ = f.db.QueryRowContext(ctx, `SELECT COALESCE(billing_state,''),COALESCE(usage_reason,''),
+			json_build_array(prompt_tokens,completion_tokens,total_tokens,credit_milli)::text,
+			COALESCE(error_category,''),COALESCE(error_message,'')
+			FROM gateway_calls WHERE request_id='usage-slow-close'`).Scan(&state, &reason, &counters, &category, &message)
+		t.Fatalf("usage was not persisted before slow Close finished: %t %v · %s %s %s %s %s", charged, err, state, reason, counters, category, message)
+	}
+	t.Logf("terminal usage persisted in %s while Close was still pending", elapsed)
+}
+
 func usageGatewayRequest(ctx context.Context, path, id, body string) *http.Request {
 	request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)).WithContext(ctx)
 	request.Header.Set("Content-Type", "application/json")

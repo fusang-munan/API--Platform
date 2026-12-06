@@ -79,3 +79,39 @@ func TestSocketReadBudgetStopsOversizedTailFrame(t *testing.T) {
 		t.Fatal("oversized tail frame was not stopped")
 	}
 }
+
+func TestSocketReadBudgetAllowsFrameExactlyAtLimit(t *testing.T) {
+	const maximum = 512 << 10
+	allowTail := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.output_text.delta","delta":"hi"}`))
+		<-allowTail
+		_ = conn.WriteMessage(websocket.TextMessage, bytes.Repeat([]byte("x"), maxUsageTailBytes))
+	}))
+	defer upstream.Close()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(upstream.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	budget := newSocketReadBudget()
+	frames := readSocketFrames(context.Background(), conn, maximum, budget)
+	if first := <-frames; first.err != nil {
+		t.Fatalf("prelude frame: %v", first.err)
+	}
+	budget.begin(maxUsageTailBytes)
+	close(allowTail)
+	select {
+	case frame := <-frames:
+		if frame.err != nil || len(frame.data) != maxUsageTailBytes {
+			t.Fatalf("exact-limit frame: bytes=%d err=%v", len(frame.data), frame.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("exact-limit frame was not accepted")
+	}
+}

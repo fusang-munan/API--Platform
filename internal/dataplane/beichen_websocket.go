@@ -741,6 +741,17 @@ func readSocketPayload(reader io.Reader, maximum int64, budget *socketReadBudget
 	for {
 		room := budget.room(maximum, len(data))
 		if room <= 0 {
+			var probe [1]byte
+			n, err := reader.Read(probe[:])
+			if n == 0 && errors.Is(err, io.EOF) {
+				return data, nil
+			}
+			if n > 0 {
+				return data, errSocketReadBudget
+			}
+			if err != nil && !errors.Is(err, io.EOF) {
+				return data, err
+			}
 			return data, errSocketReadBudget
 		}
 		n, err := reader.Read(buffer[:min(len(buffer), int(room))])

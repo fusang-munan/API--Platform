@@ -582,14 +582,19 @@ func TestGatewayIntegrityTerminalWriteReplayPostgres(t *testing.T) {
 	}
 	for _, id := range []string{requestID, secondID} {
 		var applied bool
-		err = f.db.QueryRowContext(ctx, `SELECT c.billing_state='charged' AND c.outcome='succeeded'
-			AND c.prompt_tokens=10 AND c.completion_tokens=2
-			AND m.charged_milli=2500 AND m.charged_count=2
-			AND NOT EXISTS (SELECT 1 FROM gateway_call_finalizations q WHERE q.call_id=c.id)
-			FROM gateway_calls c JOIN monthly_usage_cube m ON (c.api_key_id,c.model_id,c.month)=(m.api_key_id,m.model_id,m.month)
-			WHERE c.request_id=$1`, id).Scan(&applied)
+		err = f.db.QueryRowContext(ctx, `SELECT count(*)=1 AND count(*) FILTER (
+			WHERE c.billing_state='charged' AND c.outcome='succeeded'
+				AND c.prompt_tokens=10 AND c.completion_tokens=2 AND c.credit_milli=1250
+				AND NOT EXISTS (SELECT 1 FROM gateway_call_finalizations q WHERE q.call_id=c.id)
+		)=1 FROM gateway_calls c WHERE c.request_id=$1`, id).Scan(&applied)
 		if err != nil || !applied {
 			t.Fatalf("terminal replay did not settle %s exactly once: %t %v", id, applied, err)
 		}
+	}
+	var cubeCorrect bool
+	err = f.db.QueryRowContext(ctx, `SELECT count(*)=1 AND min(charged_milli)=2500 AND min(charged_count)=2
+		FROM monthly_usage_cube WHERE model_id=(SELECT model_id FROM gateway_calls WHERE request_id=$1)`, requestID).Scan(&cubeCorrect)
+	if err != nil || !cubeCorrect {
+		t.Fatalf("terminal replay changed the monthly debit: %t %v", cubeCorrect, err)
 	}
 }
