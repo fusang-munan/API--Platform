@@ -3,6 +3,7 @@ package beichen
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"slices"
 	"testing"
 	"time"
@@ -285,9 +286,15 @@ VALUES($1::uuid,$1::uuid::text,$2,gen_random_uuid(),gen_random_uuid(),$3,gen_ran
 				if row.ChargedCredits == nil || reportDecimal(row.ChargedCredits) != "2" ||
 					row.BaseCredits == nil || reportDecimal(row.BaseCredits) != "2" ||
 					row.ActualCost == nil || reportDecimal(row.ActualCost) != "0.02" ||
+					row.SchoolMultiplier == nil || *row.SchoolMultiplier != "1" || row.SchoolStatus != "charged" ||
 					row.Matched || row.DifferenceCredits != nil {
 					t.Fatalf("降级页丢失唯一校内调用金额: %+v", row)
 				}
+			}
+		case "pending":
+			if row.SchoolStatus != "pending" || row.ChargedCredits != nil ||
+				row.SchoolMultiplier == nil || *row.SchoolMultiplier != "1" {
+				t.Fatalf("降级页丢失待入账状态: %+v", row)
 			}
 		case "student-probe-conflict":
 			degradedConflict = true
@@ -375,23 +382,73 @@ func TestSameAccountReceiptOccupiesProbeRowPostgres(t *testing.T) {
 	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_provision_channels
  (credential_id,channel,key_fingerprint,discover_ids,upstream_user_id,checked_at)
  VALUES ($1,'Gemini',sha256('fixture'::bytea),true,13,clock_timestamp())`, key)
-	svc := New(db, nil)
-	probe := svc.BeginManualProbe(ctx, provider, key, revision, "occupied-row", "anthropic")
-	at := time.Now().UTC()
+	at := time.Now().UTC().Truncate(time.Microsecond)
 	newResponse, oldResponse := uuid.New(), uuid.New()
+	student, callID := uuid.New(), uuid.New()
+	execCatalogTestSQL(t, ctx, db, `INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at)
+ VALUES ($1,'占用学生','occupied@example.test','fixture','student',now(),now())`, student)
+	execCatalogTestSQL(t, ctx, db, `
+INSERT INTO gateway_calls(id,request_id,month,organization_id,project_id,user_id,api_key_id,model_id,provider_id,
+ organization_name,project_name,user_name,api_key_name,model_name,protocol,request_path,multiplier_milli,credit_milli,
+ created_at,sent_at,finalized_at,outcome,billing_state,beichen_state,beichen_credit_exact,beichen_dispatch_kind,
+ beichen_dispatch_credential_id,beichen_dispatch_model,beichen_receipt_response_id,beichen_receipt_api_key_id,
+ beichen_receipt_panel_revision,student_credits,actual_credits)
+VALUES($1::uuid,$1::uuid::text,$2,gen_random_uuid(),gen_random_uuid(),$3,gen_random_uuid(),gen_random_uuid(),$4,
+ 'School','Project','占用学生','Key','occupied-row','anthropic','/v1/messages',1000,4000,
+ $5,$5,$6,'succeeded','charged','charged',4,'beichen',$7,'occupied-row',$8,41,$9,4,4)`,
+		callID, usage.Month(at), student, provider, at, at.Add(2*time.Second), key, oldResponse, revision)
+	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_receipt_response_claims(response_id,first_call_id)
+ VALUES($1,$2)`, oldResponse, callID)
+
+	// Exercise the real receipt write before the archive worker. With no archive
+	// row yet, this path must not guess an account from the row number.
+	receipt := usage.BeichenReceipt{ResponseID: oldResponse, RowID: 31, APIKeyID: 41, Model: "occupied-row",
+		ActualCost: "0.04", OccurredAt: at}
+	if applied, err := usage.NewStore(db).ApplyBeichenReceipt(ctx, key, receipt); err != nil || applied {
+		t.Fatalf("receipt-first write failed: applied=%t, %v", applied, err)
+	}
+	var account *int64
+	if err := db.QueryRowContext(ctx, "SELECT upstream_user_id FROM beichen_call_receipts WHERE row_id=31").Scan(&account); err != nil ||
+		account != nil {
+		t.Fatalf("receipt-first write guessed an account: account=%v, %v", account, err)
+	}
+
+	// The archive for that response arrives later through the real page writer.
+	// Its transaction backfills the receipt account.
+	svc := New(db, nil)
+	lease := uuid.New()
+	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_usage_checkpoints
+ (credential_id,revision,upstream_key_id,upstream_user_id,page,previous_last_id,generation,lease_id,lease_until)
+ VALUES($1,$2,41,13,1,0,0,$3,clock_timestamp()+interval '1 minute')`, key, revision, lease)
+	zero := int64(0)
+	billingType := 0
+	archiveRow := receiptRow{ID: 31, UserID: 13, KeyID: 41, RequestID: "client:" + oldResponse.String(),
+		Model: "occupied-row", ActualCost: json.RawMessage("0.04"), Currency: "USD",
+		BillingType: &billingType, Input: &zero, Output: &zero, CacheRead: &zero, CacheWrite: &zero, CreatedAt: at}
+	archivePage := receiptPage{PageRows: []receiptPageRow{{Row: archiveRow, Valid: true}}}
+	archivePage.Data.Items = []receiptRow{archiveRow}
+	saved, err := svc.saveUsagePage(ctx, usageCheckpoint{credential: key, revision: revision, key: 41, owner: 13,
+		page: 1, lease: lease}, provider, websiteSessionVersion{}, archivePage, 1, 0, true)
+	if err != nil || !saved {
+		t.Fatalf("real archive page did not save: saved=%t, %v", saved, err)
+	}
+	if err := db.QueryRowContext(ctx, "SELECT upstream_user_id FROM beichen_call_receipts WHERE row_id=31").Scan(&account); err != nil ||
+		account == nil || *account != 13 {
+		t.Fatalf("late archive did not bind receipt account: account=%v, %v", account, err)
+	}
+
+	// The website can later reuse the row number for a different response.
+	// The already-bound student receipt must still reserve account 13 row 31.
+	execCatalogTestSQL(t, ctx, db, "DELETE FROM beichen_upstream_usage_rows WHERE upstream_user_id=13 AND row_id=31")
+	probe := svc.BeginManualProbe(ctx, provider, key, revision, "occupied-row", "anthropic")
 	svc.FinishProbeReceipt(ctx, probe, newResponse, 200, "")
 	insertLedgerArchive(t, ctx, db, provider, key, 13, 31, "occupied-row", at,
 		"client:"+newResponse.String(), ptr("0.04"))
-	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_call_receipts(row_id,call_id,credential_id,response_id,
- api_key_id,model,occurred_at,actual_cost,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,credits_booked,applied,
- upstream_user_id)
- VALUES(31,$1,$2,$3,41,'occupied-row',$4,0.04,0,0,0,0,4,false,13)`,
-		uuid.New(), key, oldResponse, at)
 	if err := svc.reconcileProbeExpenses(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var amount *string
-	err := db.QueryRowContext(ctx, `SELECT trim_scale(e.confirmed_actual_cost)::text FROM beichen_probe_expenses e
+	err = db.QueryRowContext(ctx, `SELECT trim_scale(e.confirmed_actual_cost)::text FROM beichen_probe_expenses e
  WHERE e.upstream_user_id=13 AND e.row_id=31`).Scan(&amount)
 	if err != sql.ErrNoRows || amount != nil {
 		t.Fatalf("同账号同官网行已有学生回执仍登记探活费: amount=%v, %v", amount, err)
@@ -402,12 +459,83 @@ func TestSameAccountReceiptOccupiesProbeRowPostgres(t *testing.T) {
 	}
 }
 
+func TestArchivedReceiptKeepsSameNumberOnAnotherChannelPostgres(t *testing.T) {
+	ctx, db, provider, _, keys := newActionsPostgres(t)
+	gemini, g3 := keys[0], keys[2]
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	student, callID, response := uuid.New(), uuid.New(), uuid.New()
+	execCatalogTestSQL(t, ctx, db, `INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at)
+ VALUES ($1,'跨渠道学生','cross-channel@example.test','fixture','student',now(),now())`, student)
+	execCatalogTestSQL(t, ctx, db, `
+INSERT INTO gateway_calls(id,request_id,month,organization_id,project_id,user_id,api_key_id,model_id,provider_id,
+ organization_name,project_name,user_name,api_key_name,model_name,protocol,request_path,multiplier_milli,credit_milli,
+ created_at,sent_at,finalized_at,outcome,billing_state,beichen_state,beichen_credit_exact,beichen_dispatch_kind,
+ beichen_dispatch_credential_id,beichen_dispatch_model,beichen_receipt_response_id,beichen_receipt_api_key_id,
+ student_credits,actual_credits)
+VALUES($1::uuid,$1::uuid::text,$2,gen_random_uuid(),gen_random_uuid(),$3,gen_random_uuid(),gen_random_uuid(),$4,
+ 'School','Project','跨渠道学生','Key','cross-channel','anthropic','/v1/messages',1000,2000,
+ $5,$5,$6,'succeeded','charged','charged',2,'beichen',$7,'cross-channel',$8,41,2,2)`,
+		callID, usage.Month(at), student, provider, at, at.Add(2*time.Second), g3, response)
+	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_receipt_response_claims(response_id,first_call_id)
+ VALUES($1,$2)`, response, callID)
+	insertLedgerArchiveChannel(t, ctx, db, provider, g3, "G3", 13, 32, "cross-channel", at,
+		"client:"+response.String(), ptr("0.02"))
+	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_call_receipts(row_id,call_id,credential_id,response_id,
+ api_key_id,model,occurred_at,actual_cost,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,credits_booked,applied,
+ upstream_user_id)
+ VALUES(32,$1,$2,$3,41,'cross-channel',$4,0.02,0,0,0,0,2,false,13)`,
+		uuid.New(), gemini, uuid.New(), at)
+	page, err := New(db, nil).ArchivedReceipts(ctx, provider, at.In(beijing).Format(dayLayout), "")
+	if err != nil || len(page.Items) != 1 {
+		t.Fatalf("cross-channel receipt page: %+v, %v", page, err)
+	}
+	row := page.Items[0]
+	if row.Category != archiveLocalCall || row.ChargedCredits == nil || reportDecimal(row.ChargedCredits) != "2" ||
+		row.BaseCredits == nil || reportDecimal(row.BaseCredits) != "2" ||
+		slices.Contains(row.ReasonCodes, "receipt_row_conflict") {
+		t.Fatalf("another channel's same row must not hide the G3 local debit: %+v", row)
+	}
+
+	// The same channel rule applies when the current archive row belongs to a
+	// probe rather than a student call.
+	svc := New(db, nil)
+	probeResponse, oldProbeReceipt := uuid.New(), uuid.New()
+	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_probe_usage(id,provider_id,credential_id,model,protocol,checked_at,
+ receipt_response_id,receipt_sent_at,receipt_finished_at,receipt_upstream_user_id,receipt_upstream_key_id,manual_diagnostic)
+ VALUES($1,$2,$3,'probe-cross-channel','anthropic',$4,$5,$4,$6,13,41,true)`,
+		uuid.New(), provider, g3, at, probeResponse, at.Add(2*time.Second))
+	insertLedgerArchiveChannel(t, ctx, db, provider, g3, "G3", 13, 33, "probe-cross-channel", at,
+		"client:"+probeResponse.String(), ptr("0.04"))
+	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_call_receipts(row_id,call_id,credential_id,response_id,
+ api_key_id,model,occurred_at,actual_cost,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,credits_booked,applied,
+ upstream_user_id)
+ VALUES(33,$1,$2,$3,41,'probe-cross-channel',$4,0.04,0,0,0,0,4,false,13)`,
+		uuid.New(), gemini, oldProbeReceipt, at)
+	if err := svc.reconcileProbeExpenses(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var probeAmount *string
+	if err := db.QueryRowContext(ctx, `SELECT trim_scale(u.actual_cost)::text FROM beichen_probe_expenses e
+ JOIN beichen_upstream_usage_rows u USING(upstream_user_id,row_id)
+ WHERE e.upstream_user_id=13 AND e.row_id=33`).Scan(&probeAmount); err != nil ||
+		probeAmount == nil || reportDecimal(probeAmount) != "0.04" {
+		t.Fatalf("跨渠道同号回执挡住了 G3 探活费用: amount=%v, %v", probeAmount, err)
+	}
+}
+
 func ptr(value string) *string { return &value }
 
 func insertLedgerArchive(t *testing.T, ctx context.Context, db *sql.DB, provider, key uuid.UUID,
 	account, row int64, model string, at time.Time, request any, cost *string) {
 	t.Helper()
+	insertLedgerArchiveChannel(t, ctx, db, provider, key, "Gemini", account, row, model, at, request, cost)
+}
+
+func insertLedgerArchiveChannel(t *testing.T, ctx context.Context, db *sql.DB, provider, key uuid.UUID,
+	channel string, account, row int64, model string, at time.Time, request any, cost *string) {
+	t.Helper()
 	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_upstream_usage_rows(upstream_user_id,row_id,upstream_key_id,
  provider_id,credential_id,channel,model,occurred_at,request_id,actual_cost,currency,billing_type,cost_details,input_tokens)
- VALUES($1,$2,41,$3,$4,'Gemini',$5,$6,$7,$8::text::numeric,'USD',0,'{}',0)`, account, row, provider, key, model, at, request, cost)
+ VALUES($1,$2,41,$3,$4,$5,$6,$7,$8,$9::text::numeric,'USD',0,'{}',0)`,
+		account, row, provider, key, channel, model, at, request, cost)
 }

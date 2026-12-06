@@ -40,7 +40,9 @@ const archiveEvidenceSQL = archivedMatchJoinsSQL + `
  ) same_call ON true
  LEFT JOIN beichen_call_receipts id_receipt ON id_receipt.response_id=flow.response_id
  LEFT JOIN beichen_call_receipts row_receipt ON row_receipt.row_id=u.row_id
-   AND row_receipt.upstream_user_id=u.upstream_user_id
+   AND row_receipt.upstream_user_id=u.upstream_user_id AND row_receipt.credential_id=u.credential_id
+   AND row_receipt.api_key_id=u.upstream_key_id AND lower(row_receipt.model)=lower(u.model)
+   AND row_receipt.occurred_at=u.occurred_at
  LEFT JOIN gateway_calls candidate_call ON candidate_call.id=COALESCE(same_call.id,id_receipt.call_id,claim.first_call_id)
  LEFT JOIN beichen_call_receipts call_receipt ON call_receipt.call_id=candidate_call.id
  LEFT JOIN beichen_pending_settlements task ON task.call_id=claimed_call.id

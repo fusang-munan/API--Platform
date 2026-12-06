@@ -67,7 +67,9 @@ WHERE p.receipt_response_id IS NOT NULL
   AND NOT EXISTS (SELECT 1 FROM gateway_calls c WHERE c.beichen_receipt_response_id=p.receipt_response_id)
   AND NOT EXISTS (SELECT 1 FROM beichen_call_receipts r
     WHERE r.response_id=p.receipt_response_id
-      OR (r.row_id=u.row_id AND r.credential_id=u.credential_id AND r.upstream_user_id=u.upstream_user_id))
+      OR (r.row_id=u.row_id AND r.credential_id=u.credential_id AND r.upstream_user_id=u.upstream_user_id
+        AND r.api_key_id=u.upstream_key_id AND lower(r.model)=lower(u.model)
+        AND r.occurred_at=u.occurred_at))
   AND NOT EXISTS (SELECT 1 FROM beichen_upstream_usage_rows other
     WHERE other.provider_id=u.provider_id AND other.upstream_key_id=u.upstream_key_id
       AND other.request_id=u.request_id AND lower(other.model)=lower(u.model)

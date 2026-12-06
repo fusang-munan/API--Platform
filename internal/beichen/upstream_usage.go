@@ -312,6 +312,9 @@ WHERE u.provider_id=excluded.provider_id AND u.upstream_key_id=excluded.upstream
 		if n != int64(len(items)) {
 			return false, errors.New("北辰历史流水归属冲突")
 		}
+		if err := backfillReceiptAccounts(ctx, tx); err != nil {
+			return false, err
+		}
 	}
 	if err := recordPageRows(ctx, tx, j.credential, pageStageArchive, j.page, data); err != nil {
 		return false, err
@@ -338,4 +341,20 @@ WHERE credential_id=$1 AND upstream_key_id=$6 AND revision=$7`,
 		return false, err
 	}
 	return true, tx.Commit()
+}
+
+// A receipt sweep may reach the website page before this archive worker. The
+// receipt then has no account yet, while the row number alone is not globally
+// unique. Once its response is archived, bind the receipt to that account in
+// the same archive transaction so later probe ownership checks are safe.
+func backfillReceiptAccounts(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+UPDATE beichen_call_receipts receipt SET upstream_user_id=archive.upstream_user_id
+FROM beichen_upstream_usage_rows archive
+WHERE receipt.upstream_user_id IS NULL
+  AND archive.row_id=receipt.row_id AND archive.credential_id=receipt.credential_id
+  AND archive.upstream_key_id=receipt.api_key_id AND archive.occurred_at=receipt.occurred_at
+  AND lower(archive.model)=lower(receipt.model)
+  AND archive.request_id='client:'||receipt.response_id::text`)
+	return err
 }
