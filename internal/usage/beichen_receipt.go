@@ -275,10 +275,18 @@ func applyVerifiedBeichenReceipt(ctx context.Context, tx *sql.Tx, callID uuid.UU
 	// row describe the same student debit.
 	result, err := tx.ExecContext(ctx, `INSERT INTO beichen_call_receipts
 		(row_id,call_id,credential_id,response_id,api_key_id,model,occurred_at,actual_cost,
-		 input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,credits_booked,applied)
-		SELECT $2,c.id,$3,$4,$5,CASE WHEN $13 THEN c.beichen_dispatch_model ELSE $6 END,$7,$8::numeric,$9,$10,$11,$12,
-		  COALESCE(c.actual_credits,c.beichen_credit_exact,0),false
-		FROM gateway_calls c WHERE c.id=$1 ON CONFLICT DO NOTHING`, callID, receipt.RowID, credentialID,
+		 input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,credits_booked,applied,upstream_user_id)
+		SELECT $2,c.id,$3,$4::uuid,$5,CASE WHEN $13 THEN c.beichen_dispatch_model ELSE $6 END,$7,$8::numeric,$9,$10,$11,$12,
+		  COALESCE(c.actual_credits,c.beichen_credit_exact,0),false,account.upstream_user_id
+		FROM gateway_calls c
+		LEFT JOIN LATERAL (
+		  SELECT u.upstream_user_id FROM beichen_upstream_usage_rows u
+		  WHERE u.row_id=$2 AND u.credential_id=$3 AND u.upstream_key_id=$5
+		    AND u.request_id='client:'||$4::uuid::text AND u.occurred_at=$7
+		    AND lower(u.model)=lower(CASE WHEN $13 THEN c.beichen_dispatch_model ELSE $6 END)
+		  ORDER BY u.upstream_user_id LIMIT 1
+		) account ON true
+		WHERE c.id=$1 ON CONFLICT DO NOTHING`, callID, receipt.RowID, credentialID,
 		receipt.ResponseID, receipt.APIKeyID, receipt.Model, receipt.OccurredAt, receipt.ActualCost,
 		receipt.InputTokens, receipt.OutputTokens, receipt.CacheReadTokens, receipt.CacheWriteTokens, taskState != "")
 	if err != nil {

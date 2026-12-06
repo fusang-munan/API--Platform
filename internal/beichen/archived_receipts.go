@@ -116,7 +116,7 @@ func (s *Service) ArchivedReceipts(ctx context.Context, provider uuid.UUID, day,
 // Page before diagnosing. The extra row exists only to detect the next page.
 const archivedReceiptEvidenceSQL = `
 SELECT u.occurred_at,u.model,CASE WHEN student.id IS NOT NULL THEN school.user_name END,
-       trim_scale(school.base)::text,trim_scale(school.multiplier)::text,trim_scale(school.charged)::text,
+       trim_scale(school.base)::text,school.multiplier::text,trim_scale(school.charged)::text,
        trim_scale(debit.actual)::text,
        CASE WHEN verdict.category='verified' THEN trim_scale(school.charged-debit.actual*100)::text END,
        verdict.category='verified',u.row_id,u.upstream_user_id,u.upstream_key_id,verdict.category,
@@ -155,14 +155,28 @@ LEFT JOIN users student ON student.id=school.user_id AND student.role='student'
 ORDER BY u.occurred_at DESC,u.row_id DESC,u.upstream_user_id DESC`
 
 const archivedReceiptLegacySQL = `
-SELECT u.occurred_at,u.model,CASE WHEN student.id IS NOT NULL THEN c.user_name END,
-       CASE WHEN c.pricing_detail->>'amount_source' IS DISTINCT FROM 'insufficient_evidence_closed'
-         THEN trim_scale(coalesce(c.beichen_base_credits,` + recordedDetailBaseSQL + `))::text END,
-       CASE WHEN c.id IS NOT NULL THEN coalesce(c.beichen_school_multiplier,1)::text END,
-       trim_scale(c.beichen_credit_exact)::text,trim_scale(debit.actual)::text,
+SELECT u.occurred_at,u.model,CASE WHEN student.id IS NOT NULL THEN local.user_name END,
+       CASE WHEN local.pricing_detail->>'amount_source' IS DISTINCT FROM 'insufficient_evidence_closed'
+         THEN trim_scale(coalesce(local.beichen_base_credits,` + recordedLocalDetailBaseSQL + `,
+           CASE WHEN local.beichen_state='charged' THEN
+             coalesce(local.actual_credits,CASE WHEN local.student_cap_milli IS NULL THEN local.beichen_credit_exact END)
+               / NULLIF(coalesce(local.beichen_school_multiplier,1),0)
+           END))::text END,
+       CASE WHEN local.id IS NOT NULL THEN coalesce(local.beichen_school_multiplier,1)::text END,
+       CASE WHEN local.beichen_state='charged' THEN
+         trim_scale(coalesce(local.student_credits,local.beichen_credit_exact,
+           CASE WHEN local.billing_state='charged' THEN local.credit_milli*0.001::numeric END))::text
+       END,trim_scale(debit.actual)::text,
        NULL::text,false,
-       u.row_id,u.upstream_user_id,u.upstream_key_id,''::text,''::text,'[]'::jsonb,NULL::text,NULL::text,false` + archivedMatchesSQL + `
- LEFT JOIN users student ON student.id=c.user_id AND student.role='student'
+       u.row_id,u.upstream_user_id,u.upstream_key_id,''::text,
+       CASE WHEN local.id IS NULL THEN ''
+            WHEN local.pricing_detail->>'amount_source'='insufficient_evidence_closed' THEN 'closed_without_evidence'
+            WHEN local.beichen_state='pending_review' THEN 'pending'
+            WHEN local.beichen_state='charged' THEN 'charged'
+            ELSE 'unknown' END,
+       '[]'::jsonb,NULL::text,NULL::text,false` + archivedMatchesSQL + `
+ LEFT JOIN gateway_calls local ON local.id=COALESCE(c.id,claimed_call.id)
+ LEFT JOIN users student ON student.id=local.user_id AND student.role='student'
  CROSS JOIN LATERAL (SELECT ` + archivedDebitSQL + ` AS actual) debit` + archivedDaySQL + `
  AND (u.occurred_at,u.row_id,u.upstream_user_id) < ($4,$5,$6)
  ORDER BY u.occurred_at DESC,u.row_id DESC,u.upstream_user_id DESC LIMIT $7`

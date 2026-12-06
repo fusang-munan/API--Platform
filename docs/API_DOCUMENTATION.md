@@ -622,7 +622,7 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 逐笔对账的 `day` 默认为北京时间当天。第一页省略 `cursor`，后续传入上页的 `data.next_cursor`，保持同一供应商和日期。每页最多 50 行，以流水发生时间倒序排列。最后一页的游标为 `null`。游标错用到其他账日或供应商、游标内容错误及日期格式错误均返回 400。每行含 `occurred_at`、`model`、`upstream_user_id`、`row_id`、`website_key_id`、`matched`、`student_name`、`base_credits`、`school_multiplier`、`charged_credits`、`actual_cost` 和 `difference_credits`。两个归档行键为十进制字符串。
 
-精确身份已定位时可以读取原校内账务，`matched` 表示已核实正式学生回执关联。`category` 使用下述未关联分类，另外有 `verified` 和 `school_probe`。`school_status` 为 `charged`、`pending`、`closed_without_evidence`、`school_probe` 或 `unknown`。当笔缺项和本地结算原因通过 `reason_codes` 与 `settlement_reason` 返回。已核实探活流水带 `probe_id`。当前实扣与初次确认值不同会标 `probe_cost_corrected`。金额和积分用十进制字符串表示，缺少依据返回 `null`，确认零值返回 `"0"`。两侧扣款金额都已确认且 `matched=true` 时，差额等于学校已扣积分减去北辰余额实扣乘 100。此查询只读账本。诊断不可用时保留各侧已知金额和北辰实扣，`matched=false`，类别、匹配状态和差额留待恢复后核对。
+精确身份已定位时可以读取原校内账务，`matched` 表示已核实正式学生回执关联。`category` 使用下述未关联分类，另外有 `verified` 和 `school_probe`。`school_status` 为 `charged`、`pending`、`closed_without_evidence`、`school_probe` 或 `unknown`。当笔缺项和本地结算原因通过 `reason_codes` 与 `settlement_reason` 返回。已核实探活流水带 `probe_id`。当前实扣与初次确认值不同会标 `probe_cost_corrected`。金额和积分用十进制字符串表示，缺少依据返回 `null`，确认零值返回 `"0"`。两侧扣款金额都已确认且 `matched=true` 时，差额等于学校已扣积分减去北辰余额实扣乘 100。此查询只读账本。诊断不可用时仍从唯一匹配的校内调用保留已扣积分和基础积分，同时保留各侧北辰实扣；`matched=false`，类别、匹配状态和差额留待恢复后核对。
 
 按凭据的旧价格请求包含 `credential_id`、`model`、`mode`。设置 `manual` 时同时提供 `rates`，其中 `input`、`output` 必填，`cache_read`、`cache_write` 可空，四项均以百万分之一校内积分/百万 Token 表示。恢复 `follow` 时省略 `rates`。教师页按模型统一定价使用下面的新接口，其请求直接使用积分十进制字符串，不能混用单位。新调用的教师基础价参与正式扣费，再应用请求发出时保存的学校系数；已入账调用保持原金额。
 
