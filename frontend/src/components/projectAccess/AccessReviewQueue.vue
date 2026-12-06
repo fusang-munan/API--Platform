@@ -62,7 +62,7 @@ function selfKey(row: AccessReview) {
 
 function rowIssue(row: AccessReview) {
   if (selfKey(row)) return !isPendingReview(row) ? '本人 Key，请用学生身份管理。' : `${selfReviewReason}。`
-  if (row.type === 'model' && row.reviewed_role === 'mentor' && row.reviewed_by === row.student_id) return '本人以导师身份审批'
+  if (row.type === 'model' && row.reviewed_role === 'mentor' && row.reviewed_by === row.student_id) return '本人以项目导师身份审批'
   if (row.type === 'model' && isPendingReview(row)) {
     if (row.needs_reassignment && row.allowed_actions.includes('reassign')) return '原项目导师指派已失效。'
     return modelReviewReason(row)

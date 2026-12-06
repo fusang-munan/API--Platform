@@ -364,7 +364,7 @@ describe('独立模型申请记录', () => {
     expect(page.text()).toContain('我的模型申请')
     expect(page.text()).toContain('待项目导师审核')
     expect(page.text()).toContain('已批准')
-    expect(page.text()).toContain('本人以导师身份审批')
+    expect(page.text()).toContain('本人以项目导师身份审批')
     expect(page.text()).toContain('需要重新指派审核项目导师')
     expect(page.text()).toContain('批准前需要有效的项目成员资格')
     expect(page.text()).toContain('同意使用')

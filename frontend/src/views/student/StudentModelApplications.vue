@@ -132,7 +132,7 @@ onBeforeUnmount(() => {
         </header>
         <p v-if="item.needs_reassignment" class="muted">需要重新指派审核项目导师。</p>
         <p v-if="item.approval_blocked_reason" class="muted">{{ blockedLabels[item.approval_blocked_reason] ?? '当前无法批准，请联系项目导师。' }}</p>
-        <p v-if="item.reviewed_role === 'mentor' && item.student_id && item.reviewed_by === item.student_id" class="muted">本人以导师身份审批</p>
+        <p v-if="item.reviewed_role === 'mentor' && item.student_id && item.reviewed_by === item.student_id" class="muted">本人以项目导师身份审批</p>
         <details>
           <summary>申请详情</summary>
           <p class="muted">

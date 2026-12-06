@@ -27,8 +27,8 @@ const actorRoles = { student: '学生', mentor: '项目导师', teacher: '导师
 function actorIdentity(row: ProjectAccessAudit) {
   if (!row.actor_role) return ''
   if (row.actor_role === 'mentor' && row.actor_user_id === row.student_id && row.subject_type === 'model_application') {
-    if (row.action === 'reassigned') return '本人以导师身份改派'
-    if (row.action === 'approved' || row.action === 'rejected') return '本人以导师身份审批'
+    if (row.action === 'reassigned') return '本人以项目导师身份改派'
+    if (row.action === 'approved' || row.action === 'rejected') return '本人以项目导师身份审批'
   }
   return actorRoles[row.actor_role]
 }

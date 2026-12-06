@@ -280,7 +280,7 @@ onBeforeUnmount(() => { revision += 1 })
             <div v-if="detail.type === 'model' && detail.reviewed_at"><dt>审核时间</dt><dd>{{ fullTime(detail.reviewed_at) }}</dd></div>
             <div v-if="detail.type === 'model' && detail.reviewed_role">
               <dt>审批身份</dt>
-              <dd>{{ detail.reviewed_role === 'teacher' ? '导师' : detail.reviewed_by === detail.student_id ? '本人以导师身份审批' : '项目导师' }}</dd>
+              <dd>{{ detail.reviewed_role === 'teacher' ? '导师' : detail.reviewed_by === detail.student_id ? '本人以项目导师身份审批' : '项目导师' }}</dd>
             </div>
             <div v-if="detail.type === 'model' && detail.decision_note"><dt>审核意见</dt><dd>{{ detail.decision_note }}</dd></div>
             <div v-if="detail.type === 'key' && detail.key_prefix"><dt>Key 前缀</dt><dd>{{ detail.key_prefix }}…</dd></div>

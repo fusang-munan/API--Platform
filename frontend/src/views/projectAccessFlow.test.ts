@@ -300,10 +300,10 @@ describe('B1 项目申请与授权', () => {
     ])
     await button(page, '历史记录').trigger('click')
     await flushPromises()
-    expect(page.get('.queue-row').text()).toContain('本人以导师身份审批')
+    expect(page.get('.queue-row').text()).toContain('本人以项目导师身份审批')
     await button(page, '查看详情').trigger('click')
     await flushPromises()
-    expect(page.get('[role="dialog"]').text()).toContain('本人以导师身份审批')
+    expect(page.get('[role="dialog"]').text()).toContain('本人以项目导师身份审批')
   })
 
   it('导师给没有 Key 的成员调额，本人可查看授权，历史月份只读', async () => {
@@ -372,7 +372,7 @@ describe('B1 项目申请与授权', () => {
     await button(page, '权限审计').trigger('click')
     await flushPromises()
     expect(page.get('.audit-list').text()).toContain('更换负责导师')
-    expect(page.get('.audit-list').text()).toContain('本人以导师身份审批')
+    expect(page.get('.audit-list').text()).toContain('本人以项目导师身份审批')
     await button(page, '历史授权回填').trigger('click')
     await flushPromises()
     expect(page.text()).toContain('暂无历史授权回填记录')
