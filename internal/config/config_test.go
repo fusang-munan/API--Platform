@@ -135,6 +135,7 @@ func TestLoadBeichenProbeDailyLimit(t *testing.T) {
 func TestLoadParsesBootstrapTestAccounts(t *testing.T) {
 	setValidEnvironment(t)
 	t.Setenv("APP_ENV", "test")
+	t.Setenv("ALLOW_TEST_ACCOUNT_BOOTSTRAP", "1")
 	t.Setenv("TEST_STUDENT_1_NAME", " Student One ")
 	t.Setenv("TEST_STUDENT_1_EMAIL", " STUDENT.ONE@EXAMPLE.COM ")
 	t.Setenv("TEST_STUDENT_1_PASSWORD", "student-password-one")
@@ -162,6 +163,7 @@ func TestLoadParsesBootstrapTestAccounts(t *testing.T) {
 func TestLoadRejectsPartialBootstrapTestAccount(t *testing.T) {
 	setValidEnvironment(t)
 	t.Setenv("APP_ENV", "test")
+	t.Setenv("ALLOW_TEST_ACCOUNT_BOOTSTRAP", "1")
 	t.Setenv("TEST_STUDENT_1_EMAIL", "student.one@example.com")
 
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "TEST_STUDENT_1") {
@@ -172,6 +174,7 @@ func TestLoadRejectsPartialBootstrapTestAccount(t *testing.T) {
 func TestLoadRejectsDuplicateBootstrapTestAccountEmail(t *testing.T) {
 	setValidEnvironment(t)
 	t.Setenv("APP_ENV", "local")
+	t.Setenv("ALLOW_TEST_ACCOUNT_BOOTSTRAP", "1")
 	t.Setenv("TEST_STUDENT_1_NAME", "Student One")
 	t.Setenv("TEST_STUDENT_1_EMAIL", "shared@example.com")
 	t.Setenv("TEST_STUDENT_1_PASSWORD", "student-password-one")
@@ -195,8 +198,10 @@ func TestLoadGatesBootstrapTestAccounts(t *testing.T) {
 		{name: "legacy prd", legacyEnv: "prd", production: true},
 		{name: "default environment"},
 		{name: "development alone", appEnv: "development"},
-		{name: "local", appEnv: "local", allowed: true},
-		{name: "legacy test", legacyEnv: "test", allowed: true},
+		{name: "local alone", appEnv: "local"},
+		{name: "legacy test alone", legacyEnv: "test"},
+		{name: "local with opt-in", appEnv: "local", optIn: "1", allowed: true},
+		{name: "legacy test with opt-in", legacyEnv: "test", optIn: "1", allowed: true},
 		{name: "explicit opt-in", appEnv: "development", optIn: "1", allowed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

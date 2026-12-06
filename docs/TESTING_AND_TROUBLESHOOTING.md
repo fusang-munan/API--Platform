@@ -278,7 +278,7 @@ PostgreSQL 和 Redis 按设计不映射宿主机端口，不能再用 `Test-NetC
 
 #### 本机启用测试账号
 
-先确认 Compose 指向隔离数据库。将 `APP_ENV` 设为 `local` 或 `test`，给需要的学生和导师槽位各填写完整的 `NAME`、`EMAIL`、`PASSWORD`。Windows 本地 Compose 由 `scripts/compose.ps1` 注入配置，Linux 可用 `scripts/init-local-env.sh` 初始化样例。其他非生产环境可用 `ALLOW_TEST_ACCOUNT_BOOTSTRAP=1` 显式启用。已有同邮箱的学生或导师账号保留原来的状态和密码。仓库中依赖样例账号的 Shell 联调脚本只用于隔离环境。
+先确认 Compose 指向隔离数据库，将 `ALLOW_TEST_ACCOUNT_BOOTSTRAP` 明确设为 `1`，再给需要的学生和导师槽位各填写完整的 `NAME`、`EMAIL`、`PASSWORD`。仅设置 `APP_ENV=local` 或 `test` 会忽略这些槽位并输出脱敏警告。共享 Compose 不传测试变量，Windows 的 `scripts/compose.ps1` 和 Linux 的 `scripts/compose-local.sh` 只在开关为 `1` 时叠加 `compose.test-accounts.yaml`。Linux 可用 `scripts/init-local-env.sh` 初始化样例，该脚本默认写 `ALLOW_TEST_ACCOUNT_BOOTSTRAP=0`。已有同邮箱的学生或导师账号保留原来的状态和密码。仓库中依赖样例账号的 Shell 联调脚本只用于隔离环境。
 
 ### 2.3 数据库初始化
 
@@ -331,7 +331,7 @@ Vercel 项目必须将 Root Directory 设置为 `frontend`。前端部署完成�
 1. 先发布含停用命令的镜像并确认健康检查和 0102 迁移通过。管理员在服务器侧核实旧槽位使用的邮箱，仅记录必要的标识，再清理 Doppler `nebula-api/prd`、学校实例 `.env.local` 及启动器中遗留的 `TEST_STUDENT_*`、`TEST_MENTOR_*`、`ALLOW_TEST_ACCOUNT_BOOTSTRAP`。学校实例沿用经核实的入口配置。重启后检查就绪，确认测试账号没有新增、旧账号状态没有恢复。若直接启动的后端仍收到旧测试变量，日志会报 `test account bootstrap configuration ignored in this environment`。
 2. 按[发布与恢复](#发布与恢复)先保存可用的 PostgreSQL 恢复点。在部署目录建立受权限保护的盘点报告。先用精确邮箱确认 UUID，也可直接提供已核实的 UUID。默认模式用只读事务，报告包含账号与档案状态、每张相关表的行数、当前 Key 和模型授权记录、待审申请以及受影响项目。邮箱按登录规则去空格和忽略大小写后精确比较。若数据库返回找不到账号，核对服务器实例和完整邮箱。姓名只用于人工确认。
 3. 对 `project_handoff` 中仍启用的项目，核对 `other_active_mentors`。多账号退役时要按整个目标集合核实替代人。可先用「项目管理 → 添加项目导师」指派一位有效导师，再把真实学生的待审 Key 和模型申请显式改派。若项目已无合资格导师，教师可带原因处理已提交的 Key 和模型申请。新申请仍需要有效项目导师，Key 初审需有独立于申请人的导师。教师可授予符合条件的真实学生导师身份，再给该项目添加指派。历史审核人保留在申请详情和改派审计内。
-4. 逐个用确认后的 UUID 执行 `--apply`，保存 JSON 报告。操作停用用户、学生档案和导师档案，递增 `auth_version`（服务校验会话时使用的版本号）并写入停用审计。现有登录挑战、访问令牌和刷新会话随即失效，SSE 在下次权限检查时断开。Redis 条目按原期限到期。网关拒绝该账号的 Key 发起新调用，旧调用可按原归属结算。原 Key、指派、申请、授权、账月额度和调用审计保留。查看 `open_records` 可核对仍登记为活动的 Key 和未撤销授权，停用账号的网关访问资格已被拦截。需要额外撤销凭据、终结待办或调整额度时，按原业务状态规则操作，并保留已扣、在途和待核金额。
+4. 逐个用确认后的 UUID 执行 `--apply`，保存 JSON 报告。默认命令在任一启用项目将失去最后一位有效导师时拒绝执行。`projects_without_mentor_after_retirement` 会先列出项目；优先补指派接手导师。只有明确接受暂时无法接收新 Key 和模型申请时才可加 `--force`，报告和审计都会保存这个项目集合。操作停用用户、学生档案和导师档案，递增 `auth_version`（服务校验会话时使用的版本号）并写入停用审计。现有登录挑战、访问令牌和刷新会话随即失效，SSE 在下次权限检查时断开。Redis 条目按原期限到期。网关拒绝该账号的 Key 发起新调用，旧调用可按原归属结算。原 Key、指派、申请、授权、账月额度和调用审计保留。查看 `open_records` 及 `quota_adjustments` 可核对活动 Key、未撤销授权，以及操作者、成员和名下 Key 三个维度的调额审计。需要额外撤销凭据、终结待办或调整额度时，按原业务状态规则操作，并保留已扣、在途和待核金额。
 5. 再执行同一 UUID 的只读盘点，核对 `after.status` 和已有档案为 `disabled`、历史引用数量仍可解释、停用审计已增加一条。重复执行 `--apply` 应返回 `changed: false`，会话版本和审计数量保持一致。在教师项目导师候选、学生申请下拉框和待审队列复核结果，并使用真实教师账号查看历史申请和账单。若盘点失败显示缺少数据库结构，先核对容器版本和正式迁移。遇到提交结果未知时，先查账号状态及审计再重跑。
 
 Cloudflare 生产部署的示例命令如下。学校服务器可在其部署目录把 `compose` 数组替换为 `compose=(bash scripts/compose-local.sh)`，命令从当前运行容器读取数据库连接。
@@ -347,8 +347,9 @@ umask 077
 ```
 
 `confirmed_email` 和 `confirmed_uuid` 由管理员在执行各步前按盘点结果设置。默认报告中的 `references` 汇总指向用户的外键及主要间接记录。同一张表的一行即使多次引用该用户，也只计一次。`project_handoff` 单独统计对其他学生的明确待审指派，也列出该导师的项目指派供核对。
+`quota_adjustments` 同时显示该账号作为操作者、成员和名下 Key 三个维度的调额审计数量。若 `projects_without_mentor_after_retirement` 非空，先补指派导师后重跑。明确决定接受新申请暂时受阻时，才在 `--apply` 后追加 `--force`，并保存包含 `forced: true` 和项目列表的报告。
 
-**可选 0101。** 若此次只处理仓库本地样例，可在逐个盘点后显式执行 0101。它要求邮箱和姓名严格成对匹配 `student@megaflow / Test Student`、`mentor@megaflow / Test Mentor`，且用户为学生角色并具备对应的本地档案形态。导师样例要求导师档案有授予时间且无教师授予人。含其他邮箱、相似姓名或档案形态不符的测试账号由精确 UUID 命令处理。标准迁移器只建 0102 审计设施，0101 放在可选目录，零匹配时数据零变更。以下数据库命令由具备运维权限的管理员执行。
+**可选 0101。** 若此次只处理仓库本地样例，可在逐个盘点后显式执行 0101。它要求邮箱和姓名严格成对匹配 `student@megaflow / Test Student`、`mentor@megaflow / Test Mentor`，且用户为学生角色并具备对应的本地档案形态。导师样例要求导师档案有授予时间且无教师授予人。若样例是某个启用项目唯一导师，0101 会按同一安全条件拒绝，先补指派接手导师或改用带明确警告的精确命令。含其他邮箱、相似姓名或档案形态不符的测试账号由精确 UUID 命令处理。标准迁移器只建 0102 审计设施，0101 放在可选目录，零匹配时数据零变更。以下数据库命令由具备运维权限的管理员执行。
 
 ```bash
 psql_in_db() {
@@ -369,8 +370,8 @@ SQL
 **隔离回归。** `NEBULA_TEST_POSTGRES` 指向专用本地测试库，HTTP 测试另外设置独占的 `NEBULA_TEST_REDIS`。用例覆盖生产变量优先级、停用前后引用、重复执行、恢复冲突、0101 严格匹配、失效会话、候选过滤和单导师项目的接续。
 
 ```bash
-go test ./internal/config ./internal/controlplane -run 'Test(Load.*BootstrapTestAccounts|BootstrapTestAccounts)'
-go test ./cmd/retire-test-accounts ./internal/infrastructure/db ./internal/api/http -run 'Test(RetirementCommand|OptionalTestAccountRetirement|RetiredTestAccount)' -v
+go test ./internal/config ./internal/controlplane ./scripts -run 'Test(Load.*BootstrapTestAccounts|BootstrapTestAccounts|AccountsOnlyLoadExplicitLocalOptIn)'
+go test ./cmd/server ./cmd/retire-test-accounts ./internal/infrastructure/db ./internal/api/http -run 'Test(BackendTestAccountBootstrap|RetirementCommand|OptionalTestAccountRetirement|RetiredTestAccount)' -v
 cd frontend && npm run typecheck && npm test -- projectAccessFlow
 ```
 
@@ -1011,7 +1012,7 @@ ORDER BY j.channel;
 | 验证码提示无效或锁定 | code 过期、用途不一致、失败次数超过上限 | 重新发送对应用途验证码，等待锁定过期 | 核对 email 规范化结果、purpose、TTL 和 Redis key TTL |
 | 注册提示邮箱已存在 | `users.email` 使用 citext 唯一，大小写视为相同 | 使用登录/重置密码，不要重复注册 | 用脱敏邮箱查询用户状态；检查是否 `disabled` |
 | 登录一直 401 | 密码错误、账户禁用、JWT 配置变化 | 重置密码或由老师恢复账户；重新登录 | 不区分“邮箱不存在”和“密码错误”；检查服务端 request ID |
-| Doppler 中学生/导师测试账号仍登录 401 | 同邮箱用户在引入 bootstrap 前已经存在，启动初始化按幂等契约不会覆盖其密码或状态 | 使用现有密码登录，或通过正式重置密码流程同步到目标密码；不要直接改 `password_hash` | 只核对用户是否存在、角色和状态，不输出邮箱全文或密码；新邮箱应在首次部署后创建为 `active` |
+| 生产旧测试账号仍可登录或出现在候选中 | 新版本停止自动创建，但存量账号需要显式停用 | 先发布新版本，再按精确邮箱或 UUID 干跑并执行停用；具体见[安全收口旧测试账号](#安全收口旧测试账号) | 核对账号、档案和停用审计均已更新；不要按姓名批量停用 |
 | Refresh 突然全部失效 | token 被轮换后重用，session family 被撤销 | 清除 Cookie 后重新登录 | 检查是否多标签页并发 refresh；确认 Redis 未被清空 |
 | 浏览器没有 refresh Cookie | 非 HTTPS 环境却设置 Secure，或跨站 Cookie 被阻止 | 本地环境关闭 Secure；生产使用 HTTPS 同源 | 检查 Set-Cookie、SameSite、Path 和浏览器存储策略 |
 | SSE 连接 401 | 浏览器 EventSource 无法附加 Authorization Header | 使用 fetch streaming 并携带 Bearer token | 检查请求 Header；禁止把 token 放在 URL |
@@ -1071,7 +1072,7 @@ ORDER BY j.channel;
 | `migrate` exited (1) | PostgreSQL 未就绪、凭据不匹配、`citext`/Ent schema 创建失败 | 修正本地 DSN或数据库权限后重建一次性 service | `.\scripts\compose.ps1 logs --tail 100 migrate`；确认目标是 Docker 本地卷 |
 | `backend` 不启动 | migrate 未成功、Redis 不健康或 Doppler 必填配置错误 | 先恢复依赖，再重新 `up -d` backend | 按 postgres -> redis -> migrate -> backend 顺序查看 `ps` 和日志 |
 | `maintenance` 一直处于 `health: starting` 或 unhealthy | 分钟恢复或小时维护未在本进程启动后成功、最近有错误，或两项心跳超过各自时限 | 分别修复分钟与小时任务；容器健康同时核对两项状态 | 检查 `maintenance_state` 的两行 `last_success_at`、`last_error`，再运行 `go test ./internal/usage -run 'TestMaintenance' -count=1 -v` |
-| backend 报测试账号配置或角色冲突 | 某组 `TEST_*_{NAME,EMAIL,PASSWORD}` 未成套填写、格式不合法，或该邮箱已属于另一角色 | 补齐 Doppler 三元组或使用角色正确且唯一的测试邮箱；禁止修改既有用户角色 | 根据错误中的变量前缀或通用角色冲突定位，不打印 Secret；生产必须配置三组学生和三组导师 |
+| 本机没有创建测试账号，日志出现 ignored 警告 | 只设置了 `APP_ENV=local/test` 或测试槽位，没有显式开关；生产也会忽略 | 隔离本机把 `ALLOW_TEST_ACCOUNT_BOOTSTRAP` 设为 `1` 并通过本地 Compose 启动；生产保持关闭 | 运行 `go test ./internal/config ./scripts -run 'Test(LoadGatesBootstrapTestAccounts|TestAccountsOnlyLoadExplicitLocalOptIn)'`；不要从生产数据库复制账号 |
 | `/health/live` 成功但 `/health/ready` 503 | PostgreSQL、Redis、数据库迁移校验或停机流程未达到就绪条件 | 核对故障依赖与迁移记录 | 根据 `checks` 或后台停机日志定位 |
 | 公网 API 返回 Cloudflare `530`，Tunnel 控制台显示 `Active replicas: 0 / Down`，浏览器同时报告 CORS 缺少 `Access-Control-Allow-Origin` | backend 正常但 cloudflared 到 Cloudflare edge 的长连接不可达；CORS 报错只是 530 页面没有业务 CORS Header 的二次表现 | 恢复服务器到 Cloudflare edge 的直连网络；发布同时验证 readiness、发布标识和不带 Key 的 `/v1/models` 标准 401 | 检查 cloudflared 日志和两个公网响应；不得把 `Registered tunnel connection` 或健康页 200 单独当成业务可用 |
 | 8080 端口被占用 | 本机其他程序已监听 `127.0.0.1:8080` | 停止冲突程序；端口契约变更需同步 Compose 和文档 | `Get-NetTCPConnection -LocalPort 8080 -State Listen` |

@@ -9,4 +9,4 @@ WITH targets AS MATERIALIZED (
   )
   ORDER BY u.id FOR NO KEY UPDATE OF u
 )
-SELECT id AS user_id, retire_test_account(id, '0101') AS audit_auth_version FROM targets;
+SELECT id AS user_id, retire_test_account(id, '0101', false) AS audit_auth_version FROM targets;

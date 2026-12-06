@@ -250,7 +250,7 @@ func productionEnv(env string) bool {
 
 func (c *Config) loadBootstrapTestAccounts() error {
 	optIn := value("ALLOW_TEST_ACCOUNT_BOOTSTRAP", "") == "1"
-	allowed := c.AppEnv != "production" && (c.AppEnv == "local" || c.AppEnv == "test" || optIn)
+	allowed := c.AppEnv != "production" && optIn
 	ignored := optIn && !allowed
 	emails := make(map[string]string, 6)
 	for _, role := range []string{"STUDENT", "MENTOR"} {

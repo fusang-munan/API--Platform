@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,6 +23,7 @@ type options struct {
 	email string
 	id    uuid.UUID
 	apply bool
+	force bool
 }
 
 func parseOptions(args []string, diagnostics io.Writer) (options, error) {
@@ -31,6 +33,7 @@ func parseOptions(args []string, diagnostics io.Writer) (options, error) {
 	id := flags.String("user-id", "", "exact account UUID")
 	apply := flags.Bool("apply", false, "disable the account and its profiles, and invalidate old sessions")
 	dryRun := flags.Bool("dry-run", false, "read-only report (default)")
+	force := flags.Bool("force", false, "allow retirement that leaves active projects without a mentor; the projects are recorded in the audit")
 	if err := flags.Parse(args); err != nil {
 		return options{}, err
 	}
@@ -40,7 +43,10 @@ func parseOptions(args []string, diagnostics io.Writer) (options, error) {
 	if *apply && *dryRun {
 		return options{}, errors.New("--apply and --dry-run are mutually exclusive")
 	}
-	target := options{apply: *apply}
+	if *force && !*apply {
+		return options{}, errors.New("--force requires --apply")
+	}
+	target := options{apply: *apply, force: *force}
 	if *email != "" {
 		var err error
 		target.email, err = controlplane.NormalizeEmail(*email)
@@ -69,15 +75,23 @@ type accountState struct {
 }
 
 type report struct {
-	Mode             string           `json:"mode"`
-	Before           accountState     `json:"before"`
-	After            accountState     `json:"after"`
-	References       map[string]int64 `json:"references"`
-	OpenRecords      openRecords      `json:"open_records"`
-	ProjectHandoff   []projectHandoff `json:"project_handoff"`
-	Changed          bool             `json:"changed"`
-	AuditAuthVersion *int64           `json:"audit_auth_version,omitempty"`
-	Sessions         string           `json:"sessions"`
+	Mode                  string                    `json:"mode"`
+	Before                accountState              `json:"before"`
+	After                 accountState              `json:"after"`
+	References            map[string]int64          `json:"references"`
+	QuotaAdjustments      quotaAdjustmentReferences `json:"quota_adjustments"`
+	OpenRecords           openRecords               `json:"open_records"`
+	ProjectHandoff        []projectHandoff          `json:"project_handoff"`
+	ProjectsWithoutMentor []blockedProject          `json:"projects_without_mentor_after_retirement"`
+	Changed               bool                      `json:"changed"`
+	Forced                bool                      `json:"forced"`
+	AuditAuthVersion      *int64                    `json:"audit_auth_version,omitempty"`
+	Sessions              string                    `json:"sessions"`
+}
+
+type blockedProject struct {
+	ID   uuid.UUID `json:"id"`
+	Name string    `json:"name"`
 }
 
 func main() {
@@ -130,6 +144,9 @@ func retire(ctx context.Context, database *sql.DB, target options) (report, erro
 	if target.apply {
 		txOptions = nil
 		result.Mode = "apply"
+		if target.force {
+			result.Mode = "apply-forced"
+		}
 		result.Sessions = "account disabled; prior sessions are invalid, Redis records expire by TTL"
 	}
 	tx, err := database.BeginTx(ctx, txOptions)
@@ -166,17 +183,30 @@ func retire(ctx context.Context, database *sql.DB, target options) (report, erro
 	if err != nil {
 		return report{}, err
 	}
+	result.QuotaAdjustments, err = countQuotaAdjustments(ctx, tx, id)
+	if err != nil {
+		return report{}, err
+	}
 	result.OpenRecords, result.ProjectHandoff, err = readHandoffs(ctx, tx, id)
 	if err != nil {
 		return report{}, err
 	}
+	for _, project := range result.ProjectHandoff {
+		if project.Active && project.Assigned && project.OtherActiveMentors == 0 {
+			result.ProjectsWithoutMentor = append(result.ProjectsWithoutMentor, blockedProject{ID: project.ID, Name: project.Name})
+		}
+	}
 	if target.apply {
+		if len(result.ProjectsWithoutMentor) > 0 && !target.force {
+			return report{}, errors.New("refusing to retire the last active mentor of an enabled project; assign a replacement mentor first, or rerun with --apply --force after confirming new applications will be blocked")
+		}
 		var audit sql.NullInt64
-		if err := tx.QueryRowContext(ctx, "SELECT retire_test_account($1, 'explicit')", id).Scan(&audit); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT retire_test_account($1, 'explicit', $2)", id, target.force).Scan(&audit); err != nil {
 			return report{}, dbFailure("disable account and record audit", err)
 		}
 		if audit.Valid {
 			result.Changed, result.AuditAuthVersion = true, &audit.Int64
+			result.Forced = target.force && len(result.ProjectsWithoutMentor) > 0
 			result.After, err = readState(ctx, tx, id)
 			if err != nil {
 				return report{}, err
@@ -205,6 +235,9 @@ func readState(ctx context.Context, tx *sql.Tx, id uuid.UUID) (accountState, err
 func dbFailure(operation string, err error) error {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
+		if pgErr.Code == "P0001" && strings.HasPrefix(pgErr.Message, "retirement would leave active projects without a mentor") {
+			return fmt.Errorf("%s: %s", operation, pgErr.Message)
+		}
 		return fmt.Errorf("%s (PostgreSQL SQLSTATE %s)", operation, pgErr.Code)
 	}
 	if errors.Is(err, context.DeadlineExceeded) {

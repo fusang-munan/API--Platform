@@ -7,13 +7,15 @@ CREATE TABLE test_account_retirement_audits (
   previous_student_status text,
   previous_mentor_status text,
   auth_version_after bigint NOT NULL,
+  forced boolean NOT NULL DEFAULT false,
+  forced_orphan_projects uuid[] NOT NULL DEFAULT '{}',
   restored_at timestamptz,
   restored_by name,
   PRIMARY KEY (user_id, auth_version_after)
 );
 
 -- Both operator entry points use the same transaction, lock order and audit.
-CREATE FUNCTION retire_test_account(target_id uuid, retirement_source text) RETURNS bigint
+CREATE FUNCTION retire_test_account(target_id uuid, retirement_source text, force_retirement boolean) RETURNS bigint
 LANGUAGE plpgsql AS $$
 DECLARE
   old_user_status text;
@@ -23,6 +25,7 @@ DECLARE
   account_name text;
   account_role text;
   bootstrap_mentor boolean;
+  orphan_projects uuid[];
   retired_time timestamptz;
   new_version bigint;
 BEGIN
@@ -51,15 +54,37 @@ BEGIN
     RETURN NULL;
   END IF;
 
+  -- Serialize with project mentor assignment changes before deciding whether
+  -- this account is the last active mentor on an enabled project.
+  PERFORM 1 FROM projects p
+    JOIN project_mentor_assignments a ON a.project_id=p.id
+    JOIN organizations o ON o.id=p.organization_id
+    WHERE a.user_id=target_id AND p.status='active' AND o.status='active'
+    ORDER BY p.id FOR NO KEY UPDATE OF p;
+  SELECT COALESCE(array_agg(p.id ORDER BY p.id), '{}'::uuid[]) INTO orphan_projects
+  FROM projects p
+  JOIN project_mentor_assignments a ON a.project_id=p.id
+  JOIN organizations o ON o.id=p.organization_id
+  WHERE a.user_id=target_id AND p.status='active' AND o.status='active'
+    AND NOT EXISTS (
+      SELECT 1 FROM active_project_mentors am
+      WHERE am.project_id=p.id AND am.user_id<>target_id
+    );
+  IF cardinality(orphan_projects)>0 AND NOT force_retirement THEN
+    RAISE EXCEPTION 'retirement would leave active projects without a mentor; assign a replacement or use --force';
+  END IF;
+
   retired_time := clock_timestamp();
   UPDATE users SET status='disabled', auth_version=auth_version+1, updated_at=retired_time
     WHERE id=target_id RETURNING auth_version INTO new_version;
   UPDATE student_profiles SET status='disabled', updated_at=retired_time WHERE user_id=target_id AND status='active';
   UPDATE mentor_profiles SET status='disabled', updated_at=retired_time WHERE user_id=target_id AND status='active';
   INSERT INTO test_account_retirement_audits(
-    user_id, retired_at, source, previous_user_status, previous_student_status, previous_mentor_status, auth_version_after
+    user_id, retired_at, source, previous_user_status, previous_student_status, previous_mentor_status,
+    auth_version_after, forced, forced_orphan_projects
   ) VALUES (
-    target_id, retired_time, retirement_source, old_user_status, old_student_status, old_mentor_status, new_version
+    target_id, retired_time, retirement_source, old_user_status, old_student_status, old_mentor_status,
+    new_version, cardinality(orphan_projects)>0, orphan_projects
   );
   RETURN new_version;
 END;

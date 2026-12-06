@@ -24,6 +24,7 @@ func TestRetirementCommandRequiresOneExactTarget(t *testing.T) {
 		nil, {"Test Student"}, {"--email", "Test Student"}, {"--user-id", "1"},
 		{"--user-id", uuid.Nil.String()}, {"--email", "fixture@example.test", "--user-id", uuid.NewString()},
 		{"--email", "fixture@example.test", "--apply", "--dry-run"},
+		{"--email", "fixture@example.test", "--force"},
 	} {
 		if _, err := parseOptions(args, io.Discard); err == nil {
 			t.Fatalf("invalid options accepted: %v", args)
@@ -71,6 +72,8 @@ func TestRetirementCommandPostgres(t *testing.T) {
 		VALUES(gen_random_uuid(),$1,$2,date_trunc('month',now()),10000,now(),now())`, project, target)
 	seed(`INSERT INTO api_key_month_credit_buckets(id,api_key_id,project_id,month,quota_milli,created_at,updated_at)
 		VALUES(gen_random_uuid(),$1,$2,date_trunc('month',now()),0,now(),now())`, key, project)
+	seed(`INSERT INTO quota_adjustment_audits(id,owner_type,owner_id,actor_user_id,old_quota_milli,new_quota_milli,reason,created_at)
+		VALUES(gen_random_uuid(),'api_key',$1,$2,0,1000,'Key quota history',now())`, key, teacher)
 	seed(`INSERT INTO gateway_calls(id,request_id,month,organization_id,project_id,user_id,api_key_id,model_id,
 		organization_name,project_name,user_name,api_key_name,model_name,protocol,request_path,multiplier_milli,credit_milli,created_at)
 		VALUES(gen_random_uuid(),'retirement-fixture',date_trunc('month',now()),$1,$2,$3,$4,$5,
@@ -103,14 +106,15 @@ func TestRetirementCommandPostgres(t *testing.T) {
 	preview := runReport("--email", " LOCAL-RETIREMENT@EXAMPLE.TEST ")
 	if preview.Mode != "dry-run" || preview.Before.ID != target || preview.Changed || preview.AuditAuthVersion != nil ||
 		preview.Before.Status != "active" || preview.After.Status != "active" || preview.Before.AuthVersion != 0 ||
-		preview.References["test_account_retirement_audits"] != 0 {
+		preview.References["test_account_retirement_audits"] != 0 || preview.References["quota_adjustment_audits"] != 1 ||
+		preview.QuotaAdjustments.AsActor != 0 || preview.QuotaAdjustments.AsMember != 0 || preview.QuotaAdjustments.OnOwnedKeys != 1 {
 		t.Fatalf("unexpected preview: %+v", preview)
 	}
 	wantReferences := map[string]int64{
 		"organization_members": 1, "project_members": 1, "project_mentor_assignments": 1, "mentor_project_applications": 1,
 		"api_keys": 2, "api_key_audits": 2, "student_model_applications": 1, "student_project_model_grants": 1,
 		"project_access_audits": 1, "api_key_month_credit_buckets": 1, "project_member_month_credit_buckets": 1,
-		"gateway_calls": 1, "monthly_usage_cube": 1, "auth_audits": 1,
+		"gateway_calls": 1, "monthly_usage_cube": 1, "auth_audits": 1, "quota_adjustment_audits": 1,
 	}
 	for name, want := range wantReferences {
 		if count, exists := preview.References[name]; !exists || count != want {
@@ -118,21 +122,54 @@ func TestRetirementCommandPostgres(t *testing.T) {
 		}
 	}
 	if len(preview.ProjectHandoff) != 1 || preview.ProjectHandoff[0] != (projectHandoff{
-		ID: project, Name: "Project", Active: true, PendingKeyReviews: 1, PendingModelReviews: 1,
+		ID: project, Name: "Project", Active: true, Assigned: true, PendingKeyReviews: 1, PendingModelReviews: 1,
 	}) || preview.OpenRecords.OwnedKeysActive != 1 || preview.OpenRecords.UnrevokedModelGrants != 1 {
 		t.Fatalf("missing project or access evidence: %+v", preview)
 	}
+	if len(preview.ProjectsWithoutMentor) != 1 || preview.ProjectsWithoutMentor[0].ID != project {
+		t.Fatalf("missing last-mentor warning: %+v", preview.ProjectsWithoutMentor)
+	}
+	if err := run(ctx, []string{"--user-id", target.String(), "--apply"}, io.Discard, io.Discard); err == nil ||
+		!strings.Contains(err.Error(), "assign a replacement mentor") {
+		t.Fatalf("retiring a sole mentor should require replacement or --force, got %v", err)
+	}
 
+	forced := runReport("--user-id", target.String(), "--apply", "--force")
+	if !forced.Changed || !forced.Forced || forced.AuditAuthVersion == nil || *forced.AuditAuthVersion != 1 ||
+		forced.After.Status != "disabled" || len(forced.ProjectsWithoutMentor) != 1 {
+		t.Fatalf("unexpected forced apply: %+v", forced)
+	}
+	var forcedAudited, orphanAudited bool
+	err := database.QueryRowContext(ctx, `SELECT forced, $2=ANY(forced_orphan_projects)
+		FROM test_account_retirement_audits WHERE user_id=$1 AND auth_version_after=1`,
+		target, project).Scan(&forcedAudited, &orphanAudited)
+	if err != nil || !forcedAudited || !orphanAudited {
+		t.Fatalf("forced orphan project was not audited: forced=%t orphan=%t err=%v", forcedAudited, orphanAudited, err)
+	}
+	restore := func(version int64, want bool) {
+		t.Helper()
+		var restored bool
+		if err := database.QueryRowContext(ctx, "SELECT restore_test_account_retirement($1,$2)", target, version).Scan(&restored); err != nil || restored != want {
+			t.Fatalf("restore=%t, want %t: %v", restored, want, err)
+		}
+	}
+	restore(*forced.AuditAuthVersion, true)
+	restore(*forced.AuditAuthVersion, false)
+
+	seed("INSERT INTO mentor_profiles(id,user_id,created_at,updated_at) VALUES(gen_random_uuid(),$1,now(),now())", peer)
+	seed("INSERT INTO organization_members(id,organization_id,user_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())", org, peer)
+	seed("INSERT INTO project_mentor_assignments(project_id,user_id) VALUES($1,$2)", project, peer)
 	applied := runReport("--user-id", target.String(), "--apply")
-	if !applied.Changed || applied.AuditAuthVersion == nil || *applied.AuditAuthVersion != 1 || applied.Before.Status != "active" ||
-		applied.After.Status != "disabled" || applied.After.AuthVersion != 1 ||
+	if !applied.Changed || applied.Forced || applied.AuditAuthVersion == nil || *applied.AuditAuthVersion != 3 ||
+		applied.Before.Status != "active" || applied.After.Status != "disabled" || applied.After.AuthVersion != 3 ||
 		applied.After.StudentProfileStatus == nil || *applied.After.StudentProfileStatus != "disabled" ||
-		applied.After.MentorProfileStatus == nil || *applied.After.MentorProfileStatus != "disabled" {
-		t.Fatalf("unexpected apply: %+v", applied)
+		applied.After.MentorProfileStatus == nil || *applied.After.MentorProfileStatus != "disabled" ||
+		len(applied.ProjectsWithoutMentor) != 0 {
+		t.Fatalf("unexpected apply after assigning a replacement: %+v", applied)
 	}
 	replayed := runReport("--email", "local-retirement@example.test", "--apply")
-	if replayed.Changed || replayed.AuditAuthVersion != nil || replayed.After.AuthVersion != 1 ||
-		replayed.References["test_account_retirement_audits"] != 1 {
+	if replayed.Changed || replayed.AuditAuthVersion != nil || replayed.After.AuthVersion != 3 ||
+		replayed.References["test_account_retirement_audits"] != 2 {
 		t.Fatalf("unexpected replay: %+v", replayed)
 	}
 	for name, want := range wantReferences {
@@ -146,17 +183,10 @@ func TestRetirementCommandPostgres(t *testing.T) {
 		Scan(&owner, &keyStatus); err != nil || owner != target || keyStatus != "active" {
 		t.Fatalf("Key ownership or lifecycle history changed: %v", err)
 	}
-	restore := func(version int64, want bool) {
-		t.Helper()
-		var restored bool
-		if err := database.QueryRowContext(ctx, "SELECT restore_test_account_retirement($1,$2)", target, version).Scan(&restored); err != nil || restored != want {
-			t.Fatalf("restore=%t, want %t: %v", restored, want, err)
-		}
-	}
 	restore(*applied.AuditAuthVersion, true)
 	restore(*applied.AuditAuthVersion, false)
 	restored := runReport("--user-id", target.String(), "--dry-run")
-	if restored.After.Status != "active" || restored.After.AuthVersion != 2 ||
+	if restored.After.Status != "active" || restored.After.AuthVersion != 4 ||
 		*restored.After.StudentProfileStatus != "active" || *restored.After.MentorProfileStatus != "active" {
 		t.Fatalf("unexpected restore state: %+v", restored.After)
 	}

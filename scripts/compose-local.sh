@@ -85,4 +85,8 @@ cd "$repository_root"
 if [[ $# -eq 0 ]]; then
   set -- up -d --build
 fi
-exec docker compose --project-name nebula-api --file compose.yaml --file compose.local.yaml "$@"
+compose_files=(--file compose.yaml --file compose.local.yaml)
+if [[ "${ALLOW_TEST_ACCOUNT_BOOTSTRAP:-}" == "1" ]]; then
+  compose_files+=(--file compose.test-accounts.yaml)
+fi
+exec docker compose --project-name nebula-api "${compose_files[@]}" "$@"

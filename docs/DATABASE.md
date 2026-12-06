@@ -324,9 +324,9 @@ Matrix 候选目录以 `model_id citext UNIQUE` 保存合并后的描述、owner
 
 ### 4.14 `test_account_retirement_audits`
 
-0102 建立维护审计表和数据库函数。主键是 `(user_id, auth_version_after)`，`user_id` 限制删除并继续指向原账号。每次实际停用记录 `retired_at`、数据库操作者 `retired_by`、来源 `explicit` 或 `0101`，以及旧用户、学生档案、导师档案状态。缺少的档案状态为空。恢复时填入 `restored_at` 和 `restored_by`。
+0102 建立维护审计表和数据库函数。主键是 `(user_id, auth_version_after)`，`user_id` 限制删除并继续指向原账号。每次实际停用记录 `retired_at`、数据库操作者 `retired_by`、来源 `explicit` 或 `0101`，以及旧用户、学生档案、导师档案状态。缺少的档案状态为空。`forced` 表示操作明确接受项目暂时失去最后一位有效导师，`forced_orphan_projects` 保存这些项目的 UUID。恢复时填入 `restored_at` 和 `restored_by`。
 
-`retire_test_account` 在事务内依次锁账号和两个身份档案，停用存在的档案并递增账号会话版本。档案枚举的停用值为 `disabled`。已完成停用的账号重复执行时数据和审计保持原样。恢复函数复核用户版本和此次写入的档案，恢复旧状态并继续递增会话版本，已签发的会话保持失效。成员、指派、申请、Key、授权、额度和调用的关系仍使用原用户 ID。可选 0101 只有显式执行才调用停用函数。
+`retire_test_account(target_id, source, force_retirement)` 在事务内依次锁账号、两个身份档案和受影响项目，停用存在的档案并递增账号会话版本。档案枚举的停用值为 `disabled`。若启用项目在停用后将没有其他有效导师，默认抛出异常并回滚。`force_retirement` 为真时才允许继续，并把项目集合写入审计。已完成停用的账号重复执行时数据和审计保持原样。恢复函数复核用户版本和此次写入的档案，恢复旧状态并继续递增会话版本，已签发的会话保持失效。成员、指派、申请、Key、授权、额度和调用的关系仍使用原用户 ID。可选 0101 只有显式执行才调用停用函数，且传入默认安全条件。
 
 ## 5. 关系图
 

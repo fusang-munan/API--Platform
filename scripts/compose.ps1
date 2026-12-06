@@ -130,7 +130,11 @@ if (-not $composeArguments -or $composeArguments.Count -eq 0) {
 
 Push-Location $repositoryRoot
 try {
-    & docker compose --project-name nebula-api --file compose.yaml @composeArguments
+    $composeFiles = @("--file", "compose.yaml")
+    if ($env:ALLOW_TEST_ACCOUNT_BOOTSTRAP -eq "1") {
+        $composeFiles += @("--file", "compose.test-accounts.yaml")
+    }
+    & docker compose --project-name nebula-api @composeFiles @composeArguments
     exit $LASTEXITCODE
 }
 finally {

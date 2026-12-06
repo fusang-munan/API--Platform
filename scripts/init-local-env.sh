@@ -46,6 +46,9 @@ TEST_MENTOR_1_NAME="Test Mentor"
 TEST_MENTOR_1_EMAIL=mentor@megaflow
 TEST_MENTOR_1_PASSWORD=mentor123456
 
+# Explicitly enable the fixtures above only for this isolated database.
+ALLOW_TEST_ACCOUNT_BOOTSTRAP=0
+
 SMTP_MODE=log
 EXPOSE_VERIFICATION_CODE_IN_RESPONSE=true
 SMTP_HOST=smtp.example.com

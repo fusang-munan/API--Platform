@@ -57,7 +57,7 @@ func countReferences(ctx context.Context, tx *sql.Tx, id uuid.UUID) (map[string]
 		"monthly_usage_cube":             "user_id=$1",
 		"monitored_inputs":               "user_id=$1",
 		"prompt_access_audits":           "actor_user_id=$1",
-		"quota_adjustment_audits":        "actor_user_id=$1 OR (owner_type='member' AND owner_id=$1)",
+		"quota_adjustment_audits":        "actor_user_id=$1 OR (owner_type='member' AND owner_id=$1) OR (owner_type='api_key' AND owner_id IN (SELECT id FROM api_keys WHERE owner_user_id=$1))",
 		"model_multiplier_audits":        "actor_user_id=$1",
 		"legacy_key_model_migration":     "student_id=$1",
 	} {
@@ -81,6 +81,26 @@ func countReferences(ctx context.Context, tx *sql.Tx, id uuid.UUID) (map[string]
 	return counts, nil
 }
 
+type quotaAdjustmentReferences struct {
+	AsActor     int64 `json:"as_actor"`
+	AsMember    int64 `json:"as_member"`
+	OnOwnedKeys int64 `json:"on_owned_keys"`
+}
+
+func countQuotaAdjustments(ctx context.Context, tx *sql.Tx, id uuid.UUID) (quotaAdjustmentReferences, error) {
+	var result quotaAdjustmentReferences
+	err := tx.QueryRowContext(ctx, `SELECT
+		count(*) FILTER (WHERE actor_user_id=$1),
+		count(*) FILTER (WHERE owner_type='member' AND owner_id=$1),
+		count(*) FILTER (WHERE owner_type='api_key' AND owner_id IN (
+			SELECT id FROM api_keys WHERE owner_user_id=$1))
+		FROM quota_adjustment_audits`, id).Scan(&result.AsActor, &result.AsMember, &result.OnOwnedKeys)
+	if err != nil {
+		return quotaAdjustmentReferences{}, dbFailure("count Key and member quota adjustments", err)
+	}
+	return result, nil
+}
+
 type openRecords struct {
 	OwnedKeysPending     int64 `json:"owned_keys_pending"`
 	OwnedKeysActive      int64 `json:"owned_keys_active"`
@@ -93,6 +113,7 @@ type projectHandoff struct {
 	ID                  uuid.UUID `json:"id"`
 	Name                string    `json:"name"`
 	Active              bool      `json:"active"`
+	Assigned            bool      `json:"assigned"`
 	OtherActiveMentors  int64     `json:"other_active_mentors"`
 	PendingKeyReviews   int64     `json:"pending_key_reviews_for_others"`
 	PendingModelReviews int64     `json:"pending_model_reviews_for_others"`
@@ -124,6 +145,7 @@ func readHandoffs(ctx context.Context, tx *sql.Tx, id uuid.UUID) (openRecords, [
 			UNION SELECT project_id FROM model_reviews
 		)
 		SELECT p.id,p.name,p.status='active' AND o.status='active',
+		  EXISTS(SELECT 1 FROM project_mentor_assignments a WHERE a.project_id=p.id AND a.user_id=$1),
 		  (SELECT count(*) FROM active_project_mentors am WHERE am.project_id=p.id AND am.user_id<>$1),
 		  COALESCE(k.total,0),COALESCE(m.total,0)
 		FROM affected a JOIN projects p ON p.id=a.project_id JOIN organizations o ON o.id=p.organization_id
@@ -136,7 +158,8 @@ func readHandoffs(ctx context.Context, tx *sql.Tx, id uuid.UUID) (openRecords, [
 	handoffs := []projectHandoff{}
 	for rows.Next() {
 		var h projectHandoff
-		if err := rows.Scan(&h.ID, &h.Name, &h.Active, &h.OtherActiveMentors, &h.PendingKeyReviews, &h.PendingModelReviews); err != nil {
+		if err := rows.Scan(&h.ID, &h.Name, &h.Active, &h.Assigned, &h.OtherActiveMentors,
+			&h.PendingKeyReviews, &h.PendingModelReviews); err != nil {
 			return records, nil, dbFailure("read project handoff", err)
 		}
 		handoffs = append(handoffs, h)
