@@ -20,6 +20,7 @@ import (
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/project"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/provider"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/providercredential"
+	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/user"
 )
 
 type OrganizationInput struct {
@@ -238,6 +239,9 @@ func (s *Service) TeacherMentorApplications(ctx context.Context, status *string)
 			return nil, err
 		}
 		query.Where(mentorprojectapplication.StatusEQ(parsed))
+		if parsed == mentorprojectapplication.StatusPending {
+			query.Where(mentorprojectapplication.HasMentorWith(user.StatusEQ(user.StatusActive)))
+		}
 	}
 	rows, err := query.All(ctx)
 	if err != nil {

@@ -15,6 +15,7 @@ import (
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/organization"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/predicate"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/project"
+	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/user"
 )
 
 func (s *Service) MentorOrganizations(ctx context.Context, mentorID uuid.UUID) ([]OrganizationView, error) {
@@ -184,6 +185,7 @@ func (s *Service) MentorKeyReviews(ctx context.Context, mentorID uuid.UUID) ([]A
 	rows, err := s.db.APIKey.Query().Where(
 		mentorKeyScope(mentorID),
 		mentorKeyReviewScope(mentorID),
+		apikey.HasOwnerWith(user.StatusEQ(user.StatusActive)),
 	).Order(ent.Asc(apikey.FieldCreatedAt)).All(ctx)
 	if err != nil {
 		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "list mentor key reviews", err)
@@ -198,7 +200,8 @@ func (s *Service) MentorKeyReviews(ctx context.Context, mentorID uuid.UUID) ([]A
 func (s *Service) MentorAPIKeys(ctx context.Context, mentorID uuid.UUID) ([]APIKeyView, error) {
 	rows, err := s.db.APIKey.Query().Where(
 		mentorKeyScope(mentorID),
-		apikey.Or(apikey.StatusNotIn(apikey.StatusPendingMentor, apikey.StatusPendingTeacher), mentorKeyReviewScope(mentorID)),
+		apikey.Or(apikey.StatusNotIn(apikey.StatusPendingMentor, apikey.StatusPendingTeacher),
+			apikey.And(mentorKeyReviewScope(mentorID), apikey.HasOwnerWith(user.StatusEQ(user.StatusActive)))),
 		apikey.StatusIn(
 			apikey.StatusPendingMentor,
 			apikey.StatusPendingTeacher,
@@ -228,7 +231,7 @@ func (s *Service) MentorKeyReview(ctx context.Context, mentorID, keyID uuid.UUID
 		mentorKeyScope(mentorID),
 		mentorKeyReviewScope(mentorID),
 	))
-	if err == nil {
+	if err == nil && view.Applicant.Status == string(user.StatusActive) {
 		view.AllowedActions = []string{"approve", "reject"}
 	}
 	return view, err
@@ -277,6 +280,7 @@ func (s *Service) MentorActiveKeys(ctx context.Context, mentorID, projectID uuid
 		apikey.ProjectIDEQ(projectID),
 		mentorKeyScope(mentorID),
 		apikey.StatusEQ(apikey.StatusActive),
+		apikey.HasOwnerWith(user.StatusEQ(user.StatusActive)),
 	).Order(ent.Desc(apikey.FieldCreatedAt)).All(ctx)
 	if err != nil {
 		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "list active API keys", err)

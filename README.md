@@ -294,11 +294,20 @@ git clone https://github.com/fusang-munan/API--Platform.git
 
 TLS 直接到达后端时无需代理配置。Cloudflare Tunnel 使用 HTTP 转发给后端时，生产 Compose 把 cloudflared 固定在 `edge` 网络的 `172.31.10.2`，Doppler 的 `HTTP_TRUSTED_PROXY_CIDRS` 必须严格为该地址的 `/32`，部署脚本会拒绝其他 CIDR 值，发布测试会拒绝 mihomo 或额外代理网络。cloudflared 不得加入 mihomo、管理网或数据网。轮换变量和 `DATABASE_RUNTIME_URL` 都经 Doppler 白名单、Compose 环境和对应进程传入。生产发布先以 `DATABASE_URL` 创建恢复点，再由幂等角色脚本创建或刷新运行时角色，最后只由 `migrate` 使用管理连接。详见 [HTTPS 与密钥轮换运维步骤](docs/TESTING_AND_TROUBLESHOOTING.md#入口安全与密钥轮换)。
 
+### 本地测试账号与生产收口
+
+生产 Compose 固定使用 `APP_ENV=production`。后端识别 `APP_ENV` 或 `ENV` 中的 `production`、`prd`，忽略测试学生和导师槽位，并在收到旧槽位配置或测试开关时记录一条无账号信息的警告。生产部署从 Doppler 请求并传入的配置已移除这些变量。正式教师的首次开户仍使用 `BOOTSTRAP_TEACHER_*`。
+
+在隔离的数据库中将 `ALLOW_TEST_ACCOUNT_BOOTSTRAP` 明确设为 `1`，再分别填齐 `TEST_STUDENT_1..3_{NAME,EMAIL,PASSWORD}` 或 `TEST_MENTOR_1..3_{NAME,EMAIL,PASSWORD}` 中需要的一组或多组。仅设置 `APP_ENV=local` 或 `test` 不会创建账号。共享 Compose 不传这些变量，Windows 和 Linux 本地启动脚本只在开关为 `1` 时叠加本地测试覆盖文件。Linux 初始化脚本写入本地样例并把开关默认设为 `0`。同邮箱已有账号时，启动流程保留其当前状态、密码和档案。
+
+服务器管理员用镜像内的 `/app/nebula-retire-test-accounts --email <精确邮箱>` 或 `--user-id <UUID>` 先查看引用和导师交接情况。确认目标后追加 `--apply`，账号及身份档案停用并记录可恢复审计。若停用会让启用项目失去最后一位有效导师，默认命令拒绝执行；应先补指派接手导师。明确接受新申请暂时受阻时才可加 `--force`，项目和强制标记会写入报告及审计。可选的 0101 SQL 只匹配仓库内置的本地邮箱、姓名和对应档案组合。服务器发布、审批交接、核验和恢复命令见[收口操作手册](docs/TESTING_AND_TROUBLESHOOTING.md#安全收口旧测试账号)。
+
 ## 目录
 
 ```text
 cmd/server/                     控制面与网关入口
 cmd/migrate/                    数据库迁移
+cmd/retire-test-accounts/       精确盘点和停用旧测试账号
 frontend/                       Vue 控制台与 Nginx 镜像
 internal/controlplane/          学生、项目导师、导师业务
 internal/dataplane/             API Key 鉴权与协议代理
