@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
 	"github.com/starprince1234/Nebula-api/internal/usage"
 )
@@ -72,6 +73,7 @@ func (usage ProbeUsage) AccountingErrorCode() string {
 
 type RouteProbeStep struct {
 	Usage       ProbeUsage                `json:"-"`
+	ResponseID  uuid.UUID                 `json:"-"`
 	Endpoint    BindingRouteProbeEndpoint `json:"endpoint"`
 	Path        string                    `json:"path"`
 	Adapter     modelbinding.Adapter      `json:"adapter"`
@@ -315,6 +317,7 @@ func (p *RouteProbe) probeStep(ctx context.Context, upstreamModelID string, endp
 		return step, nil
 	}
 	defer resp.Body.Close()
+	step.ResponseID = BeichenProbeResponseID(req.URL, resp.Header)
 	step.HTTPStatus = resp.StatusCode
 	step.OK = probeEndpointSuccess(resp.StatusCode)
 	if !step.OK {
@@ -362,6 +365,28 @@ func (p *RouteProbe) probeStep(ctx context.Context, upstreamModelID string, endp
 	}
 	step.DurationMS = time.Since(started).Milliseconds()
 	return step, nil
+}
+
+// BeichenProbeResponseID reads only the canonical response header from the
+// fixed upstream. The callers disable redirects and never supply this header.
+func BeichenProbeResponseID(target *url.URL, header http.Header) uuid.UUID {
+	if target == nil || target.Scheme != "https" || !strings.EqualFold(target.Host, "api.beichenapi.com") || target.User != nil {
+		return uuid.Nil
+	}
+	var values []string
+	for name, entries := range header {
+		if strings.EqualFold(name, "X-Client-Request-ID") {
+			values = append(values, entries...)
+		}
+	}
+	if len(values) != 1 || len(values[0]) != 36 {
+		return uuid.Nil
+	}
+	id, err := uuid.Parse(values[0])
+	if err != nil || id.String() != values[0] {
+		return uuid.Nil
+	}
+	return id
 }
 
 func probeTransportError(err error) string {

@@ -87,6 +87,7 @@ type probeTarget struct {
 type probeObservation struct {
 	usage             catalog.ProbeUsage
 	target            probeTarget
+	responseID        uuid.UUID
 	statusCode        int
 	errorCode         string
 	durationMS        int64
@@ -546,6 +547,7 @@ func observeTarget(ctx context.Context, target probeTarget) probeObservation {
 		return result
 	}
 	result.usage = step.Usage
+	result.responseID = step.ResponseID
 	result.retryAt = capture.retryAt
 	result.dispatchedAt = capture.dispatchedAt
 	result.upstreamRequestID = capture.upstreamRequestID

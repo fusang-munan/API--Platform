@@ -201,9 +201,10 @@ LIMIT 100`, providerID)
 }
 
 const probeBudgetUsedSQL = `SELECT count(*) FROM beichen_probe_usage
-WHERE checked_at >= date_trunc('day', $1::timestamptz AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai'
+WHERE NOT manual_diagnostic
+  AND checked_at >= date_trunc('day', $1::timestamptz AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai'
   AND checked_at < (date_trunc('day', $1::timestamptz AT TIME ZONE 'Asia/Shanghai') + interval '1 day') AT TIME ZONE 'Asia/Shanghai'
-  AND NOT (dispatched_at IS NULL AND status_code IS NULL AND error_code='credential_unreadable')`
+  AND NOT (dispatched_at IS NULL AND status_code IS NULL AND error_code IS NOT DISTINCT FROM 'credential_unreadable')`
 
 func readProbeBudget(ctx context.Context, db rowQueryer, now time.Time) (ProbeBudget, error) {
 	limit := probeDailyLimit()

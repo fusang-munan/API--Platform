@@ -1068,13 +1068,16 @@ func (s *Service) ProbeModelBindingRoute(ctx context.Context, input BindingRoute
 	if err != nil {
 		return catalog.RouteProbeStep{}, domain.WrapError(domain.CodeDependencyUnavailable, "query provider", err)
 	}
-	credentialPlain, err := s.catalogProbeCredential(ctx, providerRow, upstreamModelName,
+	credentialPlain, key, err := s.catalogProbeCredential(ctx, providerRow, upstreamModelName,
 		catalog.ProbeProtocolsForEndpoints([]catalog.BindingRouteProbeEndpoint{endpoint})...)
 	if err != nil {
 		return catalog.RouteProbeStep{}, err
 	}
 	probe := catalog.NewRouteProbe(providerRow.BaseURL, credentialPlain)
-	return probe.ProbeStep(ctx, upstreamModelName, endpoint)
+	attempt := s.beginSchoolProbe(ctx, providerRow.BaseURL, key, upstreamModelName, endpoint)
+	step, err := probe.ProbeStep(ctx, upstreamModelName, endpoint)
+	s.beichen.FinishProbeReceipt(ctx, attempt, step.ResponseID, step.HTTPStatus, step.FailureCode)
+	return step, err
 }
 
 func probedAdaptersFromInput(input BindingInput) ([]modelbinding.Adapter, error) {

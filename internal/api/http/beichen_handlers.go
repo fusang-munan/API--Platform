@@ -39,12 +39,21 @@ func (s *Server) beichenReconciliation(c *gin.Context) {
 	if !ok {
 		return
 	}
+	category := c.Query("unmatched_category")
+	if !beichen.ValidUnmatchedCategory(category) {
+		c.AbortWithStatusJSON(http.StatusUnprocessableEntity, gin.H{
+			"error": gin.H{"code": domain.CodeValidation, "message": "未关联流水类别无效",
+				"details": []gin.H{{"field": "unmatched_category", "reason": "invalid_enum"}}},
+			"request_id": requestID(c),
+		})
+		return
+	}
 	providerID, ok := pathID(c, "provider_id")
 	if !ok {
 		return
 	}
 	view, err := s.service.Beichen().ReconciliationPage(c.Request.Context(), providerID, value,
-		scope, c.Query("unmatched_cursor"), time.Now())
+		scope, c.Query("unmatched_cursor"), time.Now(), category)
 	if err != nil {
 		writeError(c, err)
 		return

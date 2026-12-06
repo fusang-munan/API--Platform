@@ -620,7 +620,9 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 该概览响应使用 `Cache-Control: private, no-store`。通过学校维护 HTTPS 登录的指定教师可收到 `maintenance_workspace` 对象。对象为空表示等待校方提供远程应用地址，配置完成时包含 `launch_url`。其他账号的概览省略此字段。该字段只提供导航，网页授权状态和采集进度分别由 `web_login_required` 与 `website_sync` 表示。
 
-逐笔对账的 `day` 默认为北京时间当天。第一页省略 `cursor`，后续传入上页的 `data.next_cursor`，保持同一供应商和日期。每页最多 50 行，以流水发生时间倒序排列。最后一页的游标为 `null`。游标错用到其他账日或供应商、游标内容错误及日期格式错误均返回 400。每行含 `occurred_at`、`model`、`matched`、`student_name`、`base_credits`、`school_multiplier`、`charged_credits`、`actual_cost` 和 `difference_credits`。金额和积分用十进制字符串表示。缺少依据的字段返回 `null`，确认零金额返回 `"0"`。差额等于学校已扣积分减去北辰原始实扣乘 100。此查询只读取学校的账本。
+逐笔对账的 `day` 默认为北京时间当天。第一页省略 `cursor`，后续传入上页的 `data.next_cursor`，保持同一供应商和日期。每页最多 50 行，以流水发生时间倒序排列。最后一页的游标为 `null`。游标错用到其他账日或供应商、游标内容错误及日期格式错误均返回 400。每行含 `occurred_at`、`model`、`upstream_user_id`、`row_id`、`website_key_id`、`matched`、`student_name`、`base_credits`、`school_multiplier`、`charged_credits`、`actual_cost` 和 `difference_credits`。两个归档行键为十进制字符串。
+
+精确身份已定位时可以读取原校内账务，`matched` 表示已核实正式学生回执关联。`category` 使用下述未关联分类，另外有 `verified` 和 `school_probe`。`school_status` 为 `charged`、`pending`、`closed_without_evidence`、`school_probe` 或 `unknown`。当笔缺项和本地结算原因通过 `reason_codes` 与 `settlement_reason` 返回。已核实探活流水带 `probe_id`。当前实扣与初次确认值不同会标 `probe_cost_corrected`。金额和积分用十进制字符串表示，缺少依据返回 `null`，确认零值返回 `"0"`。两侧扣款金额都已确认且 `matched=true` 时，差额等于学校已扣积分减去北辰余额实扣乘 100。此查询只读账本。诊断不可用时仍从唯一匹配的校内调用保留已扣积分和基础积分，同时保留各侧北辰实扣；`matched=false`，类别、匹配状态和差额留待恢复后核对。
 
 按凭据的旧价格请求包含 `credential_id`、`model`、`mode`。设置 `manual` 时同时提供 `rates`，其中 `input`、`output` 必填，`cache_read`、`cache_write` 可空，四项均以百万分之一校内积分/百万 Token 表示。恢复 `follow` 时省略 `rates`。教师页按模型统一定价使用下面的新接口，其请求直接使用积分十进制字符串，不能混用单位。新调用的教师基础价参与正式扣费，再应用请求发出时保存的学校系数；已入账调用保持原金额。
 
@@ -714,10 +716,11 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 | 字段 | 含义 |
 | --- | --- |
-| `state` | `running` 为最近扫描运行正常。 `retrying` 为当前供应商有待重试任务或最近全站扫描遇到单笔错误。 `paused` 为自动收口暂停。 `stale` 为启用后尚无扫描记录或三分钟未更新。 `configuration_error` 为配置无效。 `failed` 为最近一次全站扫描失败。 |
+| `state` | `running` 为最近扫描运行正常。 `retrying` 为当前供应商有待重试任务或最近全站扫描遇到单笔错误。 `paused` 为校内自动收口暂停。 `stale` 为启用后尚无扫描记录或三分钟未更新。 `configuration_error` 为配置无效。 `failed` 为最近一次全站扫描失败。 `unavailable` 为独立状态查询失败，此时只读 `state`，汇总与逐笔仍可使用。 |
 | `window_seconds` | 当前配置的证据等待秒数，启用并配置有效时返回。已接管的记录以各自保存的期限为准。 |
 | `terminal_policy_paused` | 既有缺终态策略开关已暂停此类调用的本地试算与零额关闭。已经核验的回执可继续处理。 |
 | `pending_calls`、`overdue_calls`、`retrying_calls` | 当前等待处理的调用数、已有到期任务的待处理数，以及其中已排期重试的笔数。到期数和重试数可能重叠。 |
+| `awaiting_enrollment_calls` | 当前校内待核但尚无未完成后台任务的调用数，计入 `pending_calls`。归属优先取派发渠道，旧账可沿用保存的供应商。 |
 | `next_retry_at`、`last_scan_at` | 当前供应商最早的持久重试排期和最近一次全站扫描状态更新时间。暂无记录时为 `null`。 |
 
 运维可用内部维护命令 `pending-trial` 只读核对原待核原因、复验结果、报价引用、预计积分、上界和原整积分预留。`quote_ready` 表示试判可给出候选扣分，`reserve_only` 表示仅有预留上界。`await_evidence`、`evidence_conflict`、`terminal_policy` 与 `finalization_queued` 分别表示待补证据、证据冲突、缺终态规则和已排队的原终态。试判数值供运维排查，实际扣分由后台锁内复核后决定。
@@ -779,7 +782,7 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 响应顶层的 `totals`、`models`、`keys`、`coverage` 是「全部已观察」。可包含当天、陈旧、部分同步及只有一侧有记录的账日。`comparable_only` 使用严格入选日期重算同样四项。两种视图内均并列展示两侧各自的 Token 和笔数。逐笔比较 Token 需要核实同一批请求及两侧的分项定义和完整性。
 
-`unmatched_scope` 只影响归档未关联列表，默认为 `observed`。传入 `comparable` 时，列表使用顶层 `coverage.eligible_dates` 限定流水发生日。非法口径返回 422。第一页省略 `unmatched_cursor`，后续页传回 `unmatched_next_cursor`，并沿用供应商、范围及口径。临时读取失败可用原游标重试。游标格式、范围、账日截止或严格入选日期不符时返回 400 `VALIDATION_ERROR`，从第一页重新查询。
+`unmatched_scope` 只影响归档未关联列表，默认为 `observed`。传入 `comparable` 时，列表使用顶层 `coverage.eligible_dates` 限定流水发生日。可选 `unmatched_category` 按优先级取 `conflict`（冲突）、`local_call`（已定位校内调用）、`identity_incomplete`（身份线索存在但条件不齐）、`candidate`（可排查但证据不足）、`missing_evidence`（缺字段或无校内证据）。空值显示所有类别。非法口径或类别返回 422。第一页省略 `unmatched_cursor`，后续页传回 `unmatched_next_cursor` 并沿用供应商、范围、口径和类别。游标格式或任一范围不符时返回 400 `VALIDATION_ERROR`，从第一页重新查询。
 
 | 对账字段 | 内容 |
 | --- | --- |
@@ -792,8 +795,12 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 | `coverage` | `days_expected` 和 `days_present` 以「渠道 × 账日」计数。`covered_dates` 列出本视图内所有应同步渠道均已同步的北京时间日期，去重并升序，无日期返回 `[]`。`comparable_days` 是该数组的长度。`missing_days` 列出至少缺一条渠道的日期，`credentials[]` 可定位具体渠道。`key_usage_days`、`key_usage_model_days`、`stale_key_usage_days` 以官网 Key 和日期计所用网页快照数、模型实扣已核对的有效快照数、陈旧快照数。另含 `pending_calls`、`unpriced_calls`、`multiplier_mixed`，以及仍未修复的 `rejected_rows` 和去重 `rejection_reasons`。 |
 | `coverage.eligible_dates` / `comparable_only` | 严格入选日期已经关账、应同步渠道齐全、证据新鲜且实扣已知及单位可比。`excluded_days` 按日期列出 `open_day`、`incomplete_sync`、`stale`、`missing_cost`、`incompatible_unit` 中适用的原因。无入选日期时分别返回 `[]` 和 `null`。日期相同的两侧仍可能纳入不同的调用。 |
 | `coverage.verified_matched_calls` / `verified_matched_complete_token_calls` | 按本地归属日统计已扣款、认领无冲突且本地派发渠道和存储型号与回执一致的调用。只作证据的回执也计入，回执是否实际用于补记须查其应用状态。第二个字段是其中本地四项 Token 完整的笔数。上游逐笔完整性由各自的证据支持，跨零点时同一笔可以落在两侧相邻账日。 |
-| `unmatched_upstream` | 每页最多 50 条尚未关联到已验证本地扣款的归档流水，四项 Token 可逐项为 `null`。`website_key_id` 保留原官网 Key。`local_source=unique_claim` 使用响应号、渠道、派发固定的官网 Key、不区分大小写的原型号和从发送前 2 秒到结束后 2 分钟的时间窗，要求双方候选唯一且无冲突。`local_status` 给出本地状态，包括待核或已扣但尚未通过严格关联。只有回执时可返回 `receipt_without_unique_claim`。 |
-| `unmatched_total` / `unmatched_next_cursor` / `unmatched_scope` | 当前口径的归档未关联流水总数、下一页游标和当前口径。末页游标为 `null`。日快照只进入汇总，尚未被选入上游汇总的归档行也可能进入列表。这两个统计各自取数。 |
+| `unmatched_upstream` | 每页最多 50 条未关联已验证校内扣款或学校探活费用的归档流水。保留原官网 Key、已知余额实扣、各 Token 分项、分类及可重叠的原因代码。`local_source=unique_claim` 要求独立响应号、渠道、派发固定的官网 Key、原型号和从发出前 2 秒到结束后 2 分钟的时间窗均满足且两侧唯一。`local_status` 给出确有归属的校内账务状态。只有回执线索时可返回 `receipt_without_unique_claim`。 |
+| `unmatched_total` / `unmatched_filtered_total` | 当前账日口径全类别流水总数和所选类别的笔数。日快照属于区间汇总。 |
+| `unmatched_category_counts` / `unmatched_reason_counts` | 按类别和原因统计当前口径全部未关联流水。各类别互斥，总和等于 `unmatched_total`。原因可重叠。分类读取失败时两个统计为 `null`，分页降级为全部类别。 |
+| `unmatched_category` / `unmatched_next_cursor` / `unmatched_scope` | 实际使用的类别、下一页游标和账日口径。末页游标为 `null`。 |
+| `unmatched_breakdown` | 选定类别时按北京时间账日、校内渠道、官网 Key 和首个诊断原因聚合。含笔数、已知 Token 小计、已知北辰余额实扣小计和实扣未知笔数。无已知值的小计为 `null`。只有时间窗口不满足时，逐笔的 `time_offset_seconds` 和分组的 `earliest_offset_seconds` / `latest_offset_seconds` 给出距窗口边界的秒数，负数为早于窗口。 |
+| `school_probe_expenses` | 已核实的学校探活流水笔数 `rows`、已知余额实扣小计 `known_actual_cost` 和实扣未知笔数 `unknown_cost_rows`。归档成本在原北辰余额单位内精确求和。严格视图按其入选日期计算。实扣缺失或无已确认金额时为 `null`。 |
 
 汇总侧的 `completeness` 为 `complete`、`partial` 或 `missing`。`partial` 的总量是已知小计，可以为 0。只有显式总量 0 而四项不齐时也属于 `partial`。`missing` 表示没有可用 Token 计数，汇总的数字字段此时用 0 占位，展示为未知。单个分项的确切零或缺项可通过逐笔的可空计数核实。页面使用各侧完整性及来源解释数值，账日同步、金额差额、已验证关联分别有上述独立证据。
 
