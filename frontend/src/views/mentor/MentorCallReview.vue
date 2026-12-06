@@ -23,8 +23,10 @@ const selected = ref<CallTurn | null>(null)
 const detailCalls = computed(() => Array.isArray(selected.value?.calls) ? selected.value.calls.filter(call => call && typeof call === 'object') : [])
 const nextCursor = ref<string | null>(null)
 const loading = ref(false)
-const error = ref('')
-const filterError = ref('')
+const validationError = ref('')
+const optionError = ref('')
+const listError = ref('')
+const detailError = ref('')
 const notice = ref('')
 const timePreset = ref<TimePreset>('custom')
 const expanded = ref<Record<string, boolean>>({})
@@ -88,6 +90,25 @@ function chooseTime(preset: TimePreset) {
   filter.end = localInput(end)
 }
 
+type ParsedPage = { items: CallTurn[]; skipped: number; cursorInvalid: boolean }
+function parsePage(value: unknown): ParsedPage {
+  if (!value || typeof value !== 'object' || !Array.isArray((value as { items?: unknown }).items)) {
+    throw new Error('调用审查数据格式异常，已保留当前结果')
+  }
+  const rawItems = (value as { items: unknown[] }).items
+  const items = rawItems.filter((row): row is CallTurn =>
+    Boolean(row && typeof row === 'object' && typeof (row as { id?: unknown }).id === 'string' && (row as { id: string }).id))
+  const cursor = (value as { next_cursor?: unknown }).next_cursor
+  return { items, skipped: rawItems.length - items.length, cursorInvalid: cursor != null && typeof cursor !== 'string' }
+}
+
+function partialListMessage(skipped: number, cursorInvalid: boolean) {
+  const messages: string[] = []
+  if (skipped > 0) messages.push(`已跳过 ${skipped} 条格式异常的调用记录`)
+  if (cursorInvalid) messages.push('下一页游标格式异常，已停止加载更多')
+  return messages.length ? `部分调用审查数据格式异常：${messages.join('；')}` : ''
+}
+
 async function load(append = false, replacePending = false) {
   if (loading.value && !replacePending) return
   const cursor = append ? nextCursor.value : null
@@ -96,19 +117,19 @@ async function load(append = false, replacePending = false) {
   const snapshot = { ...appliedFilter.value }
   loading.value = true
   try {
-    const page = await mentorAPI.callTurns(query(snapshot, cursor ?? ''))
+    const page: unknown = await mentorAPI.callTurns(query(snapshot, cursor ?? ''))
     if (request !== requestNumber) return
-    const items = Array.isArray(page?.items)
-      ? page.items.filter((row): row is CallTurn => Boolean(row && typeof row === 'object' && typeof row.id === 'string'))
-      : []
+    const parsed = parsePage(page)
+    const items = parsed.items
     if (append) {
       const existing = new Set(rows.value.map(row => row.id))
       rows.value = rows.value.concat(items.filter(row => !existing.has(row.id)))
     } else rows.value = items
-    nextCursor.value = typeof page?.next_cursor === 'string' && page.next_cursor ? page.next_cursor : null
-    error.value = ''
+    const next = (page as { next_cursor?: unknown }).next_cursor
+    nextCursor.value = typeof next === 'string' && next ? next : null
+    listError.value = partialListMessage(parsed.skipped, parsed.cursorInvalid)
   } catch (caught) {
-    if (request === requestNumber) error.value = caught instanceof APIError ? caught.message : '加载调用审查失败'
+    if (request === requestNumber) listError.value = caught instanceof APIError ? caught.message : caught instanceof Error ? caught.message : '加载调用审查失败'
   } finally {
     if (request === requestNumber) loading.value = false
   }
@@ -118,13 +139,14 @@ function applyFilters() {
   const start = filter.start ? new Date(filter.start).getTime() : null
   const end = filter.end ? new Date(filter.end).getTime() : null
   if ((start !== null && !Number.isFinite(start)) || (end !== null && !Number.isFinite(end))) {
-    error.value = '请输入有效的开始和结束时间'
+    validationError.value = '请输入有效的开始和结束时间'
     return
   }
   if (start !== null && end !== null && start >= end) {
-    error.value = '结束时间必须晚于开始时间'
+    validationError.value = '结束时间必须晚于开始时间'
     return
   }
+  validationError.value = ''
   appliedFilter.value = { ...filter }
   detailRequest++
   selected.value = null
@@ -133,13 +155,17 @@ function applyFilters() {
   expanded.value = {}
   fullPrompts.value = {}
   notice.value = ''
+  detailError.value = ''
+  listError.value = ''
   void load(false, true)
 }
 
 function resetFilters() {
   Object.assign(filter, emptyFilter())
   timePreset.value = 'custom'
-  filterError.value = ''
+  validationError.value = ''
+  optionError.value = ''
+  detailError.value = ''
   const remainingQuery = { ...route.query }
   delete remainingQuery.project_id
   delete remainingQuery.user_id
@@ -155,9 +181,10 @@ async function promptText(row: CallTurn): Promise<string | null> {
     const result = await mentorAPI.callTurn(row.id)
     if (typeof result?.root_prompt !== 'string') throw new Error('提示词不可用')
     fullPrompts.value = { ...fullPrompts.value, [row.id]: result.root_prompt }
+    detailError.value = ''
     return result.root_prompt
   } catch (caught) {
-    error.value = caught instanceof APIError ? caught.message : '加载完整提示词失败'
+    detailError.value = caught instanceof APIError ? caught.message : caught instanceof Error ? caught.message : '加载完整提示词失败'
     return null
   }
 }
@@ -180,10 +207,10 @@ async function copyPrompt(row: CallTurn) {
   try {
     if (!navigator.clipboard?.writeText) throw new Error('剪贴板不可用')
     await navigator.clipboard.writeText(text)
-    error.value = ''
+    detailError.value = ''
     notice.value = '提示词已复制'
   } catch {
-    error.value = '复制失败，请展开提示词后手动复制'
+    detailError.value = '复制失败，请展开提示词后手动复制'
   }
 }
 
@@ -194,10 +221,10 @@ async function detail(id: string) {
     if (request === detailRequest) {
       if (!result || typeof result !== 'object') throw new Error('详情不可用')
       selected.value = result
-      error.value = ''
+      detailError.value = ''
     }
   } catch (caught) {
-    if (request === detailRequest) error.value = caught instanceof APIError ? caught.message : '加载任务详情失败'
+    if (request === detailRequest) detailError.value = caught instanceof APIError ? caught.message : caught instanceof Error ? caught.message : '加载任务详情失败'
   }
 }
 
@@ -207,11 +234,13 @@ useVisibilityPolling(() => load())
 <template>
   <section class="page call-review-page">
     <div class="call-review-toolbar"><button class="button secondary" type="button" :disabled="loading" @click="load()">刷新</button></div>
-    <p v-if="filterError" class="error banner" role="alert">{{ filterError }}</p>
-    <p v-if="error" class="error banner" role="alert">{{ error }}</p>
+    <p v-if="validationError" class="error banner" role="alert">{{ validationError }}</p>
+    <p v-if="optionError" class="error banner" role="alert">{{ optionError }}</p>
+    <p v-if="listError" class="error banner" role="alert">{{ listError }}</p>
+    <p v-if="detailError" class="error banner" role="alert">{{ detailError }}</p>
     <p v-if="notice" class="success" role="status">{{ notice }}</p>
     <form class="panel review-filters" @submit.prevent="applyFilters">
-      <MentorUsageFilters :filter="filter" :status-options="statusOptions" @error="filterError = $event" />
+      <MentorUsageFilters :filter="filter" :status-options="statusOptions" @error="optionError = $event" />
       <div class="review-filter-bottom">
         <div class="review-time-range">
           <div class="review-time-presets" aria-label="时间快捷筛选">

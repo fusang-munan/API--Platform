@@ -20,7 +20,64 @@ const emit = defineEmits<{ error: [message: string] }>()
 const projects = ref<Project[]>([])
 const usage = ref<ProjectUsage | null>(null)
 const loading = ref(false)
+const projectError = ref('')
+const usageError = ref('')
 let usageRequest = 0
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function projectOptions(value: unknown): { projects: Project[]; invalid: number } {
+  if (!Array.isArray(value)) return { projects: [], invalid: 1 }
+  const projects: Project[] = []
+  let invalid = 0
+  for (const item of value) {
+    if (!isRecord(item) || typeof item.id !== 'string' || !item.id || typeof item.name !== 'string' || !item.name) {
+      invalid += 1
+      continue
+    }
+    if (item.is_responsible === true) projects.push(item as unknown as Project)
+  }
+  return { projects, invalid }
+}
+
+function usageOptions(value: unknown): { usage: ProjectUsage; invalid: number } {
+  if (!isRecord(value) || !Array.isArray(value.members)) throw new Error('项目筛选范围数据格式异常')
+  let invalid = 0
+  const members = value.members.flatMap(member => {
+    if (!isRecord(member) || typeof member.user_id !== 'string' || !member.user_id ||
+      typeof member.user_name !== 'string' || !member.user_name) {
+      invalid += 1
+      return []
+    }
+    if (!Array.isArray(member.keys)) invalid += 1
+    const keys = (Array.isArray(member.keys) ? member.keys : []).flatMap(key => {
+      if (!isRecord(key) || typeof key.id !== 'string' || !key.id || typeof key.name !== 'string' || !key.name) {
+        invalid += 1
+        return []
+      }
+      if (!Array.isArray(key.models)) invalid += 1
+      const models = (Array.isArray(key.models) ? key.models : []).flatMap(model => {
+        if (!isRecord(model) || typeof model.id !== 'string' || !model.id || typeof model.name !== 'string' || !model.name) {
+          invalid += 1
+          return []
+        }
+        return [model]
+      })
+      return [{ ...key, models }]
+    })
+    return [{ ...member, keys }]
+  })
+  return { usage: { ...value, members } as unknown as ProjectUsage, invalid }
+}
+
+function optionWarning(scope: string, invalid: number) {
+  return invalid > 0 ? `${scope}数据格式异常，已跳过 ${invalid} 个无法识别的选项` : ''
+}
+function publishOptionError() {
+  emit('error', [projectError.value, usageError.value].filter(Boolean).join('；'))
+}
 
 const members = computed(() => Array.isArray(usage.value?.members) ? usage.value.members.filter(Boolean) : [])
 const keys = computed(() => members.value
@@ -39,16 +96,32 @@ const models = computed(() => {
 })
 
 async function loadProjects() {
+  projectError.value = ''
+  publishOptionError()
   try {
-    const organizations = await mentorAPI.organizations()
-    const results = await Promise.allSettled((Array.isArray(organizations) ? organizations.filter(Boolean) : [])
-      .map(organization => mentorAPI.projects(organization.id)))
-    projects.value = results.flatMap(result => result.status === 'fulfilled' && Array.isArray(result.value) ? result.value : [])
-      .filter(project => project?.is_responsible && typeof project.name === 'string')
-      .sort((left, right) => left.name.localeCompare(right.name))
-    if (results.some(result => result.status === 'rejected')) emit('error', '部分项目筛选项加载失败，请刷新页面重试')
+    const organizations: unknown = await mentorAPI.organizations()
+    if (!Array.isArray(organizations)) throw new Error('项目筛选项数据格式异常，请刷新页面重试')
+    const organizationIDs = organizations.flatMap(organization =>
+      isRecord(organization) && typeof organization.id === 'string' && organization.id ? [organization.id] : [])
+    let invalid = organizations.length - organizationIDs.length
+    const results = await Promise.allSettled(organizationIDs.map(id => mentorAPI.projects(id)))
+    const available: Project[] = []
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        invalid += 1
+        continue
+      }
+      const parsed = projectOptions(result.value)
+      available.push(...parsed.projects)
+      invalid += parsed.invalid
+    }
+    const sorted = available.sort((left, right) => left.name.localeCompare(right.name))
+    if (!projects.value.length || !invalid) projects.value = sorted
+    projectError.value = optionWarning('项目筛选项', invalid)
+    publishOptionError()
   } catch (caught) {
-    emit('error', caught instanceof APIError ? caught.message : '加载项目筛选项失败')
+    projectError.value = caught instanceof APIError ? caught.message : caught instanceof Error ? caught.message : '加载项目筛选项失败'
+    publishOptionError()
   }
 }
 
@@ -61,12 +134,21 @@ watch(() => props.filter.project_id, async (projectId, previousProjectId) => {
   }
   usage.value = null
   loading.value = Boolean(projectId)
+  usageError.value = ''
+  publishOptionError()
   if (!projectId) return
   try {
-    const result = await mentorAPI.usage(projectId)
-    if (request === usageRequest) usage.value = result
+    const result: unknown = await mentorAPI.usage(projectId)
+    if (request !== usageRequest) return
+    const parsed = usageOptions(result)
+    usage.value = parsed.usage
+    usageError.value = optionWarning('项目成员、Key 或模型筛选项', parsed.invalid)
+    publishOptionError()
   } catch (caught) {
-    if (request === usageRequest) emit('error', caught instanceof APIError ? caught.message : '加载项目筛选范围失败')
+    if (request === usageRequest) {
+      usageError.value = caught instanceof APIError ? caught.message : caught instanceof Error ? caught.message : '加载项目筛选范围失败'
+      publishOptionError()
+    }
   } finally {
     if (request === usageRequest) loading.value = false
   }

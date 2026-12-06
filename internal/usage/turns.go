@@ -490,18 +490,20 @@ func (s *Store) MentorCallTurns(ctx context.Context, mentorID uuid.UUID, f LogFi
 	if f.Status != "" {
 		add("("+turnEffectiveOutcomeSQL+")=$%d", f.Status)
 	}
+	// History views expose the retained turn time; rebuilding t.started_at from
+	// surviving calls must not change the review filter, order, or cursor.
 	if f.Start != nil {
-		add("t.started_at>=$%d", *f.Start)
+		add("("+turnEffectiveStartedAtSQL+")>=$%d", *f.Start)
 	}
 	if f.End != nil {
-		add("t.started_at<$%d", *f.End)
+		add("("+turnEffectiveStartedAtSQL+")<$%d", *f.End)
 	}
 	if f.Cursor != nil {
 		args = append(args, f.Cursor.CreatedAt, f.Cursor.ID)
-		where = append(where, fmt.Sprintf("(t.started_at,t.id)<($%d,$%d)", len(args)-1, len(args)))
+		where = append(where, fmt.Sprintf("("+turnEffectiveStartedAtSQL+",t.id)<($%d,$%d)", len(args)-1, len(args)))
 	}
 	args = append(args, f.Limit+1)
-	query := `SELECT t.id,t.project_id,t.project_name,t.user_id,t.user_name,t.api_key_id,t.api_key_name,m.model_id,` + turnModelNamesSQL + `,COALESCE(t.task_key,''),` + turnEffectivePromptSQL + `,` + turnEffectivePromptBytesSQL + `,` + turnEffectiveCallCountSQL + `,` + turnEffectiveCreditsSQL + `,` + turnEffectivePromptTokensSQL + `,` + turnEffectiveCompletionTokensSQL + `,` + turnEffectiveTotalTokensSQL + `,` + turnEffectiveOutcomeSQL + `,` + turnEffectiveStartedAtSQL + `,` + turnEffectiveFinishedAtSQL + `,` + turnHistoryFlagSQL + `,` + turnLinkedCallCountSQL + ` FROM gateway_call_turns t JOIN models m ON m.id=t.model_id` + turnLegacyViewJoinSQL + ` WHERE ` + strings.Join(where, " AND ") + fmt.Sprintf(" ORDER BY t.started_at DESC,t.id DESC LIMIT $%d", len(args))
+	query := `SELECT t.id,t.project_id,t.project_name,t.user_id,t.user_name,t.api_key_id,t.api_key_name,m.model_id,` + turnModelNamesSQL + `,COALESCE(t.task_key,''),` + turnEffectivePromptSQL + `,` + turnEffectivePromptBytesSQL + `,` + turnEffectiveCallCountSQL + `,` + turnEffectiveCreditsSQL + `,` + turnEffectivePromptTokensSQL + `,` + turnEffectiveCompletionTokensSQL + `,` + turnEffectiveTotalTokensSQL + `,` + turnEffectiveOutcomeSQL + `,` + turnEffectiveStartedAtSQL + `,` + turnEffectiveFinishedAtSQL + `,` + turnHistoryFlagSQL + `,` + turnLinkedCallCountSQL + ` FROM gateway_call_turns t JOIN models m ON m.id=t.model_id` + turnLegacyViewJoinSQL + ` WHERE ` + strings.Join(where, " AND ") + ` ORDER BY ` + turnEffectiveStartedAtSQL + ` DESC,t.id DESC LIMIT $` + fmt.Sprint(len(args))
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Page[CallTurn]{}, err
