@@ -443,10 +443,26 @@ func (s *Service) TeacherModels(ctx context.Context) ([]ModelView, error) {
 			for _, binding := range bindings {
 				if binding.Edges.Provider != nil && catalog.IsBeichenBaseURL(binding.Edges.Provider.BaseURL) {
 					setStudentModelPrimaryBinding(&view, binding)
-					result = append(result, view)
 					break
 				}
 			}
+			routes, routeErr := catalog.LoadModelRoutes(ctx, s.db, []uuid.UUID{view.SchoolModelID}, s.security)
+			if routeErr == nil {
+				for _, quote := range view.StudentOffers.Quotes {
+					for _, binding := range bindings {
+						if string(binding.Adapter) != quote.Protocol || routes[binding.ID].DispatchCredential() == "" ||
+							binding.Edges.Provider == nil {
+							continue
+						}
+						view.QuoteProviderID = binding.Edges.Provider.ID.String()
+						break
+					}
+					if view.QuoteProviderID != "" {
+						break
+					}
+				}
+			}
+			result = append(result, view)
 			continue
 		}
 		// Ordinary suppliers still expose their individual usable Key lines

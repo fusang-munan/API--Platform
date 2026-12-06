@@ -570,7 +570,7 @@ function actualUpstreamPrice(record: TeacherPriceModel | undefined, route: Teach
   if (record.price_status !== 'confirmed' || rates?.input == null || rates.output == null) return
   const fixedAmount = (value: string | number | null | undefined) =>
     typeof value === 'string' && /^\d+(\.\d+)?$/.test(value) || typeof value === 'number' && Number.isSafeInteger(value) && value > 0
-      ? shiftDecimal(value, -4) : '—'
+      ? shiftDecimal(value, -6) : '—'
   const input = fixedAmount(rates.input)
   const output = fixedAmount(rates.output)
   if (input === '—' || output === '—') return
@@ -713,14 +713,27 @@ const catalog = computed(() => {
     const diagnosticOffers = published && !retired && !websiteOnly ? teacherStudentQuotes(entry, offerRoutes ?? []) : []
     const listedModel = mainListing.value?.get(catalogKey) ?? mainListing.value?.get(row.school.toLowerCase())
     const canonicalOffers = listedModel?.student_offers
-    const canonical = listedModel && schoolReferencePrice(listedModel.model_id, canonicalOffers)
+    const canonicalPrice = listedModel && schoolReferencePrice(listedModel.model_id, canonicalOffers)
+    const canonicalRoute = canonicalPrice?.quote && offerRoutes?.find(route =>
+      route.route_ref === canonicalPrice.quote.route_ref && route.protocol === canonicalPrice.quote.protocol)
+    const currentDiagnostic = diagnosticOffers.find(({ route, quote }) =>
+      route.stable && route.dispatch_eligible && route.reason_codes.length === 0 &&
+      quote.price_status === 'quoted')
+    // Browser evidence can be newer than the overview and default-list reads.
+    // A canonical quote remains usable only when its own route still passes.
+    const canonical = canonicalPrice && (canonicalRoute
+      ? canonicalRoute.stable && canonicalRoute.dispatch_eligible && canonicalRoute.reason_codes.length === 0
+      : !changedGroup) ? canonicalPrice : undefined
     // Old list responses may omit addable. Their route diagnostics still
     // allow a conservative fallback while independently checking Key changes.
     const legacyPrice = !mainListing.value && diagnosticOffers[0]?.route.stable ? diagnosticOffers[0] : undefined
-    const referenceQuote = canonical?.quote ?? legacyPrice?.quote ?? (!mainListing.value ? diagnosticOffers[0]?.quote : undefined)
+    const changedCanonical = listedModel && canonicalPrice && !canonical ? currentDiagnostic : undefined
+    const referencePrice = canonical ?? changedCanonical ?? legacyPrice ??
+      (!mainListing.value ? diagnosticOffers[0] : undefined)
+    const referenceQuote = referencePrice?.quote
     const referenceBand = canonical?.band ?? (referenceQuote && (studentQuoteBaseBand(referenceQuote) ?? referenceQuote.bands[0]))
     const referenceRates = referenceQuote && referenceBand && schoolReferenceRates(referenceQuote, referenceBand)
-    const available = Boolean(canonical || legacyPrice)
+    const available = Boolean(canonical || changedCanonical || legacyPrice)
     const quoteRoute = offerRoutes?.find(route => route.route_ref === referenceQuote?.route_ref && route.dispatch_eligible)
     const quoteBindings = quoteRoute ? boundRoutes.filter(route => route.credential_id === quoteRoute.credential_id &&
       route.protocol === quoteRoute.protocol && route.group_id === quoteRoute.group_id && route.published) : []
@@ -1130,7 +1143,8 @@ async function load(refreshedInventory?: BeichenWebsiteKeyInventory) {
         websiteKeyInventory.value = undefined
         availableModels.value = undefined
       } else {
-        const fallback = (availableModels.value ?? []).filter(model => model.provider_id === providerId && model.addable && model.student_offers)
+        const fallback = (availableModels.value ?? []).filter(model =>
+          (model.quote_provider_id || model.provider_id) === providerId && model.addable && model.student_offers)
         if (fallback.length) {
           overview.value = { datasets: [], comparison: [], models: [], model_catalog: fallback.map(model => ({
             model: model.model_id, school_model: model.model_id, school_model_id: model.school_model_id,

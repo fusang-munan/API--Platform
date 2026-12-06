@@ -336,14 +336,16 @@ func (s *Service) readModelListingViews(ctx context.Context, rows []*ent.Model) 
 }
 
 func (s *Service) StudentModelPlaza(ctx context.Context, studentID uuid.UUID) (StudentModelPlazaView, error) {
-	commonModels, err := s.StudentCommonModels(ctx)
+	commonAll, err := s.readStudentCommonModels(ctx)
 	if err != nil {
 		return StudentModelPlazaView{}, err
 	}
-	libraryModels, err := s.StudentModelLibrary(ctx, studentID)
+	libraryAll, err := s.readStudentModelLibrary(ctx, studentID)
 	if err != nil {
 		return StudentModelPlazaView{}, err
 	}
+	commonModels, _ := splitStudentListingModels(commonAll)
+	libraryModels, _ := splitStudentListingModels(libraryAll)
 	commonIDs := make(map[string]struct{}, len(commonModels))
 	for _, item := range commonModels {
 		commonIDs[strings.ToLower(item.ModelID)] = struct{}{}
@@ -359,15 +361,38 @@ func (s *Service) StudentModelPlaza(ctx context.Context, studentID uuid.UUID) (S
 	if err != nil {
 		return StudentModelPlazaView{}, err
 	}
-	for _, models := range [][]ModelView{commonModels, libraryOnly} {
+	unavailable := make(map[string]ModelView)
+	for _, models := range [][]ModelView{commonAll, libraryAll} {
 		for i := range models {
 			setAllowedProjects(&models[i], grants)
+			if !modelListingIncludes(models[i]) && len(*models[i].AllowedProjects) > 0 {
+				unavailable[strings.ToLower(models[i].ModelID)] = models[i]
+			}
 		}
 	}
+	unavailableGrants := make([]ModelView, 0, len(unavailable))
+	for _, item := range unavailable {
+		unavailableGrants = append(unavailableGrants, item)
+	}
+	sort.Slice(unavailableGrants, func(i, j int) bool { return unavailableGrants[i].ModelID < unavailableGrants[j].ModelID })
 	return StudentModelPlazaView{
-		CommonModels:  commonModels,
-		LibraryModels: libraryOnly,
+		CommonModels:      commonModels,
+		LibraryModels:     libraryOnly,
+		UnavailableGrants: unavailableGrants,
 	}, nil
+}
+
+func splitStudentListingModels(items []ModelView) (available, unavailable []ModelView) {
+	available = make([]ModelView, 0, len(items))
+	unavailable = make([]ModelView, 0)
+	for _, item := range items {
+		if modelListingIncludes(item) {
+			available = append(available, item)
+		} else {
+			unavailable = append(unavailable, item)
+		}
+	}
+	return available, unavailable
 }
 
 func mergeStudentPlazaModels(plaza StudentModelPlazaView) []ModelView {
@@ -388,6 +413,15 @@ func mergeStudentPlazaModels(plaza StudentModelPlazaView) []ModelView {
 }
 
 func (s *Service) StudentModelLibrary(ctx context.Context, studentID uuid.UUID) ([]ModelView, error) {
+	all, err := s.readStudentModelLibrary(ctx, studentID)
+	if err != nil {
+		return nil, err
+	}
+	available, _ := splitStudentListingModels(all)
+	return available, nil
+}
+
+func (s *Service) readStudentModelLibrary(ctx context.Context, studentID uuid.UUID) ([]ModelView, error) {
 	hasProvider, err := s.hasActiveProvider(ctx)
 	if err != nil {
 		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "query active providers", err)
@@ -422,6 +456,15 @@ func (s *Service) StudentModelLibrary(ctx context.Context, studentID uuid.UUID) 
 }
 
 func (s *Service) StudentCommonModels(ctx context.Context) ([]ModelView, error) {
+	all, err := s.readStudentCommonModels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	available, _ := splitStudentListingModels(all)
+	return available, nil
+}
+
+func (s *Service) readStudentCommonModels(ctx context.Context) ([]ModelView, error) {
 	hasProvider, err := s.hasActiveProvider(ctx)
 	if err != nil {
 		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "query active providers", err)

@@ -167,7 +167,7 @@ func TestBeichenCapabilitiesAndGatewayPostgres(t *testing.T) {
 			t.Fatalf("expected the student Key, got %+v", envelope.Data)
 		}
 		models := make(map[string]controlplane.ModelView)
-		for _, model := range envelope.Data[0].Models {
+		for _, model := range append(envelope.Data[0].Models, envelope.Data[0].UnavailableModels...) {
 			models[model.ModelID] = model
 		}
 		return models

@@ -241,7 +241,7 @@ Matrix 候选目录以 `model_id citext UNIQUE` 保存合并后的描述、owner
 
 一个模型可绑定多个供应商，也可在同一供应商下按协议分别建立 Binding。Chat/Completions、Responses、Embeddings、Images、Audio、Videos、Realtime、Moderations、Anthropic Messages、Cohere Rerank v2 与 Google Gemini `v1beta` 都使用独立 adapter。网关只选择与入口协议匹配且模型、binding 和 provider 均为 `active` 的候选，按 `priority ASC, id ASC` 稳定排序。
 
-当前模型列表根据读取时的 `models`、`model_bindings`、启用凭据及 `provider_model_catalog` 计算。北辰须由同一线路的 Key 目录来源 `key` 或 `both`、分组、已保存的探活和有效价格共同确认。仅官网来源的 `website` 目录行仍保留供诊断。同一模型的备用线路可独立满足这些条件。列表资格属于读时派生状态，暂不可用的有效授权仍可通过 `active_student_project_model_grants` 查到。
+当前模型列表根据读取时的 `models`、`model_bindings`、启用凭据及 `provider_model_catalog` 计算。北辰须由同一线路的 Key 目录来源 `key` 或 `both`、分组、已保存的探活和有效价格共同确认。仅官网来源的 `website` 目录行仍保留供诊断。同一模型的备用线路可独立满足这些条件；教师默认列表的 `quote_provider_id` 由承载合格报价的活动绑定确定。列表资格属于读时派生状态，暂不可用的有效授权仍可通过 `active_student_project_model_grants` 查到。
 
 ### 4.10 `api_keys`
 

@@ -202,6 +202,9 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 				ModelID string          `json:"model_id"`
 				Offers  json.RawMessage `json:"student_offers"`
 			} `json:"common_models"`
+			UnavailableGrants []struct {
+				ModelID string `json:"model_id"`
+			} `json:"unavailable_grants"`
 		}](t, f.get(studentPath, studentToken))
 		browse := readUsageHTTPData[catalogPage](t, f.get(catalogPath, studentToken))
 		search := readUsageHTTPData[catalogPage](t, f.get(catalogPath+"&q="+name, studentToken))
@@ -214,8 +217,13 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 				t.Fatalf("quote GET executed a mutation: %s", query)
 			}
 		}
-		if len(student.CommonModels) != 1 || student.CommonModels[0].ModelID != name {
-			t.Fatalf("fixture model missing from student response: %+v", student)
+		isAvailable := wantStatus == "stable"
+		if isAvailable && (len(student.CommonModels) != 1 || student.CommonModels[0].ModelID != name) {
+			t.Fatalf("available fixture model missing from student response: %+v", student)
+		}
+		if !isAvailable && (len(student.CommonModels) != 0 || len(student.UnavailableGrants) != 1 ||
+			student.UnavailableGrants[0].ModelID != name) {
+			t.Fatalf("unavailable grant must be returned separately: %+v", student)
 		}
 		privateFields := []string{keyA.String(), keyB.String(), keyC.String(), keyD.String(),
 			"credential_id", "credential_revision", "binding_id", "group_id", "dispatch_eligible", "probe_checked_at",
@@ -226,12 +234,6 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 					t.Fatalf("student offer contains a private field or value %q: %s", private, raw)
 				}
 			}
-		}
-		raw := student.CommonModels[0].Offers
-		checkPublic(raw)
-		var studentOffers catalog.StudentOffers
-		if err := json.Unmarshal(raw, &studentOffers); err != nil {
-			t.Fatalf("student offer missing or invalid: %v, %s", err, raw)
 		}
 		var teacherRow *beichen.CatalogModel
 		for i := range view.ModelCatalog {
@@ -244,6 +246,21 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 			t.Fatalf("teacher has no row for the published model: %+v", view.ModelCatalog)
 		}
 		teacherOffers := teacherRow.StudentOffers
+		raw := json.RawMessage(nil)
+		if isAvailable {
+			raw = student.CommonModels[0].Offers
+		} else {
+			encoded, encodeErr := json.Marshal(teacherOffers)
+			if encodeErr != nil {
+				t.Fatal(encodeErr)
+			}
+			raw = encoded
+		}
+		checkPublic(raw)
+		var studentOffers catalog.StudentOffers
+		if err := json.Unmarshal(raw, &studentOffers); err != nil {
+			t.Fatalf("student offer missing or invalid: %v, %s", err, raw)
+		}
 		if studentOffers.Status != wantStatus || len(studentOffers.Quotes) != len(wantProtocols) ||
 			studentOffers.Scope != "school_reference" || studentOffers.ModelID != name {
 			t.Fatalf("unexpected student offers: %+v", studentOffers)
@@ -267,9 +284,10 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 		if browse.Directory == nil || search.Directory != nil {
 			t.Fatalf("unexpected full directory coverage: browse=%+v search=%+v", browse, search)
 		}
-		isAvailable := wantStatus == "stable"
-		if len(keys) != 1 || len(keys[0].Models) != 1 || keys[0].Models[0].Addable == nil || *keys[0].Models[0].Addable != isAvailable {
-			t.Fatalf("Key must preserve the grant with its current listing state: %+v", keys)
+		if len(keys) != 1 || (isAvailable && (len(keys[0].Models) != 1 || len(keys[0].UnavailableModels) != 0)) ||
+			(!isAvailable && (len(keys[0].Models) != 0 || len(keys[0].UnavailableModels) != 1 ||
+				keys[0].UnavailableModels[0].Addable == nil || *keys[0].UnavailableModels[0].Addable)) {
+			t.Fatalf("Key must split current and unavailable authorized models: %+v", keys)
 		}
 		if !isAvailable {
 			if len(listed) != 0 || len(browse.Items) != 0 || len(browse.Directory.Models) != 0 || len(search.Items) != 0 ||
@@ -279,7 +297,8 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 			return studentOffers, teacherRow.StudentOfferRoutes
 		}
 		if len(listed) != 1 || listed[0].SchoolModelID != model || listed[0].Addable == nil || !*listed[0].Addable ||
-			listed[0].StudentOffers == nil || listed[0].StudentOffers.Quotes[0].Version != unchanged.Quotes[0].Version {
+			listed[0].StudentOffers == nil || listed[0].StudentOffers.Quotes[0].Version != unchanged.Quotes[0].Version ||
+			listed[0].QuoteProviderID == "" {
 			t.Fatalf("teacher list diverged from student pricing: %+v", listed)
 		}
 		for _, items := range [][]catalogItem{browse.Items, browse.Directory.Models, search.Items} {
@@ -320,6 +339,10 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 	f.exec(t, `UPDATE provider_model_catalog SET catalog_source='key' WHERE credential_id=$1`, keyB)
 	probe(second, keyB, responses, 200)
 	offers, routes := compare("stable", responses)
+	listed := readUsageHTTPData[[]controlplane.ModelView](t, f.get("/api/v1/teacher/models", teacherToken))
+	if len(listed) != 1 || listed[0].QuoteProviderID != second.String() {
+		t.Fatalf("qualified backup quote must identify its actual provider: %+v", listed)
+	}
 	zero := offers.Quotes[0]
 	if zero.Source != "manual" || zero.RouteRef != routes[1].RouteRef ||
 		zero.Bands[0].Rates.Input == nil || *zero.Bands[0].Rates.Input != "0" ||

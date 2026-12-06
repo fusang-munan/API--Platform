@@ -349,7 +349,7 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 
 提交时，服务端按模型广场的规则复核当前线路。北辰使用同一条本校启用 Key 覆盖的可派发线路和有效普通档参考价。当前资格不足时返回 `409 MODEL_NOT_READY`，`error.details.reason_code` 为 `route_unavailable`（缺少覆盖或可派发线路）或 `quote_unavailable`（普通档报价待核实）。证据读取失败时返回 `503 DEPENDENCY_UNAVAILABLE`。教师仍可在北辰目录诊断和供应商候选目录核对扫描结果。
 
-旧学生添加和移除两条 POST 对已认证学生返回 `410 STUDENT_MODEL_WRITE_RETIRED`，调用不会产生授权、额度或派发变化。收藏模型继续使用 `/student/models`。本人 Key 的 `models[]` 是当前有效授权，`access_active` 表示 Key 与项目资格有效。模型列表里的 `callable_protocols` 表示可尝试，`available_protocols` 表示有当前成功探活。控制台把 `addable=false` 的型号从白名单和接入说明中隐藏。北辰接入协议来自稳定报价，普通线路使用 `addable_protocols`。旧响应缺少 `addable` 时，白名单兼容读取原有报价和协议字段。目录报价位于 `raw_entry.student_offers`，申请按钮还依赖返回的校内模型 UUID 和对应报价。
+旧学生添加和移除两条 POST 对已认证学生返回 `410 STUDENT_MODEL_WRITE_RETIRED`，调用不会产生授权、额度或派发变化。收藏模型继续使用 `/student/models`。该路由的 `common_models[]` 和 `library_models[]`，以及本人 Key 的 `models[]`，只返回服务端 `addable=true` 的当前模型。本人 Key 响应另以 `unavailable_models[]` 保留仍在授权范围内但当前缺线路或报价的型号；学生模型广场另以 `unavailable_grants[]` 保留允许项目。`access_active` 表示 Key 与项目资格有效。北辰接入协议来自稳定报价，普通线路使用 `addable_protocols`。目录报价位于 `raw_entry.student_offers`，申请按钮还依赖返回的校内模型 UUID 和对应报价。
 
 官方控制台把密钥审核与手工连接分成两个入口。审核只读取 `/student/api-keys/{id}/review`，本人主动查看时才请求连接详情，并按 `connection.can_view_key` 与 `connection.can_regenerate` 显示动作。OpenAI Chat 使用 `/v1/chat/completions` 和 Bearer 认证。Anthropic 使用 `/v1/messages`、`x-api-key` 或 Bearer 认证，请求版本为 `2023-06-01`。两者的 `model` 均填写公开 `model_id`，请求头携带密钥。
 
@@ -437,7 +437,7 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 | 供应商 | PATCH | `/api/v1/teacher/providers/{provider_id}` | 修改名称、URL、状态；可替换凭据 |
 | 供应商 | DELETE | `/api/v1/teacher/providers/{provider_id}` | 北辰停用供应商及其 Key。普通供应商仍检查历史和线路约束后执行删除 |
 | 供应商凭据 | POST / PATCH / DELETE | `/api/v1/teacher/providers/{provider_id}/credentials[/{credential_id}]` | 新增、修改或移除单把 Key。北辰的移除请求执行停用 |
-| 模型 | GET | `/api/v1/teacher/models` | 通过当前 Key 覆盖、派发和计费资格的默认列表 |
+| 模型 | GET | `/api/v1/teacher/models` | 通过当前 Key 覆盖、派发和计费资格的默认列表；`quote_provider_id` 标明合格参考价的实际供应商 |
 | 模型 | POST | `/api/v1/teacher/models` | 主动添加模型 |
 | 模型 | GET | `/api/v1/teacher/models/detail?model_id=...` | 按业务模型 ID 查询模型及 binding 详情 |
 | 模型 | PATCH | `/api/v1/teacher/models/configuration` | 请求体携带 `model_id`，配置模型元数据、常用标记和状态 |

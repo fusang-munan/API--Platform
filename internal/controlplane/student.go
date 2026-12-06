@@ -213,6 +213,9 @@ func (s *Service) StudentAPIKeys(ctx context.Context, studentID uuid.UUID) ([]AP
 	if err := s.setStudentModelStates(ctx, models...); err != nil {
 		return nil, err
 	}
+	for i := range result {
+		result[i].Models, result[i].UnavailableModels = splitStudentListingModels(result[i].Models)
+	}
 	return result, nil
 }
 
@@ -242,6 +245,7 @@ func (s *Service) studentAPIKey(ctx context.Context, studentID, keyID uuid.UUID,
 	if err := s.setStudentModelStates(ctx, view.Models); err != nil {
 		return APIKeyView{}, err
 	}
+	view.Models, view.UnavailableModels = splitStudentListingModels(view.Models)
 	eligible, err := s.setStudentKeyAccess(ctx, key, &view)
 	if err != nil {
 		return APIKeyView{}, err
@@ -283,6 +287,7 @@ func (s *Service) setStudentKeyAccess(ctx context.Context, key *ent.APIKey, view
 	if !active {
 		view.RouteReady = false
 		view.Models = []ModelView{}
+		view.UnavailableModels = []ModelView{}
 	}
 	switch {
 	case view.Status == domain.KeyPendingMentor || view.Status == domain.KeyPendingTeacher:

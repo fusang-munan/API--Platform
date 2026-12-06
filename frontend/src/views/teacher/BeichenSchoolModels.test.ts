@@ -91,7 +91,7 @@ function pricedLocation(id: number, name: string, rate: string, input: string, o
     ...(priceScope ? { price_scope: priceScope } : {}),
   }
 }
-function mountModelPage(props: { query?: string; commonIds?: Set<string>; retiredOnly?: boolean } = {}) {
+function mountModelPage(props: { providerId?: string; query?: string; commonIds?: Set<string>; retiredOnly?: boolean } = {}) {
   return mount(BeichenSchoolModels, { props: { providerId: 'north', ...props }, global: { stubs } })
 }
 function button(root: Pick<DOMWrapper<Element>, 'findAll'>, label: string) {
@@ -332,7 +332,7 @@ describe('北辰模型管理', () => {
     expect(row.get('[data-testid="student-reference"]').text()).toContain('输入 2.123456 · 输出 8 · 缓存命中 0')
     const detail = row.get('.model-row-details')
     expect(detail.get('summary').text()).toBe('上游实际价格')
-    expect(detail.findAll('dd').map(cell => cell.text())).toEqual(['1.25', '8', '—', '—', '0'])
+    expect(detail.findAll('dd').map(cell => cell.text())).toEqual(['0.0125', '0.08', '—', '—', '0'])
     expect(detail.text()).not.toContain('线路与目录')
     await button(row, '型号诊断').trigger('click')
     expect(wrapper.get('[data-diagnostic-model="ready"]').text()).toContain('线路与目录')
@@ -351,6 +351,56 @@ describe('北辰模型管理', () => {
     await flushPromises()
     expect(wrapper.get('[data-model="lab/live"] [data-testid="student-reference"]').text()).toContain('缓存命中 0')
     expect(wrapper.get('[data-model="lab/live"] .model-row-details').text()).toContain('实际价格待核对')
+  })
+
+  it('备用供应商概览失败时按合格报价的实际供应商恢复模型', async () => {
+    const route = studentRoute('key-backup')
+    api.beichenOverview.mockRejectedValue(new APIError('read failed', 503))
+    api.models.mockResolvedValue([{
+      provider_id: 'north', quote_provider_id: 'north-backup', school_model_id: 'backup',
+      model_id: 'lab/cross-backup', status: 'active', addable: true,
+      student_offers: { model_id: 'lab/cross-backup', scope: 'school_reference', status: 'stable', quotes: [route.quote!] },
+    }])
+    const wrapper = mountModelPage({ providerId: 'north-backup' })
+    await flushPromises()
+    expect(wrapper.get('[data-model="lab/cross-backup"] [data-testid="student-reference"]').text()).toContain('输入 2.123456')
+  })
+
+  it('默认行采用更新的 Key 证据，主报价换组后使用健康备用价，全部失效时退出可使用', async () => {
+    const primary = studentRoute('key-a')
+    const backup = studentRoute('key-b', { priority: 2 })
+    backup.quote = { ...backup.quote!, bands: [{ ...backup.quote!.bands[0],
+      rates: { ...backup.quote!.bands[0].rates, input: '9', output: '12' } }] }
+    const data = overview([{ model: 'lab/evidence', active: true, catalog: {
+      school_model_id: 'evidence', catalog_state: 'key_listed',
+      bound_routes: [boundRoute('lab/evidence', 'key-a', 2, { credential_label: '主线路' }),
+        boundRoute('lab/evidence', 'key-b', 2, { credential_label: '备用线路', priority: 2 })],
+      student_offer_routes: [primary, backup],
+    } }])
+    data.credentials = [{ credential_id: 'key-a', label: '主线路' }, { credential_id: 'key-b', label: '备用线路' }]
+    api.beichenOverview.mockResolvedValue(data)
+    api.models.mockResolvedValue([{ provider_id: 'north', school_model_id: 'evidence', model_id: 'lab/evidence', addable: true,
+      student_offers: { model_id: 'lab/evidence', scope: 'school_reference', status: 'stable',
+        recommended_protocol: primary.protocol, quotes: [primary.quote!] } }])
+    api.beichenWebsiteKeys.mockResolvedValue(websiteKeys(
+      { credential_id: 'key-a', group_id: 7, group_name: null, rate: '1' },
+      { credential_id: 'key-b', group_id: 2, group_name: null, rate: '1' },
+    ))
+    const wrapper = mountModelPage()
+    await flushPromises()
+    const row = wrapper.get('[data-model="lab/evidence"]')
+    expect(row.get('[data-testid="student-reference"]').text()).toContain('输入 9 · 输出 12')
+    expect(row.get('[data-testid="student-reference"]').text()).toContain('备用线路')
+
+    api.beichenWebsiteKeys.mockResolvedValue(websiteKeys(
+      { credential_id: 'key-a', group_id: 7, group_name: null, rate: '1' },
+      { credential_id: 'key-b', group_id: 8, group_name: null, rate: '1' },
+    ))
+    await button(wrapper, '重新读取模型').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.model-table [data-model]')).toHaveLength(0)
+    await group(wrapper, 'unavailable').trigger('click')
+    expect(wrapper.get('[data-model="lab/evidence"] [data-testid="model-group-reason"]').text()).toContain('目录待复核')
   })
 
   it('两组互斥，按校内 ID 合并，稳定性与学生价取同一条发布线路', async () => {
