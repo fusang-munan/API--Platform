@@ -467,6 +467,10 @@ go test ./internal/dataplane ./internal/usage -run 'TestBeichenGemini' -count=1
 
 若教师登记或更换 Key 被拒绝，先检查可信 HTTPS 入口，再核对活动渠道登记和官网 Key 归属。收到 Gemini 归属待确认时，核实原凭据后在恢复请求中传入 `confirm_retired_channel`。若原生目录或探活已确认而仍只有兼容线路，检查教师是否完成显式绑定。定时扫描只更新候选和线路状态。
 
+历史升级用例出现 `42883` 并提示缺少 `beichen_dispatch_quote_at` 时，检查夹具是否在单独验证 0072 重放和回填后继续执行当前迁移。现行派发使用 0083 引入的报价函数。使用上述隔离库运行 `go test ./internal/infrastructure/db/migrations -run '^TestBeichenUpgradeChainBackfilledGeminiShape$' -count=1 -v`，核对历史凭据、原账单记录和实际派发倍率。
+
+官网停用的 Key 有唯一有效身份证据时，清单保留 `credential_id` 并返回 `enabled=false`。若缓存中的凭据摘要已失配，读接口保留停用状态并清除过期归属。上面的测试覆盖文件通过 `TestBeichenChannelWebsiteEvidence` 分别核对这两种证据。
+
 运行 `go test -p 1 ./internal/infrastructure/db/migrations ./internal/beichen ./internal/controlplane -run 'Test(BeichenUpgradeChain|AccountRateConflictBlocks|PeerKeyConflict|RebindRestoresOnly|ScheduledBeichenMaterialization|GeminiCatalogMaterialization)' -count=1 -v` 复查回归。用例覆盖 0065 未改动的凭据经 0067 回填后仍需确认、0072 原 SQL 重放、账单缺分组号仍识别倍率冲突、两把 Key 顺序采价和 401/403 后旧重绑令牌失效。`NEBULA_TEST_POSTGRES` 支持白名单内的本机 `nebula_test_integration` 与 `nebula_test_rev_integration`。已配置却不合规的目录集成测试连接会报错。
 
 1. 在隔离的本机 PostgreSQL 测试库运行 `go test ./...`。设置 `NEBULA_TEST_POSTGRES` 指向回环地址上的 `nebula_test` 后，可验证报价快照、小数精度、重复流水、延迟结算及并发超额。前端运行 `npm run typecheck`、`npm run test` 和 `npm run build`。
@@ -639,6 +643,10 @@ go test -p 1 ./internal/beichen -run 'Test(Review|BeichenPanelAccount|CapturedWe
 
 0096 提交后如历史表已较大，维护人员使用迁移文件注释中的两条 `CREATE INDEX CONCURRENTLY` 分别补建线路观测索引和上游请求索引。先核对索引名不存在，再在可回滚窗口执行；任一索引失败可单独重试，不修改业务数据。失败后查询 `pg_index.indisvalid`，对无效索引执行 `DROP INDEX CONCURRENTLY`，再重建并确认 `indisvalid=true`。索引未建时功能可用，历史量增长后逐步变慢。
 
+若探活预算与实际派发数不符，在隔离库运行 `go test ./internal/beichen -run '^TestProbeBudgetExcludesLocalFailuresAndManualDiagnosticsPostgres$' -count=1 -v`。批量任务记录的实际派发计入日预算。本地 Key 读取失败和单独记录的手动诊断从日预算排除。
+
+某个 Key 收到 402 和等待要求时，可运行 `go test ./internal/beichen -run '^TestReviewProbeBackoffContinuesHealthyKeyPostgres$' -count=1 -v`。隔离用例核对已收到的 402 有独立记录，另一把 Key 能写入 200，延迟线路在截止时间前不重复派发。
+
 上线验收从教师「模型管理 → 北辰 → 诊断信息 → 读取与维护 → 立即探活」和供应商维护的「重新探活」分别提交。对照页面的最近时间、查询接口的线路时间和既有预算。用真实环境核对响应头与北辰流水关联时，应先按供应商、Key、上游请求标识查唯一匹配，冲突或缺项保留待核。
 
 - 「待探活」时先核对该 Key 是否启用、目录是否已同步，以及模型是否登记了可限制为 1 个输出 Token 的生成协议。检查 `BEICHEN_PROBES_ENABLED` 后可点「立即探活」，再用教师探活 GET 查看状态、错误代码及 HTTP 状态。北辰若拒绝 1 Token 限制，失败结果会保留，方便核实当前协议及其参数要求。
@@ -808,6 +816,8 @@ go test ./internal/beichen ./internal/api/http -run 'Test(ArchivedEvidenceCatego
 
 在 `frontend` 运行 `npm run typecheck` 与 `npm test -- BeichenReconcile BeichenRecentReceipts`，核对类别筛选、已扣与待入账提示、学校探活费用、状态降级，以及金额与 Token、模型与渠道明细默认展开。近期逐笔对账和未关联流水保持收起。
 
+跨日合成用例若在写入时间时返回 `42P08`，核对同一 SQL 参数在时间加法中的类型是否为 `timestamptz`，并检查参数编号是否与实参一致。运行 `go test ./internal/beichen -run '^TestArchivedEvidenceCategoriesAndAmountsPostgres$' -count=1 -v`，复验跨日匹配、分类合计及逐笔金额。
+
 合成分支还逐笔核对降级页保留的已扣积分、基础积分、倍率和待入账状态；换绑新账号探活的 0.04 余额单位实扣；同账号不同响应号仍被旧回执占用的行不会进入探活费用。31 行用例先通过真实回执写入生成空账号，再由归档事务回填并验证探活费用为零。另一用例确认同号回执在 Gemini、当前归档在 G3 时保留校内 2 积分。双账号候选用例确认回执账号保持空、歧义标记可见且探活不登记；交错提交用例确认下一次探活扫描可幂等补齐账号。探活金额断言读取首次确认值与当前值，并分别把两列置空确认断言会失败。倍率字段保持原始字符串精度，并由 G3 档案回归核对 1.10。
 
 **需线上数据验证。** 在授权的只读脱敏快照中，沿原账日口径核对存量未关联流水的实际类别分布、官网是否对各探测协议回传可关联响应号、Key 或账号切换记录，以及暂停开关和后台心跳。合成测试可证明处理规则，不能给出线上 1,534 笔的构成。
@@ -854,7 +864,7 @@ go test -p 1 -count=1 ./internal/usage ./internal/beichen ./internal/api/http -r
 
 型号从默认列表消失时，先切「暂不可使用」或打开「诊断信息 → 型号线路与报价诊断」。在教师 `student_offer_routes[]` 的同一条绑定核对 Key 覆盖、分组和修订、派发资格、探活时间及缺价原因。仅官网型号可在「官网目录与差异」核对。短时探活异常时确认是否有独立合格的备用 Key。运行 `go test ./internal/controlplane -run 'Test(ModelListingUsesPublishedKeyCoverageAndCurrentPrice|TeacherModelListHidesPendingAndUnroutedModelsPostgres)' -count=1 -v` 验证。切换备用线路时，用假的上游请求比对实际派发、`gateway_calls.beichen_dispatch_quote` 及账本实扣。倍率用于复核对应的费率换算，结算使用派发快照及实际用量。
 
-直接提交模型申请返回 `409 MODEL_NOT_READY` 时，先根据 `error.details.reason_code` 核对线路或报价，再刷新模型广场。将 `NEBULA_TEST_POSTGRES` 指向 `127.0.0.1:55432` 上一次性的 `nebula_test` 库，运行 `go test ./internal/api/http -run '^TestStudentModelApplicationRequiresAvailableModelPostgres$' -count=1 -v`。用例直接调用申请接口，依次验证缺价、仅官网目录、停用 Key、不可派发线路及合格备用 Key。拒绝时核对申请和提交审计行数，确认教师仍可查询未报价的扫描结果。
+直接提交模型申请返回 `409 MODEL_NOT_READY` 时，先根据 `error.details.reason_code` 核对线路或报价，再刷新模型广场。将 `NEBULA_TEST_POSTGRES` 指向 `127.0.0.1:55432` 上一次性的 `nebula_test` 库，运行 `go test ./internal/api/http -run '^TestStudentModelApplicationRequiresAvailableModelPostgres$' -count=1 -v`。用例先建立有效学生项目成员资格，再直接调用申请接口，依次验证缺价、仅官网目录、停用 Key、从未验证通过的 404 线路及合格备用 Key。拒绝时核对申请和提交审计行数，确认教师仍可查询未报价的扫描结果。
 
 运行 `go test ./internal/api/http -run 'TestStudentCatalog(Batch|Bounds)HTTPPostgres' -count=1 -v`。测试记录 PostgreSQL 实际执行的 SQL，比较 1 个匹配和 23 个匹配的第二页，检查排序、候选总数、绑定优先级、协议和探活证据。搜索被拒绝时，检查 `q` 的 128 字符上限、`page` 的 1 至 10000 范围、`page_size` 的 1 至 50 范围及 URL 编码。
 

@@ -376,7 +376,8 @@ LEFT JOIN LATERAL (
      'checked_at',r.checked_at) ORDER BY r.protocol) AS failures
  FROM upstream_probes r
  WHERE r.provider_id=k.provider_id AND r.credential_id=k.credential_id AND r.model=k.model_id::text
-   AND ` + catalog.BeichenCurrentProbeSQL + ` AND ` + catalog.BeichenProbeDisallowsDispatchSQL + `
+   AND ` + catalog.BeichenCurrentProbeSQL + `
+   AND (` + catalog.BeichenProbeDisallowsDispatchSQL + ` OR ` + catalog.BeichenProbeCredentialRejectionSQL + `)
 ) blocked ON true
 LEFT JOIN beichen_datasets billing ON billing.credential_id=c.id AND billing.kind='billing'
 LEFT JOIN LATERAL (SELECT multiplier,stale_at,group_id FROM beichen_multiplier_versions WHERE credential_id=c.id
@@ -578,7 +579,8 @@ SELECT n.upstream::text,m.id,m.model_id::text,m.status,m.credit_multiplier_milli
      WHERE r.provider_id=b.provider_id AND r.credential_id=b.credential_id
        AND btrim(r.model)::citext=btrim(b.upstream_model_name)::citext
        AND r.protocol=b.adapter AND `+catalog.BeichenCurrentProbeSQL+`
-       AND `+catalog.BeichenProbeAuthFailureSQL+`
+       AND (`+catalog.BeichenProbeAuthFailureSQL+` OR
+         ((m.status<>'active' OR COALESCE(m.credit_multiplier_milli,0)<=0) AND `+catalog.BeichenProbeCredentialRejectionSQL+`))
    )
  ),false),
  p.status='active' AND COALESCE(picked.reachable AND (b.provider_id<>$1 OR picked.catalog_current),false),

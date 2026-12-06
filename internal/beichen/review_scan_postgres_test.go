@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -67,8 +68,15 @@ func TestReviewProbeBackoffContinuesHealthyKeyPostgres(t *testing.T) {
 		view.Run.NextAttempt == nil || time.Until(*view.Run.NextAttempt) < 9*time.Minute {
 		t.Fatalf("upstream delay did not defer the rest of the sweep: %+v %v", view.Run, err)
 	}
-	if len(view.Results) != 1 || view.Results[0].CredentialID != keys[1] || view.Results[0].StatusCode != http.StatusOK {
+	if len(view.Results) != 2 || !slices.ContainsFunc(view.Results, func(result ProbeResult) bool {
+		return result.CredentialID == keys[1] && result.StatusCode == http.StatusOK
+	}) {
 		t.Fatalf("healthy Key did not finish: %+v", view.Results)
+	}
+	if !slices.ContainsFunc(view.Results, func(result ProbeResult) bool {
+		return result.CredentialID == keys[0] && result.StatusCode == http.StatusPaymentRequired
+	}) {
+		t.Fatalf("the deferred Key's real response was not retained: %+v", view.Results)
 	}
 	if _, err := service.claimProbeJob(ctx, true); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("a worker reclaimed a deferred job early: %v", err)

@@ -67,9 +67,9 @@ VALUES($1::uuid,$1::uuid::text,$2,gen_random_uuid(),gen_random_uuid(),$3,gen_ran
 		insertLedgerArchive(t, ctx, db, provider, key, 13, f.row, f.model, afterMidnight, request, f.cost)
 	}
 	pendingAt := afterMidnight.Add(10 * time.Second)
-	execCatalogTestSQL(t, ctx, db, `UPDATE gateway_calls SET sent_at=$2,finalized_at=$2+interval '2 seconds'
+	execCatalogTestSQL(t, ctx, db, `UPDATE gateway_calls SET sent_at=$2,finalized_at=$2::timestamptz+interval '2 seconds'
  WHERE id=$1`, pendingCall, pendingAt)
-	execCatalogTestSQL(t, ctx, db, `UPDATE beichen_upstream_usage_rows SET occurred_at=$3
+	execCatalogTestSQL(t, ctx, db, `UPDATE beichen_upstream_usage_rows SET occurred_at=$1
  WHERE upstream_user_id=13 AND row_id=3`, pendingAt)
 	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_call_receipts(row_id,call_id,credential_id,response_id,api_key_id,model,occurred_at,
  actual_cost,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,credits_booked,applied)

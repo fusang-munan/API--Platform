@@ -210,7 +210,7 @@ func TestBeichenChannelWebsiteEvidence(t *testing.T) {
 		1: {"matched", exactID},
 		2: {"unmatched", uuid.Nil},
 		3: {"matched", namedID},
-		4: {"unmatched", uuid.Nil},
+		4: {"matched", disabledID},
 		5: {"unmatched", uuid.Nil},
 		6: {"unmatched", uuid.Nil},
 		7: {"ambiguous", uuid.Nil},
@@ -224,14 +224,24 @@ func TestBeichenChannelWebsiteEvidence(t *testing.T) {
 		if key.MatchStatus != expected.status || id != expected.id {
 			t.Errorf("官网编号 %d：匹配状态 %q，预期 %q；归属一致=%v", key.ID, key.MatchStatus, expected.status, id == expected.id)
 		}
+		if key.ID == 4 && (key.Enabled == nil || *key.Enabled) {
+			t.Error("唯一匹配的官网停用 Key 必须保留停用状态")
+		}
 	}
-	execCatalogTestSQL(t, f.ctx, f.db, `
-UPDATE beichen_website_keys k SET match_status='matched',credential_id=c.id,ciphertext_digest=sha256(c.credential_ciphertext)
-FROM provider_credentials c WHERE k.provider_id=$1 AND k.upstream_key_id=4 AND c.id=$2`, f.provider, disabledID)
 	cached, err := f.service.WebsiteKeys(f.ctx, f.provider)
 	if err != nil || len(cached.Keys) != 7 || cached.Keys[3].ID != 4 ||
-		cached.Keys[3].MatchStatus != "unmatched" || cached.Keys[3].CredentialID != nil {
-		t.Fatal("读取旧清单时恢复了已停用 Key 的错误归属")
+		cached.Keys[3].MatchStatus != "matched" || cached.Keys[3].CredentialID == nil ||
+		*cached.Keys[3].CredentialID != disabledID || cached.Keys[3].Enabled == nil || *cached.Keys[3].Enabled {
+		t.Fatal("读取已保存清单时丢失了官网停用 Key 的已核实身份或停用状态")
+	}
+	execCatalogTestSQL(t, f.ctx, f.db, `
+UPDATE beichen_website_keys SET ciphertext_digest=sha256('old-fixture-ciphertext'::bytea)
+WHERE provider_id=$1 AND upstream_key_id=4`, f.provider)
+	cached, err = f.service.WebsiteKeys(f.ctx, f.provider)
+	if err != nil || len(cached.Keys) != 7 || cached.Keys[3].ID != 4 ||
+		cached.Keys[3].MatchStatus != "unmatched" || cached.Keys[3].CredentialID != nil ||
+		cached.Keys[3].Enabled == nil || *cached.Keys[3].Enabled {
+		t.Fatal("旧清单的凭据摘要失配时须清除归属并保留官网停用状态")
 	}
 }
 

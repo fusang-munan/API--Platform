@@ -26,6 +26,8 @@ func TestStudentModelApplicationRequiresAvailableModelPostgres(t *testing.T) {
 	f.exec(t, `INSERT INTO organizations(id,name,created_at,updated_at) VALUES($1,'Fixture',now(),now())`, org)
 	f.exec(t, `INSERT INTO projects(id,organization_id,name,created_at,updated_at)
 		VALUES($1,$2,'Fixture',now(),now())`, project, org)
+	f.exec(t, `INSERT INTO project_members(id,project_id,user_id,created_at)
+		VALUES(gen_random_uuid(),$1,$2,now())`, project, student)
 	mentor, _ := assignFixtureTurnMentor(t, f, org, project)
 	const name, adapter = "fixture-application-price", "openai_responses"
 	f.exec(t, `INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
@@ -100,7 +102,8 @@ func TestStudentModelApplicationRequiresAvailableModelPostgres(t *testing.T) {
 	f.exec(t, `UPDATE provider_credentials SET status='inactive' WHERE id=$1`, key)
 	reject("route_unavailable")
 	f.exec(t, `UPDATE provider_credentials SET status='active' WHERE id=$1`, key)
-	f.exec(t, `UPDATE upstream_probes SET status_code=404,error_code='http_error' WHERE credential_id=$1`, key)
+	// A route with a verified prior pass can remain eligible during the grace period.
+	f.exec(t, `UPDATE upstream_probes SET status_code=404,error_code='http_error',last_passed_at=NULL WHERE credential_id=$1`, key)
 	reject("route_unavailable")
 
 	_, backup := seedRoute("Backup fixture", "https://api.beichenapi.com/v1")

@@ -679,6 +679,8 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 首次启用选中有旧 `inactive` 绑定的协议时原地恢复该绑定。已发布且仍有当前网站目录证据的旧线路，只在没有任何可接替的当前 Key 目录时支持幂等启用，批量返回 `already_active`。存在可接替的当前 Key 时，名称或陈旧别名查询返回 `no_candidate` / `route_not_ready`，且不占批量去重位；同一校内 UUID 随后可按 Key 候选修复绑定，并保留原绑定 UUID 和优先级。同批按校内模型 UUID 去重，事务成功提交或确认 `already_active` 后占用去重位置。
 
+首次发布及新建、修复绑定时，排除当前 Key 和分组证据下最近探活明确被 401、403 或对应认证、分组错误拒绝的候选。已发布绑定的派发继续读取该线路的探活宽限和网关拒绝证据。
+
 单个启用被阻断时，HTTP `400 VALIDATION_ERROR` 的 `error.details.code` 返回具体原因。批量启用在 `skipped[].code` 返回相同的阻断码，教师概览的 `model_catalog[].blockers[].code` 使用同一组阻断码和提示。`no_candidate` 表示没有符合当前目标的线路，`multi_school` 表示按上游名称无法唯一选中当前校内目标，`multi_candidate` 表示候选线路不唯一，`auth_failed` 表示原绑定认证失败，`price_missing` 表示缺少可用报价或校内倍率，`probe_failed` 表示已配置协议都因当前探活证据无法派发。上游名称有多个活跃或待配置目标时，拆分的各阻断行返回 `multi_school`，提示“该上游名称对应多个活跃校内模型，请指定校内模型 ID”。
 
 `no_candidate` 的只读诊断同时出现在单个响应的 `error.details` 和批量项的 `skipped[].details`。`rows` 是读取到的候选目录行数，`available` 是通过 Key、供应商和目录新鲜度基础检查的行数，`catalog_current` 是通过完整目录、分组和密钥可读检查的行数，`alias_missing` 是别名存在但目标模型不存在的行数，`target_missing` 是别名与上游名都找不到目标的行数，`key_listed` 是通过当前 Key 目录检查的行数，`group_allowed` 是通过分组权限检查的行数。`candidate_rows` 是生成的目标候选数，`matching_school` 是直接命中当前唯一目标的候选数，`fallback_school` 是通过唯一目标回退命中的候选数，`schools` 是当前可选校内目标数。计划状态包含布尔值 `north_ready`、`ambiguous`、`catalog_blocked`、`foreign_active`、`multiplier_set`，以及整数 `writes`、`routes`。这些诊断不返回凭据、Key 或上游响应正文。

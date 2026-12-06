@@ -2018,8 +2018,7 @@ describe('北辰模型管理', () => {
     api.beichenOverview.mockResolvedValue(overview([{ model, active: true, catalog: {
       probe_state: 'passed', bound_routes: [route], route_availability: responsesAvailable,
     } }]))
-    const wrapper = view()
-    await flushPromises()
+    const wrapper = await view()
     const row = wrapper.get('[data-model="lab/probe-grace"]')
     const diagnosis = await readModelDiagnosis(wrapper, row)
     expect(diagnosis.get('.model-probe .status-pill').text()).toBe('可用 · 最近一次失败，宽限中')

@@ -100,13 +100,14 @@ func normalizeUpstreamModelID(value string) string {
 const beichenProbeFailedSQL = `(r.status_code NOT BETWEEN 200 AND 299 OR r.error_code IS NOT NULL)`
 const beichenPriorPassSQL = `COALESCE(` + BeichenVerifiedLastPassSQL + `<r.checked_at,false)`
 const beichenGatewayRejectionSQL = `COALESCE(r.detail->'gateway_rejected'='true'::jsonb,false)`
+const BeichenProbeCredentialRejectionSQL = `(r.status_code IN (401,403)
+ OR r.detail->>'failure_code' IN ('credential_invalid','GROUP_NOT_ALLOWED'))`
 
 // An auth response from a scheduled probe has route scope. A previously
 // unverified route stays unverified, and a gateway rejection retains its
 // existing immediate protection for the affected route.
 const BeichenProbeAuthFailureSQL = `(r.error_code='credential_unreadable' OR
- ((r.status_code IN (401,403) OR r.detail->>'failure_code' IN ('credential_invalid','GROUP_NOT_ALLOWED'))
-  AND (` + beichenGatewayRejectionSQL + ` OR NOT ` + beichenPriorPassSQL + `)))`
+ (` + BeichenProbeCredentialRejectionSQL + ` AND (` + beichenGatewayRejectionSQL + ` OR NOT ` + beichenPriorPassSQL + `)))`
 
 const beichenProbeFailedDaysSQL = `(CASE WHEN e.credential_id IS NOT NULL AND ` + beichenProbeFailedSQL + ` THEN
  beichen_probe_failed_three_days(r.provider_id,r.credential_id,r.model,r.protocol,e.revision,e.evidence_since,e.group_id,

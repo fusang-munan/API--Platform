@@ -699,6 +699,14 @@ SELECT
 			weakEvidence, strongEvidence, retiredCount, ordinaryRetired, err)
 	}
 
+	// Verify 0072 in isolation before running the current service on the upgraded schema.
+	exec("INSERT INTO schema_migrations(version) VALUES($1)", "0072_beichen_channel_identity.sql")
+	db.SetMaxOpenConns(1)
+	if err := store.Migrate(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(6)
+
 	service := controlplane.NewService(client, db, nil, manager, nil, controlplane.Config{})
 	active, inactive := "active", "inactive"
 	ordinaryReplacement := "sk-upgrade-backfilled-ordinary-new"

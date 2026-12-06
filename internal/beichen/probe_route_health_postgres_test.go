@@ -514,6 +514,22 @@ VALUES(gen_random_uuid(),$1,$2,$3,'openai_compatible',gen_random_uuid(),$4,$5,$6
 	}
 }
 
+func TestProbeBudgetExcludesLocalFailuresAndManualDiagnosticsPostgres(t *testing.T) {
+	const model = "fixture-probe-budget"
+	ctx, db, _, provider, key, _ := probeRouteFixturePostgres(t, model)
+	day := time.Date(2026, time.December, 6, 12, 0, 0, 0, beijing)
+	execCatalogTestSQL(t, ctx, db, `
+INSERT INTO beichen_probe_usage(id,provider_id,credential_id,model,protocol,checked_at,
+  manual_diagnostic,dispatched_at,status_code,error_code)
+VALUES (gen_random_uuid(),$1,$2,$3,'openai_compatible',$4,false,$4,200,NULL),
+       (gen_random_uuid(),$1,$2,$3,'openai_compatible',$4,false,NULL,NULL,'credential_unreadable'),
+       (gen_random_uuid(),$1,$2,$3,'openai_compatible',$4,true,NULL,200,NULL)`, provider, key, model, day)
+	budget, err := readProbeBudget(ctx, db, day)
+	if err != nil || budget.Used != 1 {
+		t.Fatalf("only the scheduled upstream dispatch should count against the daily budget: %+v %v", budget, err)
+	}
+}
+
 func TestLocalUnreadableKeyDoesNotRefreshLastProbePostgres(t *testing.T) {
 	const model = "fixture-unreadable-key"
 	ctx, db, s, provider, key, _ := probeRouteFixturePostgres(t, model)
