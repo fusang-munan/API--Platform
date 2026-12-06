@@ -65,7 +65,7 @@ const filtered = computed(() => projects.value.filter(project => {
   if (organization.value && project.organization_id !== organization.value) return false
   return !query.value || project.name.toLowerCase().includes(query.value.toLowerCase())
 }))
-const pendingApps = computed(() => apps.value.filter(app => app.status === 'pending'))
+const pendingApps = computed(() => apps.value.filter(app => app.status === 'pending' && app.mentor.status === 'active'))
 const pickerCandidates = computed(() => candidates.value.filter(candidate => !candidate.is_member))
 
 async function load() {

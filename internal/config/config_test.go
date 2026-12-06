@@ -134,6 +134,7 @@ func TestLoadBeichenProbeDailyLimit(t *testing.T) {
 
 func TestLoadParsesBootstrapTestAccounts(t *testing.T) {
 	setValidEnvironment(t)
+	t.Setenv("APP_ENV", "test")
 	t.Setenv("TEST_STUDENT_1_NAME", " Student One ")
 	t.Setenv("TEST_STUDENT_1_EMAIL", " STUDENT.ONE@EXAMPLE.COM ")
 	t.Setenv("TEST_STUDENT_1_PASSWORD", "student-password-one")
@@ -160,6 +161,7 @@ func TestLoadParsesBootstrapTestAccounts(t *testing.T) {
 
 func TestLoadRejectsPartialBootstrapTestAccount(t *testing.T) {
 	setValidEnvironment(t)
+	t.Setenv("APP_ENV", "test")
 	t.Setenv("TEST_STUDENT_1_EMAIL", "student.one@example.com")
 
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "TEST_STUDENT_1") {
@@ -169,6 +171,7 @@ func TestLoadRejectsPartialBootstrapTestAccount(t *testing.T) {
 
 func TestLoadRejectsDuplicateBootstrapTestAccountEmail(t *testing.T) {
 	setValidEnvironment(t)
+	t.Setenv("APP_ENV", "local")
 	t.Setenv("TEST_STUDENT_1_NAME", "Student One")
 	t.Setenv("TEST_STUDENT_1_EMAIL", "shared@example.com")
 	t.Setenv("TEST_STUDENT_1_PASSWORD", "student-password-one")
@@ -181,9 +184,62 @@ func TestLoadRejectsDuplicateBootstrapTestAccountEmail(t *testing.T) {
 	}
 }
 
+func TestLoadGatesBootstrapTestAccounts(t *testing.T) {
+	for _, tc := range []struct {
+		name, appEnv, legacyEnv, optIn string
+		allowed, production            bool
+	}{
+		{name: "production", appEnv: "production", production: true},
+		{name: "production with opt-in", appEnv: " PrD ", optIn: "1", production: true},
+		{name: "legacy production overrides local", appEnv: "local", legacyEnv: "PRODUCTION", optIn: "1", production: true},
+		{name: "legacy prd", legacyEnv: "prd", production: true},
+		{name: "default environment"},
+		{name: "development alone", appEnv: "development"},
+		{name: "local", appEnv: "local", allowed: true},
+		{name: "legacy test", legacyEnv: "test", allowed: true},
+		{name: "explicit opt-in", appEnv: "development", optIn: "1", allowed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setValidEnvironment(t)
+			t.Setenv("APP_ENV", tc.appEnv)
+			t.Setenv("ENV", tc.legacyEnv)
+			t.Setenv("ALLOW_TEST_ACCOUNT_BOOTSTRAP", tc.optIn)
+			t.Setenv("TEST_STUDENT_1_NAME", "Local Fixture")
+			t.Setenv("TEST_STUDENT_1_EMAIL", "local-fixture@example.test")
+			t.Setenv("TEST_STUDENT_1_PASSWORD", "fixture-password")
+			if !tc.allowed {
+				// Even inconsistent legacy configuration must not prevent startup.
+				t.Setenv("TEST_MENTOR_3_PASSWORD", "replace_with_fixture")
+			}
+			cfg, err := Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (cfg.AppEnv == "production") != tc.production || (len(cfg.BootstrapTestAccounts) == 1) != tc.allowed {
+				t.Fatalf("environment %q, account count %d", cfg.AppEnv, len(cfg.BootstrapTestAccounts))
+			}
+			warnings := 0
+			for _, warning := range cfg.SecurityWarnings {
+				message := warning.Error()
+				if strings.Contains(message, "test account bootstrap configuration ignored") {
+					warnings++
+				}
+				if strings.Contains(message, "fixture-password") || strings.Contains(message, "local-fixture@example.test") {
+					t.Fatal("warning includes test credentials")
+				}
+			}
+			if (tc.allowed && warnings != 0) || (!tc.allowed && warnings != 1) {
+				t.Fatalf("unexpected number of bootstrap warnings: %d", warnings)
+			}
+		})
+	}
+}
+
 func setValidEnvironment(t *testing.T) {
 	t.Helper()
 	t.Setenv("APP_ENV", "development")
+	t.Setenv("ENV", "")
+	t.Setenv("ALLOW_TEST_ACCOUNT_BOOTSTRAP", "")
 	t.Setenv("DATABASE_URL", "postgres://test:test@localhost:5432/test?sslmode=disable")
 	t.Setenv("REDIS_URL", "redis://localhost:6379/0")
 	t.Setenv("JWT_SIGNING_KEY", strings.Repeat("j", 32))

@@ -358,7 +358,8 @@ describe('B1 项目申请与授权', () => {
     expect(detail.findAll('option').map(option => option.attributes('value'))).toEqual(
       kind === 'model' ? ['', testMentor.id, nextMentor.id, student.id] : ['', testMentor.id, nextMentor.id],
     )
-    expect(detail.get('select').element.value).toBe(testMentor.id)
+    expect(detail.get('select').element.value).toBe('')
+    expect(button(detail, '确认改派').attributes('disabled')).toBeDefined()
     await detail.get('select').setValue(nextMentor.id)
     await detail.get('form').trigger('submit')
     expect(writes).toHaveLength(0)

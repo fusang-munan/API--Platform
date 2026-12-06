@@ -386,6 +386,8 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 
 审核列表和详情展示申请学生、组织、项目、额度及时间。Key 待办由非申请人的有效项目导师审核，导师明确改派后仅目标项目导师可看和处理。并发后续请求返回 `409 INVALID_STATE_TRANSITION`。
 
+已停用申请人的待审 Key 和模型申请从审核队列移出。按 ID 在原权限范围内仍可读取详情，`allowed_actions` 为空。有效学生的待审单若指向已停用导师，教师仍可按当前有效导师名单改派，或在符合兜底条件时审核。
+
 通过请求接受 `{"monthly_credits":"20.00","comment":"optional"}`。额度省略时沿用成员现有分配，新成员为零。显式零和零模型均可通过。批准事务检查项目余额约束、导师上限和账务承诺，写入成员关系、额度和审计。成功返回 204。依赖失败时返回 `503 DEPENDENCY_UNAVAILABLE`，详情含 `{"operation":"api_key_approval","state_changed":false}`。驳回须提供原因。停用保留项目授权和历史账，尚未派发的预留释放。
 
 ### 6.1 项目模型审批和授权管理
@@ -403,7 +405,7 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 | POST | `/{mentor,teacher}/projects/{project_id}/members/{user_id}/model-grants/{school_model_id}/{grant,revoke}` | 直接授予或撤销。已有待审模型申请时走审批。撤销及导师兜底须给 `comment` |
 | GET | `/teacher/projects/{project_id}/{access-audits,legacy-model-grants}` | 查项目权限审计及旧授权回填结果。分页使用 `limit` 和 `before` |
 
-有改派权限的模型详情可附 `reassignment_mentors[]`，含当前项目有效候选的 `id` 和 `name`。列表缺失时可重读详情。导师接手本人模型申请后成为当前审核人。模型审计保留 `student_id`、`actor_user_id` 及新的 `actor_role`，同账号的学生提交和导师审批分别记录 `student` 与 `mentor`。历史审计可省略身份。
+有改派权限的模型详情可附 `reassignment_mentors[]`，含当前项目有效候选的 `id` 和 `name`。改派需要明确选择接手导师，申请人必须仍有有效学生身份。列表缺失时可重读详情。导师接手本人模型申请后成为当前审核人。模型审计保留 `student_id`、`actor_user_id` 及新的 `actor_role`，同账号的学生提交和导师审批分别记录 `student` 与 `mentor`。历史审计可省略身份。
 
 写入成功返回 204。跨项目导师、越权改派和未经接手就审批他人待审单返回 404，申请已终结时返回 409。本人 Key 审核、本人直接授予或撤销模型、本人额度修改返回 403。导师可通过 `PATCH /mentor/projects/{project_id}/members/{user_id}/monthly-credit-quota` 调额，兼容通过 Key ID 调额的入口。成员 DTO 的 `teacher_quota_ceiling` 是导师设置的上限，当前账月设置为零时返回 `"0.000"`，无个人上限时省略。有效导师负责分配时，提高上限保留现有分配，降低上限可约束现有分配。无可独立处理的导师时导师也设置实际分配。可附 `expected_teacher_quota_ceiling`（积分字符串或 `null`）防止并发覆盖上限。导师在上限和项目预算内分配。实际分配的改变须覆盖已扣、在途和待核承诺。
 
@@ -416,7 +418,7 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 | 模块 | 方法 | 路由 | 用途 |
 | --- | --- | --- | --- |
 | 学生 | GET | `/api/v1/teacher/students?q=` | 列出全部学生账号及 mentor profile 状态 |
-| 学生 | POST | `/api/v1/teacher/students/{student_id}/mentor-profile` | 授予导师身份（创建或激活 mentor_profiles） |
+| 学生 | POST | `/api/v1/teacher/students/{student_id}/mentor-profile` | 为有效学生授予导师身份（创建或激活 mentor_profiles） |
 | 学生 | POST | `/api/v1/teacher/students/{student_id}/mentor-profile/revoke` | 撤销导师身份 |
 | 邀请 | POST | `/api/v1/teacher/invitations` | 邀请老师 |
 | 组织 | GET | `/api/v1/teacher/organizations` | 组织列表 |
@@ -432,7 +434,7 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 | 项目 | GET | `/api/v1/teacher/projects/{project_id}/mentor-candidates` | 搜索导师候选，`is_member` 表示已有导师指派 |
 | 项目 | POST | `/api/v1/teacher/projects/{project_id}/mentors/{mentor_id}` | 确保组织成员关系并分配项目导师 |
 | 项目 | DELETE | `/api/v1/teacher/projects/{project_id}/mentors/{mentor_id}` | 移除导师指派，保留学生资格和额度 |
-| 项目申请 | GET | `/api/v1/teacher/mentor-project-applications` | 导师项目申请列表 |
+| 项目申请 | GET | `/api/v1/teacher/mentor-project-applications` | 导师项目申请列表，`status=pending` 只返回有效账号的待审申请，省略筛选时保留历史 |
 | 项目申请 | POST | `/api/v1/teacher/mentor-project-applications/{application_id}/approve` | 批准并幂等创建导师指派 |
 | 项目申请 | POST | `/api/v1/teacher/mentor-project-applications/{application_id}/reject` | 驳回，原因必填 |
 | 供应商 | GET | `/api/v1/teacher/providers` | 供应商列表 |

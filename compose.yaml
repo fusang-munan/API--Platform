@@ -2,6 +2,7 @@ name: nebula-api
 
 x-application-environment: &application-environment
   APP_ENV:
+  ENV:
   HTTP_ADDRESS:
   PUBLIC_APP_URL:
   DATABASE_URL:
@@ -20,6 +21,8 @@ x-application-environment: &application-environment
   BOOTSTRAP_TEACHER_NAME:
   BOOTSTRAP_TEACHER_EMAIL:
   BOOTSTRAP_TEACHER_PASSWORD:
+  # Test account bootstrap is for isolated local/test databases only.
+  ALLOW_TEST_ACCOUNT_BOOTSTRAP:
   TEST_STUDENT_1_NAME:
   TEST_STUDENT_1_EMAIL:
   TEST_STUDENT_1_PASSWORD:

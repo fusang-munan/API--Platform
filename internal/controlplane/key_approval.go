@@ -10,6 +10,7 @@ import (
 	"github.com/starprince1234/Nebula-api/internal/domain"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/apikey"
+	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/user"
 )
 
 func (s *Service) ReviewKey(ctx context.Context, actorID, keyID uuid.UUID, approve, asTeacher bool, comment string, quota *int64) error {
@@ -39,7 +40,10 @@ func (s *Service) ReviewKey(ctx context.Context, actorID, keyID uuid.UUID, appro
 }
 
 func (s *Service) TeacherKeyReviews(ctx context.Context, before uuid.UUID, limit int) ([]APIKeyView, error) {
-	query := s.db.APIKey.Query().Where(apikey.StatusIn(apikey.StatusPendingMentor, apikey.StatusPendingTeacher))
+	query := s.db.APIKey.Query().Where(
+		apikey.StatusIn(apikey.StatusPendingMentor, apikey.StatusPendingTeacher),
+		apikey.HasOwnerWith(user.StatusEQ(user.StatusActive)),
+	)
 	if before != uuid.Nil {
 		query.Where(apikey.IDLT(before))
 	}
@@ -64,7 +68,8 @@ func (s *Service) TeacherKeyReview(ctx context.Context, keyID uuid.UUID) (APIKey
 }
 
 func setTeacherKeyActions(view *APIKeyView) {
-	if (view.Status != domain.KeyPendingMentor && view.Status != domain.KeyPendingTeacher) ||
+	if view.Applicant.Status != string(user.StatusActive) ||
+		(view.Status != domain.KeyPendingMentor && view.Status != domain.KeyPendingTeacher) ||
 		view.Project.Status != "active" || view.Organization.Status != "active" {
 		return
 	}
@@ -115,6 +120,9 @@ func (s *Service) ReassignKeyReview(ctx context.Context, teacherID, keyID, mento
 	}
 	if event.studentID == mentorID || event.studentID == teacherID {
 		return domain.NewError(domain.CodeForbidden, "不能指定申请人审核")
+	}
+	if err := access.LockActiveStudent(ctx, tx, event.studentID); err != nil {
+		return err
 	}
 	valid, err := access.LockProjectMentor(ctx, tx, event.projectID, mentorID)
 	if err != nil {
