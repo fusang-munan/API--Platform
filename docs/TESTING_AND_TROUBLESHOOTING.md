@@ -808,6 +808,8 @@ go test -p 1 -count=1 ./internal/usage ./internal/beichen ./internal/api/http -r
 
 「已允许」项目对不上时，读取无搜索词的第一页 `directory.models[].allowed_projects` 和 `directory.unavailable_grants[]`，按项目 ID 核对授权，按组织 ID 到组织列表查显示名称。响应缺项目字段时先刷新并排查版本。项目候选不全时可在模型申请弹窗重读项目，核对 `can_apply`、`has_mentor` 与 `mentors[]`。白名单按本人 Key 的 `access_active` 和模型的 `addable` 核对。模型价读取出现单项错误时，可从后台日志按 `model_id` 核对隔离后的读失败，再重读默认列表确认其他型号仍可见。
 
+默认行保留旧价但官网 Key 清单已确认停用或换组时，按报价的 `route_ref` 回到概览核对同一线路。`route_ref` 已不存在且概览已有 `student_offer_routes` 时，该报价按失效处理：有独立健康的备用报价就换用备用价，全部线路失效则退出「可使用」并说明原因。教师 `quote_provider_id` 同样按报价自身的 `route_ref` 定位绑定，不按协议或派发资格猜测；跨供应商备用线路成为唯一合格报价来源时，该字段必须指向备用供应商。学生 `common_models[]`、`library_models[]` 和本人 Key 的 `models[]` 只返回服务端 `addable=true` 的型号，项目授权事实单独保留；供应商全停时仍有效的授权进入 `unavailable_grants[]` 并带 `allowed_projects[]`。设置隔离的本机 `NEBULA_TEST_POSTGRES` 后运行 `go test -p 1 ./internal/api/http -run 'Test(BeichenStudentOffersAcrossRoles|StudentCatalogBatchHTTP)Postgres$' -count=1 -v`，确认可用与暂不可用列表都带授权、停用全部 Key 后仍有授权条目，且 1 个匹配和 23 个匹配的分页都保持 10 条 SQL。前端运行 `npm test -- BeichenSchoolModels` 核对旧价撤销、备用价接管和全部失效隐藏。
+
 前端运行 `npm test -- StudentModels StudentKeys BeichenSchoolModels schoolBillingFlow`，验证空或过期报价隐藏申请入口、服务端列表过滤、两端选择同一普通档、缓存读取零价和缺项、教师上游实际价与诊断入口，以及新版「暂不可使用」和档位入口。模型申请意见、白名单及单笔调用的 Token 详情默认折叠。使用长模型名、同名项目及空响应，在 375px 和桌面宽度通过键盘检查选项、审批状态、重试与手工连接。开启减少动态效果后检查弹窗四边仍在视口内。对照网络请求核实审核仅调用 `/review`，查看密钥才读取本人连接响应。用占位密钥确认地址中只有一个 `/v1`，密钥只通过请求头发送。
 
 ### 教师学生用量

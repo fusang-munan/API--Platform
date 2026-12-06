@@ -342,9 +342,7 @@ func TestStudentCatalogBatchHTTPPostgres(t *testing.T) {
 	page := readUsageHTTPData[controlplane.ModelCatalogPage](t, f.get(route+"?q=%20BATCH-%20&page=2", token))
 	pageSQL := len(f.trace.take())
 	t.Logf("SQL statements for 1 match / page 2 of 23 matches: %d / %d", singleSQL, pageSQL)
-	// A mixed supplier can require a second bulk read to verify flat-rate
-	// fallback protocols. The number of queries is bounded per batch.
-	if pageSQL > singleSQL+3 || pageSQL > 13 {
+	if singleSQL != pageSQL || pageSQL > 10 {
 		t.Fatalf("selects scale with the matching model count: %d / %d", singleSQL, pageSQL)
 	}
 	if single.Total != 1 || len(single.Items) != 1 || single.Items[0].ModelID != "batch-23" ||

@@ -61,6 +61,28 @@ func (view ModelAvailability) AddableForProtocol(protocol string) bool {
 	return slices.Contains(view.AddableProtocols, protocol)
 }
 
+// OrdinaryPriceFallbackProtocols exposes dispatchable non-Beichen routes that
+// do not share a protocol with a dispatchable Beichen route. A mixed model can
+// keep its published per-call multiplier without risking a token-priced route.
+func (view ModelAvailability) OrdinaryPriceFallbackProtocols() []string {
+	beichen := make(map[string]bool)
+	for _, route := range view.routes {
+		if route.beichen && route.canDispatch() {
+			beichen[route.Protocol] = true
+		}
+	}
+	result := make([]string, 0)
+	for _, route := range view.routes {
+		if route.beichen || !route.canDispatch() || beichen[route.Protocol] ||
+			slices.Contains(result, route.Protocol) {
+			continue
+		}
+		result = append(result, route.Protocol)
+	}
+	slices.Sort(result)
+	return result
+}
+
 // SummarizeModelAvailability describes the current published routes using
 // stored probe results. It does not reach out to an upstream provider.
 func SummarizeModelAvailability(modelID string, status entmodel.Status, capabilities []ProtocolCapability) ModelAvailability {

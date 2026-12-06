@@ -15,7 +15,6 @@ import (
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
 	entmodel "github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/model"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
-	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/provider"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/studentmodellibrary"
 )
 
@@ -69,6 +68,19 @@ func setModelListingState(item *ModelView, channels []catalog.StudentChannelCata
 func modelNeedsOrdinaryPriceFallback(item ModelView) bool {
 	return !modelListingIncludes(item) && modelViewEnabledForStudents(item) &&
 		*item.CreditMultiplier != "0.00" && item.ModelAvailability.Addable()
+}
+
+func applyOrdinaryPriceFallback(item *ModelView) {
+	if !modelNeedsOrdinaryPriceFallback(*item) {
+		return
+	}
+	protocols := item.ModelAvailability.OrdinaryPriceFallbackProtocols()
+	if len(protocols) == 0 {
+		return
+	}
+	item.AddableProtocols = protocols
+	item.StudentOffers = nil
+	*item.Addable = true
 }
 
 func modelMatchesStudentQuery(row *ent.Model, query string) bool {
@@ -179,14 +191,16 @@ func (s *Service) applyModelListingStates(ctx context.Context, retryUnavailableQ
 		// verified quotes when the additional explanation cannot be loaded.
 		slog.Warn("student model catalog explanations unavailable")
 	}
-	fallback := make(map[uuid.UUID][]*ModelView)
+	quoteRetry := make(map[uuid.UUID][]*ModelView)
 	for _, group := range groups {
 		for i := range group {
 			item := &group[i]
 			if item.ModelAvailability != nil {
 				setModelListingState(item, channels[item.ModelID], err == nil)
-				if modelNeedsOrdinaryPriceFallback(*item) {
-					fallback[item.SchoolModelID] = append(fallback[item.SchoolModelID], item)
+				applyOrdinaryPriceFallback(item)
+				if !modelListingIncludes(*item) && item.StudentOffers != nil &&
+					item.StudentOffers.Reason == "route_unavailable" {
+					quoteRetry[item.SchoolModelID] = append(quoteRetry[item.SchoolModelID], item)
 				}
 			}
 		}
@@ -195,101 +209,16 @@ func (s *Service) applyModelListingStates(ctx context.Context, retryUnavailableQ
 		// Key reads can fall back to loading routes without any quotes. Retry
 		// rejected models in isolation so a bad row can't hide priced peers.
 		var missing []uuid.UUID
-		for id, options := range fallback {
-			if offer := options[0].StudentOffers; offer != nil && offer.Reason == "route_unavailable" {
-				missing = append(missing, id)
-			}
+		for id := range quoteRetry {
+			missing = append(missing, id)
 		}
 		for batch := range slices.Chunk(missing, modelListingProtocolBatch) {
 			for id, protocols := range s.loadModelListingProtocols(ctx, batch) {
-				for _, item := range fallback[id] {
+				for _, item := range quoteRetry[id] {
 					availability := catalog.SummarizeModelAvailability(item.ModelID, entmodel.Status(item.Status), protocols)
 					item.setAvailability(availability)
 					setModelListingState(item, channels[item.ModelID], err == nil)
-				}
-				if modelListingIncludes(*fallback[id][0]) {
-					delete(fallback, id)
-				}
-			}
-		}
-	}
-	return s.setOrdinaryPriceFallback(ctx, s.db, fallback, true)
-}
-
-// An ordinary supplier can still provide its known per-call price when
-// Beichen lacks a current quote. Only advertise protocols that cannot dispatch
-// to Beichen, so a request at that price cannot encounter a token-priced route.
-func (s *Service) setOrdinaryPriceFallback(ctx context.Context, client *ent.Client, candidates map[uuid.UUID][]*ModelView, isolateFailures bool) error {
-	if len(candidates) == 0 {
-		return nil
-	}
-	ids := make([]uuid.UUID, 0, len(candidates))
-	for id := range candidates {
-		ids = append(ids, id)
-	}
-	for batch := range slices.Chunk(ids, modelListingProtocolBatch) {
-		bindings, err := client.ModelBinding.Query().Where(
-			modelbinding.ModelIDIn(batch...), modelbinding.StatusEQ(modelbinding.StatusActive),
-			modelbinding.HasProviderWith(provider.StatusEQ(provider.StatusActive)),
-		).WithProvider().All(ctx)
-		if err != nil {
-			if !isolateFailures {
-				return err
-			}
-			slog.Warn("ordinary model fallback bindings unavailable")
-			continue
-		}
-		byID := make(map[uuid.UUID][]*ent.ModelBinding, len(batch))
-		for _, binding := range bindings {
-			if binding.Edges.Provider != nil {
-				byID[binding.ModelID] = append(byID[binding.ModelID], binding)
-			}
-		}
-		ordinaryIDs := make([]uuid.UUID, 0, len(byID))
-		for id, modelBindings := range byID {
-			if slices.ContainsFunc(modelBindings, func(binding *ent.ModelBinding) bool {
-				return !catalog.IsBeichenBaseURL(binding.Edges.Provider.BaseURL)
-			}) {
-				ordinaryIDs = append(ordinaryIDs, id)
-			}
-		}
-		routes, err := catalog.LoadModelRoutes(ctx, client, ordinaryIDs, s.security)
-		if err != nil {
-			if !isolateFailures {
-				return err
-			}
-			routes = make(map[uuid.UUID]catalog.ModelRoute)
-			for _, id := range ordinaryIDs {
-				one, err := catalog.LoadModelRoutes(ctx, client, []uuid.UUID{id}, s.security)
-				if err != nil {
-					continue
-				}
-				for bindingID, route := range one {
-					routes[bindingID] = route
-				}
-			}
-		}
-		for _, id := range ordinaryIDs {
-			north := make(map[string]bool)
-			ordinary := make(map[string]bool)
-			for _, binding := range byID[id] {
-				if routes[binding.ID].DispatchCredential() == "" {
-					continue
-				}
-				if catalog.IsBeichenBaseURL(binding.Edges.Provider.BaseURL) {
-					north[string(binding.Adapter)] = true
-				} else {
-					ordinary[string(binding.Adapter)] = true
-				}
-			}
-			for _, item := range candidates[id] {
-				protocols := slices.DeleteFunc(slices.Clone(item.AddableProtocols), func(protocol string) bool {
-					return !ordinary[protocol] || north[protocol]
-				})
-				if len(protocols) != 0 {
-					item.AddableProtocols = protocols
-					item.StudentOffers = nil
-					*item.Addable = true
+					applyOrdinaryPriceFallback(item)
 				}
 			}
 		}
@@ -344,6 +273,19 @@ func (s *Service) StudentModelPlaza(ctx context.Context, studentID uuid.UUID) (S
 	if err != nil {
 		return StudentModelPlazaView{}, err
 	}
+	grants, err := s.studentAllowedProjects(ctx, studentID)
+	if err != nil {
+		return StudentModelPlazaView{}, err
+	}
+	granted, err := s.readStudentGrantModels(ctx, grants)
+	if err != nil {
+		return StudentModelPlazaView{}, err
+	}
+	for _, models := range [][]ModelView{commonAll, libraryAll, granted} {
+		for i := range models {
+			setAllowedProjects(&models[i], grants)
+		}
+	}
 	commonModels, _ := splitStudentListingModels(commonAll)
 	libraryModels, _ := splitStudentListingModels(libraryAll)
 	commonIDs := make(map[string]struct{}, len(commonModels))
@@ -357,14 +299,9 @@ func (s *Service) StudentModelPlaza(ctx context.Context, studentID uuid.UUID) (S
 		}
 		libraryOnly = append(libraryOnly, item)
 	}
-	grants, err := s.studentAllowedProjects(ctx, studentID)
-	if err != nil {
-		return StudentModelPlazaView{}, err
-	}
 	unavailable := make(map[string]ModelView)
-	for _, models := range [][]ModelView{commonAll, libraryAll} {
+	for _, models := range [][]ModelView{commonAll, libraryAll, granted} {
 		for i := range models {
-			setAllowedProjects(&models[i], grants)
 			if !modelListingIncludes(models[i]) && len(*models[i].AllowedProjects) > 0 {
 				unavailable[strings.ToLower(models[i].ModelID)] = models[i]
 			}
@@ -380,6 +317,21 @@ func (s *Service) StudentModelPlaza(ctx context.Context, studentID uuid.UUID) (S
 		LibraryModels:     libraryOnly,
 		UnavailableGrants: unavailableGrants,
 	}, nil
+}
+
+func (s *Service) readStudentGrantModels(ctx context.Context, grants map[uuid.UUID][]AllowedProject) ([]ModelView, error) {
+	if len(grants) == 0 {
+		return []ModelView{}, nil
+	}
+	ids := make([]uuid.UUID, 0, len(grants))
+	for id := range grants {
+		ids = append(ids, id)
+	}
+	rows, err := s.publishedModels().Where(entmodel.IDIn(ids...)).Order(ent.Asc(entmodel.FieldModelID)).All(ctx)
+	if err != nil {
+		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "list granted models", err)
+	}
+	return s.readModelListingViews(ctx, rows)
 }
 
 func splitStudentListingModels(items []ModelView) (available, unavailable []ModelView) {

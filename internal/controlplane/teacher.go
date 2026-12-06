@@ -446,12 +446,13 @@ func (s *Service) TeacherModels(ctx context.Context) ([]ModelView, error) {
 					break
 				}
 			}
-			routes, routeErr := catalog.LoadModelRoutes(ctx, s.db, []uuid.UUID{view.SchoolModelID}, s.security)
+			routes, routeErr := catalog.LoadModelRoutesWithStudentOffers(ctx, s.db, []uuid.UUID{view.SchoolModelID}, s.security)
 			if routeErr == nil {
 				for _, quote := range view.StudentOffers.Quotes {
 					for _, binding := range bindings {
-						if string(binding.Adapter) != quote.Protocol || routes[binding.ID].DispatchCredential() == "" ||
-							binding.Edges.Provider == nil {
+						route := routes[binding.ID]
+						if route.RouteRef != quote.RouteRef || route.DispatchCredential() == "" ||
+							binding.Edges.Provider == nil || route.ProviderID != binding.Edges.Provider.ID {
 							continue
 						}
 						view.QuoteProviderID = binding.Edges.Provider.ID.String()

@@ -148,11 +148,7 @@ func (s *Service) checkModelApplicationAvailability(ctx context.Context, tx *sql
 	// The binding query already checks coverage for the exact Key. The
 	// additional catalog evidence on listing reads supplies explanations.
 	setModelListingState(&view, nil, true)
-	if modelNeedsOrdinaryPriceFallback(view) {
-		if err := s.setOrdinaryPriceFallback(ctx, client, map[uuid.UUID][]*ModelView{id: {&view}}, false); err != nil {
-			return err
-		}
-	}
+	applyOrdinaryPriceFallback(&view)
 	if modelListingIncludes(view) {
 		return nil
 	}

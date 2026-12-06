@@ -199,11 +199,14 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 		f.trace.take()
 		student := readUsageHTTPData[struct {
 			CommonModels []struct {
-				ModelID string          `json:"model_id"`
-				Offers  json.RawMessage `json:"student_offers"`
+				ModelID         string                   `json:"model_id"`
+				Offers          json.RawMessage          `json:"student_offers"`
+				AllowedProjects []struct{ ID uuid.UUID } `json:"allowed_projects"`
 			} `json:"common_models"`
 			UnavailableGrants []struct {
-				ModelID string `json:"model_id"`
+				ModelID         string                   `json:"model_id"`
+				Offers          json.RawMessage          `json:"student_offers"`
+				AllowedProjects []struct{ ID uuid.UUID } `json:"allowed_projects"`
 			} `json:"unavailable_grants"`
 		}](t, f.get(studentPath, studentToken))
 		browse := readUsageHTTPData[catalogPage](t, f.get(catalogPath, studentToken))
@@ -218,11 +221,13 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 			}
 		}
 		isAvailable := wantStatus == "stable"
-		if isAvailable && (len(student.CommonModels) != 1 || student.CommonModels[0].ModelID != name) {
+		if isAvailable && (len(student.CommonModels) != 1 || student.CommonModels[0].ModelID != name ||
+			len(student.CommonModels[0].AllowedProjects) != 1 || student.CommonModels[0].AllowedProjects[0].ID != project) {
 			t.Fatalf("available fixture model missing from student response: %+v", student)
 		}
 		if !isAvailable && (len(student.CommonModels) != 0 || len(student.UnavailableGrants) != 1 ||
-			student.UnavailableGrants[0].ModelID != name) {
+			student.UnavailableGrants[0].ModelID != name || len(student.UnavailableGrants[0].AllowedProjects) != 1 ||
+			student.UnavailableGrants[0].AllowedProjects[0].ID != project) {
 			t.Fatalf("unavailable grant must be returned separately: %+v", student)
 		}
 		privateFields := []string{keyA.String(), keyB.String(), keyC.String(), keyD.String(),
@@ -250,11 +255,7 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 		if isAvailable {
 			raw = student.CommonModels[0].Offers
 		} else {
-			encoded, encodeErr := json.Marshal(teacherOffers)
-			if encodeErr != nil {
-				t.Fatal(encodeErr)
-			}
-			raw = encoded
+			raw = student.UnavailableGrants[0].Offers
 		}
 		checkPublic(raw)
 		var studentOffers catalog.StudentOffers
@@ -399,5 +400,17 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 	}
 	if response := f.get(teacherPath, studentToken); response.Code != http.StatusForbidden {
 		t.Fatalf("student retrieved teacher route diagnostics: HTTP %d", response.Code)
+	}
+	f.exec(t, `UPDATE provider_credentials SET status='inactive' WHERE id=ANY($1::uuid[])`, []uuid.UUID{keyA, keyB, keyC, keyD})
+	plaza := readUsageHTTPData[struct {
+		CommonModels      []controlplane.ModelView `json:"common_models"`
+		LibraryModels     []controlplane.ModelView `json:"library_models"`
+		UnavailableGrants []controlplane.ModelView `json:"unavailable_grants"`
+	}](t, f.get(studentPath, studentToken))
+	if len(plaza.CommonModels) != 0 || len(plaza.LibraryModels) != 0 || len(plaza.UnavailableGrants) != 1 ||
+		plaza.UnavailableGrants[0].ModelID != name || plaza.UnavailableGrants[0].AllowedProjects == nil ||
+		len(*plaza.UnavailableGrants[0].AllowedProjects) != 1 ||
+		(*plaza.UnavailableGrants[0].AllowedProjects)[0].ID != project {
+		t.Fatalf("stopped suppliers erased an active grant: %+v", plaza)
 	}
 }

@@ -721,9 +721,10 @@ const catalog = computed(() => {
       quote.price_status === 'quoted')
     // Browser evidence can be newer than the overview and default-list reads.
     // A canonical quote remains usable only when its own route still passes.
-    const canonical = canonicalPrice && (canonicalRoute
+    const canonicalEvidenceCurrent = canonicalRoute
       ? canonicalRoute.stable && canonicalRoute.dispatch_eligible && canonicalRoute.reason_codes.length === 0
-      : !changedGroup) ? canonicalPrice : undefined
+      : offerRoutes === undefined ? !changedGroup : false
+    const canonical = canonicalPrice && canonicalEvidenceCurrent ? canonicalPrice : undefined
     // Old list responses may omit addable. Their route diagnostics still
     // allow a conservative fallback while independently checking Key changes.
     const legacyPrice = !mainListing.value && diagnosticOffers[0]?.route.stable ? diagnosticOffers[0] : undefined

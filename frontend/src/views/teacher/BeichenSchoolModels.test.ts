@@ -50,6 +50,7 @@ function overview(entries: Entry[]): TeacherOverview {
   }
 }
 type WebsiteKeyGroup = Pick<BeichenWebsiteKey, 'credential_id' | 'group_id' | 'group_name' | 'rate'> & {
+  enabled?: boolean
   observed_at?: string
   match_status?: BeichenWebsiteKey['match_status']
 }
@@ -58,8 +59,9 @@ function websiteKeys(...groups: WebsiteKeyGroup[]): BeichenWebsiteKeyInventory {
   return {
     status: 'current', last_seen: lastSeen,
     keys: groups.map((group, index) => ({
-      id: index + 1, name: '官网测试 Key', key_prefix: null, status: 'active', enabled: true,
+      id: index + 1, name: '官网测试 Key', key_prefix: null, status: 'active',
       created_at: null, last_seen: lastSeen, match_status: 'matched', ...group,
+      enabled: group.enabled ?? true,
     })),
   }
 }
@@ -366,8 +368,9 @@ describe('北辰模型管理', () => {
     expect(wrapper.get('[data-model="lab/cross-backup"] [data-testid="student-reference"]').text()).toContain('输入 2.123456')
   })
 
-  it('默认行采用更新的 Key 证据，主报价换组后使用健康备用价，全部失效时退出可使用', async () => {
+  it('默认行采用更新的 Key 证据，报价路线找不到时撤下主价，全部失效时退出可使用', async () => {
     const primary = studentRoute('key-a')
+    primary.quote = { ...primary.quote!, route_ref: 'old-primary-quote' }
     const backup = studentRoute('key-b', { priority: 2 })
     backup.quote = { ...backup.quote!, bands: [{ ...backup.quote!.bands[0],
       rates: { ...backup.quote!.bands[0].rates, input: '9', output: '12' } }] }
@@ -383,7 +386,7 @@ describe('北辰模型管理', () => {
       student_offers: { model_id: 'lab/evidence', scope: 'school_reference', status: 'stable',
         recommended_protocol: primary.protocol, quotes: [primary.quote!] } }])
     api.beichenWebsiteKeys.mockResolvedValue(websiteKeys(
-      { credential_id: 'key-a', group_id: 7, group_name: null, rate: '1' },
+      { credential_id: 'key-a', enabled: false, group_id: 2, group_name: null, rate: '1' },
       { credential_id: 'key-b', group_id: 2, group_name: null, rate: '1' },
     ))
     const wrapper = mountModelPage()
@@ -393,14 +396,14 @@ describe('北辰模型管理', () => {
     expect(row.get('[data-testid="student-reference"]').text()).toContain('备用线路')
 
     api.beichenWebsiteKeys.mockResolvedValue(websiteKeys(
-      { credential_id: 'key-a', group_id: 7, group_name: null, rate: '1' },
-      { credential_id: 'key-b', group_id: 8, group_name: null, rate: '1' },
+      { credential_id: 'key-a', enabled: false, group_id: 2, group_name: null, rate: '1' },
+      { credential_id: 'key-b', enabled: false, group_id: 2, group_name: null, rate: '1' },
     ))
     await button(wrapper, '重新读取模型').trigger('click')
     await flushPromises()
     expect(wrapper.findAll('.model-table [data-model]')).toHaveLength(0)
     await group(wrapper, 'unavailable').trigger('click')
-    expect(wrapper.get('[data-model="lab/evidence"] [data-testid="model-group-reason"]').text()).toContain('目录待复核')
+    expect(wrapper.get('[data-model="lab/evidence"] [data-testid="model-group-reason"]').text()).toContain('Key 分组受限')
   })
 
   it('两组互斥，按校内 ID 合并，稳定性与学生价取同一条发布线路', async () => {
