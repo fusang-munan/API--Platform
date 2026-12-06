@@ -135,10 +135,11 @@ type ReconciliationCoverage struct {
 }
 
 type ReconciliationView struct {
-	Coverage ReconciliationCoverage `json:"coverage"`
-	Totals   ReconciliationTotals   `json:"totals"`
-	Models   []ReconciliationModel  `json:"models"`
-	Keys     []ReconciliationKey    `json:"keys"`
+	Coverage            ReconciliationCoverage `json:"coverage"`
+	Totals              ReconciliationTotals   `json:"totals"`
+	Models              []ReconciliationModel  `json:"models"`
+	Keys                []ReconciliationKey    `json:"keys"`
+	SchoolProbeExpenses *SchoolProbeExpenses   `json:"school_probe_expenses"`
 }
 
 const (
@@ -155,6 +156,11 @@ type ReconciliationReport struct {
 	UnmatchedTotal      int64                         `json:"unmatched_total"`
 	UnmatchedNextCursor *string                       `json:"unmatched_next_cursor"`
 	UnmatchedScope      string                        `json:"unmatched_scope"`
+	UnmatchedCategory   string                        `json:"unmatched_category"`
+	UnmatchedFiltered   int64                         `json:"unmatched_filtered_total"`
+	UnmatchedCounts     map[string]int64              `json:"unmatched_category_counts"`
+	UnmatchedReasons    map[string]int64              `json:"unmatched_reason_counts"`
+	UnmatchedBreakdown  []UnmatchedUpstreamBreakdown  `json:"unmatched_breakdown,omitempty"`
 }
 
 // grouping=0 按凭据和别名解析后的模型，grouping=1 按凭据，grouping=3 为总计。
@@ -163,7 +169,7 @@ const reconciliationSQL = reportAttributionSQL + `,
    c.id AS call_id, c.beichen_receipt_response_id, c.beichen_receipt_conflict,
    c.student_credits,c.billing_state,c.credit_milli,
    CASE WHEN c.student_credits IS NOT NULL THEN c.school_absorbed_credits END AS settled_school_credits,
-   COALESCE(c.beichen_base_credits, (c.pricing_detail->>'base_credits')::numeric) AS recorded_base_credits,
+   COALESCE(c.beichen_base_credits, ` + recordedDetailBaseSQL + `) AS recorded_base_credits,
    CASE WHEN c.pricing_detail->>'amount_source' IS DISTINCT FROM 'insufficient_evidence_closed'
      THEN COALESCE(c.actual_credits, c.beichen_credit_exact) END AS full_charge_credits,
    c.pricing_detail->>'amount_source' AS amount_source
@@ -375,7 +381,7 @@ func readReconciliation(ctx context.Context, tx *sql.Tx, providerID uuid.UUID, p
 }
 
 func readReconciliationPage(ctx context.Context, tx *sql.Tx, providerID uuid.UUID, period ReportPeriod, now time.Time,
-	scope, cursor string) (ReconciliationReport, error) {
+	scope, cursor string, category ...string) (ReconciliationReport, error) {
 	var startDay any
 	if period.Start != nil {
 		startDay = period.Start.In(beijing).Format(dayLayout)
@@ -414,7 +420,7 @@ func readReconciliationPage(ctx context.Context, tx *sql.Tx, providerID uuid.UUI
 	if scope == unmatchedScopeComparable {
 		dates = report.Coverage.EligibleDates
 	}
-	page, err := readUnmatchedUpstream(ctx, tx, providerID, period.Start, period.End, dates, scope, cursor)
+	page, err := readUnmatchedUpstream(ctx, tx, providerID, period.Start, period.End, dates, scope, cursor, category...)
 	if err != nil {
 		return report, err
 	}
@@ -422,7 +428,30 @@ func readReconciliationPage(ctx context.Context, tx *sql.Tx, providerID uuid.UUI
 	report.UnmatchedTotal = page.Total
 	report.UnmatchedNextCursor = page.NextCursor
 	report.UnmatchedScope = scope
+	report.UnmatchedCategory = page.Category
+	report.UnmatchedFiltered = page.FilteredTotal
+	report.UnmatchedCounts = page.Counts
+	report.UnmatchedReasons = page.ReasonCounts
+	report.UnmatchedBreakdown = page.Breakdown
 	report.ReportPeriod = period
+	var observed, comparable *SchoolProbeExpenses
+	available, err := optionalLedgerRead(ctx, tx, func() error {
+		var err error
+		observed, err = readSchoolProbeExpenses(ctx, tx, providerID, period.Start, period.End, nil)
+		if err == nil && report.ComparableOnly != nil {
+			comparable, err = readSchoolProbeExpenses(ctx, tx, providerID, period.Start, period.End, report.Coverage.EligibleDates)
+		}
+		return err
+	})
+	if err != nil {
+		return report, err
+	}
+	if available {
+		report.SchoolProbeExpenses = observed
+		if report.ComparableOnly != nil {
+			report.ComparableOnly.SchoolProbeExpenses = comparable
+		}
+	}
 	return report, nil
 }
 
@@ -492,12 +521,16 @@ func (s *Service) Reconciliation(ctx context.Context, providerID uuid.UUID, valu
 	return s.ReconciliationPage(ctx, providerID, value, unmatchedScopeObserved, "", now)
 }
 
-func (s *Service) ReconciliationPage(ctx context.Context, providerID uuid.UUID, value, scope, cursor string, now time.Time) (ReconciliationReport, error) {
+func (s *Service) ReconciliationPage(ctx context.Context, providerID uuid.UUID, value, scope, cursor string, now time.Time,
+	category ...string) (ReconciliationReport, error) {
 	if scope == "" {
 		scope = unmatchedScopeObserved
 	}
 	if scope != unmatchedScopeObserved && scope != unmatchedScopeComparable {
 		return ReconciliationReport{}, invalid("unmatched_scope 须为 observed 或 comparable")
+	}
+	if len(category) != 0 && !ValidUnmatchedCategory(category[0]) {
+		return ReconciliationReport{}, invalid("未关联流水类别无效")
 	}
 	period, err := reportPeriod(value, now)
 	if err != nil {
@@ -506,20 +539,17 @@ func (s *Service) ReconciliationPage(ctx context.Context, providerID uuid.UUID, 
 	if providerID == uuid.Nil {
 		return ReconciliationReport{}, invalid("需要有效的供应商 ID")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	readCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	tx, err := s.db.BeginTx(readCtx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return ReconciliationReport{}, unavailable("开启北辰区间对账失败", err)
 	}
 	defer tx.Rollback()
-	if err := checkProvider(ctx, tx, providerID); err != nil {
+	if err := checkProvider(readCtx, tx, providerID); err != nil {
 		return ReconciliationReport{}, err
 	}
-	report, err := readReconciliationPage(ctx, tx, providerID, period, now, scope, cursor)
-	if err == nil {
-		report.PendingSettlement, err = usage.ReadPendingSettlementStatus(ctx, tx, providerID)
-	}
+	report, err := readReconciliationPage(readCtx, tx, providerID, period, now, scope, cursor, category...)
 	if err == nil {
 		err = tx.Commit()
 	}
@@ -528,6 +558,12 @@ func (s *Service) ReconciliationPage(ctx context.Context, providerID uuid.UUID, 
 			return ReconciliationReport{}, err
 		}
 		return ReconciliationReport{}, unavailable("读取北辰区间对账失败", err)
+	}
+	statusCtx, stopStatus := context.WithTimeout(ctx, 2*time.Second)
+	defer stopStatus()
+	report.PendingSettlement, err = usage.ReadPendingSettlementStatus(statusCtx, s.db, providerID)
+	if err != nil {
+		report.PendingSettlement = usage.PendingSettlementStatus{State: "unavailable"}
 	}
 	return report, nil
 }

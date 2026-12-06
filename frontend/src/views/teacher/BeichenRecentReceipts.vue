@@ -1,3 +1,50 @@
+<script lang="ts">
+const reasonLabels: Record<string, string> = {
+  response_conflict: '响应号已有冲突记录',
+  duplicate_response: '同一响应号对应多次尝试或调用',
+  duplicate_archive_rows: '时间窗内存在多条同号流水',
+  receipt_row_conflict: '正式回执已关联其他流水或调用',
+  student_probe_conflict: '响应号同时有学生调用和探活证据',
+  probe_attribution_conflict: '先前确认的探活归属出现冲突',
+  provider_mismatch: '供应商不一致',
+  channel_mismatch: '学校渠道不一致',
+  website_identity_mismatch: '官网账号或 Key 不一致',
+  model_mismatch: '原上游型号不一致',
+  missing_local_times: '缺少校内发出或结束时间',
+  missing_dispatch_snapshot: '缺少派发时的渠道、官网 Key 或型号证据',
+  outside_window: '流水发生时间超出核对窗口',
+  missing_claim: '缺少写入的正式响应号声明',
+  closed_without_evidence: '证据不足，已按 0 积分关闭',
+  local_pending: '已定位校内调用，等待入账',
+  local_charged: '校内已扣款',
+  receipt_unverified: '正式回执尚未核实',
+  receipt_staged: '已暂存回执，等待账务处理',
+  binding_changed: '当前官网 Key 绑定与派发时不同',
+  receipt_scan_missing: '该渠道尚无回执扫描记录',
+  probe_expense_pending_scan: '探活身份已定位，等待费用核对',
+  possible_local_call: '疑似校内调用',
+  possible_probe: '疑似学校探活',
+  ambiguous_source: '有多个可能来源',
+  missing_request_id: '上游流水缺少请求号',
+  unsupported_request_id: '请求号格式无法用来关联',
+  no_local_evidence: '未见可核实的校内证据',
+  unsupported_debit: '未确认是可核对的余额扣款',
+  missing_actual_cost: '北辰未提供实扣金额',
+  invalid_actual_cost: '北辰实扣超出可核对范围',
+  missing_token_parts: '北辰流水缺少部分 Token',
+  missing_school_debit: '校内扣分金额缺失',
+  missing_base_credits: '校内基础积分缺失',
+  missing_terminal_usage: '缺少可信结束用量',
+  upstream_model_mismatch: '调用返回的上游型号不符',
+  upstream_model_unconfirmed: '未确认调用返回的上游型号',
+  unsupported_text_pricing: '原报价无法按文本用量计算',
+}
+
+export function archivedReasonLabel(code: string) {
+  return reasonLabels[code] ?? '有待核对的凭证'
+}
+</script>
+
 <script setup lang="ts">
 import { onBeforeUnmount, ref, shallowRef, useId, watch } from 'vue'
 import { ChevronRight } from 'lucide-vue-next'
@@ -11,7 +58,12 @@ const emit = defineEmits<{ refreshOverview: []; accessLost: [message: string] }>
 const panelId = useId()
 const expanded = ref(false)
 const day = ref(schoolDay())
-const page = shallowRef<BeichenReceiptPage>()
+type Receipt = BeichenReceiptPage['items'][number] & {
+  upstream_user_id?: string; row_id?: string; website_key_id?: number
+  category?: string; school_status?: string; reason_codes?: string[]
+  settlement_reason?: string | null; probe_id?: string | null; probe_cost_corrected?: boolean
+}
+const page = shallowRef<Omit<BeichenReceiptPage, 'items'> & { items: Receipt[] }>()
 const loading = ref(false)
 const error = ref('')
 let activeRequest: AbortController | undefined
@@ -26,8 +78,24 @@ function beijingTime(value: string | null) {
   return date && Number.isFinite(date.getTime()) ? timestamp.format(date) : '未知'
 }
 
-function reported(value: string | null) {
+function reported(value: string | null | undefined) {
   return typeof value === 'string' && value.trim() !== '' ? value : null
+}
+
+function matchLabel(row: Receipt) {
+  if (row.category === 'school_probe') return '已归属学校探活'
+  if (row.category === 'conflict') return '关联冲突'
+  if (row.matched && reported(row.actual_cost) !== null) return '已匹配'
+  if (row.category === 'verified') return '回执已关联，实扣待核'
+  if (row.category === 'local_call') return '已定位校内调用'
+  if (row.category) return '来源待核'
+  return '待核'
+}
+
+function receiptReasons(row: Receipt) {
+  const codes = row.reason_codes ?? []
+  const detail = row.settlement_reason
+  return [...new Set([...codes, ...(detail ? [detail] : [])].map(archivedReasonLabel))]
 }
 
 function refresh() {
@@ -115,17 +183,32 @@ onBeforeUnmount(() => activeRequest?.abort())
               <th scope="col">北辰实扣（余额单位）</th><th scope="col">差额（积分）</th><th scope="col">匹配状态</th>
             </tr></thead>
             <tbody>
-              <tr v-for="(row, index) in page.items" :key="index">
+              <tr v-for="(row, index) in page.items" :key="row.row_id ? row.upstream_user_id + ':' + row.row_id : index">
                 <td><time :datetime="row.occurred_at" :title="row.occurred_at">{{ beijingTime(row.occurred_at) }}</time></td>
-                <th scope="row">{{ row.model }}<small>学生 {{ row.student_name?.trim() || '待核' }}</small></th>
+                <th scope="row">
+                  {{ row.model }}
+                  <small v-if="row.student_name || !row.category">学生 {{ row.student_name?.trim() || '待核' }}</small>
+                  <small v-if="row.row_id">官网 Key {{ row.website_key_id }} · 流水 {{ row.row_id }}</small>
+                </th>
                 <td>
-                  <span>已扣积分 {{ reported(row.charged_credits) ?? '待核' }}</span>
-                  <small>基础积分 {{ reported(row.base_credits) ?? '待核' }}</small>
-                  <small>学校倍率 {{ reported(row.school_multiplier) ?? '待核' }}</small>
+                  <template v-if="row.school_status === 'school_probe'">
+                    <span>学校探活费用</span>
+                    <small v-if="row.probe_id">探活尝试 {{ row.probe_id }}</small>
+                  </template>
+                  <template v-else-if="!row.category || row.school_status !== 'unknown'">
+                    <span v-if="row.school_status === 'pending'">校内待入账</span>
+                    <span v-else>已扣积分 {{ reported(row.charged_credits) ?? '待核' }}</span>
+                    <small>基础积分 {{ reported(row.base_credits) ?? '待核' }}</small>
+                    <small>学校倍率 {{ reported(row.school_multiplier) ?? '待核' }}</small>
+                  </template>
+                  <span v-else>校内账务未确认</span>
                 </td>
-                <td>{{ reported(row.actual_cost) ?? '待核' }}</td>
-                <td>{{ reported(row.difference_credits) ?? '待核' }}</td>
-                <td>{{ row.matched && reported(row.actual_cost) !== null ? '已匹配' : '待核' }}</td>
+                <td>{{ reported(row.actual_cost) ?? '待核' }}<small v-if="row.probe_cost_corrected">官网实扣已更正</small></td>
+                <td>{{ row.category === 'school_probe' ? '—' : (row.matched ? reported(row.difference_credits) : null) ?? '待核' }}</td>
+                <td>
+                  {{ matchLabel(row) }}
+                  <small v-for="reason in receiptReasons(row)" :key="reason">{{ reason }}</small>
+                </td>
               </tr>
             </tbody>
           </table>

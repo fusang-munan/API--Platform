@@ -760,6 +760,25 @@ go test -p 1 ./internal/beichen ./internal/api/http -run 'Test(Reconciliation|Up
 
 在 `frontend` 运行 `npm test -- BeichenReconcile` 验证对账页面显示的两侧数字、金额空值、严格视图和归档分页。
 
+#### 未关联流水与学校探活费用
+
+| 现象 | 根因与排查 |
+| --- | --- |
+| 校内待结算为 0，北辰仍有流水待对账 | 前一数字按当前供应商的 `gateway_calls.beichen_state=pending_review` 读取，后一数字按所选账日的北辰归档读取。核对 `pending_settlement.pending_calls`、`awaiting_enrollment_calls` 和 `unmatched_total`。展开类别查看已有校内证据、冲突或仅有候选的行。 |
+| 逐笔已有北辰实扣，差额仍待核 | 查看 `reason_codes` 和 `school_status`。已定位的校内调用可先核对实际学生扣分和封顶前基础积分。正式差额仍须具备核实的学生回执和两侧实扣。金额缺失、格式异常或单位不可用只影响该行。 |
+| 学校探活未计入费用 | 核对该尝试是否使用已保存的北辰渠道 Key，以及派发时官网账号、Key、请求号、原型号和时间是否完整。查看未关联分类中的冲突、待匹配及疑似探活原因。历史尝试通常缺少逐笔凭证。后续归档抵达后由后台再核对。 |
+| 自动收口状态暂不可读 | 查看 `pending_settlement.state`。返回 `unavailable` 时，先核对本地任务表与 `maintenance_state` 的查询是否可用，再刷新对账。原归档和两侧汇总仍可查看。 |
+
+**隔离验证。** 在独占的本机 PostgreSQL 测试库设置 `NEBULA_TEST_POSTGRES` 后执行下列定向用例。使用合成账单和模拟探活，验证五类计数、日期和类别筛选、跨北京时间零点的调用、原始封顶价格、真实零、坏金额隔离、状态读取降级、探活重复匹配与官网更正、学生账桶不受探活影响。
+
+```powershell
+go test ./internal/beichen ./internal/api/http -run 'Test(ArchivedEvidenceCategoriesAndAmountsPostgres|SchoolProbeExpensesPostgres|BeichenReconciliationReadContractHTTPPostgres)' -count=1 -v
+```
+
+在 `frontend` 运行 `npm run typecheck` 与 `npm test -- BeichenReconcile BeichenRecentReceipts`，核对类别筛选、已扣与待入账提示、学校探活费用和状态降级。
+
+**需线上数据验证。** 在授权的只读脱敏快照中，沿原账日口径核对存量未关联流水的实际类别分布、官网是否对各探测协议回传可关联响应号、Key 或账号切换记录，以及暂停开关和后台心跳。合成测试可证明处理规则，不能给出线上 1,534 笔的构成。
+
 #### 回执补记
 
 在隔离库设置 `NEBULA_TEST_POSTGRES` 后，运行以下定向回归。并发调价测试在发布事务暂停时登记派发，提交后才结算。档位与手动价用例校验派发报价、差额和重复回执。恢复用例核对三层月桶的整数进位与余数，以及导师轮次的结束时间。

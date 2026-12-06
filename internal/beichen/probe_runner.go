@@ -94,6 +94,7 @@ type probeObservation struct {
 	usage        catalog.ProbeUsage
 	target       probeTarget
 	attemptID    uuid.UUID
+	responseID   uuid.UUID
 	statusCode   int
 	errorCode    string
 	durationMS   int64
@@ -547,6 +548,7 @@ func observeTarget(ctx context.Context, target probeTarget) probeObservation {
 		return result
 	}
 	result.usage = step.Usage
+	result.responseID = step.ResponseID
 	result.retryAt = capture.retryAt
 	result.statusCode, result.durationMS = step.HTTPStatus, step.DurationMS
 	result.errorCode = classifiedProbeFailure(step.HTTPStatus, step.FailureCode)

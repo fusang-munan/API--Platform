@@ -99,6 +99,7 @@ VALUES (13,1,41,$1,$2,'CC1','matched-model',$3,'client:'||$5::uuid::text,0.08,'C
 	}
 	if observed.UnmatchedTotal != 1 || len(observed.UnmatchedUpstream) != 1 ||
 		observed.UnmatchedUpstream[0].Model != "archive-only" || observed.UnmatchedUpstream[0].Input != nil ||
+		observed.UnmatchedCounts["missing_evidence"] != 1 ||
 		strictPage.UnmatchedScope != "comparable" || strictPage.UnmatchedTotal != 0 ||
 		len(strictPage.UnmatchedUpstream) != 0 || strictPage.UnmatchedNextCursor != nil {
 		t.Fatalf("归档列表应按流水发生日分页，快照笔数独立统计: observed=%+v strict=%+v", observed.UnmatchedUpstream, strictPage.UnmatchedUpstream)
@@ -132,10 +133,24 @@ VALUES (13,1,41,$1,$2,'CC1','matched-model',$3,'client:'||$5::uuid::text,0.08,'C
 	if invalid.Code != http.StatusBadRequest || !strings.Contains(invalid.Body.String(), "重新查询当前账日口径") {
 		t.Fatalf("即使严格视图为空也应拒绝已失效游标: %d %s", invalid.Code, invalid.Body.String())
 	}
+	filtered := readUsageHTTPData[beichen.ReconciliationReport](t, f.get(path+"?unmatched_category=conflict", teacher))
+	if filtered.UnmatchedCategory != "conflict" || filtered.UnmatchedTotal != 1 || filtered.UnmatchedFiltered != 0 ||
+		len(filtered.UnmatchedUpstream) != 0 || filtered.UnmatchedCounts["missing_evidence"] != 1 {
+		t.Fatalf("类别筛选误改总数: %+v", filtered)
+	}
+	if invalid := f.get(path+"?unmatched_category=unknown", teacher); invalid.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("未拒绝无效类别: %d", invalid.Code)
+	}
 	for _, endpoint := range []string{path, callsPath} {
 		denied := f.get(endpoint, student)
 		if denied.Code != http.StatusForbidden || strings.Contains(denied.Body.String(), "matched-model") {
 			t.Fatalf("学生不能读取教师对账数据: %d %s", denied.Code, denied.Body.String())
 		}
+	}
+	f.exec(t, "ALTER TABLE maintenance_state RENAME TO unavailable_maintenance_state")
+	degraded := readUsageHTTPData[beichen.ReconciliationReport](t, f.get(path, teacher))
+	if degraded.PendingSettlement.State != "unavailable" || degraded.Totals.Local.Credits != "7" ||
+		degraded.UnmatchedTotal != 1 || len(degraded.UnmatchedUpstream) != 1 {
+		t.Fatalf("状态卡片读取失败应保留账务与逐笔: %+v", degraded)
 	}
 }

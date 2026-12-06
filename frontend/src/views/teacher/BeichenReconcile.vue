@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, useId, watch } from 'vue'
 import { teacherAPI } from '../../api/teacher'
-import { APIError, apiErrorMessage, sessionExpired } from '../../api/client'
+import { APIError, apiErrorMessage, request, sessionExpired } from '../../api/client'
 import type { BeichenPendingSettlementStatus, BeichenReconcile, BeichenReconcileModel, BeichenReconcileSide, BeichenReconcileView, BeichenUsageRange, BeichenWebsiteSync } from '../../api/types'
-import BeichenRecentReceipts from './BeichenRecentReceipts.vue'
+import BeichenRecentReceipts, { archivedReasonLabel } from './BeichenRecentReceipts.vue'
 import CompareBars from '../../components/CompareBars.vue'
 import CreditDonut from '../../components/CreditDonut.vue'
 import LoadingRegion from '../../components/LoadingRegion.vue'
@@ -12,6 +12,32 @@ import { creditsToYuan, formatCredits, formatPercent, formatTokens, formatYuan, 
 type TokenSide = BeichenReconcileSide
 type Margin = Pick<BeichenReconcile['totals']['money'], 'margin_available' | 'margin_yuan'>
 type Channel = Pick<BeichenReconcileModel, 'credential_id' | 'label'>
+const unmatchedLabels = {
+  conflict: '冲突',
+  local_call: '已定位校内调用',
+  identity_incomplete: '身份线索存在，条件不齐',
+  candidate: '可排查，证据不足',
+  missing_evidence: '缺字段或无校内证据',
+}
+type Category = keyof typeof unmatchedLabels
+type UnmatchedRow = BeichenReconcile['unmatched_upstream'][number] & {
+  category?: Category; reason_codes?: string[]; actual_cost?: string | null; time_offset_seconds?: string | null
+}
+type SchoolProbeExpenses = { rows: number; known_actual_cost: string | null; unknown_cost_rows: number }
+type SettlementStatus = Omit<BeichenPendingSettlementStatus, 'state'> & {
+  state: BeichenPendingSettlementStatus['state'] | 'unavailable'; awaiting_enrollment_calls?: number
+}
+type ReconcileView = BeichenReconcileView & { school_probe_expenses?: SchoolProbeExpenses | null }
+type Breakdown = {
+  day: string; credential_id: string; website_key_id: number; reason: string
+  rows: number; known_tokens: string | null; known_actual_cost: string | null; unknown_cost_rows: number
+  earliest_offset_seconds?: string | null; latest_offset_seconds?: string | null
+}
+type ReconcilePage = Omit<BeichenReconcile, 'comparable_only' | 'pending_settlement' | 'unmatched_upstream'> & ReconcileView & {
+  comparable_only: ReconcileView | null; pending_settlement?: SettlementStatus; unmatched_upstream: UnmatchedRow[]
+  unmatched_category?: Category | ''; unmatched_category_counts?: Partial<Record<Category, number>> | null
+  unmatched_filtered_total?: number; unmatched_breakdown?: Breakdown[]
+}
 
 const props = defineProps<{ providerId: string; websiteSync?: BeichenWebsiteSync | null; websiteSyncLoading?: boolean }>()
 const emit = defineEmits<{ refreshOverview: [] }>()
@@ -22,23 +48,28 @@ const ranges: Array<{ value: BeichenUsageRange; label: string }> = [
 ]
 const metric = ref<'tokens' | 'money'>('tokens')
 const modelDetailsOpen = ref(false)
-const report = shallowRef<BeichenReconcileView & Pick<BeichenReconcile, 'start' | 'end' | 'comparable_only' | 'pending_settlement'>>()
+const report = shallowRef<ReconcileView & Pick<ReconcilePage, 'start' | 'end' | 'comparable_only' | 'pending_settlement'>>()
 const strict = ref(false)
 const data = computed(() => strict.value ? report.value?.comparable_only : report.value)
 const coverage = computed(() => data.value?.coverage ?? report.value?.coverage)
 const settlement = computed(() => report.value?.pending_settlement)
+const probeExpenses = computed(() => data.value?.school_probe_expenses)
 const settlementAlert = computed(() => {
   const current = settlement.value
   return Boolean(current && (current.state !== 'running' || current.overdue_calls || current.terminal_policy_paused))
 })
-const settlementLabels: Record<BeichenPendingSettlementStatus['state'], string> = {
-  running: '后台运行中', retrying: '后台正在重试', paused: '自动收口已暂停',
+const settlementLabels: Record<SettlementStatus['state'], string> = {
+  running: '后台运行中', retrying: '后台正在重试', paused: '校内自动收口已暂停',
   stale: '未收到近期扫描状态', failed: '最近一轮扫描失败，后台会再试', configuration_error: '证据等待期限配置无效',
+  unavailable: '自动收口状态暂不可读',
 }
 const receiptView = ref(0)
-type UnmatchedRow = BeichenReconcile['unmatched_upstream'][number]
 const unmatchedRows = ref<UnmatchedRow[]>([])
 const unmatchedTotal = ref(0)
+const unmatchedFilteredTotal = ref(0)
+const unmatchedCategory = ref<Category | ''>('')
+const unmatchedCounts = shallowRef<ReconcilePage['unmatched_category_counts']>()
+const unmatchedBreakdown = shallowRef<Breakdown[]>([])
 const unmatchedNextCursor = ref<string | null>(null)
 const unmatchedPage = ref(1)
 const unmatchedPageSize = 50
@@ -139,6 +170,10 @@ function localLinkLabel(row: UnmatchedRow) {
   return '未确认本地关联'
 }
 
+function windowOffset(value: string) {
+  return value.startsWith('-') ? '早 ' + value.slice(1) + ' 秒' : '晚 ' + value + ' 秒'
+}
+
 function sourceLabel(side: TokenSide) {
   const labels: Record<string, string> = { key_usage: 'Key 公开用量', website_receipts: '网页流水', usage: '北辰日账', export: '明细导入', csv: '用量导入' }
   const sources = side.source?.split(',').map(source => labels[source] ?? source).join('、')
@@ -195,6 +230,9 @@ function clearUnmatched() {
   unmatchedCursors = []
   unmatchedRows.value = []
   unmatchedTotal.value = 0
+  unmatchedFilteredTotal.value = 0
+  unmatchedCounts.value = undefined
+  unmatchedBreakdown.value = []
   unmatchedNextCursor.value = null
   unmatchedPage.value = 1
   unmatchedLoading.value = false
@@ -209,6 +247,7 @@ function clearUnmatchedAccess(message: string) {
   }
   if (report.value?.pending_settlement) report.value = { ...report.value, pending_settlement: undefined }
   clearUnmatched()
+  unmatchedCategory.value = ''
   unmatchedFailure.value = { cursor: '', page: 1, message }
 }
 
@@ -216,15 +255,36 @@ function accessDenied(error: unknown) {
   return sessionExpired(error) || (error instanceof APIError && (error.status === 403 || error.code === 'SESSION_CHANGED'))
 }
 
-function applyReconciliationPage(result: BeichenReconcile, cursor: string, page: number) {
-  const { start, end, coverage, totals, models, keys, comparable_only, pending_settlement } = result
-  report.value = { start, end, coverage, totals, models, keys, comparable_only, pending_settlement }
+function applyReconciliationPage(result: ReconcilePage, cursor: string, page: number) {
+  const { start, end, coverage, totals, models, keys, comparable_only, pending_settlement, school_probe_expenses } = result
+  report.value = { start, end, coverage, totals, models, keys, comparable_only, pending_settlement, school_probe_expenses }
   unmatchedRows.value = result.unmatched_upstream
   unmatchedTotal.value = result.unmatched_total
+  unmatchedFilteredTotal.value = result.unmatched_filtered_total ?? result.unmatched_total
+  unmatchedCounts.value = result.unmatched_category_counts
+  unmatchedBreakdown.value = result.unmatched_breakdown ?? []
   unmatchedNextCursor.value = result.unmatched_next_cursor
+  if (unmatchedCategory.value && result.unmatched_category !== unmatchedCategory.value) {
+    unmatchedCategory.value = ''
+    unmatchedCursors = []
+    cursor = ''
+    page = 1
+  }
   unmatchedCursors[page - 1] = cursor
   unmatchedPage.value = page
   unmatchedFailure.value = null
+}
+
+function requestReconciliation(cursor: string, signal: AbortSignal): Promise<ReconcilePage> {
+  const scope = strict.value ? 'comparable' : 'observed'
+  if (unmatchedCategory.value) {
+    const query = new URLSearchParams({ range: range.value, unmatched_scope: scope, unmatched_category: unmatchedCategory.value })
+    if (cursor) query.set('unmatched_cursor', cursor)
+    return request<ReconcilePage>(`/api/v1/teacher/providers/${encodeURIComponent(props.providerId)}/beichen/reconciliation?${query}`, { signal })
+  }
+  return teacherAPI.beichenReconciliation(props.providerId, range.value, {
+    unmatchedScope: scope, ...(cursor ? { unmatchedCursor: cursor } : {}), signal,
+  })
 }
 
 async function load() {
@@ -236,10 +296,7 @@ async function load() {
   error.value = ''
   report.value = undefined
   try {
-    const scope = strict.value ? 'comparable' : 'observed'
-    const result = await teacherAPI.beichenReconciliation(props.providerId, range.value, {
-      unmatchedScope: scope, signal: controller.signal,
-    })
+    const result = await requestReconciliation('', controller.signal)
     if (controller.signal.aborted) return
     applyReconciliationPage(result, '', 1)
   } catch (e) {
@@ -259,11 +316,7 @@ async function loadUnmatched(cursor: string, targetPage: number) {
   unmatchedLoading.value = true
   unmatchedFailure.value = null
   try {
-    const result = await teacherAPI.beichenReconciliation(props.providerId, range.value, {
-      unmatchedScope: strict.value ? 'comparable' : 'observed',
-      ...(cursor ? { unmatchedCursor: cursor } : {}),
-      signal: controller.signal,
-    })
+    const result = await requestReconciliation(cursor, controller.signal)
     if (!controller.signal.aborted) applyReconciliationPage(result, cursor, targetPage)
   } catch (e) {
     if (controller.signal.aborted) return
@@ -285,6 +338,16 @@ function selectStrict(value: boolean) {
   clearUnmatched()
   if (report.value) void loadUnmatched('', 1)
   else void load()
+}
+
+function selectCategory(event: Event) {
+  unmatchedCategory.value = (event.target as HTMLSelectElement).value as Category | ''
+  unmatchedCursors = []
+  unmatchedRows.value = []
+  unmatchedBreakdown.value = []
+  unmatchedNextCursor.value = null
+  unmatchedPage.value = 1
+  void loadUnmatched('', 1)
 }
 
 function nextUnmatchedPage() {
@@ -340,11 +403,25 @@ onBeforeUnmount(() => { summaryRequest?.abort(); unmatchedRequest?.abort() })
           <strong>自动结算</strong>
           <span v-if="settlement.state === 'retrying' && settlement.retrying_calls">后台将重试 {{ formatTokens(settlement.retrying_calls) }} 笔</span>
           <span v-else>{{ settlementLabels[settlement.state] }}</span>
-          <span>{{ settlement.pending_calls ? `待处理 ${formatTokens(settlement.pending_calls)} 笔` : '当前无待处理调用' }}</span>
+          <span v-if="settlement.state !== 'unavailable'">{{ settlement.pending_calls ? `校内待结算 ${formatTokens(settlement.pending_calls)} 笔` : '当前无校内待结算调用' }}</span>
+          <span v-if="settlement.awaiting_enrollment_calls">等待加入后台队列 {{ formatTokens(settlement.awaiting_enrollment_calls) }} 笔</span>
           <span v-if="settlement.overdue_calls">到期未结 {{ formatTokens(settlement.overdue_calls) }} 笔</span>
           <span v-if="settlement.state !== 'retrying' && settlement.retrying_calls">待重试 {{ formatTokens(settlement.retrying_calls) }} 笔</span>
           <span v-if="settlement.terminal_policy_paused">缺终态收口已暂停</span>
         </p>
+        <p class="settlement-status" aria-label="北辰流水待对账">
+          <strong>北辰流水待对账</strong>
+          <span v-if="unmatchedLoading">读取中…</span>
+          <span v-else-if="!unmatchedFailure || unmatchedRows.length">{{ formatTokens(unmatchedTotal) }} 笔（所选账日）</span>
+          <span v-else>当前列表暂不可读</span>
+        </p>
+        <p v-if="probeExpenses" class="settlement-status" aria-label="学校探活费用">
+          <strong>学校探活费用</strong>
+          <span>已核实归属 {{ formatTokens(probeExpenses.rows) }} 笔</span>
+          <span v-if="probeExpenses.known_actual_cost != null">已知实扣 {{ probeExpenses.known_actual_cost }} 余额单位</span>
+          <span v-if="probeExpenses.unknown_cost_rows">实扣未知 {{ formatTokens(probeExpenses.unknown_cost_rows) }} 笔</span>
+        </p>
+        <p v-else-if="data?.school_probe_expenses === null" class="beichen-note">学校探活费用暂不可读。</p>
       </div>
     </LoadingRegion>
 
@@ -394,6 +471,7 @@ onBeforeUnmount(() => { summaryRequest?.abort(); unmatchedRequest?.abort() })
             异常流水隔离原因 {{ [...new Set(coverage.rejection_reasons?.map(reason => rejectionLabels[reason] ?? '其他格式异常'))].join('、') || '未知' }}
           </p>
           <div v-if="data" class="coverage-facts">
+            <span>所选账日校内待结算 {{ formatTokens(coverage.pending_calls) }} 笔</span>
             <span>可逐笔关联 {{ formatTokens(coverage.verified_matched_calls) }} 笔，其中本地 Token 四项完整 {{ formatTokens(coverage.verified_matched_complete_token_calls) }} 笔</span>
             <span :class="{ 'coverage-warning': data.totals.local.charged_tokens_missing_calls > 0 }">已扣款但 Token 不完整 {{ formatTokens(data.totals.local.charged_tokens_missing_calls) }} 笔</span>
             <span :class="{ 'coverage-warning': coverage.unpriced_calls > 0 }">无报价调用 {{ formatTokens(coverage.unpriced_calls) }} 笔</span>
@@ -596,15 +674,25 @@ onBeforeUnmount(() => { summaryRequest?.abort(); unmatchedRequest?.abort() })
         <details class="reconcile-disclosure">
           <summary>未关联流水 <small v-if="unmatchedTotal">{{ formatTokens(unmatchedTotal) }} 笔</small></summary>
           <section class="reconcile-detail" aria-label="尚未关联到已验证扣款的北辰流水">
-          <p class="beichen-note">列表仅含已归档且尚未关联到已验证本地扣款的流水。</p>
+          <p class="beichen-note">此处显示尚未关联到正式校内扣款或学校探活费用的已归档流水。疑似来源供核查。</p>
+          <label v-if="unmatchedCounts" class="unmatched-filter">
+            未关联流水类别
+            <select :value="unmatchedCategory" @change="selectCategory">
+              <option value="">全部类别（{{ formatTokens(unmatchedTotal) }} 笔）</option>
+              <option v-for="(label, category) in unmatchedLabels" :key="category" :value="category">
+                {{ label }}（{{ formatTokens(unmatchedCounts[category] ?? 0) }} 笔）
+              </option>
+            </select>
+          </label>
+          <p v-else-if="unmatchedCounts === null" class="beichen-note">流水分类暂不可读，仍可查看已归档记录。</p>
           <p v-if="unmatchedFailure" class="coverage-warning" role="alert">
             {{ unmatchedFailure.message }}
             <button type="button" @click="retryUnmatchedPage">{{ unmatchedFailure.restart ? '从第一页刷新' : '重试本页' }}</button>
           </p>
           <div v-if="unmatchedRows.length" class="reconcile-table-wrap" :aria-busy="unmatchedLoading">
             <table class="beichen-table reconcile-table">
-              <caption>已归档未关联 {{ formatTokens(unmatchedTotal) }} 笔，本页最多 {{ unmatchedPageSize }} 笔</caption>
-              <thead><tr><th scope="col">北京时间</th><th scope="col">模型</th><th scope="col">渠道</th><th scope="col">普通输入</th><th scope="col">输出</th><th scope="col">缓存读</th><th scope="col">缓存写</th><th scope="col">本地关联</th><th scope="col">北辰请求号</th><th scope="col">回执号</th></tr></thead>
+              <caption>已归档未关联 {{ formatTokens(unmatchedFilteredTotal) }} 笔，本页最多 {{ unmatchedPageSize }} 笔</caption>
+              <thead><tr><th scope="col">北京时间</th><th scope="col">模型</th><th scope="col">渠道</th><th scope="col">普通输入</th><th scope="col">输出</th><th scope="col">缓存读</th><th scope="col">缓存写</th><th scope="col">本地关联</th><th scope="col">北辰实扣</th><th scope="col">北辰请求号</th><th scope="col">回执号</th></tr></thead>
               <tbody>
                 <tr v-for="row in unmatchedRows" :key="row.upstream_user_id + ':' + row.row_id">
                   <th scope="row"><time :datetime="row.occurred_at">{{ beijingDate(row.occurred_at, true, true) }}</time></th>
@@ -615,19 +703,48 @@ onBeforeUnmount(() => { summaryRequest?.abort(); unmatchedRequest?.abort() })
                   </td>
                   <td data-label="普通输入">{{ formatTokens(row.input_tokens) }}</td><td data-label="输出">{{ formatTokens(row.output_tokens) }}</td>
                   <td data-label="缓存读">{{ formatTokens(row.cache_read_tokens) }}</td><td data-label="缓存写">{{ formatTokens(row.cache_write_tokens) }}</td>
-                  <td data-label="本地关联">{{ localLinkLabel(row) }}</td>
+                  <td data-label="本地关联">
+                    {{ (row.category && unmatchedLabels[row.category]) || localLinkLabel(row) }}
+                    <small v-for="reason in row.reason_codes" :key="reason" class="beichen-note model-channel">{{ archivedReasonLabel(reason) }}</small>
+                    <small v-if="row.time_offset_seconds" class="beichen-note model-channel">距核对窗口{{ windowOffset(row.time_offset_seconds) }}</small>
+                  </td>
+                  <td data-label="北辰实扣">{{ row.actual_cost == null ? '未知' : row.actual_cost + ' 余额单位' }}</td>
                   <td data-label="北辰请求号">{{ row.request_id || '—' }}</td><td data-label="回执号">{{ row.receipt_id || '—' }}</td>
                 </tr>
               </tbody>
             </table>
-            <nav v-if="unmatchedTotal > unmatchedPageSize" aria-label="未关联流水翻页">
+            <nav v-if="unmatchedFilteredTotal > unmatchedPageSize" aria-label="未关联流水翻页">
               <button type="button" :disabled="unmatchedPage === 1 || unmatchedLoading || unmatchedFailure?.restart" @click="previousUnmatchedPage">上一页</button>
-              第 {{ unmatchedPage }} / {{ Math.ceil(unmatchedTotal / unmatchedPageSize) }} 页<template v-if="unmatchedLoading"> · 读取中…</template>
+              第 {{ unmatchedPage }} / {{ Math.ceil(unmatchedFilteredTotal / unmatchedPageSize) }} 页<template v-if="unmatchedLoading"> · 读取中…</template>
               <button type="button" :disabled="!unmatchedNextCursor || unmatchedLoading || unmatchedFailure?.restart" @click="nextUnmatchedPage">下一页</button>
             </nav>
           </div>
           <p v-else-if="unmatchedLoading" class="beichen-note" role="status">读取未关联流水中…</p>
-          <p v-else-if="!unmatchedFailure" class="beichen-note">所选账日的已归档流水中暂无未关联记录。仅有日汇总的调用无法逐笔核对。</p>
+          <p v-else-if="!unmatchedFailure" class="beichen-note">{{ unmatchedCategory ? '所选类别暂无记录。' : '所选账日的已归档流水中暂无未关联记录。仅有日汇总的调用无法逐笔核对。' }}</p>
+          <details v-if="unmatchedBreakdown.length">
+            <summary>所选类别按渠道和账日汇总</summary>
+            <div class="reconcile-table-wrap">
+              <table class="beichen-table reconcile-table">
+                <caption>按北京时间账日、官网 Key 和首个核对原因</caption>
+                <thead><tr><th scope="col">账日</th><th scope="col">渠道</th><th scope="col">原因</th><th scope="col">笔数</th><th scope="col">已知 Token</th><th scope="col">已知实扣（余额单位）</th><th scope="col">实扣未知笔数</th></tr></thead>
+                <tbody>
+                  <tr v-for="row in unmatchedBreakdown" :key="[row.day, row.credential_id, row.website_key_id, row.reason].join(':')">
+                    <th scope="row">{{ row.day }}</th>
+                    <td>{{ channelLabel(keys.find(key => key.credential_id === row.credential_id) ?? { credential_id: row.credential_id, label: null }) }} · 官网 Key {{ row.website_key_id }}</td>
+                    <td>
+                      {{ archivedReasonLabel(row.reason) }}
+                      <small v-if="row.earliest_offset_seconds" class="beichen-note model-channel">
+                        {{ windowOffset(row.earliest_offset_seconds) }}<template v-if="row.latest_offset_seconds && row.latest_offset_seconds !== row.earliest_offset_seconds">至{{ windowOffset(row.latest_offset_seconds) }}</template>
+                      </small>
+                    </td>
+                    <td>{{ formatTokens(row.rows) }}</td>
+                    <td>{{ row.known_tokens ?? '未知' }}</td><td>{{ row.known_actual_cost ?? '未知' }}</td>
+                    <td>{{ formatTokens(row.unknown_cost_rows) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </details>
           </section>
         </details>
     </div>
@@ -639,6 +756,7 @@ onBeforeUnmount(() => { summaryRequest?.abort(); unmatchedRequest?.abort() })
 
 <style scoped>
 .reconcile-header h2 { margin: 0; font-size: 20px; }
+.unmatched-filter { display: grid; gap: .35rem; width: fit-content; }
 .reconcile { gap: 12px; }
 .reconcile-body { gap: 12px; }
 .reconcile-verdict { display: grid; gap: 6px; padding-block: 12px; }

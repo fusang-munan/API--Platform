@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,15 +14,24 @@ import (
 // The school values are taken from the already-booked call. The supplier may
 // correct its own debit after that booking.
 type ArchivedReceipt struct {
-	OccurredAt        time.Time `json:"occurred_at"`
-	Model             string    `json:"model"`
-	StudentName       *string   `json:"student_name"`
-	BaseCredits       *string   `json:"base_credits"`
-	SchoolMultiplier  *string   `json:"school_multiplier"`
-	ChargedCredits    *string   `json:"charged_credits"`
-	ActualCost        *string   `json:"actual_cost"`
-	DifferenceCredits *string   `json:"difference_credits"`
-	Matched           bool      `json:"matched"`
+	OccurredAt         time.Time `json:"occurred_at"`
+	Model              string    `json:"model"`
+	UpstreamUserID     string    `json:"upstream_user_id"`
+	RowID              string    `json:"row_id"`
+	WebsiteKeyID       int64     `json:"website_key_id"`
+	StudentName        *string   `json:"student_name"`
+	BaseCredits        *string   `json:"base_credits"`
+	SchoolMultiplier   *string   `json:"school_multiplier"`
+	ChargedCredits     *string   `json:"charged_credits"`
+	ActualCost         *string   `json:"actual_cost"`
+	DifferenceCredits  *string   `json:"difference_credits"`
+	Matched            bool      `json:"matched"`
+	Category           string    `json:"category,omitempty"`
+	SchoolStatus       string    `json:"school_status,omitempty"`
+	ReasonCodes        []string  `json:"reason_codes,omitempty"`
+	SettlementReason   *string   `json:"settlement_reason"`
+	ProbeID            *string   `json:"probe_id"`
+	ProbeCostCorrected bool      `json:"probe_cost_corrected,omitempty"`
 }
 
 type ArchivedReceiptPage struct {
@@ -84,19 +94,81 @@ func (s *Service) ArchivedReceipts(ctx context.Context, provider uuid.UUID, day,
 		return ArchivedReceiptPage{}, err
 	}
 
-	rows, err := tx.QueryContext(ctx, `
+	var page ArchivedReceiptPage
+	args := []any{provider, start, end, pos.Time, pos.Row, pos.Owner, archivedReceiptPageSize + 1}
+	available, err := optionalLedgerRead(ctx, tx, func() error {
+		var err error
+		page, err = readArchivedReceiptPage(ctx, tx, archivedReceiptEvidenceSQL, args, pos)
+		return err
+	})
+	if err == nil && !available {
+		page, err = readArchivedReceiptPage(ctx, tx, archivedReceiptLegacySQL, args, pos)
+	}
+	if err == nil {
+		err = tx.Commit()
+	}
+	if err != nil {
+		return ArchivedReceiptPage{}, unavailable("读取北辰逐笔对账失败", err)
+	}
+	return page, nil
+}
+
+// Page before diagnosing. The extra row exists only to detect the next page.
+const archivedReceiptEvidenceSQL = `
+SELECT u.occurred_at,u.model,CASE WHEN student.id IS NOT NULL THEN school.user_name END,
+       trim_scale(school.base)::text,trim_scale(school.multiplier)::text,trim_scale(school.charged)::text,
+       trim_scale(debit.actual)::text,
+       CASE WHEN verdict.category='verified' THEN trim_scale(school.charged-debit.actual*100)::text END,
+       verdict.category='verified',u.row_id,u.upstream_user_id,u.upstream_key_id,verdict.category,
+       CASE WHEN verdict.category='school_probe' THEN 'school_probe'
+            WHEN school.closed THEN 'closed_without_evidence'
+            WHEN school.beichen_state='pending_review' THEN 'pending'
+            WHEN school.charged IS NOT NULL THEN 'charged'
+            ELSE 'unknown' END,
+       to_jsonb(diagnostic.reasons || array_remove(ARRAY[
+         CASE WHEN school.beichen_state='charged' AND school.charged IS NULL THEN 'missing_school_debit' END,
+         CASE WHEN school.id IS NOT NULL AND NOT school.closed AND school.base IS NULL THEN 'missing_base_credits' END
+       ],NULL)),school.settlement_reason,expense.probe_id::text,
+       expense.probe_id IS NOT NULL AND expense.actual_cost IS DISTINCT FROM expense.confirmed_actual_cost
+FROM (
+ SELECT * FROM beichen_upstream_usage_rows u ` + archivedDaySQL + `
+ AND (u.occurred_at,u.row_id,u.upstream_user_id)<($4,$5,$6)
+ ORDER BY u.occurred_at DESC,u.row_id DESC,u.upstream_user_id DESC LIMIT $7
+) u ` + archiveEvidenceSQL + `
+LEFT JOIN LATERAL (
+ SELECT c.id,c.user_id,c.user_name,c.beichen_state,COALESCE(c.beichen_school_multiplier,1) AS multiplier,
+   c.pricing_detail->>'amount_source' IS NOT DISTINCT FROM 'insufficient_evidence_closed' AS closed,
+   COALESCE(c.pricing_detail->>'closure_reason',c.beichen_review_reason) AS settlement_reason,
+   CASE WHEN c.beichen_state='charged' THEN
+     COALESCE(c.student_credits,c.beichen_credit_exact,CASE WHEN c.billing_state='charged' THEN c.credit_milli*0.001::numeric END)
+   END AS charged,
+   CASE WHEN c.pricing_detail->>'amount_source' IS DISTINCT FROM 'insufficient_evidence_closed' THEN
+     COALESCE(c.beichen_base_credits,` + recordedDetailBaseSQL + `,
+       CASE WHEN c.beichen_state='charged' THEN
+         COALESCE(c.actual_credits,CASE WHEN c.student_cap_milli IS NULL THEN c.beichen_credit_exact END)
+           / NULLIF(COALESCE(c.beichen_school_multiplier,1),0)
+       END)
+   END AS base
+ FROM gateway_calls c WHERE c.id=claimed_call.id AND verdict.category IN ('verified','local_call')
+) school ON true
+LEFT JOIN users student ON student.id=school.user_id AND student.role='student'
+ORDER BY u.occurred_at DESC,u.row_id DESC,u.upstream_user_id DESC`
+
+const archivedReceiptLegacySQL = `
 SELECT u.occurred_at,u.model,CASE WHEN student.id IS NOT NULL THEN c.user_name END,
        CASE WHEN c.pricing_detail->>'amount_source' IS DISTINCT FROM 'insufficient_evidence_closed'
-         THEN trim_scale(coalesce(c.beichen_base_credits,c.beichen_credit_exact))::text END,
+         THEN trim_scale(coalesce(c.beichen_base_credits,` + recordedDetailBaseSQL + `))::text END,
        CASE WHEN c.id IS NOT NULL THEN coalesce(c.beichen_school_multiplier,1)::text END,
        trim_scale(c.beichen_credit_exact)::text,trim_scale(debit.actual)::text,
        trim_scale(c.beichen_credit_exact-debit.actual*100)::text,c.id IS NOT NULL,
-       u.row_id,u.upstream_user_id`+archivedMatchesSQL+`
+       u.row_id,u.upstream_user_id,u.upstream_key_id,''::text,''::text,'[]'::jsonb,NULL::text,NULL::text,false` + archivedMatchesSQL + `
  LEFT JOIN users student ON student.id=c.user_id AND student.role='student'
- CROSS JOIN LATERAL (SELECT `+archivedDebitSQL+` AS actual) debit`+archivedDaySQL+`
+ CROSS JOIN LATERAL (SELECT ` + archivedDebitSQL + ` AS actual) debit` + archivedDaySQL + `
  AND (u.occurred_at,u.row_id,u.upstream_user_id) < ($4,$5,$6)
- ORDER BY u.occurred_at DESC,u.row_id DESC,u.upstream_user_id DESC LIMIT $7`,
-		provider, start, end, pos.Time, pos.Row, pos.Owner, archivedReceiptPageSize+1)
+ ORDER BY u.occurred_at DESC,u.row_id DESC,u.upstream_user_id DESC LIMIT $7`
+
+func readArchivedReceiptPage(ctx context.Context, tx *sql.Tx, query string, args []any, pos archivedReceiptCursor) (ArchivedReceiptPage, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return ArchivedReceiptPage{}, unavailable("查询北辰逐笔对账失败", err)
 	}
@@ -113,11 +185,18 @@ SELECT u.occurred_at,u.model,CASE WHEN student.id IS NOT NULL THEN c.user_name E
 			break
 		}
 		var row ArchivedReceipt
+		var reasons []byte
 		err := rows.Scan(&row.OccurredAt, &row.Model, &row.StudentName, &row.BaseCredits, &row.SchoolMultiplier,
-			&row.ChargedCredits, &row.ActualCost, &row.DifferenceCredits, &row.Matched, &pos.Row, &pos.Owner)
+			&row.ChargedCredits, &row.ActualCost, &row.DifferenceCredits, &row.Matched, &pos.Row, &pos.Owner,
+			&row.WebsiteKeyID, &row.Category, &row.SchoolStatus, &reasons, &row.SettlementReason, &row.ProbeID, &row.ProbeCostCorrected)
 		if err != nil {
 			return ArchivedReceiptPage{}, unavailable("读取北辰逐笔对账失败", err)
 		}
+		if err := json.Unmarshal(reasons, &row.ReasonCodes); err != nil {
+			return ArchivedReceiptPage{}, err
+		}
+		row.RowID = strconv.FormatInt(pos.Row, 10)
+		row.UpstreamUserID = strconv.FormatInt(pos.Owner, 10)
 		pos.Time = row.OccurredAt.UTC()
 		page.Items = append(page.Items, row)
 	}
@@ -126,9 +205,6 @@ SELECT u.occurred_at,u.model,CASE WHEN student.id IS NOT NULL THEN c.user_name E
 	}
 	if err := rows.Close(); err != nil {
 		return ArchivedReceiptPage{}, unavailable("关闭北辰逐笔对账查询失败", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return ArchivedReceiptPage{}, unavailable("读取北辰逐笔对账失败", err)
 	}
 	return page, nil
 }

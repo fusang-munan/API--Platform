@@ -313,23 +313,35 @@ func probeTarget(baseURL, requestPath string) (string, error) {
 	return parsed.String(), nil
 }
 
-func (s *Service) catalogProbeCredential(ctx context.Context, providerRow *ent.Provider, model string, protocols ...modelbinding.Adapter) (string, error) {
+func (s *Service) catalogProbeCredential(ctx context.Context, providerRow *ent.Provider, model string, protocols ...modelbinding.Adapter) (string, *ent.ProviderCredential, error) {
 	required := make([]string, 0, len(protocols))
 	for _, protocol := range protocols {
 		required = append(required, string(protocol))
 	}
 	row, err := catalog.FindProbeCatalogCredential(ctx, s.sqlDB, s.db, providerRow.ID, providerRow.BaseURL, model, required...)
 	if err != nil {
-		return "", domain.WrapError(domain.CodeDependencyUnavailable, "query probe model catalog", err)
+		return "", nil, domain.WrapError(domain.CodeDependencyUnavailable, "query probe model catalog", err)
 	}
 	if row == nil {
-		return "", domain.NewError(domain.CodeValidation, "模型渠道待核，请先同步列有该模型的 Key 目录")
+		return "", nil, domain.NewError(domain.CodeValidation, "模型渠道待核，请先同步列有该模型的 Key 目录")
 	}
 	plain, err := s.security.DecryptCredential(row.CredentialCiphertext)
 	if err != nil {
-		return "", domain.WrapError(domain.CodeDependencyUnavailable, "decrypt provider credential", err)
+		return "", nil, domain.WrapError(domain.CodeDependencyUnavailable, "decrypt provider credential", err)
 	}
-	return plain, nil
+	return plain, row, nil
+}
+
+func (s *Service) beginSchoolProbe(ctx context.Context, baseURL string, key *ent.ProviderCredential,
+	model string, endpoint catalog.BindingRouteProbeEndpoint) uuid.UUID {
+	if key == nil || !catalog.IsBeichenBaseURL(baseURL) {
+		return uuid.Nil
+	}
+	protocol := string(endpoint)
+	if adapters := catalog.ProbeProtocolsForEndpoints([]catalog.BindingRouteProbeEndpoint{endpoint}); len(adapters) > 0 {
+		protocol = string(adapters[0])
+	}
+	return s.beichen.BeginManualProbe(ctx, key.ProviderID, key.ID, key.UpdatedAt, model, protocol)
 }
 
 func (s *Service) ProbeModel(ctx context.Context, input ProbeInput) (ProbeResponse, error) {
@@ -349,6 +361,7 @@ func (s *Service) ProbeModel(ctx context.Context, input ProbeInput) (ProbeRespon
 	}
 	protocols := catalog.ProbeProtocolsForEndpoints(endpoints)
 	baseURL, credential := strings.TrimSpace(input.BaseURL), input.Credential
+	var schoolKey *ent.ProviderCredential
 	client := publicHTTPClient()
 	if input.CredentialID != nil {
 		row, err := s.db.ProviderCredential.Query().
@@ -365,6 +378,7 @@ func (s *Service) ProbeModel(ctx context.Context, input ProbeInput) (ProbeRespon
 			return ProbeResponse{}, domain.NewError(domain.CodeValidation, "provider credential is inactive")
 		}
 		baseURL = row.Edges.Provider.BaseURL
+		schoolKey = row
 		credential, err = s.security.DecryptCredential(row.CredentialCiphertext)
 		if err != nil {
 			return ProbeResponse{}, domain.WrapError(domain.CodeDependencyUnavailable, "decrypt provider credential", err)
@@ -376,7 +390,7 @@ func (s *Service) ProbeModel(ctx context.Context, input ProbeInput) (ProbeRespon
 			return ProbeResponse{}, domain.NewError(domain.CodeNotFound, "provider not found")
 		}
 		baseURL = row.BaseURL
-		credential, err = s.catalogProbeCredential(ctx, row, model, protocols...)
+		credential, schoolKey, err = s.catalogProbeCredential(ctx, row, model, protocols...)
 		if err != nil {
 			return ProbeResponse{}, err
 		}
@@ -432,10 +446,15 @@ func (s *Service) ProbeModel(ctx context.Context, input ProbeInput) (ProbeRespon
 		} else {
 			req.Header.Set("Authorization", "Bearer "+credential)
 		}
+		var attempt uuid.UUID
+		if definition.Method == http.MethodPost {
+			attempt = s.beginSchoolProbe(ctx, baseURL, schoolKey, model, catalog.BindingRouteProbeEndpoint(endpoint))
+		}
 		started := time.Now()
 		upstream, requestErr := client.Do(req)
 		item := ProbeResult{Endpoint: endpoint, Path: definition.Path, DurationMS: time.Since(started).Milliseconds()}
 		if requestErr != nil {
+			s.beichen.FinishProbeReceipt(ctx, attempt, uuid.Nil, 0, "network_error")
 			item.Error = "request failed"
 			response.Results = append(response.Results, item)
 			continue
@@ -462,6 +481,11 @@ func (s *Service) ProbeModel(ctx context.Context, input ProbeInput) (ProbeRespon
 				mergeLimits(&response.Configuration.ProbeLimits, item.Limits)
 			}
 		}
+		var reason string
+		if item.Error != "" {
+			reason = "probe_failed"
+		}
+		s.beichen.FinishProbeReceipt(ctx, attempt, catalog.BeichenProbeResponseID(req.URL, upstream.Header), item.HTTPStatus, reason)
 		response.Results = append(response.Results, item)
 	}
 	return response, nil

@@ -75,8 +75,10 @@ func (s *Service) runProbeRound(ctx context.Context, job probeJob, targets []pro
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			s.beginProbeReceipt(ctx, id)
 			result := observeTarget(ctx, targets[i])
 			result.attemptID = id
+			s.FinishProbeReceipt(ctx, id, result.responseID, 0, "")
 			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), probeDBTimeout)
 			defer cancel()
 			errs[i] = s.saveProbeAttempt(saveCtx, id, &result)

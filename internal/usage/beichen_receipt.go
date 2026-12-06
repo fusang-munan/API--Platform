@@ -85,8 +85,11 @@ func (s *Store) RecordBeichenReceiptID(ctx context.Context, callID, credentialID
 	return nil
 }
 
+// BeichenResponseLockSQL serializes student and school evidence for one upstream response.
+const BeichenResponseLockSQL = `SELECT pg_advisory_xact_lock(hashtextextended($1,3491750035))`
+
 func lockBeichenResponse(ctx context.Context, tx *sql.Tx, responseID uuid.UUID) error {
-	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,3491750035))`, responseID.String())
+	_, err := tx.ExecContext(ctx, BeichenResponseLockSQL, responseID.String())
 	return err
 }
 
@@ -178,6 +181,7 @@ func findBeichenReceiptCall(ctx context.Context, tx *sql.Tx, credentialID uuid.U
 		  AND a.updated_at=c.beichen_receipt_panel_revision
 		  AND lower(c.beichen_dispatch_model)=lower($4) AND c.beichen_state IN ('pending_review','charged')
 		  AND $5::timestamptz BETWEEN c.sent_at-interval '2 seconds' AND c.finalized_at+interval '2 minutes'
+		  AND NOT EXISTS (SELECT 1 FROM beichen_probe_usage probe WHERE probe.receipt_response_id=$1)
 		  AND NOT EXISTS (SELECT 1 FROM gateway_calls other
 		    WHERE other.beichen_receipt_response_id=$1 AND other.id<>c.id)
 		  AND (SELECT count(*)<=1 AND count(*)=count(*) FILTER (WHERE u.row_id=$6 AND u.occurred_at=$5)

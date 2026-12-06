@@ -1,0 +1,211 @@
+package beichen
+
+import (
+	"context"
+	"database/sql"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/usage"
+)
+
+func TestArchivedEvidenceCategoriesAndAmountsPostgres(t *testing.T) {
+	ctx, db, provider, _, keys := newActionsPostgres(t)
+	key := keys[0]
+	at, _ := time.Parse(time.RFC3339, "2026-11-19T15:59:59Z")
+	student := uuid.New()
+	execCatalogTestSQL(t, ctx, db, `INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at)
+ VALUES ($1,'合成学生','ledger@example.test','fixture','student',now(),now())`, student)
+	call := func(model, state, detail string, sent, finished time.Time) (uuid.UUID, uuid.UUID) {
+		t.Helper()
+		id, response := uuid.New(), uuid.New()
+		execCatalogTestSQL(t, ctx, db, `
+INSERT INTO gateway_calls(id,request_id,month,organization_id,project_id,user_id,api_key_id,model_id,provider_id,
+ organization_name,project_name,user_name,api_key_name,model_name,protocol,request_path,multiplier_milli,credit_milli,
+ created_at,sent_at,finalized_at,outcome,billing_state,beichen_state,beichen_credit_exact,beichen_dispatch_kind,
+ beichen_dispatch_credential_id,beichen_dispatch_model,pricing_detail,student_credits,actual_credits,student_cap_milli,beichen_review_reason)
+VALUES($1::uuid,$1::uuid::text,$2,gen_random_uuid(),gen_random_uuid(),$3,gen_random_uuid(),gen_random_uuid(),$4,
+ 'School','Project','合成学生','Key',$5::text,'anthropic','/v1/messages',1000,2000,
+ $6,$6,$7,'succeeded',CASE WHEN $8::text='charged' THEN 'charged' ELSE 'pending' END,$8,
+ CASE WHEN $8='charged' THEN 2 END,'beichen',$9,$5::text,$10::jsonb,
+ CASE WHEN $8='charged' THEN 2 END,CASE WHEN $8='charged' THEN 7 END,2000,
+ CASE WHEN $8='pending_review' THEN 'missing_terminal_usage' END)`,
+			id, usage.Month(sent), student, provider, model, sent, finished, state, key, detail)
+		execCatalogTestSQL(t, ctx, db, `UPDATE gateway_calls SET beichen_receipt_response_id=$2,beichen_receipt_api_key_id=41 WHERE id=$1`, id, response)
+		execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_receipt_response_claims(response_id,first_call_id) VALUES($1,$2)`, response, id)
+		return id, response
+	}
+	_, capped := call("capped", "charged", `{"base_credits":"6.75"}`, at, at.Add(2*time.Second))
+	settled, verified := call("verified", "charged", `{"base_credits":"invalid older annotation"}`, at, at.Add(2*time.Second))
+	_, pending := call("pending", "pending_review", `{}`, at, at.Add(2*time.Second))
+	_, mismatch := call("mismatch", "charged", `{}`, at, at)
+	_, outside := call("outside", "charged", `{}`, at.Add(-3*time.Minute), at.Add(-3*time.Minute))
+	_, duplicate := call("duplicate", "charged", `{}`, at, at)
+	_, _ = call("nearby", "pending_review", `{}`, at, at)
+	afterMidnight := at.Add(time.Second)
+	type fixture struct {
+		row   int64
+		model string
+		id    uuid.UUID
+		cost  *string
+	}
+	zero, positive, bad := "0", "0.025", "NaN"
+	for _, f := range []fixture{
+		{1, "capped", capped, &positive}, {2, "verified", verified, &zero}, {3, "pending", pending, nil},
+		{4, "OTHER", mismatch, &positive}, {5, "outside", outside, nil}, {6, "duplicate", duplicate, &positive},
+		{7, "duplicate", duplicate, &positive}, {8, "nearby", uuid.Nil, nil}, {9, "external", uuid.New(), &bad},
+	} {
+		var request any
+		if f.id != uuid.Nil {
+			request = "client:" + f.id.String()
+		}
+		insertLedgerArchive(t, ctx, db, provider, key, 13, f.row, f.model, afterMidnight, request, f.cost)
+	}
+	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_call_receipts(row_id,call_id,credential_id,response_id,api_key_id,model,occurred_at,
+ actual_cost,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,credits_booked,applied)
+ VALUES(2,$1,$2,$3,41,'verified',$4,0,0,0,0,0,2,false)`, settled, key, verified, afterMidnight)
+
+	svc := New(db, nil)
+	period := afterMidnight.Add(time.Hour)
+	report, err := svc.Reconciliation(ctx, provider, "day", period)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for category, want := range map[string]int64{
+		archiveConflict: 2, archiveLocalCall: 2, archiveIdentity: 2, archiveCandidate: 1, archiveNoEvidence: 1,
+	} {
+		if got := report.UnmatchedCounts[category]; got != want {
+			t.Fatalf("category %s = %d, want %d: %+v", category, got, want, report.UnmatchedUpstream)
+		}
+	}
+	if report.UnmatchedTotal != 8 || report.PendingSettlement.PendingCalls != 2 || report.PendingSettlement.AwaitingEnrollment != 2 ||
+		report.UnmatchedReasons["outside_window"] != 1 || report.UnmatchedReasons["invalid_actual_cost"] != 1 {
+		t.Fatalf("账日原因或实时队列计数错误: %+v", report)
+	}
+	if !slices.ContainsFunc(report.UnmatchedUpstream, func(row UnmatchedUpstreamRow) bool {
+		return row.Model == "outside" && reportDecimal(row.TimeOffset) == "61" && slices.Contains(row.ReasonCodes, "outside_window")
+	}) {
+		t.Fatal("时间窗口外的行缺少实际偏移")
+	}
+	filtered, err := svc.ReconciliationPage(ctx, provider, "day", "observed", "", period, archiveLocalCall)
+	if err != nil || filtered.UnmatchedTotal != 8 || filtered.UnmatchedFiltered != 2 ||
+		len(filtered.UnmatchedUpstream) != 2 || len(filtered.UnmatchedBreakdown) != 2 {
+		t.Fatalf("分类读数及按原单位汇总错误: %+v, %v", filtered, err)
+	}
+	receipts, err := svc.ArchivedReceipts(ctx, provider, afterMidnight.In(beijing).Format(dayLayout), "")
+	if err != nil || len(receipts.Items) != 9 {
+		t.Fatalf("receipts: %+v, %v", receipts, err)
+	}
+	byModel := map[string]ArchivedReceipt{}
+	for _, row := range receipts.Items {
+		byModel[row.Model] = row
+	}
+	a, b, c, d := byModel["capped"], byModel["verified"], byModel["pending"], byModel["external"]
+	if reportDecimal(a.ChargedCredits) != "2" || reportDecimal(a.BaseCredits) != "6.75" ||
+		reportDecimal(a.ActualCost) != positive || a.DifferenceCredits != nil || a.Matched || a.SchoolStatus != "charged" ||
+		!slices.Contains(a.ReasonCodes, "receipt_unverified") {
+		t.Errorf("已扣未核实回执的已知金额或封顶基础积分错误: %+v", a)
+	}
+	if !b.Matched || reportDecimal(b.ActualCost) != "0" || reportDecimal(b.DifferenceCredits) != "2" ||
+		reportDecimal(b.BaseCredits) != "7" || c.SchoolStatus != "pending" || c.ChargedCredits != nil ||
+		d.ActualCost != nil || !slices.Contains(d.ReasonCodes, "invalid_actual_cost") {
+		t.Errorf("零金额、待入账或坏金额隔离错误: verified=%+v pending=%+v invalid=%+v", b, c, d)
+	}
+	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_upstream_usage_rows(upstream_user_id,row_id,upstream_key_id,
+ provider_id,credential_id,channel,model,occurred_at,cost_details)
+ SELECT 13,n,41,$1,$2,'Gemini','different-external-model',$3,'{}' FROM generate_series(10,1535) n`,
+		provider, key, afterMidnight)
+	first, err := svc.ReconciliationPage(ctx, provider, "day", "observed", "", period, archiveNoEvidence)
+	if err != nil || first.UnmatchedTotal != 1534 || first.UnmatchedFiltered != 1527 ||
+		len(first.UnmatchedUpstream) != 50 || first.UnmatchedNextCursor == nil {
+		t.Fatalf("首个筛选结果应保留 1,534 笔总数及游标: total=%d filtered=%d rows=%d, %v",
+			first.UnmatchedTotal, first.UnmatchedFiltered, len(first.UnmatchedUpstream), err)
+	}
+	next, err := svc.ReconciliationPage(ctx, provider, "day", "observed", *first.UnmatchedNextCursor, period, archiveNoEvidence)
+	if err != nil || len(next.UnmatchedUpstream) != 50 || next.UnmatchedUpstream[0].RowID != "1485" {
+		t.Fatalf("分类翻页重复或跳过: rows=%d, %v", len(next.UnmatchedUpstream), err)
+	}
+	if _, err := svc.ReconciliationPage(ctx, provider, "day", "observed", *first.UnmatchedNextCursor, period, archiveConflict); err == nil {
+		t.Fatal("跨类别游标应失效")
+	}
+	execCatalogTestSQL(t, ctx, db, "ALTER VIEW beichen_probe_expenses_current RENAME TO unavailable_probe_expenses")
+	degraded, err := svc.ReconciliationPage(ctx, provider, "day", "observed", "", period, archiveNoEvidence)
+	if err != nil || degraded.UnmatchedCounts != nil || degraded.UnmatchedCategory != "" ||
+		degraded.UnmatchedTotal != 1534 || len(degraded.UnmatchedUpstream) != 50 || degraded.SchoolProbeExpenses != nil {
+		t.Fatalf("分类读失败时应返回原列表: total=%d category=%s, %v", degraded.UnmatchedTotal, degraded.UnmatchedCategory, err)
+	}
+}
+
+func TestSchoolProbeExpensesPostgres(t *testing.T) {
+	ctx, db, provider, actor, keys := newActionsPostgres(t)
+	key := keys[0]
+	var revision time.Time
+	if err := db.QueryRowContext(ctx, "SELECT updated_at FROM provider_credentials WHERE id=$1", key).Scan(&revision); err != nil {
+		t.Fatal(err)
+	}
+	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_panel_access
+ (credential_id,group_id,upstream_key_id,token_ciphertext,updated_by,updated_at)
+ VALUES ($1,1,41,'fixture',$2,$3)`, key, actor, revision)
+	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_provision_channels
+ (credential_id,channel,key_fingerprint,discover_ids,upstream_user_id,checked_at)
+ VALUES ($1,'Gemini',sha256('fixture'::bytea),true,13,clock_timestamp())`, key)
+	svc := New(db, nil)
+	probeA := svc.BeginManualProbe(ctx, provider, key, revision, "probe", "anthropic")
+	probeB := svc.BeginManualProbe(ctx, provider, key, revision, "probe-retry", "anthropic")
+	probeC := svc.BeginManualProbe(ctx, provider, key, revision, "probe-ambiguous", "anthropic")
+	resA, resB, resC := uuid.New(), uuid.New(), uuid.New()
+	svc.FinishProbeReceipt(ctx, probeA, resA, 504, "upstream_error")
+	svc.FinishProbeReceipt(ctx, probeB, resB, 200, "")
+	svc.FinishProbeReceipt(ctx, probeC, resC, 200, "")
+	count := func(query string, want int) {
+		t.Helper()
+		var got int
+		if err := db.QueryRowContext(ctx, query).Scan(&got); err != nil || got != want {
+			t.Fatalf("%s = %d, want %d, err=%v", query, got, want, err)
+		}
+	}
+	count("SELECT count(*) FROM beichen_probe_usage WHERE receipt_upstream_user_id=13 AND receipt_upstream_key_id=41 AND receipt_response_id IS NOT NULL", 3)
+	at := time.Now().UTC()
+	amount := "0.011"
+	insertLedgerArchive(t, ctx, db, provider, key, 13, 11, "probe", at, "client:"+resA.String(), &amount)
+	insertLedgerArchive(t, ctx, db, provider, key, 13, 12, "PROBE-RETRY", at, "client:"+resB.String(), nil)
+	insertLedgerArchive(t, ctx, db, provider, key, 13, 13, "probe-ambiguous", at, "client:"+resC.String(), &amount)
+	insertLedgerArchive(t, ctx, db, provider, key, 14, 13, "probe-ambiguous", at, "client:"+resC.String(), &amount)
+	for i := 0; i < 2; i++ {
+		if err := svc.reconcileProbeExpenses(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count("SELECT count(*) FROM beichen_probe_expenses", 2)
+	count("SELECT count(*) FROM gateway_calls", 0)
+	count("SELECT count(*) FROM monthly_usage_cube", 0)
+	count("SELECT count(*) FROM project_month_credit_buckets", 0)
+	execCatalogTestSQL(t, ctx, db, "UPDATE beichen_upstream_usage_rows SET actual_cost=0.019 WHERE upstream_user_id=13 AND row_id=11")
+	report, err := svc.Reconciliation(ctx, provider, "day", at)
+	expenses := report.SchoolProbeExpenses
+	if err != nil || expenses == nil || expenses.Rows != 2 || expenses.UnknownCosts != 1 || reportDecimal(expenses.KnownAmount) != "0.019" ||
+		report.UnmatchedTotal != 2 || report.UnmatchedCounts[archiveConflict] != 2 || report.PendingSettlement.PendingCalls != 0 {
+		t.Fatalf("探活更正、歧义或独立队列计数错误: %+v, %v", report, err)
+	}
+	page, err := svc.ArchivedReceipts(ctx, provider, at.In(beijing).Format(dayLayout), "")
+	if err != nil || !slices.ContainsFunc(page.Items, func(row ArchivedReceipt) bool {
+		return row.RowID == "11" && row.SchoolStatus == "school_probe" && row.ProbeCostCorrected &&
+			reportDecimal(row.ProbeID) == probeA.String() && row.ChargedCredits == nil && row.DifferenceCredits == nil
+	}) {
+		t.Fatalf("逐笔探活凭证未显示: %+v, %v", page, err)
+	}
+	// A late student claim revokes the visible expense and does not mutate its confirmation.
+	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_receipt_response_claims(response_id,first_call_id) VALUES($1,$2)`, resA, uuid.New())
+	count("SELECT count(*) FROM beichen_probe_expenses_current", 1)
+	count("SELECT count(*) FROM beichen_probe_expenses WHERE confirmed_actual_cost=0.011", 1)
+}
+
+func insertLedgerArchive(t *testing.T, ctx context.Context, db *sql.DB, provider, key uuid.UUID,
+	account, row int64, model string, at time.Time, request any, cost *string) {
+	t.Helper()
+	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_upstream_usage_rows(upstream_user_id,row_id,upstream_key_id,
+ provider_id,credential_id,channel,model,occurred_at,request_id,actual_cost,currency,billing_type,cost_details,input_tokens)
+ VALUES($1,$2,41,$3,$4,'Gemini',$5,$6,$7,$8::text::numeric,'USD',0,'{}',0)`, account, row, provider, key, model, at, request, cost)
+}

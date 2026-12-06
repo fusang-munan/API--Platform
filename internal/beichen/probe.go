@@ -143,7 +143,8 @@ FROM beichen_probe_jobs q WHERE provider_id = $1`, providerID).Scan(&run.State, 
 }
 
 const probeBudgetUsedSQL = `SELECT count(*) FROM beichen_probe_usage
-WHERE checked_at >= date_trunc('day', $1::timestamptz AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai'
+WHERE NOT manual_diagnostic
+  AND checked_at >= date_trunc('day', $1::timestamptz AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai'
   AND checked_at < (date_trunc('day', $1::timestamptz AT TIME ZONE 'Asia/Shanghai') + interval '1 day') AT TIME ZONE 'Asia/Shanghai'`
 
 func readProbeBudget(ctx context.Context, db rowQueryer, now time.Time) (ProbeBudget, error) {

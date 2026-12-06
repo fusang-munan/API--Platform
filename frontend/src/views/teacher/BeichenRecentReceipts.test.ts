@@ -16,7 +16,9 @@ const sync: BeichenWebsiteSync = {
   receipt_checked_channels: 2, receipt_last_checked: '2026-11-19T17:08:09Z', receipt_caught_up_channels: 0,
 }
 
-function reply(items: BeichenReceiptItem[], next_cursor: string | null = null) {
+function reply(items: (BeichenReceiptItem & {
+  category?: string; school_status?: string; reason_codes?: string[]; probe_id?: string
+})[], next_cursor: string | null = null) {
   const page: BeichenReceiptPage = { items, next_cursor }
   return new Response(JSON.stringify({ data: page }))
 }
@@ -48,6 +50,33 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+it('逐笔保留无正式回执的校内入账、真实零与已归属探活，缺项各自显示原因', async () => {
+  fetchPage.mockResolvedValueOnce(reply([
+    { ...record, matched: false, difference_credits: null, base_credits: '100',
+      category: 'local_call', school_status: 'charged', reason_codes: ['receipt_unverified'] },
+    { ...record, student_name: null, base_credits: null, charged_credits: null, actual_cost: null,
+      difference_credits: null, matched: false, category: 'local_call', school_status: 'pending',
+      reason_codes: ['missing_actual_cost', 'missing_token_parts'] },
+    { ...record, student_name: null, charged_credits: null, actual_cost: '0', difference_credits: null,
+      matched: false, category: 'school_probe', school_status: 'school_probe', probe_id: 'fixture-probe' },
+  ]))
+  const view = mountView()
+  await button(view, '近期逐笔对账').trigger('click')
+  await flushPromises()
+  const [charged, pending, probe] = view.findAll('tbody tr')
+  expect(charged.text()).toContain('已扣积分 88.00001')
+  expect(charged.text()).toContain('基础积分 100')
+  expect(charged.text()).toContain('正式回执尚未核实')
+  expect(charged.findAll('td')[3].text()).toBe('待核')
+  expect(pending.text()).toContain('校内待入账')
+  expect(pending.text()).toContain('北辰未提供实扣金额')
+  expect(pending.text()).toContain('北辰流水缺少部分 Token')
+  expect(probe.text()).toContain('学校探活费用')
+  expect(probe.text()).toContain('探活尝试 fixture-probe')
+  expect(probe.findAll('td')[2].text()).toBe('0')
+  expect(probe.text()).not.toContain('已扣积分')
+})
+
 it('按北京日期读取教师流水，显示实际覆盖数和最近一次采集时间，保留金额精度、符号和未知值', async () => {
   fetchPage.mockResolvedValueOnce(reply([
     record,
@@ -71,7 +100,8 @@ it('按北京日期读取教师流水，显示实际覆盖数和最近一次采�
   ])
   const [matched, missing, unmatched, zero, blank] = view.findAll('tbody tr')
   expect(matched.get('time').text()).toBe('2026-11-20 00:01:02')
-  expect(matched.get('th').text()).toContain('示例模型学生 学生甲')
+  expect(matched.get('th').text()).toContain('示例模型')
+  expect(matched.get('th small').text()).toBe('学生 学生甲')
   expect(matched.text()).toContain('已扣积分 88.00001')
   expect(matched.text()).toContain('基础积分 9007199254740993.00100')
   expect(matched.text()).toContain('学校倍率 1.100')
@@ -96,14 +126,14 @@ it('按原游标追加同一时刻的不同流水，刷新回到当日第一页'
   expect(view.findAll('dl dd').slice(-2).map(node => node.text())).toEqual(['未知', '未知'])
   await button(view, '加载更多').trigger('click')
   await flushPromises()
-  expect(view.findAll('tbody th').map(node => node.text())).toEqual(['示例模型学生 学生甲', '示例模型学生 学生乙'])
+  expect(view.findAll('tbody th small').map(node => node.text())).toEqual(['学生 学生甲', '学生 学生乙'])
   expect(view.text()).not.toContain('加载更多')
   await button(view, '刷新逐笔').trigger('click')
   await flushPromises()
   const urls = fetchPage.mock.calls.map(([url]) => new URL(url, 'https://school.test'))
   expect(urls.map(url => url.searchParams.get('cursor'))).toEqual([null, cursor, null])
   expect(urls.every(url => url.pathname.endsWith('/beichen/receipts') && url.searchParams.get('day') === '2026-11-20')).toBe(true)
-  expect(view.findAll('tbody th').map(node => node.text())).toEqual(['示例模型学生 学生丙'])
+  expect(view.findAll('tbody th small').map(node => node.text())).toEqual(['学生 学生丙'])
 })
 
 it('换日和折叠使在途响应失效，旧页或旧错误不会覆盖新日期', async () => {
