@@ -263,11 +263,14 @@ func TestStudentKeyModelAuthorizationPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	diagnostics := readGateway("?include_unavailable=1")
-	if len(diagnostics) != 9 || len(keyDetail.Data.Models) != 9 {
-		t.Fatalf("legacy links missing in diagnostics or key detail: %d, %d", len(diagnostics), len(keyDetail.Data.Models))
+	allDetailModels := append(slices.Clone(keyDetail.Data.Models), keyDetail.Data.UnavailableModels...)
+	if len(diagnostics) != 9 || len(keyDetail.Data.Models) != len(verifiedIDs) ||
+		len(allDetailModels) != 9 || len(keyDetail.Data.UnavailableModels) != 9-len(verifiedIDs) {
+		t.Fatalf("legacy links missing or not split in diagnostics/key detail: %d current=%d unavailable=%d diagnostics=%d",
+			len(allDetailModels), len(keyDetail.Data.Models), len(keyDetail.Data.UnavailableModels), len(diagnostics))
 	}
 	detailByID := make(map[string]*catalog.ModelAvailability)
-	for _, model := range keyDetail.Data.Models {
+	for _, model := range allDetailModels {
 		detailByID[model.ModelID] = model.ModelAvailability
 	}
 	for _, model := range diagnostics {

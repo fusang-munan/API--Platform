@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { APIError, apiErrorMessage } from '../../api/client'
+import { canApplyForModel, hasCallPrice, schoolReferencePrice, schoolReferenceRates } from '../../api/modelAvailability'
 import { studentAPI, type StudentApplicationProject, type StudentModelApplication, type StudentModelCandidate } from '../../api/student'
 import type { Organization } from '../../api/types'
 import AppDialog from '../../components/AppDialog.vue'
 import LoadingRegion from '../../components/LoadingRegion.vue'
+import { bindingAdapterMeta } from '../../utils/bindingAdapters'
+import { formatTokens } from '../../utils/credits'
 import { studentProjectBlockNote, studentProjectLabel } from '../../utils/studentModels'
-import StudentModelQuote from './StudentModelQuote.vue'
 
 const pageSize = 12
 const catalog = shallowRef<StudentModelCandidate[]>([])
@@ -29,7 +31,10 @@ const matches = computed(() => {
     .some(text => text?.toLowerCase().includes(search)))
 })
 const pages = computed(() => Math.max(1, Math.ceil(matches.value.length / pageSize)))
-const shown = computed(() => matches.value.slice((page.value - 1) * pageSize, page.value * pageSize))
+const shown = computed(() => matches.value.slice((page.value - 1) * pageSize, page.value * pageSize).map(model => {
+  const price = schoolReferencePrice(model.model_id, model.raw_entry?.student_offers)
+  return { model, price: price && { ...price, rates: schoolReferenceRates(price.quote, price.band) } }
+}))
 
 watch([query, group], () => { page.value = 1 })
 watch(pages, count => { page.value = Math.min(page.value, count) })
@@ -78,9 +83,14 @@ const grantedProjectIDs = computed(() => new Set(application.value?.model.allowe
 const hasProjectOptions = computed(() => projectGroups.value.some(item =>
   item.projects.some(project => !projectOptionNote(project)),
 ))
+const canApplyForCurrentModel = computed(() => {
+  const modelID = application.value?.model.school_model_id
+  const current = modelID && catalog.value.find(model => model.school_model_id === modelID)
+  return Boolean(current && canApplyForModel(current))
+})
 const canSubmit = computed(() => {
   const project = selectedProject.value
-  return Boolean(application.value?.model.school_model_id && project && !projectOptionNote(project) &&
+  return Boolean(canApplyForCurrentModel.value && project && !projectOptionNote(project) &&
     project.mentors.some(mentor => mentor.id === mentorID.value))
 })
 
@@ -119,7 +129,7 @@ async function loadProjects() {
 }
 
 function openApplication(model: StudentModelCandidate, event: MouseEvent) {
-  if (!model.school_model_id || !(event.currentTarget instanceof HTMLElement)) return
+  if (!canApplyForModel(model) || !(event.currentTarget instanceof HTMLElement)) return
   const trigger = event.currentTarget
   application.value = { model }
   returnFocus = trigger
@@ -210,13 +220,26 @@ onBeforeUnmount(() => {
               (grantsIncomplete ? '已返回的授权记录中没有模型。' : '你还没有已允许的模型。') : '学校目录暂无模型。' }}
           </p>
           <ul v-else class="catalog-list">
-            <li v-for="model in shown" :key="model.school_model_id || model.model_id" class="catalog-row" :data-model="model.model_id">
+            <li v-for="{ model, price } in shown" :key="model.school_model_id || model.model_id" class="catalog-row" :data-model="model.model_id">
               <article class="catalog-model">
                 <header>
                   <h2>{{ model.display_name || model.model_id }}</h2>
                   <code v-if="model.display_name && model.display_name !== model.model_id">{{ model.model_id }}</code>
                 </header>
-                <StudentModelQuote :model-id="model.model_id" :offers="model.raw_entry?.student_offers" />
+                <section class="model-quote" aria-label="积分报价">
+                  <template v-if="price">
+                    <p class="muted quote-caption">学校参考价 · {{ bindingAdapterMeta(price.quote.protocol).label }} · 积分 / 百万 Token</p>
+                    <p v-if="price.band.max_input_tokens != null" class="muted">输入少于 {{ formatTokens(price.band.max_input_tokens) }} Token</p>
+                    <dl class="featured-rates">
+                      <div><dt>输入</dt><dd>{{ price.rates.input }}</dd></div>
+                      <div><dt>输出</dt><dd>{{ price.rates.output }}</dd></div>
+                      <div><dt>缓存命中</dt><dd>{{ price.rates.cacheHit }}</dd></div>
+                    </dl>
+                    <p v-if="price.rates.cacheHitFollowsUpstream" class="muted quote-caption">使用缓存读取时整笔按跟随价计费。</p>
+                  </template>
+                  <p v-else-if="hasCallPrice(model.raw_entry?.credits_per_call)" class="muted">{{ model.raw_entry.credits_per_call }} 积分 / 次</p>
+                  <p v-else class="muted">可结算报价待核对</p>
+                </section>
                 <section class="catalog-projects" aria-label="允许项目">
                   <h3>允许项目</h3>
                   <ul v-if="model.allowed_projects?.length" class="project-names">
@@ -227,9 +250,9 @@ onBeforeUnmount(() => {
                   <p v-else class="muted">{{ model.allowed_projects ? '尚无' : '授权信息未返回' }}</p>
                 </section>
                 <div class="catalog-model-action">
-                  <button v-if="model.school_model_id" type="button" class="button secondary"
+                  <button v-if="canApplyForModel(model)" type="button" class="button secondary"
                     :aria-label="`申请模型 ${model.display_name || model.model_id}`" @click="openApplication(model, $event)">申请模型</button>
-                  <span v-else class="muted">校内模型编号未返回，无法提交申请。</span>
+                  <span v-else-if="!model.school_model_id" class="muted">校内模型编号未返回，无法提交申请。</span>
                 </div>
               </article>
             </li>
@@ -311,6 +334,12 @@ onBeforeUnmount(() => {
 .catalog-projects p, .project-names { margin: 0; }
 .project-names { padding-left: 1.125rem; }
 .catalog-model-action { justify-self: end; }
+.model-quote p, .model-quote dl { margin: 0; }
+.quote-caption { font-size: .875rem; }
+.featured-rates, .featured-rates div { display: flex; flex-wrap: wrap; gap: .25rem 1rem; }
+.featured-rates div { gap: .25rem; }
+.featured-rates dt { color: var(--ink-soft); }
+.featured-rates dd { margin: 0; font-weight: 650; font-variant-numeric: tabular-nums; }
 .catalog-pagination { align-items: center; justify-content: center; padding-top: .5rem; }
 .model-form { display: grid; gap: .75rem; margin: 0; padding: 0; border: 0; min-width: 0; }
 .model-form label, .model-form p { margin: 0; }

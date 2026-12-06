@@ -241,6 +241,8 @@ Matrix 候选目录以 `model_id citext UNIQUE` 保存合并后的描述、owner
 
 一个模型可绑定多个供应商，也可在同一供应商下按协议分别建立 Binding。Chat/Completions、Responses、Embeddings、Images、Audio、Videos、Realtime、Moderations、Anthropic Messages、Cohere Rerank v2 与 Google Gemini `v1beta` 都使用独立 adapter。网关只选择与入口协议匹配且模型、binding 和 provider 均为 `active` 的候选，按 `priority ASC, id ASC` 稳定排序。
 
+当前模型列表根据读取时的 `models`、`model_bindings`、启用凭据及 `provider_model_catalog` 计算。北辰须由同一线路的 Key 目录来源 `key` 或 `both`、分组、已保存的探活和有效价格共同确认。仅官网来源的 `website` 目录行仍保留供诊断。同一模型的备用线路可独立满足这些条件；教师默认列表的 `quote_provider_id` 由承载合格报价的活动绑定确定。列表资格属于读时派生状态，暂不可用的有效授权仍可通过 `active_student_project_model_grants` 查到。
+
 ### 4.10 `api_keys`
 
 | 字段 | 类型 | 可空 | 默认值 | 约束与说明 |
@@ -281,7 +283,7 @@ Matrix 候选目录以 `model_id citext UNIQUE` 保存合并后的描述、owner
 迁移 `0093_student_project_model_access.sql` 在 `0092_beichen_pending_settlements.sql` 之后执行。授权回填依照项目成员、有效 Key 和模型资格，自动结算使用原调用的派发证据和月账本。
 
 - `student_project_model_grants` 用 `(student_id, project_id, model_id)` 约束唯一关系，`model_id` 指向校内模型 UUID。保存 `id`、`granted_at` 与可空 `revoked_at`。撤权保留行，重新授权更新 `id`，已连接的旧 WebSocket 仍持有过期授权标识。学生和网关目录从 `active_student_project_model_grants` 取有效项目授权，网关预留与派发锁定相同授权和资格行。模型发布、学生档案、账号、项目成员、项目或组织状态都会影响关系是否有效。
-- `student_model_applications` 保存学生、项目、模型、指定导师、申请和决定意见、审核人及时间。状态是 `pending_mentor`、`approved`、`rejected` 或 `withdrawn`。同一学生项目模型最多一张待审申请。申请人与导师、审核人不得相同。申请可先提交，批准前要有有效项目成员资格。批准、授权和审计在同一事务提交。
+- `student_model_applications` 保存学生、项目、模型、指定导师、申请和决定意见、审核人及时间。状态是 `pending_mentor`、`approved`、`rejected` 或 `withdrawn`。同一学生项目模型最多一张待审申请。申请人与导师、审核人不得相同。提交事务锁定已发布的模型，再查询当前线路、Key 目录与报价，符合广场资格才写入申请和提交审计。批准前要有有效项目成员资格。批准、授权和审计在同一事务提交。
 - `project_access_audits` 追加项目、学生、执行人、模型、对象类型和 ID、动作、前后状态、原导师、新导师、原因及时间。无导师提交失败写 `submission_blocked`，没有申请 ID。迁移来源写 `legacy_backfilled`，人工授权、撤权和重新授予均有记录。
 - `legacy_key_model_migration` 为每条旧关联记录 Key、学生、项目、模型和迁移结果。只有该学生项目恰有一个占位 Key 且为有效 `active`、有哈希、学生及项目资格可核实、在该组织有成员记录、模型启用且倍率为正时才回填。迁移标签为 `backfilled`、`multiple_live_keys`、`inactive_key`、`ineligible_project_student` 或 `inactive_model`。后四类仅供教师追溯。存在多个独立且已核实的项目时分别判断各项目。
 - `project_members.teacher_quota_ceiling_milli` 保存教师给成员的上限，NULL 表示仅受项目预算等约束，零表示明确的零上限。迁移从已标记为教师分配的当前额度初始化上限。项目有可独立处理的导师时，提高上限保留导师的实际分配，降低上限最多把分配收至新上限，并检查已扣、在途和待核约束。无有效导师时教师可兜底设置分配和上限。 `quota_adjustment_audits` 记录前后额度和前后上限。

@@ -13,6 +13,14 @@ type CreateProviderCredential = ProviderCredentialCreate & (
   | { channel: BeichenSchoolChannel; replaces_credential_id?: never }
   | { channel?: never; replaces_credential_id?: string }
 )
+
+let modelListRequest: Promise<Model[]> | undefined
+
+function teacherModels() {
+  modelListRequest ??= get<Model[]>('/api/v1/teacher/models').finally(() => { modelListRequest = undefined })
+  return modelListRequest
+}
+
 export const teacherAPI = {
   beichenPanelStatus: (provider: string, credential: string) => get<BeichenPanelStatus>(`/api/v1/teacher/providers/${provider}/beichen/access/${credential}`),
   setBeichenPanelAccess: (provider: string, credential: string, body: { enabled: boolean; group_id?: number; upstream_key_id?: number; token?: string }) =>
@@ -119,7 +127,7 @@ export const teacherAPI = {
     post<{ synced: boolean }>(`/api/v1/teacher/providers/${encodeURIComponent(id)}/beichen/key-usage`, body),
   setBeichenPrice: (id: string, body: BeichenPriceUpdate) => patch<{ saved: boolean }>(`/api/v1/teacher/providers/${id}/beichen/price`, body),
   importBeichen: (id: string, body: BeichenImport) => post<{ imported: boolean }>(`/api/v1/teacher/providers/${id}/beichen/import`, body),
-  models: () => get<Model[]>('/api/v1/teacher/models'),
+  models: teacherModels,
   createModel: (body: ModelCreate) => post<Model>('/api/v1/teacher/models', body),
   updateModel: (body: ModelUpdate) => patch<Model>('/api/v1/teacher/models/configuration', body),
   model: (modelID: string, credentialID?: string) => get<{ model: Model; bindings: Binding[] }>(`/api/v1/teacher/models/detail?${new URLSearchParams({ model_id: modelID, ...(credentialID ? { credential_id: credentialID } : {}) })}`),

@@ -155,7 +155,10 @@ describe('密钥申请与手工连接', () => {
   })
 
   it('只读白名单默认折叠，保留三步并排除当前用不了的模型', async () => {
-    server({ [`GET ${keysPath}`]: [key(), key({ id: 'paused', status: 'inactive', access_active: false })] })
+    const current = { ...messagesModel, available_protocols: [], addable: true, addable_protocols: ['anthropic'] }
+    const hidden = { ...availableModel, model_id: 'no-key-coverage', addable: false }
+    server({ [`GET ${keysPath}`]: [key({ models: [availableModel, current, responsesModel, unavailableModel, noPriceModel, hidden] }),
+      key({ id: 'paused', status: 'inactive', access_active: false })] })
     const { page } = await render()
     const card = page.findAll('.key-card')[0]
     expect(card.text()).toContain('已提交')
@@ -168,6 +171,7 @@ describe('密钥申请与手工连接', () => {
     expect(list.find('button').exists()).toBe(false)
     expect(page.findAll('.key-card')[1].get('summary').text()).toBe('模型白名单（0）')
     expect(card.text()).not.toMatch(/探活|历史授权|quote-unavailable|人民币|用量读取/)
+    expect(card.text()).not.toContain('no-key-coverage')
   })
 
   it('审核只走 review，主动查看才读取连接详情和两个协议的公开模型 ID', async () => {

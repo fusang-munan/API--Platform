@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"context"
+	"log/slog"
 	"slices"
 	"sort"
 	"strings"
@@ -34,11 +35,52 @@ func modelViewEnabledForStudents(item ModelView) bool {
 	return true
 }
 
-// studentModelAddable is the single add-eligibility rule for the shared
-// directory, its counts and the catalog rows. It matches the Key authorization
-// check: published, priced, routed and not under maintenance.
-func studentModelAddable(item ModelView) bool {
-	return modelViewEnabledForStudents(item) && item.ModelAvailability != nil && item.ModelAvailability.Addable()
+// modelListingAvailable is the shared display and application-entry rule.
+// A Beichen offer is stable only when the same binding has current Key
+// coverage, dispatch eligibility, a recent passing probe and a base quote.
+// For ordinary suppliers the published multiplier is the existing per-call charge.
+func modelListingAvailable(item ModelView) bool {
+	if !modelViewEnabledForStudents(item) || item.ModelAvailability == nil ||
+		!item.ModelAvailability.Addable() || *item.CreditMultiplier == "0.00" {
+		return false
+	}
+	offers := item.StudentOffers
+	if offers == nil {
+		return true
+	}
+	return offers.Status == "stable" && slices.ContainsFunc(offers.Quotes, func(quote catalog.StudentQuote) bool {
+		return quote.PriceStatus == "quoted" && item.ModelAvailability.AddableForProtocol(quote.Protocol)
+	})
+}
+
+func modelListingIncludes(item ModelView) bool {
+	return item.Addable != nil && *item.Addable
+}
+
+func setModelListingState(item *ModelView, channels []catalog.StudentChannelCatalog, catalogReadOK bool) {
+	availability := *item.ModelAvailability
+	availability.SetStudentState(item.ModelID, entmodel.Status(item.Status), channels)
+	item.setAvailability(availability)
+	addable := modelListingAvailable(*item) && (catalogReadOK || item.StudentOffers != nil)
+	item.Addable = &addable
+}
+
+func modelNeedsOrdinaryPriceFallback(item ModelView) bool {
+	return !modelListingIncludes(item) && modelViewEnabledForStudents(item) &&
+		*item.CreditMultiplier != "0.00" && item.ModelAvailability.Addable()
+}
+
+func applyOrdinaryPriceFallback(item *ModelView) {
+	if !modelNeedsOrdinaryPriceFallback(*item) {
+		return
+	}
+	protocols := item.ModelAvailability.OrdinaryPriceFallbackProtocols()
+	if len(protocols) == 0 {
+		return
+	}
+	item.AddableProtocols = protocols
+	item.StudentOffers = nil
+	*item.Addable = true
 }
 
 func modelMatchesStudentQuery(row *ent.Model, query string) bool {
@@ -70,11 +112,13 @@ func modelCatalogCandidateFromPlatformModel(view ModelView) ModelCatalogCandidat
 			"recommended_protocol": view.RecommendedProtocol, "probe_state": view.ProbeState,
 			"availability": view.Availability, "availability_state": view.AvailabilityState,
 			"availability_reason": view.AvailabilityReason, "last_probe_at": view.LastProbeAt,
-			"route_ready": view.RouteReady, "addable": studentModelAddable(view),
+			"route_ready": view.RouteReady, "addable": modelListingIncludes(view),
 		},
 	}
 	if view.ModelAvailability != nil && view.StudentOffers != nil {
 		item.RawEntry["student_offers"] = view.StudentOffers
+	} else if modelListingIncludes(view) {
+		item.RawEntry["credits_per_call"] = view.CreditMultiplier
 	}
 	if view.DisplayName != "" {
 		displayName := view.DisplayName
@@ -111,10 +155,7 @@ func (s *Service) enrichStudentModelView(ctx context.Context, item ModelView, pl
 	}
 	setStudentModelPrimaryBinding(&item, binding)
 	if item.ModelAvailability == nil {
-		protocols, err := catalog.LoadPublishedProtocolsWithStudentOffers(ctx, s.db, []uuid.UUID{platformModelID}, s.security)
-		if err != nil {
-			return item, domain.WrapError(domain.CodeDependencyUnavailable, "query model availability", err)
-		}
+		protocols := s.loadModelListingProtocols(ctx, []uuid.UUID{platformModelID})
 		item.setAvailability(catalog.SummarizeModelAvailability(item.ModelID, entmodel.Status(item.Status), protocols[platformModelID]))
 	}
 	return item, nil
@@ -129,6 +170,10 @@ func setStudentModelPrimaryBinding(item *ModelView, binding *ent.ModelBinding) {
 }
 
 func (s *Service) setStudentModelStates(ctx context.Context, groups ...[]ModelView) error {
+	return s.applyModelListingStates(ctx, true, groups...)
+}
+
+func (s *Service) applyModelListingStates(ctx context.Context, retryUnavailableQuotes bool, groups ...[]ModelView) error {
 	ids := make([]string, 0)
 	for _, group := range groups {
 		for _, item := range group {
@@ -139,32 +184,110 @@ func (s *Service) setStudentModelStates(ctx context.Context, groups ...[]ModelVi
 	}
 	channels, err := beichen.ReadStudentModelCatalog(ctx, s.sqlDB, ids)
 	if err != nil {
-		return domain.WrapError(domain.CodeDependencyUnavailable, "read student model catalog evidence", err)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// The published binding read already checked Key evidence. Keep
+		// verified quotes when the additional explanation cannot be loaded.
+		slog.Warn("student model catalog explanations unavailable")
 	}
+	quoteRetry := make(map[uuid.UUID][]*ModelView)
 	for _, group := range groups {
 		for i := range group {
 			item := &group[i]
 			if item.ModelAvailability != nil {
-				availability := *item.ModelAvailability
-				availability.SetStudentState(item.ModelID, entmodel.Status(item.Status), channels[item.ModelID])
-				item.setAvailability(availability)
-				addable := studentModelAddable(*item)
-				item.Addable = &addable
+				setModelListingState(item, channels[item.ModelID], err == nil)
+				applyOrdinaryPriceFallback(item)
+				if !modelListingIncludes(*item) && item.StudentOffers != nil &&
+					item.StudentOffers.Reason == "route_unavailable" {
+					quoteRetry[item.SchoolModelID] = append(quoteRetry[item.SchoolModelID], item)
+				}
+			}
+		}
+	}
+	if retryUnavailableQuotes {
+		// Key reads can fall back to loading routes without any quotes. Retry
+		// rejected models in isolation so a bad row can't hide priced peers.
+		var missing []uuid.UUID
+		for id := range quoteRetry {
+			missing = append(missing, id)
+		}
+		for batch := range slices.Chunk(missing, modelListingProtocolBatch) {
+			for id, protocols := range s.loadModelListingProtocols(ctx, batch) {
+				for _, item := range quoteRetry[id] {
+					availability := catalog.SummarizeModelAvailability(item.ModelID, entmodel.Status(item.Status), protocols)
+					item.setAvailability(availability)
+					setModelListingState(item, channels[item.ModelID], err == nil)
+					applyOrdinaryPriceFallback(item)
+				}
 			}
 		}
 	}
 	return nil
 }
 
+func (s *Service) loadModelListingProtocols(ctx context.Context, ids []uuid.UUID) map[uuid.UUID][]catalog.ProtocolCapability {
+	protocols, err := catalog.LoadPublishedProtocolsWithStudentOffers(ctx, s.db, ids, s.security)
+	if err == nil || ctx.Err() != nil {
+		return protocols
+	}
+	// A bad price row must never erase known-good quotes for other models.
+	if len(ids) == 1 {
+		slog.Warn("model listing evidence unavailable", "model_id", ids[0])
+		return nil
+	}
+	mid := len(ids) / 2
+	protocols = s.loadModelListingProtocols(ctx, ids[:mid])
+	if protocols == nil {
+		protocols = make(map[uuid.UUID][]catalog.ProtocolCapability)
+	}
+	for id, options := range s.loadModelListingProtocols(ctx, ids[mid:]) {
+		protocols[id] = options
+	}
+	return protocols
+}
+
+func (s *Service) readModelListingViews(ctx context.Context, rows []*ent.Model) ([]ModelView, error) {
+	views := make([]ModelView, 0, len(rows))
+	for batch := range slices.Chunk(rows, modelListingProtocolBatch) {
+		ids := make([]uuid.UUID, 0, len(batch))
+		for _, row := range batch {
+			ids = append(ids, row.ID)
+		}
+		protocols := s.loadModelListingProtocols(ctx, ids)
+		for _, row := range batch {
+			view := modelView(row)
+			view.setAvailability(catalog.SummarizeModelAvailability(row.ModelID, row.Status, protocols[row.ID]))
+			views = append(views, view)
+		}
+	}
+	return views, s.applyModelListingStates(ctx, false, views)
+}
+
 func (s *Service) StudentModelPlaza(ctx context.Context, studentID uuid.UUID) (StudentModelPlazaView, error) {
-	commonModels, err := s.StudentCommonModels(ctx)
+	commonAll, err := s.readStudentCommonModels(ctx)
 	if err != nil {
 		return StudentModelPlazaView{}, err
 	}
-	libraryModels, err := s.StudentModelLibrary(ctx, studentID)
+	libraryAll, err := s.readStudentModelLibrary(ctx, studentID)
 	if err != nil {
 		return StudentModelPlazaView{}, err
 	}
+	grants, err := s.studentAllowedProjects(ctx, studentID)
+	if err != nil {
+		return StudentModelPlazaView{}, err
+	}
+	granted, err := s.readStudentGrantModels(ctx, grants)
+	if err != nil {
+		return StudentModelPlazaView{}, err
+	}
+	for _, models := range [][]ModelView{commonAll, libraryAll, granted} {
+		for i := range models {
+			setAllowedProjects(&models[i], grants)
+		}
+	}
+	commonModels, _ := splitStudentListingModels(commonAll)
+	libraryModels, _ := splitStudentListingModels(libraryAll)
 	commonIDs := make(map[string]struct{}, len(commonModels))
 	for _, item := range commonModels {
 		commonIDs[strings.ToLower(item.ModelID)] = struct{}{}
@@ -176,19 +299,52 @@ func (s *Service) StudentModelPlaza(ctx context.Context, studentID uuid.UUID) (S
 		}
 		libraryOnly = append(libraryOnly, item)
 	}
-	grants, err := s.studentAllowedProjects(ctx, studentID)
-	if err != nil {
-		return StudentModelPlazaView{}, err
-	}
-	for _, models := range [][]ModelView{commonModels, libraryOnly} {
+	unavailable := make(map[string]ModelView)
+	for _, models := range [][]ModelView{commonAll, libraryAll, granted} {
 		for i := range models {
-			setAllowedProjects(&models[i], grants)
+			if !modelListingIncludes(models[i]) && len(*models[i].AllowedProjects) > 0 {
+				unavailable[strings.ToLower(models[i].ModelID)] = models[i]
+			}
 		}
 	}
+	unavailableGrants := make([]ModelView, 0, len(unavailable))
+	for _, item := range unavailable {
+		unavailableGrants = append(unavailableGrants, item)
+	}
+	sort.Slice(unavailableGrants, func(i, j int) bool { return unavailableGrants[i].ModelID < unavailableGrants[j].ModelID })
 	return StudentModelPlazaView{
-		CommonModels:  commonModels,
-		LibraryModels: libraryOnly,
+		CommonModels:      commonModels,
+		LibraryModels:     libraryOnly,
+		UnavailableGrants: unavailableGrants,
 	}, nil
+}
+
+func (s *Service) readStudentGrantModels(ctx context.Context, grants map[uuid.UUID][]AllowedProject) ([]ModelView, error) {
+	if len(grants) == 0 {
+		return []ModelView{}, nil
+	}
+	ids := make([]uuid.UUID, 0, len(grants))
+	for id := range grants {
+		ids = append(ids, id)
+	}
+	rows, err := s.publishedModels().Where(entmodel.IDIn(ids...)).Order(ent.Asc(entmodel.FieldModelID)).All(ctx)
+	if err != nil {
+		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "list granted models", err)
+	}
+	return s.readModelListingViews(ctx, rows)
+}
+
+func splitStudentListingModels(items []ModelView) (available, unavailable []ModelView) {
+	available = make([]ModelView, 0, len(items))
+	unavailable = make([]ModelView, 0)
+	for _, item := range items {
+		if modelListingIncludes(item) {
+			available = append(available, item)
+		} else {
+			unavailable = append(unavailable, item)
+		}
+	}
+	return available, unavailable
 }
 
 func mergeStudentPlazaModels(plaza StudentModelPlazaView) []ModelView {
@@ -209,6 +365,15 @@ func mergeStudentPlazaModels(plaza StudentModelPlazaView) []ModelView {
 }
 
 func (s *Service) StudentModelLibrary(ctx context.Context, studentID uuid.UUID) ([]ModelView, error) {
+	all, err := s.readStudentModelLibrary(ctx, studentID)
+	if err != nil {
+		return nil, err
+	}
+	available, _ := splitStudentListingModels(all)
+	return available, nil
+}
+
+func (s *Service) readStudentModelLibrary(ctx context.Context, studentID uuid.UUID) ([]ModelView, error) {
 	hasProvider, err := s.hasActiveProvider(ctx)
 	if err != nil {
 		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "query active providers", err)
@@ -243,6 +408,15 @@ func (s *Service) StudentModelLibrary(ctx context.Context, studentID uuid.UUID) 
 }
 
 func (s *Service) StudentCommonModels(ctx context.Context) ([]ModelView, error) {
+	all, err := s.readStudentCommonModels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	available, _ := splitStudentListingModels(all)
+	return available, nil
+}
+
+func (s *Service) readStudentCommonModels(ctx context.Context) ([]ModelView, error) {
 	hasProvider, err := s.hasActiveProvider(ctx)
 	if err != nil {
 		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "query active providers", err)
@@ -250,13 +424,7 @@ func (s *Service) StudentCommonModels(ctx context.Context) ([]ModelView, error) 
 	if !hasProvider {
 		return []ModelView{}, nil
 	}
-	rows, err := s.db.Model.Query().
-		Where(
-			entmodel.StatusEQ(entmodel.StatusActive),
-			entmodel.IsCommonEQ(true),
-			entmodel.CreditMultiplierMilliNotNil(),
-			entmodel.CreditMultiplierMilliGT(0),
-		).
+	rows, err := s.publishedModels().Where(entmodel.IsCommonEQ(true)).
 		Order(ent.Asc(entmodel.FieldModelID)).
 		All(ctx)
 	if err != nil {
@@ -279,7 +447,7 @@ const (
 	studentCatalogMaxQueryRunes = 128
 	studentCatalogMaxPage       = 10_000
 	studentCatalogMaxPageSize   = 50
-	studentCatalogProtocolBatch = 1_024
+	modelListingProtocolBatch   = 1_024
 )
 
 type StudentCatalogPage struct {
@@ -288,7 +456,8 @@ type StudentCatalogPage struct {
 }
 
 type studentCatalogDirectory struct {
-	Models []studentCatalogDirectoryModel `json:"models"`
+	Models            []studentCatalogDirectoryModel `json:"models"`
+	UnavailableGrants []studentCatalogDirectoryModel `json:"unavailable_grants,omitempty"`
 }
 
 type studentCatalogDirectoryModel struct {
@@ -303,7 +472,11 @@ type studentCatalogDirectoryModel struct {
 func studentDirectoryModel(model ModelView) studentCatalogDirectoryModel {
 	item := studentCatalogDirectoryModel{
 		ModelCatalogCandidate: modelCatalogCandidateFromPlatformModel(model),
-		Addable:               studentModelAddable(model),
+		Addable:               modelListingIncludes(model),
+	}
+	if !item.Addable {
+		item.WithGrant, item.WithoutGrant = "historical", "maintenance"
+		return item
 	}
 	switch model.AvailabilityState {
 	case catalog.AvailabilityAvailable, catalog.AvailabilityDegraded:
@@ -343,12 +516,7 @@ func (s *Service) StudentCatalogSearch(ctx context.Context, studentID uuid.UUID,
 	if err != nil {
 		return StudentCatalogPage{}, err
 	}
-	rows, err := s.db.Model.Query().
-		Where(
-			entmodel.StatusEQ(entmodel.StatusActive),
-			entmodel.CreditMultiplierMilliNotNil(),
-			entmodel.CreditMultiplierMilliGT(0),
-		).
+	rows, err := s.publishedModels().
 		Order(ent.Asc(entmodel.FieldModelID)).
 		All(ctx)
 	if err != nil {
@@ -357,52 +525,32 @@ func (s *Service) StudentCatalogSearch(ctx context.Context, studentID uuid.UUID,
 	matches := slices.DeleteFunc(rows, func(row *ent.Model) bool {
 		return !modelMatchesStudentQuery(row, query)
 	})
-	type publishedModel struct {
-		id    uuid.UUID
-		index int
+	views, err := s.readModelListingViews(ctx, matches)
+	if err != nil {
+		return StudentCatalogPage{}, err
 	}
-	published := make([]publishedModel, 0, len(matches))
-	models := make([]ModelView, 0, len(matches))
-	// Route readiness affects the total, so evaluate it before slicing the page.
-	// Keep each batch well within PostgreSQL's bind parameter limit.
-	for batch := range slices.Chunk(matches, studentCatalogProtocolBatch) {
-		ids := make([]uuid.UUID, 0, len(batch))
-		for _, row := range batch {
-			ids = append(ids, row.ID)
-		}
-		protocols, err := catalog.LoadPublishedProtocolsWithStudentOffers(ctx, s.db, ids, s.security)
-		if err != nil {
-			return StudentCatalogPage{}, domain.WrapError(domain.CodeDependencyUnavailable, "query model availability", err)
-		}
-		for _, row := range batch {
-			view := modelView(row)
-			view.setAvailability(catalog.SummarizeModelAvailability(row.ModelID, row.Status, protocols[row.ID]))
-			setAllowedProjects(&view, grants)
-			ready := modelViewEnabledForStudents(view) || len(*view.AllowedProjects) > 0
-			if ready {
-				published = append(published, publishedModel{id: row.ID, index: len(models)})
-				models = append(models, view)
+	models := make([]ModelView, 0, len(views))
+	for _, view := range views {
+		setAllowedProjects(&view, grants)
+		if modelListingIncludes(view) {
+			models = append(models, view)
+			if result.Directory != nil {
+				result.Directory.Models = append(result.Directory.Models, studentDirectoryModel(view))
 			}
+		} else if result.Directory != nil && len(*view.AllowedProjects) > 0 {
+			result.Directory.UnavailableGrants = append(result.Directory.UnavailableGrants, studentDirectoryModel(view))
 		}
 	}
-	result.Total = len(published)
-	if result.Directory != nil {
-		if err := s.setStudentModelStates(ctx, models); err != nil {
-			return StudentCatalogPage{}, err
-		}
-		for _, model := range models {
-			result.Directory.Models = append(result.Directory.Models, studentDirectoryModel(model))
-		}
-	}
+	result.Total = len(models)
 	// The validated bounds keep this multiplication below 500,000.
 	start := (page - 1) * pageSize
 	if start >= result.Total {
 		return result, nil
 	}
-	entries := published[start : start+min(pageSize, result.Total-start)]
+	entries := models[start : start+min(pageSize, result.Total-start)]
 	ids := make([]uuid.UUID, 0, len(entries))
 	for _, entry := range entries {
-		ids = append(ids, entry.id)
+		ids = append(ids, entry.SchoolModelID)
 	}
 	bindings, err := s.db.ModelBinding.Query().
 		Where(modelbinding.ModelIDIn(ids...), modelbinding.StatusEQ(modelbinding.StatusActive)).
@@ -418,19 +566,9 @@ func (s *Service) StudentCatalogSearch(ctx context.Context, studentID uuid.UUID,
 			primary[binding.ModelID] = binding
 		}
 	}
-	pageModels := make([]ModelView, 0, len(entries))
-	for _, entry := range entries {
-		view := models[entry.index]
-		setStudentModelPrimaryBinding(&view, primary[entry.id])
-		pageModels = append(pageModels, view)
-	}
-	if result.Directory == nil {
-		if err := s.setStudentModelStates(ctx, pageModels); err != nil {
-			return StudentCatalogPage{}, err
-		}
-	}
-	for _, model := range pageModels {
-		result.Items = append(result.Items, modelCatalogCandidateFromPlatformModel(model))
+	for _, view := range entries {
+		setStudentModelPrimaryBinding(&view, primary[view.SchoolModelID])
+		result.Items = append(result.Items, modelCatalogCandidateFromPlatformModel(view))
 	}
 	return result, nil
 }

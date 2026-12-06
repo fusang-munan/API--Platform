@@ -227,6 +227,19 @@ function visiblePrices(row: Pick<DOMWrapper<Element>, 'findAll'>) {
   })
 }
 
+async function showUnavailableModels(table: Pick<DOMWrapper<Element>, 'get'>) {
+  await table.get('[data-model-group="unavailable"]').trigger('click')
+}
+
+async function diagnosis(row: Pick<DOMWrapper<Element>, 'attributes' | 'findAll'>) {
+  const key = row.attributes('data-catalog-key') ?? row.attributes('data-model')
+  if (!key) throw Error('型号缺少诊断键')
+  const shown = page().find('[data-diagnostic-model="' + key + '"]')
+  if (shown.exists()) return shown
+  await button('型号诊断', row).trigger('click')
+  return page().get('[data-diagnostic-model="' + key + '"]')
+}
+
 it('供应商设置链接到所选北辰的模型管理并保留启停，普通供应商仍能编辑', async () => {
   includeBackup = true
   await enter('teacher', '/teacher/providers')
@@ -259,11 +272,11 @@ it('供应商设置链接到所选北辰的模型管理并保留启停，普通�
   expect(widget.find(workspaceSection).exists()).toBe(false)
   expect(document.activeElement).toBe(widget.get('.model-provider-scope h2').element)
   const table = page().get('[aria-label="北辰模型目录"]')
+  await showUnavailableModels(table)
   expect(table.findAll('.model-table > tbody > tr > th').map(item => item.text())).toEqual(['school-alias', 'lab/new-model', 'paused', 'no-price'])
   const [shared, , paused, historical] = table.findAll('.model-table > tbody > tr')
-  expect(shared.text()).toContain('2.125000000000000000000001×')
   expect(table.text()).not.toContain('0.1×')
-  expect(paused.text()).toContain('官网未报价')
+  expect((await diagnosis(paused)).get('[data-testid="price-missing"]').text()).toContain('缺价')
   expect(paused.text()).not.toContain('0.3×')
   const pausedEnable = paused.find('button[aria-label="启用 paused"]')
   expect(pausedEnable.exists()).toBe(true)
@@ -271,13 +284,15 @@ it('供应商设置链接到所选北辰的模型管理并保留启停，普通�
   expect(button('手动定价', paused).exists()).toBe(true)
   expect(historical.text()).toContain('启用条件待同步')
   expect(table.get('a[href="/teacher/providers?provider_id=north&settings=1"]').text()).toBe('前往供应商设置恢复网页登录')
-  expect(shared.findAll('[data-testid="model-price-table"]')).toHaveLength(1)
-  expect(visiblePrices(shared)).toEqual([
+  const sharedDiagnosis = await diagnosis(shared)
+  expect(sharedDiagnosis.text()).toContain('2.125000000000000000000001×')
+  expect(sharedDiagnosis.findAll('[data-testid="model-price-table"]')).toHaveLength(1)
+  expect(visiblePrices(sharedDiagnosis)).toEqual([
     ['上游基础价', '0.1', '0.2', '未列', '未列', '0'],
     ['学生实价', '23.375', '46.75', '—', '—', '0'],
   ])
-  expect(shared.get('[data-testid="group-prices"]').attributes('data-price-source')).toBe('website')
-  expect(shared.text()).not.toContain('上下文分档')
+  expect(sharedDiagnosis.get('[data-testid="group-prices"]').attributes('data-price-source')).toBe('website')
+  expect(sharedDiagnosis.text()).not.toContain('上下文分档')
   await button('查看档位', shared).trigger('click')
   await flushPromises()
   const conditions = page().findAll('[role="dialog"]').at(-1)!
@@ -301,11 +316,11 @@ it('供应商设置链接到所选北辰的模型管理并保留启停，普通�
   await button('禁用', shared).trigger('click')
   await flushPromises()
   expect(writes).toHaveBeenLastCalledWith('/api/v1/teacher/models/configuration', { model_id: 'school-alias', status: 'inactive' })
-  expect(shared.get('.current-group-prices').text()).toContain('0.0625×')
+  expect((await diagnosis(shared)).get('.current-group-prices').text()).toContain('0.0625×')
   await button('启用', shared).trigger('click')
   await flushPromises()
   expect(writes).toHaveBeenLastCalledWith('/api/v1/teacher/providers/north/beichen/models/enable', { model: 'shared', school_model: 'school-alias' })
-  expect(shared.text()).toContain('已启用')
+  expect((await diagnosis(shared)).get('[data-testid="model-publication"]').text()).toBe('已启用')
   await table.get('a[href="/teacher/providers?provider_id=north&settings=1"]').trigger('click')
   await flushPromises()
   expect(widget.get('.provider-toolbar').get('select').element.value).toBe('north')
@@ -317,10 +332,12 @@ it('供应商设置链接到所选北辰的模型管理并保留启停，普通�
 it('教师从目录直接启用未配置模型，失败后可重试，后台成功并重读目录后才显示已启用', async () => {
   await enter('teacher', '/teacher/models')
   const table = widget.get('[aria-label="北辰模型目录"]')
+  await showUnavailableModels(table)
   const row = table.get('[data-model="lab/new-model"]')
-  expect(row.text()).toContain('未配置')
-  expect(row.get('[data-testid="price-missing"]').text()).toContain('缺价')
-  expect(row.get('[data-testid="price-base-missing"]').text()).toBe('未匹配到官网基础价')
+  expect(row.text()).toContain('未发布')
+  const rowDiagnosis = await diagnosis(row)
+  expect(rowDiagnosis.get('[data-testid="price-missing"]').text()).toContain('缺价')
+  expect(rowDiagnosis.get('[data-testid="price-base-missing"]').text()).toBe('未匹配到官网基础价')
   expect(button('启用', row).element.disabled).toBe(true)
   // 目录已发现模型但尚无价格时，先等待下一轮补价，再允许启用。
   discoveredPriced = true
@@ -334,7 +351,7 @@ it('教师从目录直接启用未配置模型，失败后可重试，后台成�
   await button('启用', row).trigger('click')
   await flushPromises()
   expect(table.get('[role="alert"]').text()).toContain('尚未完成可用配置')
-  expect(row.text()).toContain('未配置')
+  expect(row.text()).toContain('未发布')
 
   let finish!: () => void
   const submitting = new Promise<void>(resolve => { finish = resolve })
@@ -349,10 +366,11 @@ it('教师从目录直接启用未配置模型，失败后可重试，后台成�
     ['POST', '/api/v1/teacher/providers/north/beichen/models/enable'],
     ['GET', '/api/v1/teacher/providers/north/beichen'],
     ['GET', '/api/v1/teacher/providers/north/beichen/keys'],
+    ['GET', '/api/v1/teacher/models'],
   ])
   expect(writes).toHaveBeenCalledExactlyOnceWith('/api/v1/teacher/providers/north/beichen/models/enable', { model: 'lab/new-model' })
-  expect(row.text()).toContain('已启用')
-  expect(row.text()).toContain('2.125000000000000000000001×')
+  expect((await diagnosis(row)).get('[data-testid="model-publication"]').text()).toBe('已启用')
+  expect((await diagnosis(row)).text()).toContain('2.125000000000000000000001×')
   expect(row.text()).not.toMatch(/待启用|未配置|openai|chosen/i)
   expect(button('禁用', row).exists()).toBe(true)
 })
@@ -406,6 +424,7 @@ it('教师页自动发现目录里的新模型，等待当前 Key 的报价并�
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
   await enter('teacher', '/teacher/models')
   const table = widget.get('[aria-label="北辰模型目录"]')
+  await showUnavailableModels(table)
   expect(table.text()).not.toContain(discoveredModel)
   const before = request.mock.calls.length
   const update = async (snapshot: TeacherOverview) => {
@@ -419,25 +438,29 @@ it('教师页自动发现目录里的新模型，等待当前 Key 的报价并�
   const forOtherKey = discoveredOverview(null)
   forOtherKey.models = [{ credential_id: 'cheap', model: discoveredModel, mode: 'follow', price_status: 'not_listed' }]
   const pending = await update(forOtherKey)
-  expect(pending.get('[data-testid="price-base-missing"]').text()).toBe('未匹配到官网基础价')
-  expect(pending.findAll('[data-testid="model-price-table"]')).toHaveLength(1)
+  const pendingDiagnosis = await diagnosis(pending)
+  expect(pendingDiagnosis.get('[data-testid="price-base-missing"]').text()).toBe('未匹配到官网基础价')
+  expect(pendingDiagnosis.findAll('[data-testid="model-price-table"]')).toHaveLength(1)
 
   const unlisted = await update(discoveredOverview({ price_status: 'not_listed', price_conditions: null }))
-  expect(unlisted.get('[data-testid="price-missing"]').text()).toContain('缺价')
-  expect(unlisted.get('[data-testid="price-base-missing"]').text()).toBe('未匹配到官网基础价')
+  const unlistedDiagnosis = await diagnosis(unlisted)
+  expect(unlistedDiagnosis.get('[data-testid="price-missing"]').text()).toContain('缺价')
+  expect(unlistedDiagnosis.get('[data-testid="price-base-missing"]').text()).toBe('未匹配到官网基础价')
 
   const price: BeichenPriceConditions = { billing_mode: 'token', input_price: '8e-6', output_price: '0.000016' }
   const confirmed = await update(discoveredOverview({ price_status: 'confirmed', price_conditions_exact: price }))
-  expect(confirmed.get('.current-group-prices').text()).toContain('0.125×')
-  expect(visiblePrices(confirmed)).toEqual([
+  const confirmedDiagnosis = await diagnosis(confirmed)
+  expect(confirmedDiagnosis.get('.current-group-prices').text()).toContain('0.125×')
+  expect(visiblePrices(confirmedDiagnosis)).toEqual([
     ['上游基础价', '8', '16', '未列', '未列', '未列'],
     ['学生实价', '110', '220', '—', '—', '—'],
   ])
   const changed = await update(discoveredOverview({
     price_status: 'confirmed', price_conditions_exact: { ...price, input_price: '0.000012' },
   }, '0.25'))
-  expect(changed.get('.current-group-prices').text()).toContain('0.25×')
-  expect(visiblePrices(changed)).toEqual([
+  const changedDiagnosis = await diagnosis(changed)
+  expect(changedDiagnosis.get('.current-group-prices').text()).toContain('0.25×')
+  expect(visiblePrices(changedDiagnosis)).toEqual([
     ['上游基础价', '12', '16', '未列', '未列', '未列'],
     ['学生实价', '330', '440', '—', '—', '—'],
   ])
@@ -445,6 +468,7 @@ it('教师页自动发现目录里的新模型，等待当前 Key 的报价并�
     Array.from({ length: 4 }, () => [
       ['GET', '/api/v1/teacher/providers/north/beichen'],
       ['GET', '/api/v1/teacher/providers/north/beichen/keys'],
+      ['GET', '/api/v1/teacher/models'],
     ]).flat(),
   )
   expect(writes).not.toHaveBeenCalled()
@@ -457,6 +481,8 @@ it.each([
     '积分/次 · 图像输出 80\n官网原值（单位未知） · 图像输入 0.4', '积分/次 · 图像输出 10'],
 ] as const)('按 %s 的官网单位保留档位入口与结算价', async (billing_mode, fields, standard, actual) => {
   await enter('teacher', '/teacher/models')
+  const catalog = widget.get('[aria-label="北辰模型目录"]')
+  await showUnavailableModels(catalog)
   const data = withVerifiedRate(discoveredOverview({
     price_status: 'confirmed', price_conditions_exact: { billing_mode, ...fields, input_price: '999' },
   }))
@@ -466,7 +492,7 @@ it.each([
   await button('重新读取模型', widget.get('[aria-label="北辰模型目录"]')).trigger('click')
   await flushPromises()
   const row = widget.get('[data-model="' + discoveredModel + '"]')
-  expect(row.findAll('[data-price-row="official"] td').map(cell => cell.text()))
+  expect((await diagnosis(row)).findAll('[data-price-row="official"] td').map(cell => cell.text()))
     .toEqual(['未列', '未列', '未列', '未列', '未列'])
   await button('查看档位', row).trigger('click')
   const details = page().get('[role="dialog"] .condition-prices')

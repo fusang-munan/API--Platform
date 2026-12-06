@@ -33,6 +33,8 @@ type ProtocolCapability struct {
 	Probe                   *ProbeEvidence `json:"probe,omitempty"`
 	upstream                string
 	credentialID            uuid.UUID
+	providerID              uuid.UUID
+	beichen                 bool
 	catalogPending          bool
 	websiteOnly             bool
 	blockState, blockReason string
