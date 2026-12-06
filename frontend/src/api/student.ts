@@ -1,4 +1,5 @@
 import { get, post, request } from './client'
+import { currentCatalogModel } from './modelAvailability'
 import type {
   ApiKey, BeichenStudentOffers, KeyUsage, ModelCatalogCandidate, ModelCatalogPage, Organization, StudentProject,
   StudentProjectUsage, StudentUsage, StudentUsageMetrics, SubmitApiKey,
@@ -14,11 +15,24 @@ export type StudentApplicationProject = StudentProject & {
 export type StudentModelCandidate = ModelCatalogCandidate & {
   school_model_id?: string
   allowed_projects?: StudentAllowedProject[]
-  raw_entry: ModelCatalogCandidate['raw_entry'] & { student_offers?: BeichenStudentOffers }
+  addable?: boolean
+  raw_entry: ModelCatalogCandidate['raw_entry'] & {
+    addable?: boolean
+    credits_per_call?: string
+    student_offers?: BeichenStudentOffers
+  }
 }
 export type StudentModelCatalogPage = Omit<ModelCatalogPage, 'items'> & {
   items: StudentModelCandidate[]
-  directory?: { models: StudentModelCandidate[] }
+  directory?: { models: StudentModelCandidate[]; unavailable_grants?: StudentModelCandidate[] }
+}
+function currentKeyModels<T extends StudentKey>(key: T): T {
+  return {
+    ...key,
+    models: (key.models ?? []).filter(model => model.addable !== false).map(model =>
+      model.addable && !model.student_offers && model.addable_protocols
+        ? { ...model, available_protocols: model.addable_protocols } : model),
+  }
 }
 export type StudentKey = Omit<ApiKey, 'api_key'> & {
   type: 'key'
@@ -138,8 +152,12 @@ export const studentAPI = {
   organizations: (signal?: AbortSignal) => request<Organization[]>('/api/v1/student/organizations', { signal }),
   projects: (org: string, signal?: AbortSignal) =>
     request<StudentApplicationProject[]>(`/api/v1/student/organizations/${encodeURIComponent(org)}/projects`, { signal }),
-  modelCatalog: (query = '', page = 1, pageSize = 20, signal?: AbortSignal) =>
-    request<StudentModelCatalogPage>(`/api/v1/student/model-catalog?${new URLSearchParams({ q: query, page: String(page), page_size: String(pageSize) })}`, { signal }),
+  modelCatalog: async (query = '', page = 1, pageSize = 20, signal?: AbortSignal) => {
+    const response = await request<StudentModelCatalogPage>(`/api/v1/student/model-catalog?${new URLSearchParams({ q: query, page: String(page), page_size: String(pageSize) })}`, { signal })
+    if (!Array.isArray(response.directory?.models)) return response
+    // Older backends can include unpriced and historical models in the plaza.
+    return { ...response, directory: { ...response.directory, models: response.directory.models.filter(currentCatalogModel) } }
+  },
   modelApplications: (limit: number, before?: string, signal?: AbortSignal) => {
     const query = new URLSearchParams({ limit: String(limit) })
     if (before) query.set('before', before)
@@ -158,11 +176,11 @@ export const studentAPI = {
   callReceipt: (requestID: string) => get<StudentCallReceipt>(
     `/api/v1/student/usage/calls/${encodeURIComponent(requestID)}`,
   ),
-  keys: (signal?: AbortSignal) => request<StudentKey[]>('/api/v1/student/api-keys', { signal }),
+  keys: (signal?: AbortSignal) => request<StudentKey[]>('/api/v1/student/api-keys', { signal }).then(rows => rows.map(currentKeyModels)),
   keyReview: (id: string, signal?: AbortSignal) =>
-    request<StudentKey>(`/api/v1/student/api-keys/${encodeURIComponent(id)}/review`, { signal, cache: 'no-store' }),
+    request<StudentKey>(`/api/v1/student/api-keys/${encodeURIComponent(id)}/review`, { signal, cache: 'no-store' }).then(currentKeyModels),
   keyConnection: (id: string, signal?: AbortSignal) =>
-    request<StudentKeyConnection>(`/api/v1/student/api-keys/${encodeURIComponent(id)}`, { signal, cache: 'no-store' }),
+    request<StudentKeyConnection>(`/api/v1/student/api-keys/${encodeURIComponent(id)}`, { signal, cache: 'no-store' }).then(currentKeyModels),
   submit: (body: SubmitApiKey) => post<StudentKey>('/api/v1/student/api-keys', body),
   claim: (id: string) => post<{ api_key: string; key_prefix: string; claimed_at: string }>(`/api/v1/student/api-keys/${id}/claim`),
   regenerate: (id: string) => post<{ api_key: string; key_prefix: string; claimed_at: string }>(`/api/v1/student/api-keys/${id}/regenerate`),

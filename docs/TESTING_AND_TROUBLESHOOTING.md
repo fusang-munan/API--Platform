@@ -800,13 +800,13 @@ go test -p 1 -count=1 ./internal/usage ./internal/beichen ./internal/api/http -r
 
 核对师生报价时，在本机隔离库运行 `go test -p 1 ./internal/catalog ./internal/api/http ./internal/dataplane -run '^TestBeichenStudent(Offer|Price)|^TestBeichenTeacherEnablesDiscoveredModelForStudent$' -count=1 -v`。从教师概览和学生列表、Key 或目录获取 `student_offers`，逐项对照协议、`route_ref`、`quote_version` 与档位。目录首次浏览和带查询的分页响应都验证同样报价。学生看不到教师的逐线路诊断字段。
 
-学生参考价缺失或仅有高档报价时，在教师 `student_offer_routes[]` 的同一条绑定核对发布、派发资格、分组和修订、探活时间与当前价格原因。切换备用线路时，用假的上游请求比对实际派发、`gateway_calls.beichen_dispatch_quote` 及账本实扣。倍率用于复核对应的费率换算，结算使用派发快照及实际用量。
+型号从默认列表消失时，先切「暂不可使用」或打开「诊断信息 → 型号线路与报价诊断」。在教师 `student_offer_routes[]` 的同一条绑定核对 Key 覆盖、分组和修订、派发资格、探活时间及缺价原因。仅官网型号可在「官网目录与差异」核对。短时探活异常时确认是否有独立合格的备用 Key。运行 `go test ./internal/controlplane -run 'Test(ModelListingUsesPublishedKeyCoverageAndCurrentPrice|TeacherModelListHidesPendingAndUnroutedModelsPostgres)' -count=1 -v` 验证。切换备用线路时，用假的上游请求比对实际派发、`gateway_calls.beichen_dispatch_quote` 及账本实扣。倍率用于复核对应的费率换算，结算使用派发快照及实际用量。
 
 运行 `go test ./internal/api/http -run 'TestStudentCatalog(Batch|Bounds)HTTPPostgres' -count=1 -v`。测试记录 PostgreSQL 实际执行的 SQL，比较 1 个匹配和 23 个匹配的第二页，检查排序、候选总数、绑定优先级、协议和探活证据。搜索被拒绝时，检查 `q` 的 128 字符上限、`page` 的 1 至 10000 范围、`page_size` 的 1 至 50 范围及 URL 编码。
 
-「已允许」项目对不上时，读取无搜索词的第一页 `directory.models[].allowed_projects`，按项目 ID 核对授权，按组织 ID 到组织列表查显示名称。响应缺项目字段时先刷新并排查版本。项目候选不全时可在模型申请弹窗重读项目，核对 `can_apply`、`has_mentor` 与 `mentors[]`。白名单按本人 Key 的 `access_active` 和当前可用协议核对，北辰模型需有稳定报价。用 `npm test -- StudentModels StudentKeys` 复现项目读取部分失败、报价缺项、迟到响应和旧链接情形。
+「已允许」项目对不上时，读取无搜索词的第一页 `directory.models[].allowed_projects` 和 `directory.unavailable_grants[]`，按项目 ID 核对授权，按组织 ID 到组织列表查显示名称。响应缺项目字段时先刷新并排查版本。项目候选不全时可在模型申请弹窗重读项目，核对 `can_apply`、`has_mentor` 与 `mentors[]`。白名单按本人 Key 的 `access_active` 和模型的 `addable` 核对。模型价读取出现单项错误时，可从后台日志按 `model_id` 核对隔离后的读失败，再重读默认列表确认其他型号仍可见。
 
-学生三页首屏验收聚焦结论、当前状态和下一步。报价档位、模型申请意见、白名单及单笔调用的 Token 详情默认折叠。使用长模型名、同名项目及空响应，在 375px 和桌面宽度通过键盘检查选项、审批状态、重试与手工连接。开启减少动态效果后检查弹窗四边仍在视口内。对照网络请求核实审核仅调用 `/review`，查看密钥才读取本人连接响应。用占位密钥确认地址中只有一个 `/v1`，密钥只通过请求头发送。
+前端运行 `npm test -- StudentModels StudentKeys BeichenSchoolModels`，验证空或过期报价隐藏申请入口、两端选择同一普通档、缓存读取零价和缺项、教师上游实际价与诊断入口，以及项目读取部分失败和旧链接。模型申请意见、白名单及单笔调用的 Token 详情默认折叠。使用长模型名、同名项目及空响应，在 375px 和桌面宽度通过键盘检查选项、审批状态、重试与手工连接。开启减少动态效果后检查弹窗四边仍在视口内。对照网络请求核实审核仅调用 `/review`，查看密钥才读取本人连接响应。用占位密钥确认地址中只有一个 `/v1`，密钥只通过请求头发送。
 
 ### 教师学生用量
 

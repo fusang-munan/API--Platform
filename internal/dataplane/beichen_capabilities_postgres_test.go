@@ -234,19 +234,8 @@ func TestBeichenCapabilitiesAndGatewayPostgres(t *testing.T) {
 		if err := json.Unmarshal(res.Body.Bytes(), &teacherModels); err != nil {
 			t.Fatal(err)
 		}
-		for _, l := range lines {
-			idx := slices.IndexFunc(teacherModels.Data, func(row controlplane.ModelView) bool {
-				return row.ModelID == l.model && row.CredentialID == l.id.String()
-			})
-			if idx < 0 {
-				t.Fatalf("missing teacher model %s", l.model)
-			}
-			info, cap := teacherModels.Data[idx], readLine(l.model)
-			if info.ResponsesReady != cap.ResponsesReady || !slices.Equal(info.SupportedProtocols, cap.SupportedProtocols) ||
-				info.ResponsesReady != slices.Contains(l.protocols, "openai_responses") ||
-				!slices.Equal(info.AvailableProtocols, cap.AvailableProtocols) {
-				t.Fatalf("teacher model and capabilities disagree: %+v %+v", info, cap)
-			}
+		if len(teacherModels.Data) != 0 {
+			t.Fatalf("unprobed routes remain in diagnostics and gateway policy, outside current teacher models: %+v", teacherModels.Data)
 		}
 		for _, tc := range []struct {
 			path, body, recommended, endpoint string

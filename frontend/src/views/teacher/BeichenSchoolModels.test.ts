@@ -12,6 +12,7 @@ import componentSource from './BeichenSchoolModels.vue?raw'
 const beichenStyleSource = readFileSync('src/styles-beichen.css', 'utf8')
 
 const api = vi.hoisted(() => ({
+  models: vi.fn(),
   beichenOverview: vi.fn(), beichenWebsiteKeys: vi.fn(), refreshBeichenWebsiteKeys: vi.fn(),
   modelUsage: vi.fn(), enableBeichenModelsBatch: vi.fn(), enableBeichenModel: vi.fn(),
   updateModel: vi.fn(), syncBeichen: vi.fn(), setBeichenModelPrice: vi.fn(),
@@ -90,7 +91,7 @@ function pricedLocation(id: number, name: string, rate: string, input: string, o
     ...(priceScope ? { price_scope: priceScope } : {}),
   }
 }
-function view(props: { query?: string; commonIds?: Set<string>; retiredOnly?: boolean } = {}) {
+function mountModelPage(props: { query?: string; commonIds?: Set<string>; retiredOnly?: boolean } = {}) {
   return mount(BeichenSchoolModels, { props: { providerId: 'north', ...props }, global: { stubs } })
 }
 function button(root: Pick<DOMWrapper<Element>, 'findAll'>, label: string) {
@@ -130,7 +131,25 @@ function studentRoute(id: string, overrides: Partial<BeichenStudentRouteDiagnost
   }
 }
 
-function group(root: ReturnType<typeof view>, id: 'available' | 'unavailable') {
+async function view(props?: Parameters<typeof mountModelPage>[0]) {
+  const wrapper = mountModelPage(props)
+  await flushPromises()
+  const available = wrapper.find('button[data-model-group="available"]')
+  const unavailable = wrapper.find('button[data-model-group="unavailable"]')
+  if (available.exists() && unavailable.exists() && /\b0$/.test(available.text()) && !/\b0$/.test(unavailable.text())) {
+    await unavailable.trigger('click')
+  }
+  return wrapper
+}
+
+async function readModelDiagnosis(wrapper: ReturnType<typeof mountModelPage>, row: Pick<DOMWrapper<Element>, 'attributes' | 'findAll'>) {
+  const shown = wrapper.find('[data-diagnostic-model]')
+  if (shown.exists() && shown.attributes('data-diagnostic-model') === row.attributes('data-catalog-key')) return shown
+  await button(row, '型号诊断').trigger('click')
+  return wrapper.get('[data-diagnostic-model]')
+}
+
+function group(root: ReturnType<typeof mountModelPage>, id: 'available' | 'unavailable') {
   return root.get('button[data-model-group="' + id + '"]')
 }
 const responsesAvailable = {
@@ -288,6 +307,52 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers() })
 
 describe('北辰模型管理', () => {
+  it('默认只读取后端判定可用型号，详情显示上游价，线路另有诊断入口', async () => {
+    const route = studentRoute('key-lab/ready')
+    const data = overview([
+      { model: 'lab/ready', active: true, catalog: {
+        school_model_id: 'ready', catalog_state: 'key_listed',
+        bound_routes: [boundRoute('lab/ready', route.credential_id, 2)], student_offer_routes: [route],
+      } },
+      { model: 'lab/unpriced', active: true, catalog: { school_model_id: 'unpriced',
+        student_offer_routes: [studentRoute('unpriced')], catalog_state: 'key_listed' } },
+      { model: 'lab/website', catalog: { catalog_state: 'website_only' } },
+    ])
+    data.models![0].upstream_rates = { input: '12500', output: '80000', cache_read: '0', cache_write: null }
+    api.beichenOverview.mockResolvedValue(data)
+    api.models.mockResolvedValue([{
+      provider_id: 'north', school_model_id: 'ready', model_id: 'lab/ready', addable: true,
+      student_offers: { model_id: 'lab/ready', scope: 'school_reference', status: 'stable',
+        recommended_protocol: route.protocol, quotes: [route.quote!] },
+    }])
+    const wrapper = mountModelPage()
+    await flushPromises()
+    const row = wrapper.get('[data-model="lab/ready"]')
+    expect(wrapper.findAll('.model-table [data-model]')).toHaveLength(1)
+    expect(row.get('[data-testid="student-reference"]').text()).toContain('输入 2.123456 · 输出 8 · 缓存命中 0')
+    const detail = row.get('.model-row-details')
+    expect(detail.get('summary').text()).toBe('上游实际价格')
+    expect(detail.findAll('dd').map(cell => cell.text())).toEqual(['1.25', '8', '—', '—', '0'])
+    expect(detail.text()).not.toContain('线路与目录')
+    await button(row, '型号诊断').trigger('click')
+    expect(wrapper.get('[data-diagnostic-model="ready"]').text()).toContain('线路与目录')
+    await group(wrapper, 'unavailable').trigger('click')
+    expect(wrapper.findAll('.model-table [data-model]').map(card => card.attributes('data-model'))).toEqual(['lab/unpriced'])
+  })
+
+  it('单个型号造成概览读取失败时，仍展示成功读到的学校参考价', async () => {
+    const route = studentRoute('key-live')
+    api.beichenOverview.mockRejectedValue(new APIError('read failed', 503))
+    api.models.mockResolvedValue([{
+      provider_id: 'north', school_model_id: 'live', model_id: 'lab/live', status: 'active', addable: true,
+      student_offers: { model_id: 'lab/live', scope: 'school_reference', status: 'stable', quotes: [route.quote!] },
+    }])
+    const wrapper = mountModelPage()
+    await flushPromises()
+    expect(wrapper.get('[data-model="lab/live"] [data-testid="student-reference"]').text()).toContain('缓存命中 0')
+    expect(wrapper.get('[data-model="lab/live"] .model-row-details').text()).toContain('实际价格待核对')
+  })
+
   it('两组互斥，按校内 ID 合并，稳定性与学生价取同一条发布线路', async () => {
     const healthyNoPrice = studentRoute('healthy-no-price', { quote: undefined, stable: false, reason_codes: ['price_missing'] })
     const pricedDegraded = studentRoute('priced-degraded', { probe_state: 'failed', stable: false, reason_codes: ['probe_degraded'] })
@@ -319,7 +384,7 @@ describe('北辰模型管理', () => {
     data.model_catalog![3].student_offers = { model_id: 'lab/crossed', scope: 'school_reference', status: 'stable', quotes: [pricedDegraded.quote!] }
     data.credentials = [{ credential_id: 'manual-key', label: '手动价渠道' }, { credential_id: 'anthropic-key', label: 'Anthropic 备用' }]
     api.beichenOverview.mockResolvedValue(data)
-    const wrapper = view()
+    const wrapper = mountModelPage()
     await flushPromises()
 
     expect(group(wrapper, 'available').text()).toMatch(/^可使用\s*2$/)
@@ -378,7 +443,7 @@ describe('北辰模型管理', () => {
     data.credentials = [{ credential_id: 'key-primary', label: '主线路' }, { credential_id: 'key-backup', label: '备用线路' }]
     api.beichenOverview.mockResolvedValue(data)
     api.beichenWebsiteKeys.mockResolvedValue(inventory)
-    const wrapper = view()
+    const wrapper = mountModelPage()
     await flushPromises()
 
     expect(group(wrapper, 'available').text()).toMatch(/1$/)
@@ -398,7 +463,7 @@ describe('北辰模型管理', () => {
     api.beichenOverview.mockResolvedValue(data)
     api.beichenWebsiteKeys.mockResolvedValueOnce(saved).mockRejectedValueOnce(new Error('清单暂时不可读'))
       .mockResolvedValueOnce({ ...saved, keys: [] })
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const diagnostic = wrapper.get('.model-diagnostics')
     expect(diagnostic.get('summary').text()).toBe('诊断信息')
@@ -434,7 +499,7 @@ describe('北辰模型管理', () => {
     api.beichenWebsiteKeys.mockResolvedValue(websiteKeys(
       { credential_id: null, group_id: 31, group_name: 'Gemini', rate: '1', match_status: 'unmatched' },
     ))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     expect(wrapper.get('[data-testid="catalog-summary"]').text()).toContain('Key 实际发现 0 个 · 启用 Key 3 把')
 
@@ -455,7 +520,7 @@ describe('北辰模型管理', () => {
       { model: 'lab/website', catalog_state: 'website_only', credential_ids: [] },
     )
     api.beichenOverview.mockResolvedValue(data)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const names = () => wrapper.findAll('.model-table > tbody > tr').map(row => row.attributes('data-model'))
     expect(names()).toEqual(['lab/pending', 'lab/gap'])
@@ -466,7 +531,7 @@ describe('北辰模型管理', () => {
     expect(batch.text()).not.toContain('gemini')
     await button(batch, '取消').trigger('click')
 
-    expect(wrapper.get('.binding-issue-row').text()).toContain(issue.message)
+    expect((await readModelDiagnosis(wrapper, wrapper.get('.binding-issue-row'))).text()).toContain(issue.message)
     await group(wrapper, 'available').trigger('click')
     expect(names()).toEqual([])
     await group(wrapper, 'unavailable').trigger('click')
@@ -511,17 +576,18 @@ describe('北辰模型管理', () => {
       { credential_id: 'CC1', group_id: 24, group_name: null, rate: '1' },
       { credential_id: null, group_id: 5, group_name: null, rate: '1', match_status: 'unmatched' },
     ))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
+    expect(wrapper.get('.model-diagnostics').attributes('open')).toBeUndefined()
     for (const [index, model] of names.entries()) {
       const row = wrapper.get('[data-model="' + model + '"]')
-      expect(row.get('.model-state-summary').text()).toContain('Key 覆盖 1/1 · 已发布线路 ' + (index < 4 ? 2 : 1))
-      expect(row.find('[data-testid="group-mismatch"]').exists()).toBe(false)
-      expect(row.get('details').text()).toContain((index < 4 ? 'G3' : 'GM1') + ' Key 目录有')
-      expect(row.find('details [data-testid="key-catalog-gap"]').exists()).toBe(false)
+      const rowDiagnosis1 = await readModelDiagnosis(wrapper, row)
+      expect(rowDiagnosis1.get('.model-state-summary').text()).toContain('Key 覆盖 1/1 · 已发布线路 ' + (index < 4 ? 2 : 1))
+      expect(rowDiagnosis1.find('[data-testid="group-mismatch"]').exists()).toBe(false)
+      expect(rowDiagnosis1.text()).toContain((index < 4 ? 'G3' : 'GM1') + ' Key 目录有')
+      expect(rowDiagnosis1.find('[data-testid="key-catalog-gap"]').exists()).toBe(false)
     }
     expect(wrapper.get('[data-testid="catalog-summary"]').text()).toContain('报价覆盖 8 / 8')
-    expect(wrapper.get('.model-diagnostics').attributes('open')).toBeUndefined()
     expect(wrapper.get('[aria-label="官网 Key 清单"]').text()).toContain('未匹配校内 Key（官网仍启用）')
     expect(wrapper.get('[aria-label="官网 Key 清单"]').text()).not.toContain('待刷新')
     await group(wrapper, 'available').trigger('click')
@@ -543,39 +609,41 @@ describe('北辰模型管理', () => {
       { ...data.models![0], credential_id: 'candidate', school_rates: { input: '990000000', output: '990000000', cache_read: null, cache_write: null } },
     ]
     api.beichenOverview.mockResolvedValue(data)
-    const wrapper = view({ query: alias })
+    const wrapper = await view({ query: alias })
     await flushPromises()
     const row = wrapper.get('[data-model="' + model + '"]')
-    expect(row.get('.model-state-summary').text()).toContain('Key 覆盖 1/2 · 已发布线路 1')
-    expect(row.get('.current-group-prices').text()).toContain('当前 Key 分组 24')
-    expect(currentGroupAmounts(row, 'input')[1]).toBe('11')
+    const rowDiagnosis2 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis2.get('.model-state-summary').text()).toContain('Key 覆盖 1/2 · 已发布线路 1')
+    expect(rowDiagnosis2.get('.current-group-prices').text()).toContain('当前 Key 分组 24')
+    expect(currentGroupAmounts(rowDiagnosis2, 'input')[1]).toBe('11')
     await group(wrapper, 'available').trigger('click')
     expect(wrapper.findAll('[data-model]')).toHaveLength(0)
     await group(wrapper, 'unavailable').trigger('click')
-    expect(wrapper.get('[data-model="' + model + '"]').text()).toContain('部分线路待核对')
+    expect((await readModelDiagnosis(wrapper, wrapper.get('[data-model="' + model + '"]'))).text()).toContain('部分线路待核对')
   })
 
   it('八个已发布型号共用核验后的条件价，主表五项与档位详情一致', async () => {
     const { data, inventory } = routedConditionalQuotes()
     api.beichenOverview.mockResolvedValue(data)
     api.beichenWebsiteKeys.mockResolvedValue(inventory)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     expect(wrapper.get('[data-testid="catalog-summary"]').text()).toContain('报价覆盖 8 / 8')
     for (const [model, channel, , expected] of conditionalQuoteCases) {
       const row = wrapper.get(`[data-model="${model}"]`)
-      const prices = row.findAll('[data-price-row="student"] td').map(cell => cell.text())
+      const rowDiagnosis3 = await readModelDiagnosis(wrapper, row)
+      const prices = rowDiagnosis3.findAll('[data-price-row="student"] td').map(cell => cell.text())
       expect(prices).toEqual(expected)
-      expect(row.get('[data-testid="selected-route-price"]').text()).toMatch(
+      expect(rowDiagnosis3.get('[data-testid="selected-route-price"]').text()).toMatch(
         new RegExp(`^首选线路 ${channel} · (Anthropic Messages|OpenAI Chat Completions|Chat Completions|OpenAI Responses) · 条件价$`))
-      expect(row.find('[data-testid="price-missing"]').exists()).toBe(false)
+      expect(rowDiagnosis3.find('[data-testid="price-missing"]').exists()).toBe(false)
       await button(row, '查看档位').trigger('click')
       const dialog = wrapper.get(`[aria-label="${model} · 计价档位"]`)
       const [base, high] = dialog.findAll('[data-testid="conditional-tier"]')
       expect(base.findAll('[data-student-price]').map(cell => cell.text())).toEqual(prices)
       if (model === 'gpt-6-astra') {
-        expect(row.get('[data-testid="price-tier-note"]').text()).toBe('基础档 · 达 500,000 Token 按高档')
+        expect((await readModelDiagnosis(wrapper, row)).get('[data-testid="price-tier-note"]').text()).toBe('基础档 · 达 500,000 Token 按高档')
         expect(high.get('h4').text()).toBe('输入 Token ≥ 500,000')
         expect(high.findAll('[data-student-price]').map(cell => cell.text())).toEqual(['440', '2200', '550', '—', '44'])
       }
@@ -597,11 +665,11 @@ describe('北辰模型管理', () => {
     data.credentials = [{ credential_id: 'G3', label: 'G3', status: 'active' }]
     api.beichenOverview.mockResolvedValue(data)
     api.beichenWebsiteKeys.mockResolvedValue(inventory)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const row = wrapper.get('[data-model="gpt-6.1-sol"]')
-    expect(currentGroupAmounts(row, 'cache5m')).toEqual(['2.5', '55'])
+    expect(currentGroupAmounts(await readModelDiagnosis(wrapper, row), 'cache5m')).toEqual(['2.5', '55'])
     const diagnostics = wrapper.get('.model-diagnostics')
     expect(diagnostics.get('summary').text()).toContain('项待核对')
     const issues = diagnostics.get('[aria-label="待核对项目"]')
@@ -641,12 +709,13 @@ describe('北辰模型管理', () => {
     api.beichenWebsiteKeys.mockResolvedValue(websiteKeys({
       credential_id: key, group_id: 10, group_name: 'G3', rate: '0.2', observed_at: keyObservedAt,
     }))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const row = wrapper.get(`[data-catalog-key="${model}"]`)
-    expect(row.findAll('[data-price-row="student"] td').map(cell => cell.text())).toEqual(['—', '—', '—', '—', '—'])
-    expect(row.get('[data-testid="price-tier-note"]').text()).toBe('仅高档 · 500,000 Token 起')
+    const rowDiagnosis4 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis4.findAll('[data-price-row="student"] td').map(cell => cell.text())).toEqual(['—', '—', '—', '—', '—'])
+    expect(rowDiagnosis4.get('[data-testid="price-tier-note"]').text()).toBe('仅高档 · 500,000 Token 起')
     await button(row, '查看档位').trigger('click')
     const dialog = wrapper.get(`[aria-label="${model} · 计价档位"]`)
     const bands = dialog.findAll('[data-testid="conditional-tier"]')
@@ -696,7 +765,7 @@ describe('北辰模型管理', () => {
       }],
       students: [],
     })
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const rowA = wrapper.get(`[data-catalog-key="${first.id}"]`)
@@ -736,7 +805,7 @@ describe('北辰模型管理', () => {
       keys: [],
       students: [],
     })
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     for (const alias of ['alias-a', 'alias-b']) {
       const row = wrapper.get(`[data-catalog-key="${alias}"] .model-usage`)
@@ -773,7 +842,7 @@ describe('北辰模型管理', () => {
       }],
       students: [],
     })
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     for (const alias of ['terra-a', 'terra-b']) {
@@ -813,7 +882,7 @@ describe('北辰模型管理', () => {
       model_catalog: [catalogEntry(first), catalogEntry(second)],
     })
     api.modelUsage.mockResolvedValue({ ...usage(), models: [withUUID], keys: [], students: [] })
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     expect(wrapper.get(`[data-catalog-key="${first.id}"] .model-usage`).text()).toContain('1.6844212 积分')
@@ -845,23 +914,25 @@ describe('北辰模型管理', () => {
     api.beichenWebsiteKeys.mockResolvedValue(websiteKeys({
       credential_id: key, group_id: 16, group_name: 'CC1', rate: '0.6', observed_at: keyObservedAt,
     }))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const row = wrapper.get(`[data-catalog-key="${model}"]`)
-    expect(currentGroupAmounts(row, 'input')).toEqual(['99', '264'])
-    expect(currentGroupAmounts(row, 'output')).toEqual(['199', '1320'])
-    expect(row.get('.current-group-prices [data-testid="derived-reference"]').text())
+    const rowDiagnosis5 = await readModelDiagnosis(wrapper, row)
+    expect(currentGroupAmounts(rowDiagnosis5, 'input')).toEqual(['99', '264'])
+    expect(currentGroupAmounts(rowDiagnosis5, 'output')).toEqual(['199', '1320'])
+    expect(rowDiagnosis5.get('.current-group-prices [data-testid="derived-reference"]').text())
       .toContain('官网目录参考学生价（积分 / 1M）：输入 6534 · 输出 13134')
 
     wrapper.unmount()
     data.datasets = []
     api.beichenOverview.mockResolvedValue(data)
-    const withoutRate = view()
+    const withoutRate = await view()
     await flushPromises()
     const fixed = withoutRate.get(`[data-catalog-key="${model}"]`)
-    expect(currentGroupAmounts(fixed, 'input')).toEqual(['99', '264'])
-    expect(currentGroupAmounts(fixed, 'output')).toEqual(['199', '1320'])
+    const fixedDiagnosis6 = await readModelDiagnosis(wrapper, fixed)
+    expect(currentGroupAmounts(fixedDiagnosis6, 'input')).toEqual(['99', '264'])
+    expect(currentGroupAmounts(fixedDiagnosis6, 'output')).toEqual(['199', '1320'])
   })
 
   it('旧价格响应无法证明同 Key 与同上游时不把公共目录学生价当线路价', async () => {
@@ -878,11 +949,12 @@ describe('北辰模型管理', () => {
     api.beichenWebsiteKeys.mockResolvedValue(websiteKeys({
       credential_id: 'key-' + model, group_id: 16, group_name: 'CC1', rate: '0.6', observed_at: keyObservedAt,
     }))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const row = wrapper.get(`[data-catalog-key="${model}"]`)
-    expect(currentGroupAmounts(row, 'input')).toEqual(['99', '—'])
-    expect(row.get('.current-group-prices [data-testid="derived-reference"]').text())
+    const rowDiagnosis7 = await readModelDiagnosis(wrapper, row)
+    expect(currentGroupAmounts(rowDiagnosis7, 'input')).toEqual(['99', '—'])
+    expect(rowDiagnosis7.get('.current-group-prices [data-testid="derived-reference"]').text())
       .toContain('官网目录参考学生价（积分 / 1M）：输入 6534 · 输出 13134')
   })
 
@@ -902,14 +974,15 @@ describe('北辰模型管理', () => {
     api.beichenWebsiteKeys.mockResolvedValue(websiteKeys({
       credential_id: key, group_id: 16, group_name: '测试分组', rate: '0.5', observed_at: keyObservedAt,
     }))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const row = wrapper.get(`[data-model="${model}"]`)
-    expect(row.get('[data-testid="price-base-missing"]').text()).toBe('未匹配到官网基础价')
-    expect(row.get('[data-testid="group-prices"]').attributes('data-price-source')).toBe('website')
-    expect(row.findAll('[data-price-row="student"] td').map(cell => cell.text())).toEqual(['55', '0', '—', '—', '—'])
-    expect(row.find('[data-testid="student-price-status"]').exists()).toBe(false)
+    const rowDiagnosis8 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis8.get('[data-testid="price-base-missing"]').text()).toBe('未匹配到官网基础价')
+    expect(rowDiagnosis8.get('[data-testid="group-prices"]').attributes('data-price-source')).toBe('website')
+    expect(rowDiagnosis8.findAll('[data-price-row="student"] td').map(cell => cell.text())).toEqual(['55', '0', '—', '—', '—'])
+    expect(rowDiagnosis8.find('[data-testid="student-price-status"]').exists()).toBe(false)
   })
 
   it.each([
@@ -948,12 +1021,12 @@ describe('北辰模型管理', () => {
     }
     api.beichenOverview.mockResolvedValue(data)
     api.beichenWebsiteKeys.mockResolvedValue(inventory)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const row = wrapper.get(`[data-model="${entry.model}"]`)
-    expect(row.findAll('[data-price-row="student"] td').map(cell => cell.text())).toEqual(['—', '—', '—', '—', '—'])
-    const detail = row.find('.price-link')
-    if (detail.exists()) {
+    expect((await readModelDiagnosis(wrapper, row)).findAll('[data-price-row="student"] td').map(cell => cell.text())).toEqual(['—', '—', '—', '—', '—'])
+    const detail = row.findAll('button').find(button => button.text() === '查看档位')
+    if (detail) {
       await detail.trigger('click')
       expect(wrapper.find('[data-testid="conditional-tier"]').exists()).toBe(false)
       expect(wrapper.get('[role="dialog"]').text()).not.toContain('264 积分')
@@ -974,15 +1047,16 @@ describe('北辰模型管理', () => {
     entry.website_locations!.unshift(pricedLocation(10, 'G3', '0.20', '0.00005', '0.00025'))
     api.beichenOverview.mockResolvedValue(data)
     api.beichenWebsiteKeys.mockResolvedValue(inventory)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const row = wrapper.get(`[data-model="${entry.model}"]`)
     expect(wrapper.get('[data-testid="catalog-summary"]').text()).toContain('报价覆盖 1 / 1')
-    expect(row.find('[data-testid="price-missing"]').exists()).toBe(false)
-    expect(row.get('[data-testid="selected-route-price"]').text()).toBe('首选线路 G3 · Anthropic Messages · 缺报价')
-    expect(row.get('[data-testid="backup-route-price"]').text()).toBe('备用报价 CC1 · Anthropic Messages · 条件价')
-    expect(row.get('[aria-label="实际绑定线路"]').text()).toContain('条件价 · 报价已覆盖')
-    expect(row.get('[data-price-row="student"] [data-price="input"]').text()).toBe('264')
+    const rowDiagnosis9 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis9.find('[data-testid="price-missing"]').exists()).toBe(false)
+    expect(rowDiagnosis9.get('[data-testid="selected-route-price"]').text()).toBe('首选线路 G3 · Anthropic Messages · 缺报价')
+    expect(rowDiagnosis9.get('[data-testid="backup-route-price"]').text()).toBe('备用报价 CC1 · Anthropic Messages · 条件价')
+    expect(rowDiagnosis9.get('[aria-label="实际绑定线路"]').text()).toContain('条件价 · 报价已覆盖')
+    expect(rowDiagnosis9.get('[data-price-row="student"] [data-price="input"]').text()).toBe('264')
     await button(row, '查看档位').trigger('click')
     const detail = wrapper.get('[role="dialog"] .condition-quote')
     expect(detail.get('h3').text()).toContain('CC1')
@@ -1000,14 +1074,15 @@ describe('北辰模型管理', () => {
     entry.website_locations!.unshift(pricedLocation(10, 'G3', '0.20', '0.00005', '0.00025'))
     api.beichenOverview.mockResolvedValue(data)
     api.beichenWebsiteKeys.mockResolvedValue(inventory)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const row = wrapper.get(`[data-model="${entry.model}"]`)
     expect(group(wrapper, 'available').text()).toMatch(/0$/)
-    expect(row.get('[data-testid="selected-route-price"]').text()).toBe('首选线路 G3 · OpenAI Responses · 缺报价')
-    expect(row.find('[data-testid="backup-route-price"]').exists()).toBe(false)
-    expect(row.get('[aria-label="实际绑定线路"]').text()).toContain('条件价 · 报价已覆盖')
-    expect(row.get('[data-price-row="student"] [data-price="input"]').text()).toBe('—')
+    const rowDiagnosis10 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis10.get('[data-testid="selected-route-price"]').text()).toBe('首选线路 G3 · OpenAI Responses · 缺报价')
+    expect(rowDiagnosis10.find('[data-testid="backup-route-price"]').exists()).toBe(false)
+    expect(rowDiagnosis10.get('[aria-label="实际绑定线路"]').text()).toContain('条件价 · 报价已覆盖')
+    expect(rowDiagnosis10.get('[data-price-row="student"] [data-price="input"]').text()).toBe('—')
   })
 
   it('已发布线路已有固定费率时仍以后台费率为准', async () => {
@@ -1018,9 +1093,10 @@ describe('北辰模型管理', () => {
     data.model_catalog![0].bound_routes![0].price_state = 'manual'
     api.beichenOverview.mockResolvedValue(data)
     api.beichenWebsiteKeys.mockResolvedValue(inventory)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
-    expect(wrapper.findAll('[data-price-row="student"] td').map(cell => cell.text())).toEqual(['77', '88', '0', '0', '—'])
+    const diagnostic = await readModelDiagnosis(wrapper, wrapper.get('.model-table [data-model]'))
+    expect(diagnostic.findAll('[data-price-row="student"] td').map(cell => cell.text())).toEqual(['77', '88', '0', '0', '—'])
   })
 
   it('刷新后的作废模型退出已打开的定价和批量预览', async () => {
@@ -1029,7 +1105,7 @@ describe('北辰模型管理', () => {
     const historical = overview([])
     historical.model_catalog!.push({ model, retired: true, school_status: 'active', credential_ids: [] })
     api.beichenOverview.mockResolvedValue(listed)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     await wrapper.get(`[aria-label="定价 ${model}"]`).trigger('click')
     await flushPromises()
@@ -1102,27 +1178,29 @@ describe('北辰模型管理', () => {
       { credential_id: 'key-' + claude, group_id: 16, group_name: 'Claude 分组', rate: '0.6', observed_at: observedAt },
       { credential_id: 'key-' + gpt, group_id: 11, group_name: 'GPT 分组', rate: '0.2', observed_at: observedAt },
     ))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const claudeRow = wrapper.get('[data-model="' + claude + '"]')
-    expect(claudeRow.findAll('.current-group-prices table')).toHaveLength(1)
-    expect(claudeRow.findAll('[data-price-source="none"]')).toHaveLength(1)
-    expect(claudeRow.find('[data-price-source="derived"]').exists()).toBe(false)
-    expect(claudeRow.get('.current-group-prices time').attributes('datetime')).toBe(observedAt)
-    expect(currentGroupAmounts(claudeRow, 'input')).toEqual(['3', '—'])
-    expect(currentGroupAmounts(claudeRow, 'cache1h')).toEqual(['未列', '—'])
+    const claudeRowDiagnosis11 = await readModelDiagnosis(wrapper, claudeRow)
+    expect(claudeRowDiagnosis11.findAll('.current-group-prices table')).toHaveLength(1)
+    expect(claudeRowDiagnosis11.findAll('[data-price-source="none"]')).toHaveLength(1)
+    expect(claudeRowDiagnosis11.find('[data-price-source="derived"]').exists()).toBe(false)
+    expect(claudeRowDiagnosis11.get('.current-group-prices time').attributes('datetime')).toBe(observedAt)
+    expect(currentGroupAmounts(claudeRowDiagnosis11, 'input')).toEqual(['3', '—'])
+    expect(currentGroupAmounts(claudeRowDiagnosis11, 'cache1h')).toEqual(['未列', '—'])
 
     const gptRow = wrapper.get('[data-model="' + gpt + '"]')
-    expect(gptRow.findAll('.current-group-prices table')).toHaveLength(1)
-    expect(currentGroupAmounts(gptRow, 'cache5m')).toEqual(['10', '—'])
-    expect(currentGroupAmounts(gptRow, 'cache1h')).toEqual(['12', '—'])
-    expect(currentGroupAmounts(gptRow, 'cache_read')).toEqual(['0.4', '—'])
-    expect(gptRow.get('[data-testid="price-missing"]').text()).toBe('缺价')
+    const gptRowDiagnosis12 = await readModelDiagnosis(wrapper, gptRow)
+    expect(gptRowDiagnosis12.findAll('.current-group-prices table')).toHaveLength(1)
+    expect(currentGroupAmounts(gptRowDiagnosis12, 'cache5m')).toEqual(['10', '—'])
+    expect(currentGroupAmounts(gptRowDiagnosis12, 'cache1h')).toEqual(['12', '—'])
+    expect(currentGroupAmounts(gptRowDiagnosis12, 'cache_read')).toEqual(['0.4', '—'])
+    expect(gptRowDiagnosis12.get('[data-testid="price-missing"]').text()).toBe('缺价')
     expect(wrapper.get('.model-toolbar').text()).not.toContain('学校系数')
     expect(wrapper.text()).not.toContain('当前 Key 报价待核对')
 
-    expect(gptRow.findAll('.current-group-prices table')).toHaveLength(1)
+    expect((await readModelDiagnosis(wrapper, gptRow)).findAll('.current-group-prices table')).toHaveLength(1)
     expect(gptRow.find('.other-groups').exists()).toBe(false)
     expect(gptRow.findAll('.group-price-summary')).toHaveLength(0)
     expect(gptRow.text()).not.toContain('0.15×')
@@ -1216,7 +1294,7 @@ describe('北辰模型管理', () => {
       { credential_id: 'key-gpt', group_id: 11, group_name: 'GPT 分组', rate: '0.2', observed_at: '2026-11-21T12:00:00Z' },
       { credential_id: 'key-cn', group_id: 20, group_name: '国模分组', rate: '1', observed_at: '2026-11-21T12:00:00Z' },
     ))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const rows = wrapper.findAll('.model-table > tbody > tr')
@@ -1225,27 +1303,31 @@ describe('北辰模型管理', () => {
     expect(wrapper.get('[aria-label="官网目录"]').text()).toContain('claude-fable-5')
     expect(wrapper.get('[data-testid="catalog-summary"]').text()).toContain('Key 实际发现 10 个')
     expect(wrapper.text()).not.toContain('[CC1]Claudecode-kiro-015 · 0.15×')
-    for (const price of wrapper.findAll('.current-group-prices')) expect(price.text()).not.toContain('0.15×')
     expect(wrapper.find('.other-groups').exists()).toBe(false)
-    expect(wrapper.findAll('[data-testid="model-price-table"]')).toHaveLength(10)
+    expect(wrapper.findAll('.model-table [data-testid="model-price-table"]')).toHaveLength(0)
     for (const row of rows.filter(row => row.attributes('data-model') !== 'claude-opus-5-legacy')) {
-      expect(row.findAll('[data-testid="model-price-table"]')).toHaveLength(1)
-      expect(row.findAll('[data-testid="model-price-table"] thead th')).toHaveLength(6)
-      expect(row.findAll('[data-testid="model-price-table"] tbody [data-price-row]')).toHaveLength(2)
+      const quote = (await readModelDiagnosis(wrapper, row)).get('[data-testid="model-price-table"]')
+      expect(quote.findAll('thead th')).toHaveLength(6)
+      expect(quote.findAll('tbody [data-price-row]')).toHaveLength(2)
+      expect(quote.text()).not.toContain('0.15×')
     }
     const opus = wrapper.get('[data-model="claude-opus-5-5"]')
-    expect(currentGroupAmounts(opus, 'input')).toEqual(['4', '110'])
-    expect(currentGroupAmounts(opus, 'output')).toEqual(['20', '220'])
-    expect(opus.get('[data-testid="price-basis"]').text()).toBe('基础价来自 CC1 同名模型；当前 Key 分组 16 的倍率为 0.60×')
+    const opusDiagnosis13 = await readModelDiagnosis(wrapper, opus)
+    expect(currentGroupAmounts(opusDiagnosis13, 'input')).toEqual(['4', '110'])
+    expect(currentGroupAmounts(opusDiagnosis13, 'output')).toEqual(['20', '220'])
+    expect(opusDiagnosis13.get('[data-testid="price-basis"]').text()).toBe('基础价来自 CC1 同名模型；当前 Key 分组 16 的倍率为 0.60×')
     const sonnet = wrapper.get('[data-model="claude-sonnet-5-5"]')
-    expect(currentGroupAmounts(sonnet, 'input')).toEqual(['2', '110'])
-    expect(currentGroupAmounts(sonnet, 'output')).toEqual(['10', '220'])
+    const sonnetDiagnosis14 = await readModelDiagnosis(wrapper, sonnet)
+    expect(currentGroupAmounts(sonnetDiagnosis14, 'input')).toEqual(['2', '110'])
+    expect(currentGroupAmounts(sonnetDiagnosis14, 'output')).toEqual(['10', '220'])
     const gpt = wrapper.get('[data-model="gpt-6.2-astra"]')
-    expect(currentGroupAmounts(gpt, 'input')).toEqual(['8', '110'])
-    expect(currentGroupAmounts(gpt, 'output')).toEqual(['40', '220'])
+    const gptDiagnosis15 = await readModelDiagnosis(wrapper, gpt)
+    expect(currentGroupAmounts(gptDiagnosis15, 'input')).toEqual(['8', '110'])
+    expect(currentGroupAmounts(gptDiagnosis15, 'output')).toEqual(['40', '220'])
     const domestic = wrapper.get('[data-model="glm-5.3"]')
-    expect(currentGroupAmounts(domestic, 'input')).toEqual(['0.16', '110'])
-    expect(currentGroupAmounts(domestic, 'output')).toEqual(['0.64', '220'])
+    const domesticDiagnosis16 = await readModelDiagnosis(wrapper, domestic)
+    expect(currentGroupAmounts(domesticDiagnosis16, 'input')).toEqual(['0.16', '110'])
+    expect(currentGroupAmounts(domesticDiagnosis16, 'output')).toEqual(['0.64', '220'])
 
     expect(wrapper.get('[data-model="claude-opus-5-legacy"] [data-testid="model-group"]').text()).toBe('暂不可使用')
     await wrapper.setProps({ query: 'claude-opus-5-legacy' })
@@ -1276,14 +1358,15 @@ describe('北辰模型管理', () => {
     api.beichenWebsiteKeys.mockResolvedValue(websiteKeys({
       credential_id: 'key-gpt', group_id: 10, group_name: 'GPT 分组', rate: '0.24', observed_at: '2026-11-21T12:00:00Z',
     }))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const row = wrapper.get('[data-model="' + model + '"]')
-    expect(row.get('.group-prices-head strong').text()).toBe('当前 Key 分组 10 · 生效 0.20×')
-    expect(row.get('[data-testid="rate-note"]').text()).toBe('分组 0.24× / 账号 0.20×')
-    expect(currentGroupAmounts(row, 'input')).toEqual(['8', '176'])
-    expect(currentGroupAmounts(row, 'output')).toEqual(['40', '880'])
+    const rowDiagnosis17 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis17.get('.group-prices-head strong').text()).toBe('当前 Key 分组 10 · 生效 0.20×')
+    expect(rowDiagnosis17.get('[data-testid="rate-note"]').text()).toBe('分组 0.24× / 账号 0.20×')
+    expect(currentGroupAmounts(rowDiagnosis17, 'input')).toEqual(['8', '176'])
+    expect(currentGroupAmounts(rowDiagnosis17, 'output')).toEqual(['40', '880'])
   })
 
   it('在模型报价中区分分组权限、分组不存在、官方缺价和历史反推', async () => {
@@ -1331,25 +1414,29 @@ describe('北辰模型管理', () => {
       { credential_id: 'key-lab/no-price', group_id: 17, group_name: '分组 17', rate: '0.5', observed_at: '2026-11-21T12:10:00Z' },
       { credential_id: 'key-' + claude, group_id: 16, group_name: '分组 16', rate: '0.6', observed_at: '2026-11-21T12:10:00Z' },
     ))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const geminiRow = wrapper.get(`[data-model="${gemini}"]`)
-    expect(geminiRow.get('[data-testid="group-denied"]').text()).toBe('分组无权限 · 分组 5')
-    expect(geminiRow.get('[data-testid="protocol-missing"]').text()).toBe('缺协议')
-    expect(currentGroupAmounts(geminiRow, 'input')).toEqual(['1', '—'])
+    const geminiRowDiagnosis18 = await readModelDiagnosis(wrapper, geminiRow)
+    expect(geminiRowDiagnosis18.get('[data-testid="group-denied"]').text()).toBe('分组无权限 · 分组 5')
+    expect(geminiRowDiagnosis18.get('[data-testid="protocol-missing"]').text()).toBe('缺协议')
+    expect(currentGroupAmounts(geminiRowDiagnosis18, 'input')).toEqual(['1', '—'])
     expect(wrapper.text()).not.toContain('价格同步失败')
     const noGroup = wrapper.get('[data-model="lab/no-group"]')
-    expect(noGroup.get('[data-testid="group-mismatch"]').attributes('title')).toBe('Key 分组不存在')
-    expect(noGroup.get('[data-testid="current-group-missing"]').text()).toBe('当前 Key 分组未匹配')
+    const noGroupDiagnosis19 = await readModelDiagnosis(wrapper, noGroup)
+    expect(noGroupDiagnosis19.get('[data-testid="group-mismatch"]').attributes('title')).toBe('Key 分组不存在')
+    expect(noGroupDiagnosis19.get('[data-testid="current-group-missing"]').text()).toBe('当前 Key 分组未匹配')
     const noPrice = wrapper.get('[data-model="lab/no-price"]')
-    expect(noPrice.get('[data-testid="price-missing"]').text()).toBe('缺价 · 官方价表缺失')
-    expect(noPrice.get('.current-group-prices .group-prices-head strong').text()).toBe('当前 Key 分组 17 · 生效 0.50×')
-    expect(noPrice.find('[data-testid="current-group-missing"]').exists()).toBe(false)
-    expect(currentGroupAmounts(noPrice, 'input')).toEqual(['未列', '—'])
+    const noPriceDiagnosis20 = await readModelDiagnosis(wrapper, noPrice)
+    expect(noPriceDiagnosis20.get('[data-testid="price-missing"]').text()).toBe('缺价 · 官方价表缺失')
+    expect(noPriceDiagnosis20.get('.current-group-prices .group-prices-head strong').text()).toBe('当前 Key 分组 17 · 生效 0.50×')
+    expect(noPriceDiagnosis20.find('[data-testid="current-group-missing"]').exists()).toBe(false)
+    expect(currentGroupAmounts(noPriceDiagnosis20, 'input')).toEqual(['未列', '—'])
     const claudeRow = wrapper.get(`[data-model="${claude}"]`)
-    expect(claudeRow.get('[data-testid="price-base-missing"]').text()).toBe('未匹配到官网基础价')
-    expect(claudeRow.get('[data-testid="derived-reference"]').text()).toContain('历史流水参考')
-    expect(claudeRow.get('.current-group-prices .group-prices-head strong').text()).toBe('当前 Key 分组 16 · 生效 0.60×')
+    const claudeRowDiagnosis21 = await readModelDiagnosis(wrapper, claudeRow)
+    expect(claudeRowDiagnosis21.get('[data-testid="price-base-missing"]').text()).toBe('未匹配到官网基础价')
+    expect(claudeRowDiagnosis21.get('[data-testid="derived-reference"]').text()).toContain('历史流水参考')
+    expect(claudeRowDiagnosis21.get('.current-group-prices .group-prices-head strong').text()).toBe('当前 Key 分组 16 · 生效 0.60×')
   })
 
   it('官网模型计入主表，换 Claude Key 缺目录时显示分组与原因，重扫后恢复', async () => {
@@ -1387,7 +1474,7 @@ describe('北辰模型管理', () => {
       ...restored, website_only_status: 'stale', credentials: data.credentials,
     })
     api.syncBeichen.mockResolvedValue({ synced: true })
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const web = wrapper.get('[aria-label="官网目录"]')
     expect(web.text()).toContain('保留上次官网目录（待更新）')
@@ -1409,10 +1496,11 @@ describe('北辰模型管理', () => {
     expect(api.syncBeichen).toHaveBeenCalledExactlyOnceWith('north', 'second')
     expect(api.beichenOverview).toHaveBeenCalledTimes(2)
     const claude = wrapper.get('[data-model="' + model + '"]')
-    expect(claude.get('[data-testid="catalog-source"]').text()).toBe('来源 官网和 Key')
-    expect(claude.text()).toContain('Claude 渠道 · anthropic · CC1 分组 分组 24')
-    expect(claude.get('.model-state-summary').text()).toContain('Key 覆盖 — · 已发布线路 0')
-    expect(claude.find('[data-testid="key-catalog-gap"]').exists()).toBe(false)
+    const claudeDiagnosis22 = await readModelDiagnosis(wrapper, claude)
+    expect(claudeDiagnosis22.get('[data-testid="catalog-source"]').text()).toBe('来源 官网和 Key')
+    expect(claudeDiagnosis22.text()).toContain('Claude 渠道 · anthropic · CC1 分组 分组 24')
+    expect(claudeDiagnosis22.get('.model-state-summary').text()).toContain('Key 覆盖 — · 已发布线路 0')
+    expect(claudeDiagnosis22.find('[data-testid="key-catalog-gap"]').exists()).toBe(false)
     expect(wrapper.find('[aria-label="启用 ' + model + '"]').exists()).toBe(true)
   })
 
@@ -1452,24 +1540,27 @@ describe('北辰模型管理', () => {
       .mockResolvedValueOnce(websiteKeys({ credential_id: key, group_id: 60, group_name: '新分组', rate: '0.6', observed_at: checked }))
       .mockRejectedValue(new Error('Key 清单暂时读取失败'))
     api.syncBeichen.mockResolvedValueOnce({ synced: true }).mockRejectedValueOnce(new Error('同步未完成'))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const tariff = wrapper.get('[aria-label="北辰 Key 计费倍率"]')
     expect(tariff.text()).toContain('分组 15 · 原分组 · 分组倍率 0.15×')
     const modelRow = wrapper.get('[data-model="' + model + '"]')
-    expect(currentGroupAmounts(modelRow, 'input')).toEqual(['1', '110'])
-    expect(modelRow.get('.current-group-prices .group-prices-head strong').text()).toContain('分组 15')
+    const modelRowDiagnosis23 = await readModelDiagnosis(wrapper, modelRow)
+    expect(currentGroupAmounts(modelRowDiagnosis23, 'input')).toEqual(['1', '110'])
+    expect(modelRowDiagnosis23.get('.current-group-prices .group-prices-head strong').text()).toContain('分组 15')
     const directory = wrapper.get('[aria-label="官网目录"]')
     await directory.get('select').setValue(key)
     await directory.get('form').trigger('submit')
     await flushPromises()
     expect(tariff.text()).toContain('分组 60 · 新分组 · 分组倍率 0.60×')
-    expect(currentGroupAmounts(modelRow, 'input')).toEqual(['2', '110'])
-    expect(modelRow.get('.current-group-prices .group-prices-head strong').text()).toContain('分组 60')
+    const modelRowDiagnosis24 = await readModelDiagnosis(wrapper, modelRow)
+    expect(currentGroupAmounts(modelRowDiagnosis24, 'input')).toEqual(['2', '110'])
+    expect(modelRowDiagnosis24.get('.current-group-prices .group-prices-head strong').text()).toContain('分组 60')
     expect(modelRow.find('.other-groups').exists()).toBe(false)
     const mismatch = wrapper.get('[data-model="' + opus + '"]')
-    expect(mismatch.find('[data-testid="group-mismatch"]').exists()).toBe(false)
-    expect(mismatch.find('[data-testid="current-group-missing"]').exists()).toBe(false)
+    const mismatchDiagnosis25 = await readModelDiagnosis(wrapper, mismatch)
+    expect(mismatchDiagnosis25.find('[data-testid="group-mismatch"]').exists()).toBe(false)
+    expect(mismatchDiagnosis25.find('[data-testid="current-group-missing"]').exists()).toBe(false)
     expect(mismatch.find('.other-groups').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('重扫该 Key')
     await directory.get('form').trigger('submit')
@@ -1481,8 +1572,9 @@ describe('北辰模型管理', () => {
     expect(alert).toContain('计费信息连续读取失败 3 次')
     expect(alert).toContain('上次成功 11/21 08:35')
     expect(wrapper.text()).toContain('官网 Key 清单待刷新')
-    expect(modelRow.find('.current-group-prices').exists()).toBe(false)
-    expect(modelRow.get('[data-testid="current-group-missing"]').text()).toBe('当前 Key 分组未匹配')
+    const modelRowDiagnosis26 = await readModelDiagnosis(wrapper, modelRow)
+    expect(modelRowDiagnosis26.find('.current-group-prices').exists()).toBe(false)
+    expect(modelRowDiagnosis26.get('[data-testid="current-group-missing"]').text()).toBe('当前 Key 分组未匹配')
     expect(modelRow.find('.other-groups').exists()).toBe(false)
     expect(api.beichenWebsiteKeys.mock.calls).toEqual([['north'], ['north'], ['north']])
   })
@@ -1508,14 +1600,15 @@ describe('北辰模型管理', () => {
     const refresh = deferred<BeichenWebsiteKeyInventory>()
     api.refreshBeichenWebsiteKeys.mockReturnValueOnce(refresh.promise)
 
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const inventory = wrapper.get('[aria-label="官网 Key 清单"]')
     const modelRow = wrapper.get(`[data-model="${model}"]`)
     expect(inventory.text()).toContain('官网 Key 清单待刷新')
     expect(inventory.text()).toContain('重新核对学校 Key 的分组和倍率')
-    expect(modelRow.get('[data-testid="current-group-missing"]').text()).toBe('当前 Key 分组未匹配')
-    expect(modelRow.find('.current-group-prices').exists()).toBe(false)
+    const modelRowDiagnosis27 = await readModelDiagnosis(wrapper, modelRow)
+    expect(modelRowDiagnosis27.get('[data-testid="current-group-missing"]').text()).toBe('当前 Key 分组未匹配')
+    expect(modelRowDiagnosis27.find('.current-group-prices').exists()).toBe(false)
     expect(modelRow.find('.other-groups').exists()).toBe(false)
 
     await button(inventory, '刷新官网 Key').trigger('click')
@@ -1530,10 +1623,11 @@ describe('北辰模型管理', () => {
     expect(api.syncBeichen).not.toHaveBeenCalled()
     expect(api.requestBeichenProbes).not.toHaveBeenCalled()
     expect(inventory.text()).not.toContain('官网 Key 清单待刷新')
-    const current = modelRow.get('.current-group-prices')
+    const modelRowDiagnosis28 = await readModelDiagnosis(wrapper, modelRow)
+    const current = modelRowDiagnosis28.get('.current-group-prices')
     expect(current.text()).toContain('当前 Key 分组 16 · 倍率待核实')
     expect(current.text()).not.toContain('0.15×')
-    expect(currentGroupAmounts(modelRow, 'input')).toEqual(['4', '110'])
+    expect(currentGroupAmounts(modelRowDiagnosis28, 'input')).toEqual(['4', '110'])
     expect(modelRow.find('.other-groups').exists()).toBe(false)
   })
 
@@ -1548,11 +1642,11 @@ describe('北辰模型管理', () => {
     api.beichenOverview.mockResolvedValue(data)
     api.beichenWebsiteKeys.mockResolvedValue(before)
     api.refreshBeichenWebsiteKeys.mockResolvedValueOnce({ ...before, status: 'session_expired' })
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const row = wrapper.get('[data-model="lab/a"]')
-    expect(row.get('.current-group-prices').text()).toContain('当前 Key 分组 2 · 倍率待核实')
+    expect((await readModelDiagnosis(wrapper, row)).get('.current-group-prices').text()).toContain('当前 Key 分组 2 · 倍率待核实')
     const inventory = wrapper.get('[aria-label="官网 Key 清单"]')
     await button(inventory, '刷新官网 Key').trigger('click')
     await flushPromises()
@@ -1560,8 +1654,9 @@ describe('北辰模型管理', () => {
     expect(inventory.text()).toContain('官网 Key 清单待刷新')
     expect(inventory.text()).toContain('请在北辰网页登录重新授权')
     expect(button(inventory, '刷新官网 Key').attributes('disabled')).toBeUndefined()
-    expect(row.find('.current-group-prices').exists()).toBe(false)
-    expect(row.get('[data-testid="current-group-missing"]').text()).toBe('当前 Key 分组未匹配')
+    const rowDiagnosis29 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis29.find('.current-group-prices').exists()).toBe(false)
+    expect(rowDiagnosis29.get('[data-testid="current-group-missing"]').text()).toBe('当前 Key 分组未匹配')
   })
 
   it.each(['missing', 'unmatched', 'ambiguous'] as const)(
@@ -1575,13 +1670,14 @@ describe('北辰模型管理', () => {
         : websiteKeys({ credential_id, group_id: 16, group_name: '未匹配组', rate: '0.6', match_status: matchStatus })
       api.beichenWebsiteKeys.mockResolvedValue(inventory)
       api.beichenOverview.mockResolvedValue(data)
-      const wrapper = view()
+      const wrapper = await view()
       await flushPromises()
 
       expect(wrapper.get('[aria-label="官网 Key 清单"]').text()).toContain('官网 Key 清单待刷新')
       const row = wrapper.get('[data-model="lab/a"]')
-      expect(row.get('[data-testid="current-group-missing"]').text()).toBe('当前 Key 分组未匹配')
-      expect(row.find('.current-group-prices').exists()).toBe(false)
+      const rowDiagnosis30 = await readModelDiagnosis(wrapper, row)
+      expect(rowDiagnosis30.get('[data-testid="current-group-missing"]').text()).toBe('当前 Key 分组未匹配')
+      expect(rowDiagnosis30.find('.current-group-prices').exists()).toBe(false)
       expect(row.find('.other-groups').exists()).toBe(false)
       expect(row.text()).not.toContain('0.15×')
     },
@@ -1624,14 +1720,15 @@ describe('北辰模型管理', () => {
       { credential_id: 'lower-priority', group_id: 17, group_name: null, rate: '0.5', observed_at },
       { credential_id: 'other-model', group_id: 4, group_name: null, rate: '0.8', observed_at },
     ))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const row = wrapper.get('[data-model="lab/a"]')
-    expect(row.get('.current-group-prices .group-prices-head strong').text()).toBe('当前 Key 分组 16 · 生效 0.60×')
-    expect(row.get('[data-testid="price-basis"]').text()).toContain('基础价来自 CC1 同名模型')
-    expect(currentGroupAmounts(row, 'input')).toEqual(['4', '—'])
-    expect(row.find('[data-testid="current-group-missing"]').exists()).toBe(false)
+    const rowDiagnosis31 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis31.get('.current-group-prices .group-prices-head strong').text()).toBe('当前 Key 分组 16 · 生效 0.60×')
+    expect(rowDiagnosis31.get('[data-testid="price-basis"]').text()).toContain('基础价来自 CC1 同名模型')
+    expect(currentGroupAmounts(rowDiagnosis31, 'input')).toEqual(['4', '—'])
+    expect(rowDiagnosis31.find('[data-testid="current-group-missing"]').exists()).toBe(false)
   })
 
   it('展示重建的旧线路和新线路，预览变化后需要再次确认', async () => {
@@ -1642,7 +1739,7 @@ describe('北辰模型管理', () => {
     }] }
     api.previewBeichenRebind.mockResolvedValueOnce(plan).mockResolvedValueOnce({ ...plan, preview_token: 'second-preview' })
     api.applyBeichenRebind.mockRejectedValueOnce(new Error('预览已过期')).mockResolvedValueOnce({ ...plan, preview: false })
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     await button(wrapper, '重建绑定').trigger('click')
     await flushPromises()
@@ -1670,7 +1767,7 @@ describe('北辰模型管理', () => {
       ...overview([{ model: 'lab/a' }]),
       probe_run: { state: 'completed', started_at: '2026-11-21T00:00:00Z', finished_at: '2026-11-21T00:01:00Z', error_code: null, budget },
     } as never)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const text = wrapper.get('[data-testid="probe-budget"]').text()
@@ -1708,16 +1805,17 @@ describe('北辰模型管理', () => {
     })
     api.requestBeichenProbes.mockResolvedValue({ ...initial.probe_run, state: 'queued' })
     api.beichenProbes.mockResolvedValue({ run: completed, results: [] })
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const health = wrapper.get('.key-health')
     expect(health.get('strong').text()).toContain('3/4 项正常')
     expect(health.findAll('dt').map(node => node.text())).toEqual(['凭据 · 正常', '目录 · 正常', '报价 · 正常', '探活 · 待确认'])
     expect(wrapper.get('[data-testid="catalog-summary"]').text()).toContain('报价覆盖 1 / 1')
     expect(wrapper.get('[data-model="lab/dropped"]').classes()).toContain('binding-issue-row')
-    expect(wrapper.get('[data-model="lab/dropped"]').text()).toContain('当前 Key 目录里已找不到它')
-    expect(wrapper.get('[data-model="lab/tiered"]').text()).toContain('OpenAI Responses')
-    expect(wrapper.get('[data-model="lab/tiered"] .model-probe').text()).toContain('待探活')
+    expect((await readModelDiagnosis(wrapper, wrapper.get('[data-model="lab/dropped"]'))).text()).toContain('当前 Key 目录里已找不到它')
+    const tiered = await readModelDiagnosis(wrapper, wrapper.get('[data-model="lab/tiered"]'))
+    expect(tiered.text()).toContain('OpenAI Responses')
+    expect(tiered.get('.model-probe').text()).toContain('待探活')
 
     await button(wrapper, '立即探活').trigger('click')
     await flushPromises()
@@ -1727,9 +1825,9 @@ describe('北辰模型管理', () => {
     await vi.advanceTimersByTimeAsync(5_000)
     await flushPromises()
     expect(api.beichenProbes).toHaveBeenCalledWith('north')
-    expect(wrapper.get('[data-model="lab/tiered"] .model-probe').text()).toContain('探活待确认')
-    expect(wrapper.get('[data-model="lab/tiered"] .model-probe').text()).toContain('11/20 08:01')
-    expect(wrapper.get('[data-model="lab/tiered"]').text()).toContain('可启用')
+    expect((await readModelDiagnosis(wrapper, wrapper.get('[data-model="lab/tiered"]'))).get('.model-probe').text()).toContain('探活待确认')
+    expect((await readModelDiagnosis(wrapper, wrapper.get('[data-model="lab/tiered"]'))).get('.model-probe').text()).toContain('11/20 08:01')
+    expect((await readModelDiagnosis(wrapper, wrapper.get('[data-model="lab/tiered"]'))).text()).toContain('可启用')
     expect(button(wrapper, '立即探活').attributes('disabled')).toBeUndefined()
   })
 
@@ -1742,7 +1840,7 @@ describe('北辰模型管理', () => {
       probe_run: { state: 'failed', started_at: '2026-12-06T01:10:00Z', finished_at: null,
         error_code: errorCode, next_attempt: '2026-12-06T02:20:00Z' },
     })
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const status = wrapper.get('[data-testid="probe-run-status"]').text()
     expect(status).toContain(message)
@@ -1765,20 +1863,22 @@ describe('北辰模型管理', () => {
         action_hint: '请检查渠道是否启用，使用当前 Key 重扫目录。',
       } },
     ]))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const ready = wrapper.get('[data-model="lab/ready"]')
-    expect(ready.get('[data-testid="model-availability"]').text()).toBe('曾有可尝试线路')
-    expect(ready.get('[data-testid="recommended-protocol"]').text()).toBe('推荐 OpenAI Responses')
-    expect(ready.get('[data-testid="action-hint"]').text()).toContain('可使用推荐协议接入')
-    expect(ready.text()).toContain('OpenAI Chat')
+    const readyDiagnosis32 = await readModelDiagnosis(wrapper, ready)
+    expect(readyDiagnosis32.get('[data-testid="model-availability"]').text()).toBe('曾有可尝试线路')
+    expect(readyDiagnosis32.get('[data-testid="recommended-protocol"]').text()).toBe('推荐 OpenAI Responses')
+    expect(readyDiagnosis32.get('[data-testid="action-hint"]').text()).toContain('可使用推荐协议接入')
+    expect(readyDiagnosis32.text()).toContain('OpenAI Chat')
 
     const down = wrapper.get('[data-model="lab/down"]')
-    expect(down.get('[data-testid="model-availability"]').text()).toBe('维护中')
-    expect(down.get('[data-testid="recommended-protocol"]').text()).toBe('推荐协议待核实')
-    expect(down.get('[data-testid="availability-reason"]').text()).toContain('探活均失败')
-    expect(down.get('[data-testid="action-hint"]').text()).toContain('重扫目录')
+    const downDiagnosis33 = await readModelDiagnosis(wrapper, down)
+    expect(downDiagnosis33.get('[data-testid="model-availability"]').text()).toBe('维护中')
+    expect(downDiagnosis33.get('[data-testid="recommended-protocol"]').text()).toBe('推荐协议待核实')
+    expect(downDiagnosis33.get('[data-testid="availability-reason"]').text()).toContain('探活均失败')
+    expect(downDiagnosis33.get('[data-testid="action-hint"]').text()).toContain('重扫目录')
   })
 
   it('展示探活异常及实际发布线路最近一次探活时间', async () => {
@@ -1790,15 +1890,16 @@ describe('北辰模型管理', () => {
           availability: 'degraded', availability_reason: '最近一次探活失败，仍可尝试调用，请求可能失败。' },
       },
     }]))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const row = wrapper.get('[data-model="lab/degraded"]')
-    expect(row.get('[data-testid="model-availability"]').text()).toBe('短时降级')
-    expect(row.get('[data-testid="model-availability"]').classes()).toContain('pending')
-    expect(row.get('[data-testid="availability-reason"]').text()).toContain('请求可能失败')
-    expect(row.get('.model-probe').text()).toContain('探活短时异常')
-    expect(row.text()).toContain('11/23 00:54')
+    const rowDiagnosis34 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis34.get('[data-testid="model-availability"]').text()).toBe('短时降级')
+    expect(rowDiagnosis34.get('[data-testid="model-availability"]').classes()).toContain('pending')
+    expect(rowDiagnosis34.get('[data-testid="availability-reason"]').text()).toContain('请求可能失败')
+    expect(rowDiagnosis34.get('.model-probe').text()).toContain('探活短时异常')
+    expect(rowDiagnosis34.text()).toContain('11/23 00:54')
   })
 
   it.each([
@@ -1816,11 +1917,12 @@ describe('北辰模型管理', () => {
       probe_state: 'failed', bound_routes: [route],
       route_availability: { ...responsesAvailable, availability: 'maintenance' },
     } }]))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const row = wrapper.get('[data-model="lab/diagnostic"]')
-    expect(row.get('.model-probe .status-pill').text()).toBe(label)
-    expect(row.get('[aria-label="实际绑定线路"] li').text()).toContain(label)
+    const rowDiagnosis35 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis35.get('.model-probe .status-pill').text()).toBe(label)
+    expect(rowDiagnosis35.get('[aria-label="实际绑定线路"] li').text()).toContain(label)
   })
 
   it('通过的线路缺报价且另一条线路探活失败时，组内原因取失败线路', async () => {
@@ -1838,12 +1940,12 @@ describe('北辰模型管理', () => {
           probe: { checked_at: '2026-12-06T01:25:00Z', status_code: 503, error_code: 'upstream_error' } }),
       ],
     } }]))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     expect(group(wrapper, 'unavailable').text()).toMatch(/^暂不可使用\s*1$/)
     const row = wrapper.get(`[data-model="${model}"]`)
     expect(row.get('[data-testid="model-group-reason"]').text()).toBe('探活短时异常')
-    expect(row.get('.model-probe').text()).toContain('探活通过')
+    expect((await readModelDiagnosis(wrapper, row)).get('.model-probe').text()).toContain('探活通过')
   })
 
   it('合并线路后用缺报价线路的更新探活时间，存在学生线路证据时也显示时间', async () => {
@@ -1865,9 +1967,9 @@ describe('北辰模型管理', () => {
           probe: { checked_at: unpricedAt, status_code: 503, error_code: 'upstream_error' } })],
       } },
     ]))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
-    const summary = wrapper.get(`[data-catalog-key="${schoolId}"] .model-probe`)
+    const summary = (await readModelDiagnosis(wrapper, wrapper.get(`[data-catalog-key="${schoolId}"]`))).get(`.model-probe`)
     expect(summary.text()).toContain('12/06 09:25')
   })
 
@@ -1876,12 +1978,13 @@ describe('北辰模型管理', () => {
     api.beichenOverview.mockResolvedValueOnce(overview([{ model: 'lab/a', catalog: {
       activation: 'active', protocols: ['anthropic'], probe_state: 'passed',
     } }])).mockRejectedValueOnce(new Error('overview unavailable'))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const row = wrapper.get('[data-model="lab/a"]')
-    expect(row.get('[data-testid="model-availability"]').text()).toBe('待核实')
-    expect(row.get('[data-testid="recommended-protocol"]').text()).toBe('推荐协议待核实')
+    const rowDiagnosis36 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis36.get('[data-testid="model-availability"]').text()).toBe('待核实')
+    expect(rowDiagnosis36.get('[data-testid="recommended-protocol"]').text()).toBe('推荐协议待核实')
     expect(api.beichenCapabilities).not.toHaveBeenCalled()
     await button(wrapper, '重新读取模型').trigger('click')
     await flushPromises()
@@ -1898,20 +2001,22 @@ describe('北辰模型管理', () => {
     } }])
     api.beichenOverview.mockResolvedValue(data)
     api.beichenWebsiteKeys.mockResolvedValue(websiteKeys({ credential_id: 'GM1', group_id: 12, group_name: null, rate: '1' }))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const row = wrapper.get('[data-model="deepseek-v4-pro"]')
-    expect(row.get('.model-state-summary').text()).toContain('Key 覆盖 0/1 · 已发布线路 0')
+    const rowDiagnosis37 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis37.get('.model-state-summary').text()).toContain('Key 覆盖 0/1 · 已发布线路 0')
     expect(row.text()).toContain('目录待复核')
-    expect(row.get('[data-testid="model-availability"]').text()).toBe('待核实')
+    expect(rowDiagnosis37.get('[data-testid="model-availability"]').text()).toBe('待核实')
     expect(row.text()).not.toContain('探活通过')
     expect(group(wrapper, 'available').text()).toMatch(/0$/)
     data.model_catalog![0].bound_routes![0].group_checked_at = '2026-11-21T13:09:00Z'
     api.beichenOverview.mockResolvedValue({ ...data })
     await button(wrapper, '重新读取模型').trigger('click')
     await flushPromises()
-    expect(row.get('[data-testid="model-availability"]').text()).toBe('曾有可尝试线路')
-    expect(row.get('.model-state-summary').text()).toContain('Key 覆盖 1/1 · 已发布线路 1')
+    const rowDiagnosis38 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis38.get('[data-testid="model-availability"]').text()).toBe('曾有可尝试线路')
+    expect(rowDiagnosis38.get('.model-state-summary').text()).toContain('Key 覆盖 1/1 · 已发布线路 1')
   })
 
   it('备用 GM1 换组后保留 G3 报价、可用性和推荐协议', async () => {
@@ -1936,24 +2041,26 @@ describe('北辰模型管理', () => {
     const gm1 = { credential_id: 'GM1', group_id: 6, group_name: 'GM1', rate: '1' }
     api.beichenOverview.mockResolvedValue(data)
     api.beichenWebsiteKeys.mockResolvedValue(websiteKeys(g3, gm1))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const row = wrapper.get('[data-model="gpt-fixture-with-backup"]')
-    expect(row.get('.model-state-summary').text()).toContain('Key 覆盖 2/2 · 已发布线路 2')
-    expect(row.get('.current-group-prices').text()).toContain('当前 Key 分组 10')
-    const originalPrice = currentGroupAmounts(row, 'input')
+    const rowDiagnosis39 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis39.get('.model-state-summary').text()).toContain('Key 覆盖 2/2 · 已发布线路 2')
+    expect(rowDiagnosis39.get('.current-group-prices').text()).toContain('当前 Key 分组 10')
+    const originalPrice = currentGroupAmounts(rowDiagnosis39, 'input')
     expect(originalPrice.join(' ')).toContain('110')
 
     api.beichenWebsiteKeys.mockResolvedValue(websiteKeys(g3, { ...gm1, group_id: 12 }))
     await button(wrapper, '重新读取模型').trigger('click')
     await flushPromises()
-    expect(row.get('.model-state-summary').text()).toContain('Key 覆盖 1/2 · 已发布线路 1')
-    expect(row.get('[aria-label="实际绑定线路"]').text()).toMatch(/GM1 · OpenAI Chat · 优先级 20\s+· 分组 12 · 目录待复核\s+· 分组待核对/)
-    expect(row.text()).toContain('GM1 Key 上次目录有')
-    expect(row.get('[data-testid="model-availability"]').text()).toBe('部分线路待核')
-    expect(row.get('[data-testid="recommended-protocol"]').text()).toBe('推荐 OpenAI Responses')
-    expect(row.get('.current-group-prices').text()).toContain('当前 Key 分组 10')
-    expect(currentGroupAmounts(row, 'input')).toEqual(originalPrice)
+    const rowDiagnosis40 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis40.get('.model-state-summary').text()).toContain('Key 覆盖 1/2 · 已发布线路 1')
+    expect(rowDiagnosis40.get('[aria-label="实际绑定线路"]').text()).toMatch(/GM1 · OpenAI Chat · 优先级 20\s+· 分组 12 · 目录待复核\s+· 分组待核对/)
+    expect(rowDiagnosis40.text()).toContain('GM1 Key 上次目录有')
+    expect(rowDiagnosis40.get('[data-testid="model-availability"]').text()).toBe('部分线路待核')
+    expect(rowDiagnosis40.get('[data-testid="recommended-protocol"]').text()).toBe('推荐 OpenAI Responses')
+    expect(rowDiagnosis40.get('.current-group-prices').text()).toContain('当前 Key 分组 10')
+    expect(currentGroupAmounts(rowDiagnosis40, 'input')).toEqual(originalPrice)
     expect(wrapper.get('[data-testid="catalog-summary"]').text()).toContain('报价覆盖 1 / 1')
   })
 
@@ -1981,19 +2088,20 @@ describe('北辰模型管理', () => {
       school_rates_include_effective_multiplier: true, quote_effective_multiplier: '0.5' }
     data.models![1].credential_id = 'GM1'
     api.beichenOverview.mockResolvedValue(data)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     expect(wrapper.findAll(`[data-catalog-key="${schoolId}"]`)).toHaveLength(1)
     const row = wrapper.get(`[data-catalog-key="${schoolId}"]`)
-    const routes = row.findAll('[aria-label="实际绑定线路"] li')
+    const routes = (await readModelDiagnosis(wrapper, row)).findAll('[aria-label="实际绑定线路"] li')
     expect(routes).toHaveLength(2)
     expect(routes[0].text()).toContain(first + ' · G3')
     expect(routes[1].text()).toContain(second + ' · GM1')
     expect(routes[1].text()).toContain('分组无权限')
-    expect(row.get('[data-testid="model-availability"]').text()).toBe('部分线路待核')
-    expect(row.find('[data-testid="group-denied"]').exists()).toBe(false)
-    expect(currentGroupAmounts(row, 'input')[1]).toBe('55')
-    expect(currentGroupAmounts(row, 'output')[1]).toBe('0')
+    const rowDiagnosis41 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis41.get('[data-testid="model-availability"]').text()).toBe('部分线路待核')
+    expect(rowDiagnosis41.find('[data-testid="group-denied"]').exists()).toBe(false)
+    expect(currentGroupAmounts(rowDiagnosis41, 'input')[1]).toBe('55')
+    expect(currentGroupAmounts(rowDiagnosis41, 'output')[1]).toBe('0')
 
     const [primary, backup] = data.model_catalog!
     primary.bound_routes![0].probe_state = 'failed'
@@ -2004,15 +2112,16 @@ describe('北辰模型管理', () => {
     api.beichenOverview.mockResolvedValue({ ...data })
     await button(wrapper, '重新读取模型').trigger('click')
     await flushPromises()
-    expect(row.get('[data-testid="model-availability"]').text()).toBe('曾有可尝试线路')
-    expect(row.get('.model-state-summary').text()).toContain('Key 覆盖 2/2 · 已发布线路 2')
+    const rowDiagnosis42 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis42.get('[data-testid="model-availability"]').text()).toBe('曾有可尝试线路')
+    expect(rowDiagnosis42.get('.model-state-summary').text()).toContain('Key 覆盖 2/2 · 已发布线路 2')
   })
 
   it('官网 Key 清单读取失败时保留已读模型，重新读取只发读请求', async () => {
     api.beichenWebsiteKeys.mockRejectedValueOnce(new Error('清单暂不可用')).mockResolvedValueOnce(websiteKeys({
       credential_id: 'key-lab/a', group_id: 2, group_name: '测试分组', rate: '0.6',
     }))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const inventory = wrapper.get('[aria-label="官网 Key 清单"]')
     expect(inventory.get('[role="alert"]').text()).toContain('读取学校已保存的官网 Key 清单失败')
@@ -2043,25 +2152,27 @@ describe('北辰模型管理', () => {
         availability: 'maintenance', availability_reason: '维护中。绑定 Key 分组无权限。' },
     }] }
     api.beichenOverview.mockResolvedValueOnce(denied).mockResolvedValue(data)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const row = wrapper.get('[data-model="gpt-fixture-group-denial"]')
-    expect(row.get('[data-testid="group-denied"]').text()).toBe('分组无权限 · 分组 10')
-    expect(row.get('[data-testid="model-publication"]').text()).toBe('已启用')
-    expect(row.get('[data-testid="model-availability"]').text()).toBe('维护中')
-    expect(row.get('[data-testid="action-hint"]').text()).toContain('恢复该 Key 的分组权限，再重扫目录')
-    expect(row.find('[data-testid="binding-invalid"]').exists()).toBe(false)
-    expect(row.find('[data-testid="protocol-missing"]').exists()).toBe(false)
-    expect(row.find('[data-testid="availability-reason"]').exists()).toBe(false)
+    const rowDiagnosis43 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis43.get('[data-testid="group-denied"]').text()).toBe('分组无权限 · 分组 10')
+    expect(rowDiagnosis43.get('[data-testid="model-publication"]').text()).toBe('已启用')
+    expect(rowDiagnosis43.get('[data-testid="model-availability"]').text()).toBe('维护中')
+    expect(rowDiagnosis43.get('[data-testid="action-hint"]').text()).toContain('恢复该 Key 的分组权限，再重扫目录')
+    expect(rowDiagnosis43.find('[data-testid="binding-invalid"]').exists()).toBe(false)
+    expect(rowDiagnosis43.find('[data-testid="protocol-missing"]').exists()).toBe(false)
+    expect(rowDiagnosis43.find('[data-testid="availability-reason"]').exists()).toBe(false)
     expect(row.find('small.binding-issue').exists()).toBe(false)
     expect(row.text()).not.toContain('目录里已找不到')
-    expect(row.get('.model-state-summary').text()).not.toContain('目录待复核')
+    expect(rowDiagnosis43.get('.model-state-summary').text()).not.toContain('目录待复核')
 
     await button(wrapper, '重新读取模型').trigger('click')
     await flushPromises()
     const restored = wrapper.get('[data-model="gpt-fixture-group-denial"]')
-    expect(restored.find('[data-testid="group-denied"]').exists()).toBe(false)
-    expect(restored.get('[data-testid="model-availability"]').text()).toBe('曾有可尝试线路')
+    const restoredDiagnosis44 = await readModelDiagnosis(wrapper, restored)
+    expect(restoredDiagnosis44.find('[data-testid="group-denied"]').exists()).toBe(false)
+    expect(restoredDiagnosis44.get('[data-testid="model-availability"]').text()).toBe('曾有可尝试线路')
   })
 
   it('查看档位展示服务端的 price_blocker.message 与缺价状态', async () => {
@@ -2076,11 +2187,11 @@ describe('北辰模型管理', () => {
       { min_tokens: '0', max_tokens: null, input_price: '0.000001', output_price: '0.000002' },
     ] }
     api.beichenOverview.mockResolvedValue(data)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const row = wrapper.get('[data-model="lab/tiered"]')
-    expect(row.get('[data-testid="price-missing"]').text()).toBe('缺价 · 该模型的官网报价快照已过期。')
+    expect((await readModelDiagnosis(wrapper, row)).get('[data-testid="price-missing"]').text()).toBe('缺价 · 该模型的官网报价快照已过期。')
     await button(row, '查看档位').trigger('click')
     const dialog = wrapper.get('[aria-label="lab/tiered · 计价档位"]')
     expect(dialog.get('[data-testid="price-blocker-message"]').text()).toBe('该模型的官网报价快照已过期。')
@@ -2090,13 +2201,14 @@ describe('北辰模型管理', () => {
     const { data, inventory, upstream, items } = sharedUpstreamConditionalModels(true)
     api.beichenOverview.mockResolvedValue(data)
     api.beichenWebsiteKeys.mockResolvedValue(inventory)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const [, second] = items
     const secondRow = wrapper.get(`[data-catalog-key="${second.id}"]`)
-    expect(secondRow.get('details').text()).toContain('Key G Key 目录有')
-    expect(secondRow.get('details').text()).not.toContain('Key CC Key')
+    const secondDiagnosis = await readModelDiagnosis(wrapper, secondRow)
+    expect(secondDiagnosis.text()).toContain('Key G Key 目录有')
+    expect(secondDiagnosis.text()).not.toContain('Key CC Key')
     await button(secondRow, '查看档位').trigger('click')
     let dialog = wrapper.get(`[aria-label="${upstream} · 计价档位"]`)
     expect(dialog.text()).toContain('Key G')
@@ -2137,7 +2249,7 @@ describe('北辰模型管理', () => {
     const { data, inventory, upstream, items } = sharedUpstreamConditionalModels(false)
     api.beichenOverview.mockResolvedValue(data)
     api.beichenWebsiteKeys.mockResolvedValue(inventory)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const secondRow = wrapper.get(`[data-catalog-key="${items[1].alias}"]`)
@@ -2165,7 +2277,7 @@ describe('北辰模型管理', () => {
     api.enableBeichenModelsBatch.mockResolvedValue({
       enabled: ['lab/ready', 'lab/legacy'].map(model => ({ model, model_id: model })), skipped: [],
     })
-    const wrapper = view({ query: 'lab/', commonIds: new Set(entries.filter(entry => entry.model !== 'lab/not-common').map(entry => entry.model)) })
+    const wrapper = await view({ query: 'lab/', commonIds: new Set(entries.filter(entry => entry.model !== 'lab/not-common').map(entry => entry.model)) })
     await flushPromises()
     await button(wrapper, '一键启用').trigger('click')
     const dialog = wrapper.get('[role="dialog"][aria-label="一键启用当前筛选模型"]')
@@ -2194,7 +2306,7 @@ describe('北辰模型管理', () => {
       enabled: [{ model: first, model_id: first }],
       skipped: [{ model: second, reason: 'no_price', code: 'price_missing', message: '报价已失效' }],
     })
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     await button(wrapper, '一键启用').trigger('click')
     const dialog = wrapper.get('[aria-label="一键启用当前筛选模型"]')
@@ -2209,13 +2321,13 @@ describe('北辰模型管理', () => {
 
   it('搜索只将当前暂不可使用组的匹配型号纳入批量启用，保留手动价', async () => {
     api.beichenOverview.mockResolvedValue(overview([{ model: 'lab/active', active: true }, { model: 'lab/manual', manual: true }, { model: 'lab/missing', priced: false }]))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     await wrapper.setProps({ query: 'lab/manual' })
     expect(wrapper.findAll('.model-table > tbody > tr').map(row => row.attributes('data-model'))).toEqual(['lab/manual'])
     await button(wrapper, '一键启用').trigger('click')
     expect(wrapper.get('[role="dialog"]').text()).toContain('将启用 1 个 · 跳过 0 个')
-    expect(wrapper.get('[data-model="lab/manual"] .status-pill.manual').text()).toBe('手动价生效 · 官网报价供参考')
+    expect((await readModelDiagnosis(wrapper, wrapper.get('[data-model="lab/manual"]'))).get('.status-pill.manual').text()).toBe('手动价生效 · 官网报价供参考')
     expect(wrapper.get('[aria-label="定价 lab/manual"]').text()).toBe('调整价格')
   })
 
@@ -2225,7 +2337,7 @@ describe('北辰模型管理', () => {
     api.enableBeichenModelsBatch.mockResolvedValue({
       enabled: [], skipped: [{ model, reason: 'route_not_ready', code: 'auth_failed', message: '' }],
     })
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     await button(wrapper, '一键启用').trigger('click')
     const dialog = wrapper.get('[role="dialog"]')
@@ -2239,7 +2351,7 @@ describe('北辰模型管理', () => {
       { model: 'lab/published', active: true },
       { model: 'lab/unpriced', priced: false },
     ]))
-    const wrapper = view({ query: 'lab/unpriced' })
+    const wrapper = await view({ query: 'lab/unpriced' })
     await flushPromises()
 
     const bulk = button(wrapper, '一键启用')
@@ -2260,7 +2372,7 @@ describe('北辰模型管理', () => {
     api.beichenOverview.mockResolvedValue(overview([{ model }]))
     api.enableBeichenModel.mockRejectedValue(new APIError('没有匹配的北辰候选线路', 400, 'VALIDATION_ERROR',
       { code: 'no_candidate', ...noCandidateDiagnostics }))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     await wrapper.get(`[aria-label="启用 ${model}"]`).trigger('click')
@@ -2283,7 +2395,7 @@ describe('北辰模型管理', () => {
         { model: 'lab/retry', reason: 'enable_failed', message: '暂时无法保存线路' },
       ],
     }).mockResolvedValueOnce({ enabled: [{ model: 'lab/retry', model_id: 'school-id' }], skipped: [] })
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     await button(wrapper, '一键启用').trigger('click')
     const dialog = wrapper.get('[role="dialog"]')
@@ -2314,7 +2426,7 @@ describe('北辰模型管理', () => {
         details: probeDiagnostics,
       }],
     })
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     await button(wrapper, '一键启用').trigger('click')
     const dialog = wrapper.get('[role="dialog"]')
@@ -2334,11 +2446,11 @@ describe('北辰模型管理', () => {
   it('缺价徽章逐项写出缺失字段，不再只写缺价', async () => {
     api.beichenOverview.mockResolvedValue(overview([{ model: 'lab/missing', active: true, priced: false,
       catalog: { price_state: 'missing', price_covered: false } }]))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
-    expect(wrapper.get('[data-testid="price-missing"]').text())
+    expect((await readModelDiagnosis(wrapper, wrapper.get('.model-table [data-model]'))).get('[data-testid="price-missing"]').text())
       .toBe('缺价 · 输入、输出、缓存写入(5m)、缓存写入(1h)、缓存读取')
-    expect(wrapper.get('[data-testid="model-availability"]').text()).toBe('不可用')
+    expect((await readModelDiagnosis(wrapper, wrapper.get('.model-table [data-model]'))).get('[data-testid="model-availability"]').text()).toBe('不可用')
   })
 
   it('未发布且缺价时调用状态显示未发布，不显示不可用', async () => {
@@ -2347,14 +2459,15 @@ describe('北辰模型管理', () => {
       price_state: 'missing', price_covered: false, bound_routes: [], route_count: 0, ready_count: 0,
       route_availability: { availability: 'not_published', protocols: [], available_protocols: [], recommended_protocol: null },
     } }]))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const row = wrapper.get('[data-model="lab/unpublished-missing"]')
-    expect(row.get('[data-testid="model-publication"]').text()).toBe('待配置')
-    expect(row.get('[data-testid="model-availability"]').text()).toBe('未发布')
-    expect(row.get('[data-testid="model-availability"]').text()).not.toBe('不可用')
-    expect(row.get('[data-testid="price-missing"]').text()).toContain('缺价')
+    const rowDiagnosis45 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis45.get('[data-testid="model-publication"]').text()).toBe('待配置')
+    expect(rowDiagnosis45.get('[data-testid="model-availability"]').text()).toBe('未发布')
+    expect(rowDiagnosis45.get('[data-testid="model-availability"]').text()).not.toBe('不可用')
+    expect(rowDiagnosis45.get('[data-testid="price-missing"]').text()).toContain('缺价')
   })
 
   it('未发布但有价模型按 price_covered 和 price_state 计入报价覆盖', async () => {
@@ -2363,14 +2476,15 @@ describe('北辰模型管理', () => {
       price_state: 'confirmed', price_covered: true, bound_routes: [], route_count: 0, ready_count: 0,
       route_availability: { availability: 'not_published', protocols: [], available_protocols: [], recommended_protocol: null },
     } }]))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     expect(wrapper.get('[data-testid="catalog-summary"]').text()).toContain('报价覆盖 1 / 1')
     const row = wrapper.get('[data-model="lab/unpublished-priced"]')
-    expect(row.get('[data-testid="model-publication"]').text()).toBe('待配置')
-    expect(row.get('[data-testid="model-availability"]').text()).toBe('未发布')
-    expect(row.find('[data-testid="price-missing"]').exists()).toBe(false)
+    const rowDiagnosis46 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis46.get('[data-testid="model-publication"]').text()).toBe('待配置')
+    expect(rowDiagnosis46.get('[data-testid="model-availability"]').text()).toBe('未发布')
+    expect(rowDiagnosis46.find('[data-testid="price-missing"]').exists()).toBe(false)
   })
 
   it.each([
@@ -2381,25 +2495,27 @@ describe('北辰模型管理', () => {
     api.beichenOverview.mockResolvedValue(overview([{ model: 'lab/published', active: true, catalog: {
       route_availability: { ...responsesAvailable, ...availability },
     } }]))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const row = wrapper.get('[data-model="lab/published"]')
-    expect(row.get('[data-testid="model-publication"]').text()).toBe('已启用')
-    expect(row.get('[data-testid="model-availability"]').text()).toBe('不可用')
+    const rowDiagnosis47 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis47.get('[data-testid="model-publication"]').text()).toBe('已启用')
+    expect(rowDiagnosis47.get('[data-testid="model-availability"]').text()).toBe('不可用')
   })
 
   it('旧版缺价可以同时标为已启用、维护中和不可用', async () => {
     api.beichenOverview.mockResolvedValue(overview([{ model: 'lab/maintenance', active: true, priced: false, catalog: {
       price_state: 'missing', route_availability: { ...responsesAvailable, availability: 'maintenance' },
     } }]))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const row = wrapper.get('[data-model="lab/maintenance"]')
-    expect(row.findAll('.model-statuses dt').map(cell => cell.text())).toEqual(['发布', '线路', '调用', '报价'])
-    expect(row.get('[data-testid="model-publication"]').text()).toBe('已启用')
-    expect(row.get('[data-testid="model-maintenance"]').text()).toBe('维护中')
-    expect(row.get('[data-testid="model-availability"]').text()).toBe('不可用')
-    expect(row.get('[data-testid="price-missing"]').text()).toContain('缺价')
+    const rowDiagnosis48 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis48.findAll('.model-statuses dt').map(cell => cell.text())).toEqual(['发布', '线路', '调用', '报价'])
+    expect(rowDiagnosis48.get('[data-testid="model-publication"]').text()).toBe('已启用')
+    expect(rowDiagnosis48.get('[data-testid="model-maintenance"]').text()).toBe('维护中')
+    expect(rowDiagnosis48.get('[data-testid="model-availability"]').text()).toBe('不可用')
+    expect(rowDiagnosis48.get('[data-testid="price-missing"]').text()).toContain('缺价')
   })
 
   it('旧版缺价只在手动价能够结算时保留为可用', async () => {
@@ -2411,15 +2527,17 @@ describe('北辰模型管理', () => {
     const data = overview(entries)
     data.models![1].school_rates!.output = null
     api.beichenOverview.mockResolvedValue(data)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const manual = wrapper.get('[data-model="lab/manual"]')
-    expect(manual.get('[data-testid="model-availability"]').text()).toBe('曾有可尝试线路')
-    expect(manual.find('[data-testid="price-missing"]').exists()).toBe(false)
+    const manualDiagnosis49 = await readModelDiagnosis(wrapper, manual)
+    expect(manualDiagnosis49.get('[data-testid="model-availability"]').text()).toBe('曾有可尝试线路')
+    expect(manualDiagnosis49.find('[data-testid="price-missing"]').exists()).toBe(false)
     const incomplete = wrapper.get('[data-model="lab/incomplete"]')
-    expect(incomplete.get('[data-testid="model-availability"]').text()).toBe('不可用')
-    expect(incomplete.get('[data-testid="price-missing"]').text()).toContain('缺价')
+    const incompleteDiagnosis50 = await readModelDiagnosis(wrapper, incomplete)
+    expect(incompleteDiagnosis50.get('[data-testid="model-availability"]').text()).toBe('不可用')
+    expect(incompleteDiagnosis50.get('[data-testid="price-missing"]').text()).toContain('缺价')
   })
 
   it('历史反推价只作参考，缺价且无可结算覆盖时调用不可用', async () => {
@@ -2442,15 +2560,16 @@ describe('北辰模型管理', () => {
     api.beichenWebsiteKeys.mockResolvedValue(websiteKeys({
       credential_id: key, group_id: 10, group_name: 'G3', rate: '0.5', observed_at: keyObservedAt,
     }))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const row = wrapper.get(`[data-model="${model}"]`)
-    expect(row.get('[data-testid="model-publication"]').text()).toBe('已启用')
-    expect(row.get('[data-testid="model-availability"]').text()).toBe('不可用')
-    expect(row.get('[data-testid="price-missing"]').text()).toContain('历史反推价待核对')
-    expect(row.get('[data-testid="recommended-protocol"]').text()).toBe('推荐协议待核实')
-    expect(row.findAll('.model-statuses dt').map(cell => cell.text())).toEqual(['发布', '调用', '报价'])
+    const rowDiagnosis51 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis51.get('[data-testid="model-publication"]').text()).toBe('已启用')
+    expect(rowDiagnosis51.get('[data-testid="model-availability"]').text()).toBe('不可用')
+    expect(rowDiagnosis51.get('[data-testid="price-missing"]').text()).toContain('历史反推价待核对')
+    expect(rowDiagnosis51.get('[data-testid="recommended-protocol"]').text()).toBe('推荐协议待核实')
+    expect(rowDiagnosis51.findAll('.model-statuses dt').map(cell => cell.text())).toEqual(['发布', '调用', '报价'])
   })
 
   it('合并不同上游都缺结算价时按报价显示不可用，不按探活推荐协议', async () => {
@@ -2473,15 +2592,16 @@ describe('北辰模型管理', () => {
       },
     })))
     api.beichenOverview.mockResolvedValue(data)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const row = wrapper.get(`[data-catalog-key="${schoolId}"]`)
-    expect(row.get('[data-testid="model-publication"]').text()).toBe('已启用')
-    expect(row.get('[data-testid="model-availability"]').text()).toBe('不可用')
-    expect(row.get('[data-testid="price-missing"]').text()).toContain('缺价')
-    expect(row.get('[data-testid="recommended-protocol"]').text()).toBe('推荐协议待核实')
-    expect(row.findAll('.model-statuses dt').map(cell => cell.text())).toEqual(['发布', '调用', '报价'])
+    const rowDiagnosis52 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis52.get('[data-testid="model-publication"]').text()).toBe('已启用')
+    expect(rowDiagnosis52.get('[data-testid="model-availability"]').text()).toBe('不可用')
+    expect(rowDiagnosis52.get('[data-testid="price-missing"]').text()).toContain('缺价')
+    expect(rowDiagnosis52.get('[data-testid="recommended-protocol"]').text()).toBe('推荐协议待核实')
+    expect(rowDiagnosis52.findAll('.model-statuses dt').map(cell => cell.text())).toEqual(['发布', '调用', '报价'])
   })
 
   it.each([
@@ -2512,13 +2632,14 @@ describe('北辰模型管理', () => {
       } },
     ])
     api.beichenOverview.mockResolvedValue(data)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const row = wrapper.get(`[data-catalog-key="${schoolId}"]`)
-    expect(row.get('[data-testid="model-availability"]').text()).toBe('曾有可尝试线路')
-    expect(row.find('[data-testid="price-missing"]').exists()).toBe(false)
-    expect(row.get('[data-testid="recommended-protocol"]').text()).toBe('推荐 OpenAI Chat')
+    const rowDiagnosis53 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis53.get('[data-testid="model-availability"]').text()).toBe('曾有可尝试线路')
+    expect(rowDiagnosis53.find('[data-testid="price-missing"]').exists()).toBe(false)
+    expect(rowDiagnosis53.get('[data-testid="recommended-protocol"]').text()).toBe('推荐 OpenAI Chat')
   })
 
   it('价格表使用当前 Key 分组的完整官网价和采集时间', async () => {
@@ -2535,13 +2656,14 @@ describe('北辰模型管理', () => {
     api.beichenOverview.mockResolvedValue(data)
     api.beichenWebsiteKeys.mockResolvedValue(websiteKeys({ credential_id: 'key-lab/a', group_id: 2, group_name: '分组 2', rate: '0.1',
       observed_at: '2026-11-21T11:30:00Z' }))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const row = wrapper.get('[data-model="lab/a"]')
-    expect(row.get('[data-price-source="website"]')).toBeTruthy()
-    expect(row.get('.current-group-prices .group-prices-head strong').text()).toBe('当前 Key 分组 2 · 生效 0.10×')
-    expect(row.get('.current-group-prices time').attributes('datetime')).toBe('2026-11-21T11:30:00Z')
-    expect(row.get('.current-group-prices time').text()).toContain('2026/11/21 19:30')
+    const rowDiagnosis54 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis54.get('[data-price-source="website"]')).toBeTruthy()
+    expect(rowDiagnosis54.get('.current-group-prices .group-prices-head strong').text()).toBe('当前 Key 分组 2 · 生效 0.10×')
+    expect(rowDiagnosis54.get('.current-group-prices time').attributes('datetime')).toBe('2026-11-21T11:30:00Z')
+    expect(rowDiagnosis54.get('.current-group-prices time').text()).toContain('2026/11/21 19:30')
   })
 
   it('按 200 个分批显示进度，展示逐项原因，重试只发送失败项', async () => {
@@ -2553,7 +2675,7 @@ describe('北辰模型管理', () => {
       .mockImplementationOnce(async (_provider: string, models: string[]) => ({
         enabled: models.map(model => ({ model, model_id: model })), skipped: [],
       }))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     await button(wrapper, '一键启用').trigger('click')
     const dialog = wrapper.get('[role="dialog"]')
@@ -2592,7 +2714,7 @@ describe('北辰模型管理', () => {
       .mockResolvedValue(overview([{ model: 'lab/committed', active: true }, entries[1]]))
     api.enableBeichenModelsBatch.mockResolvedValueOnce({ enabled: [], skipped: [] })
       .mockResolvedValueOnce({ enabled: [{ model: 'lab/retry', model_id: 'school-id' }], skipped: [] })
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     await button(wrapper, '一键启用').trigger('click')
     const dialog = wrapper.get('[role="dialog"]')
@@ -2616,11 +2738,12 @@ describe('北辰模型管理', () => {
       if (period === 'all') return { ...usage(period), totals: total('999') }
       return usage()
     })
-    const wrapper = view()
+    const wrapper = await view()
     expect(api.beichenOverview).toHaveBeenCalledTimes(1)
     expect(api.modelUsage).toHaveBeenCalledExactlyOnceWith('month', 'north')
     firstOverview.resolve(overview([{ model: 'lab/a' }]))
     await flushPromises()
+    await group(wrapper, 'unavailable').trigger('click')
     const summary = wrapper.get('[aria-label="本月用量汇总"]')
     expect(summary.findAll('dd > span').map(cell => cell.text())).toEqual(['33.00000000000000000001', '2,000'])
     expect(summary.text()).toContain('部分调用明细未回报')
@@ -2648,7 +2771,7 @@ describe('北辰模型管理', () => {
     const fresh = usage()
     fresh.models[0].credits = '77.5'
     api.modelUsage.mockResolvedValueOnce(usage()).mockReturnValueOnce(request.promise).mockResolvedValueOnce(fresh)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     await vi.advanceTimersByTimeAsync(60_000)
     expect(api.beichenOverview).toHaveBeenCalledTimes(2)
@@ -2684,7 +2807,7 @@ describe('北辰模型管理', () => {
       .mockReturnValueOnce(oldRequest.promise)
       .mockResolvedValueOnce(usage('day'))
       .mockResolvedValueOnce({ ...usage(), totals: total('60') })
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     await button(wrapper, '查看全部明细').trigger('click')
     const dialog = wrapper.get('[role="dialog"]')
@@ -2709,7 +2832,7 @@ describe('北辰模型管理', () => {
     api.beichenOverview.mockResolvedValue(overview(names.map(model => ({ model }))))
     const request = deferred<BeichenModelUsage>()
     api.modelUsage.mockReturnValueOnce(request.promise)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const row = (model: string) => wrapper.get(`[data-model="${model}"] .model-usage`)
     expect(row(names[0]).text()).toBe('读取中…')
@@ -2750,7 +2873,7 @@ describe('北辰模型管理', () => {
     api.modelUsage.mockResolvedValue({
       ...usage(), totals: { ...metrics, cache_hit_rate: null }, models: [{ model: name, ...metrics }],
     })
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const summary = wrapper.get('[aria-label="本月用量汇总"]')
@@ -2776,7 +2899,7 @@ describe('北辰模型管理', () => {
       ...usage(), totals: all, models: [byModel],
       keys: [{ ...usage().keys[0], ...all, models: [byModel, { model: 'lab/other', ...total('88.050178513') }] }],
     })
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     await wrapper.get(`button[aria-label="查看 ${terra} 用量"]`).trigger('click')
     await flushPromises()
@@ -2798,7 +2921,7 @@ describe('北辰模型管理', () => {
         blockers: [{ code: 'no_ready_route', message: '请先配置发布线路' }, { code: 'sync_failed', message: '再同步渠道目录' }],
       } },
     ]))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const [active, missing, blocked] = wrapper.findAll('.model-table > tbody > tr')
     vi.mocked(window.confirm).mockReturnValueOnce(false)
@@ -2837,7 +2960,7 @@ describe('北辰模型管理', () => {
       { min_tokens: '100', max_tokens: null, input_price: '0.000002' },
     ] }
     api.beichenOverview.mockResolvedValue(data)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const row = wrapper.get('[data-model="lab/tiered"]')
     const reason = noRoute ? routeMessage : priceBlocker.message
@@ -2864,7 +2987,7 @@ describe('北辰模型管理', () => {
       price_blocker: { code: 'missing_price', message: '缺少可用报价' },
       blockers: [{ code, message }, { code: 'price_missing', message: '缺少可用报价' }],
     } }]))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const row = wrapper.get('[data-model="lab/blocked"]')
     expect(button(row, '启用').element.disabled).toBe(true)
@@ -2892,18 +3015,19 @@ describe('北辰模型管理', () => {
     api.beichenOverview.mockResolvedValue(data)
     api.beichenWebsiteKeys.mockResolvedValue(websiteKeys({ credential_id: 'key-lab/a', group_id: 2, group_name: '分组 2', rate: '0.125',
       observed_at: '2026-11-21T11:30:00Z' }))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     expect(wrapper.findAll('.model-table > thead th').map(cell => cell.text())).toEqual(['模型', '状态', '价格', '本月用量'])
     const row = wrapper.get('[data-model="lab/a"]')
-    expect(row.findAll('[data-testid="model-price-table"] thead th').map(cell => cell.text()))
+    const rowDiagnosis55 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis55.findAll('[data-testid="model-price-table"] thead th').map(cell => cell.text()))
       .toEqual(['价格', '输入', '输出', '缓存写入(5m)', '缓存写入(1h)', '缓存读取'])
-    expect(currentGroupAmounts(row, 'input')).toEqual(['1.23456789', '16.97530848'])
-    expect(currentGroupAmounts(row, 'output')).toEqual(['2', '27.5'])
-    expect(currentGroupAmounts(row, 'cache5m')).toEqual(['未列', '—'])
-    expect(currentGroupAmounts(row, 'cache1h')).toEqual(['未列', '—'])
-    expect(currentGroupAmounts(row, 'cache_read')).toEqual(['0', '0'])
-    expect(row.find('[data-testid="current-group-missing"]').exists()).toBe(false)
+    expect(currentGroupAmounts(rowDiagnosis55, 'input')).toEqual(['1.23456789', '16.97530848'])
+    expect(currentGroupAmounts(rowDiagnosis55, 'output')).toEqual(['2', '27.5'])
+    expect(currentGroupAmounts(rowDiagnosis55, 'cache5m')).toEqual(['未列', '—'])
+    expect(currentGroupAmounts(rowDiagnosis55, 'cache1h')).toEqual(['未列', '—'])
+    expect(currentGroupAmounts(rowDiagnosis55, 'cache_read')).toEqual(['0', '0'])
+    expect(rowDiagnosis55.find('[data-testid="current-group-missing"]').exists()).toBe(false)
     expect(componentSource).toContain('@container (max-width: 48rem)')
     expect(componentSource).not.toContain('overflow-x: auto')
     expect(componentSource).toContain('.model-statuses dd { min-width: 0;')
@@ -2936,12 +3060,13 @@ describe('北辰模型管理', () => {
     api.beichenOverview.mockResolvedValue(data)
     api.beichenWebsiteKeys.mockResolvedValue(websiteKeys({ credential_id: 'key-lab/a', group_id: 2, group_name: '分组 2', rate: '0.1',
       observed_at: '2026-11-21T00:00:00Z' }))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const row = wrapper.get('[data-model="lab/a"]')
-    expect(row.findAll('[data-price-row="official"] td').map(cell => cell.text()))
+    const rowDiagnosis56 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis56.findAll('[data-price-row="official"] td').map(cell => cell.text()))
       .toEqual(['未列', '未列', '未列', '未列', '未列'])
-    expect(row.findAll('[data-price-row="student"] td').map(cell => cell.text()))
+    expect(rowDiagnosis56.findAll('[data-price-row="student"] td').map(cell => cell.text()))
       .toEqual(['—', '—', '—', '—', '—'])
     await button(row, '查看档位').trigger('click')
     const dialog = wrapper.get('[aria-label="lab/a · 计价档位"]')
@@ -2959,14 +3084,15 @@ describe('北辰模型管理', () => {
     api.beichenWebsiteKeys.mockResolvedValue(websiteKeys({
       credential_id: 'key-claude-opus-5-5', group_id: 16, group_name: '分组 16', rate: '0.6',
     }))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const model = wrapper.get('[data-model="claude-opus-5-5"]')
-    expect(model.findAll('[data-testid="model-price-table"]')).toHaveLength(1)
-    expect(model.get('[data-testid="price-base-missing"]').text()).toBe('未匹配到官网基础价')
-    expect(model.get('[data-testid="derived-reference"]').text()).toContain('输入 4 元、输出 20 元')
-    expect(model.get('.current-group-prices time').text()).toContain('2026/11/21 20:14')
-    expect(currentGroupAmounts(model, 'input')).toEqual(['未列', '—'])
+    const modelDiagnosis57 = await readModelDiagnosis(wrapper, model)
+    expect(modelDiagnosis57.findAll('[data-testid="model-price-table"]')).toHaveLength(1)
+    expect(modelDiagnosis57.get('[data-testid="price-base-missing"]').text()).toBe('未匹配到官网基础价')
+    expect(modelDiagnosis57.get('[data-testid="derived-reference"]').text()).toContain('输入 4 元、输出 20 元')
+    expect(modelDiagnosis57.get('.current-group-prices time').text()).toContain('2026/11/21 20:14')
+    expect(currentGroupAmounts(modelDiagnosis57, 'input')).toEqual(['未列', '—'])
     expect(model.get('[aria-label="定价 claude-opus-5-5"]').text()).toBe('手动定价')
   })
 
@@ -3007,12 +3133,12 @@ describe('北辰模型管理', () => {
     api.beichenWebsiteKeys.mockResolvedValue(websiteKeys({
       credential_id: credentialId, group_id: 16, group_name: cc2, rate: '0.6', observed_at: '2026-11-21T12:00:00Z',
     }))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     expect(api.beichenWebsiteKeys).toHaveBeenCalledExactlyOnceWith('north')
     const row = wrapper.get(`[data-model="${model}"]`)
-    const current = row.get('.current-group-prices')
+    const current = (await readModelDiagnosis(wrapper, row)).get('.current-group-prices')
     expect(current.get('.group-prices-head strong').text()).toBe('当前 Key 分组 16 · ' + rateLabel)
     expect(current.get('[data-testid="price-basis"]').text())
       .toBe(rateLabel === '倍率待核实'
@@ -3021,8 +3147,9 @@ describe('北辰模型管理', () => {
     expect(current.text()).not.toContain('0.15×')
     expect(current.text()).not.toContain(cc1)
     expect(wrapper.get('[aria-label="北辰 Key 计费倍率"]').text()).not.toContain('0.15×')
-    expect(row.find('[data-testid="current-group-missing"]').exists()).toBe(false)
-    expect(row.find('[data-testid="group-mismatch"]').exists()).toBe(false)
+    const rowDiagnosis58 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis58.find('[data-testid="current-group-missing"]').exists()).toBe(false)
+    expect(rowDiagnosis58.find('[data-testid="group-mismatch"]').exists()).toBe(false)
     expect(current.get('time').attributes('datetime')).toBe('2026-11-21T00:00:00Z')
     const table = current.get('[data-testid="model-price-table"]')
     expect(table.findAll('thead th').map(cell => cell.text()))
@@ -3062,11 +3189,11 @@ describe('北辰模型管理', () => {
     api.beichenWebsiteKeys.mockResolvedValue(websiteKeys({
       credential_id: credentialId, group_id: 2, group_name: groupName, rate: '0.15', observed_at: '2026-11-21T13:00:00Z',
     }))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const row = wrapper.get(`[data-model="${model}"]`)
-    const current = row.get('.current-group-prices')
+    const current = (await readModelDiagnosis(wrapper, row)).get('.current-group-prices')
     expect(current.get('.group-prices-head strong').text())
       .toBe('当前 Key 分组 2 · ' + (billingObservedAt ? '生效 0.12×' : '倍率待核实'))
     if (billingObservedAt) {
@@ -3110,20 +3237,22 @@ describe('北辰模型管理', () => {
       { credential_id: 'key-' + groupOnly, group_id: 16, group_name: '分组 16', rate: '0.6', observed_at: '2026-11-21T12:00:00Z' },
       { credential_id: 'key-' + platform, group_id: 16, group_name: '分组 16', rate: '0.6', observed_at: '2026-11-21T12:00:00Z' },
     ))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const exclusive = wrapper.get('[data-model="' + groupOnly + '"]')
-    expect(exclusive.get('[data-testid="price-base-missing"]').text()).toBe('未匹配到官网基础价')
-    expect(exclusive.findAll('[data-price-row="official"] td').map(cell => cell.text()))
+    const exclusiveDiagnosis61 = await readModelDiagnosis(wrapper, exclusive)
+    expect(exclusiveDiagnosis61.get('[data-testid="price-base-missing"]').text()).toBe('未匹配到官网基础价')
+    expect(exclusiveDiagnosis61.findAll('[data-price-row="official"] td').map(cell => cell.text()))
       .toEqual(['未列', '未列', '未列', '未列', '未列'])
-    expect(exclusive.findAll('[data-price-row="student"] td').map(cell => cell.text()))
+    expect(exclusiveDiagnosis61.findAll('[data-price-row="student"] td').map(cell => cell.text()))
       .toEqual(['—', '—', '—', '—', '—'])
 
     const shared = wrapper.get('[data-model="' + platform + '"]')
-    expect(shared.find('[data-testid="price-base-missing"]').exists()).toBe(false)
-    expect(currentGroupAmounts(shared, 'input')).toEqual(['2', '132'])
-    expect(currentGroupAmounts(shared, 'output')).toEqual(['10', '660'])
+    const sharedDiagnosis62 = await readModelDiagnosis(wrapper, shared)
+    expect(sharedDiagnosis62.find('[data-testid="price-base-missing"]').exists()).toBe(false)
+    expect(currentGroupAmounts(sharedDiagnosis62, 'input')).toEqual(['2', '132'])
+    expect(currentGroupAmounts(sharedDiagnosis62, 'output')).toEqual(['10', '660'])
   })
 
   it('Key 清单明确未分组时提示未匹配，保留上次分组供比较', async () => {
@@ -3139,12 +3268,13 @@ describe('北辰模型管理', () => {
       billing_state: 'current', effective_multiplier: '0.15' }]
     api.beichenOverview.mockResolvedValue(data)
     api.beichenWebsiteKeys.mockResolvedValue(websiteKeys({ credential_id: credentialId, group_id: null, group_name: null, rate: null }))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
 
     const row = wrapper.get('[data-model="lab/a"]')
-    expect(row.get('[data-testid="current-group-missing"]').text()).toBe('当前 Key 分组未匹配')
-    expect(row.find('.current-group-prices').exists()).toBe(false)
+    const rowDiagnosis63 = await readModelDiagnosis(wrapper, row)
+    expect(rowDiagnosis63.get('[data-testid="current-group-missing"]').text()).toBe('当前 Key 分组未匹配')
+    expect(rowDiagnosis63.find('.current-group-prices').exists()).toBe(false)
     expect(row.find('.other-groups').exists()).toBe(false)
   })
 
@@ -3170,7 +3300,7 @@ describe('北辰模型管理', () => {
         checked_at: null, website_only: [], key_only: [] },
     ]
     api.beichenOverview.mockResolvedValue(data)
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     const [current, compare] = wrapper.findAll('[aria-label="官网目录"] details')
     expect(current.get('summary').text()).toBe('目录差异')
@@ -3200,18 +3330,22 @@ describe('北辰模型管理', () => {
       credentials: ['key-lab/new', 'key-lab/old', 'key-lab/empty'].map(credential_id => ({ credential_id, label: '渠道' })),
     })
     api.modelUsage.mockResolvedValue({ ...usage(), totals: { ...total(), cache_hit_rate: null, completeness: null }, models: [], students: [] })
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
-    const states = wrapper.findAll('.model-state-summary').map(row => row.text())
+    const states: string[] = []
+    for (const row of wrapper.findAll('.model-table [data-model]')) {
+      states.push((await readModelDiagnosis(wrapper, row)).get('.model-state-summary').text())
+    }
     expect(states).toEqual([
       'Key 覆盖 — · 已发布线路 2',
       'Key 覆盖 1/1 · 已发布线路 1',
       'Key 覆盖 — · 已发布线路 0',
     ])
     const empty = wrapper.get('[data-model="lab/empty"]')
-    expect(empty.find('[data-testid="model-price-table"]').exists()).toBe(false)
-    expect(empty.get('[data-testid="protocol-missing"]').text()).toBe('缺协议')
-    expect(empty.get('[data-testid="price-missing"]').text()).toBe('缺价 · 输入、输出、缓存写入(5m)、缓存写入(1h)、缓存读取')
+    const emptyDiagnosis64 = await readModelDiagnosis(wrapper, empty)
+    expect(emptyDiagnosis64.find('[data-testid="model-price-table"]').exists()).toBe(false)
+    expect(emptyDiagnosis64.get('[data-testid="protocol-missing"]').text()).toBe('缺协议')
+    expect(emptyDiagnosis64.get('[data-testid="price-missing"]').text()).toBe('缺价 · 输入、输出、缓存写入(5m)、缓存写入(1h)、缓存读取')
     const summary = wrapper.get('[aria-label="本月用量汇总"]')
     expect(summary.findAll('dt').map(node => node.text())).toEqual(['已扣积分', '已知 Token'])
     expect(wrapper.text()).not.toMatch(/undefined|NaN/)
@@ -3219,7 +3353,7 @@ describe('北辰模型管理', () => {
 
   it('用量失败不影响模型目录，可单独重试', async () => {
     api.modelUsage.mockRejectedValueOnce(new Error('读取失败'))
-    const wrapper = view()
+    const wrapper = await view()
     await flushPromises()
     expect(wrapper.findAll('.model-table > tbody > tr')).toHaveLength(1)
     expect(wrapper.get('.usage-feedback').text()).toContain('读取用量失败')

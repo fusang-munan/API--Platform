@@ -12,12 +12,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/beichen"
 	"github.com/starprince1234/Nebula-api/internal/catalog"
+	"github.com/starprince1234/Nebula-api/internal/controlplane"
 )
 
 func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 	f := newUsageHTTPFixture(t)
 	teacher, teacherToken := f.account(t, "teacher")
-	_, studentToken := f.account(t, "student")
+	student, studentToken := f.account(t, "student")
 	const name = "fixture-shared-price"
 	const responses, anthropic = "openai_responses", "anthropic"
 	first, second := uuid.New(), uuid.New()
@@ -28,6 +29,16 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 		($2,'Backup key','https://api.beichenapi.com/v1',now(),now())`, first, second)
 	f.exec(t, `INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,is_common,created_at,updated_at)
 		VALUES ($1,$2::text,$2::text,'active',1000,true,now(),now())`, model, name)
+	org, project, studentKey := uuid.New(), uuid.New(), uuid.New()
+	f.exec(t, `INSERT INTO organizations(id,name,created_at,updated_at) VALUES ($1,'Fixture',now(),now())`, org)
+	f.exec(t, `INSERT INTO projects(id,organization_id,name,created_at,updated_at)
+		VALUES ($1,$2,'Fixture',now(),now())`, project, org)
+	f.exec(t, `INSERT INTO project_members(id,project_id,user_id,created_at)
+		VALUES (gen_random_uuid(),$1,$2,now())`, project, student)
+	f.exec(t, `INSERT INTO api_keys(id,project_id,owner_user_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at)
+		VALUES ($1,$2,$3,'Fixture','active',digest($1::uuid::text,'sha256'),'fixture',now(),now(),now())`, studentKey, project, student)
+	f.exec(t, `INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at)
+		VALUES(gen_random_uuid(),$1,$2,$3,now())`, student, project, model)
 	seedCredential := func(provider, key uuid.UUID, secret string) {
 		t.Helper()
 		ciphertext, err := f.manager.EncryptCredential(secret)
@@ -75,7 +86,8 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 	type catalogPage struct {
 		Items     []catalogItem `json:"items"`
 		Directory *struct {
-			Models []catalogItem `json:"models"`
+			Models            []catalogItem `json:"models"`
+			UnavailableGrants []catalogItem `json:"unavailable_grants"`
 		} `json:"directory"`
 	}
 	compare := func(wantStatus string, wantProtocols ...string) (catalog.StudentOffers, []catalog.StudentRouteDiagnostic) {
@@ -90,6 +102,8 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 		browse := readUsageHTTPData[catalogPage](t, f.get(catalogPath, studentToken))
 		search := readUsageHTTPData[catalogPage](t, f.get(catalogPath+"&q="+name, studentToken))
 		view := readUsageHTTPData[beichen.Overview](t, f.get(teacherPath, teacherToken))
+		listed := readUsageHTTPData[[]controlplane.ModelView](t, f.get("/api/v1/teacher/models", teacherToken))
+		keys := readUsageHTTPData[[]controlplane.APIKeyView](t, f.get("/api/v1/student/api-keys", studentToken))
 		for _, query := range f.trace.take() {
 			lower := strings.ToLower(query)
 			if strings.Contains(lower, "insert into") || strings.Contains(lower, "update ") || strings.Contains(lower, "delete from") {
@@ -149,6 +163,21 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 		if browse.Directory == nil || search.Directory != nil {
 			t.Fatalf("unexpected full directory coverage: browse=%+v search=%+v", browse, search)
 		}
+		isAvailable := wantStatus == "stable"
+		if len(keys) != 1 || len(keys[0].Models) != 1 || keys[0].Models[0].Addable == nil || *keys[0].Models[0].Addable != isAvailable {
+			t.Fatalf("Key must preserve the grant with its current listing state: %+v", keys)
+		}
+		if !isAvailable {
+			if len(listed) != 0 || len(browse.Items) != 0 || len(browse.Directory.Models) != 0 || len(search.Items) != 0 ||
+				len(browse.Directory.UnavailableGrants) != 1 || string(browse.Directory.UnavailableGrants[0].Raw["addable"]) != "false" {
+				t.Fatalf("unpriced model must be hidden with its existing grant readable: teacher=%+v browse=%+v search=%+v", listed, browse, search)
+			}
+			return studentOffers, teacherRow.StudentOfferRoutes
+		}
+		if len(listed) != 1 || listed[0].SchoolModelID != model || listed[0].Addable == nil || !*listed[0].Addable ||
+			listed[0].StudentOffers == nil || listed[0].StudentOffers.Quotes[0].Version != unchanged.Quotes[0].Version {
+			t.Fatalf("teacher list diverged from student pricing: %+v", listed)
+		}
 		for _, items := range [][]catalogItem{browse.Items, browse.Directory.Models, search.Items} {
 			if len(items) != 1 || items[0].ModelID != name {
 				t.Fatalf("fixture model missing from student catalog: %+v", items)
@@ -181,6 +210,10 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 		!slices.Contains(routes[1].Reasons, "probe_degraded") {
 		t.Fatalf("a passing unpriced line and a degraded priced line must stay separate: %+v", routes)
 	}
+	f.exec(t, `UPDATE provider_model_catalog SET catalog_source='website' WHERE credential_id=$1`, keyB)
+	probe(second, keyB, responses, 200)
+	compare("temporarily_unavailable")
+	f.exec(t, `UPDATE provider_model_catalog SET catalog_source='key' WHERE credential_id=$1`, keyB)
 	probe(second, keyB, responses, 200)
 	offers, routes := compare("stable", responses)
 	zero := offers.Quotes[0]

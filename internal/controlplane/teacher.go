@@ -20,7 +20,6 @@ import (
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/project"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/provider"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/providercredential"
-	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/providermodelcatalog"
 )
 
 type OrganizationInput struct {
@@ -418,221 +417,65 @@ func (s *Service) DeleteProvider(ctx context.Context, id uuid.UUID) error {
 }
 
 func (s *Service) TeacherModels(ctx context.Context) ([]ModelView, error) {
-	activeProviders, err := s.providersWithActiveCredentials().
-		Order(ent.Asc(provider.FieldName)).
-		All(ctx)
-	if err != nil {
-		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "list active providers", err)
-	}
-	result := make([]ModelView, 0)
-	listed := make(map[string]bool)
-	for _, providerRow := range activeProviders {
-		lines, lineErr := s.teacherModelLinesForProvider(ctx, providerRow)
-		if lineErr != nil {
-			return nil, lineErr
-		}
-		for _, line := range lines {
-			listed[strings.ToLower(line.ModelID)] = true
-		}
-		result = append(result, lines...)
-	}
-	// Keep standalone drafts and retired ordinary models reachable even when
-	// their public model ID is absent from current provider catalogs.
-	models, err := s.db.Model.Query().Where(entmodel.StatusIn(entmodel.StatusPendingConfiguration, entmodel.StatusInactive)).
-		WithBindings(func(q *ent.ModelBindingQuery) { q.WithProvider() }).
+	models, err := s.publishedModels().
+		WithBindings(func(q *ent.ModelBindingQuery) {
+			q.Where(modelbinding.StatusEQ(modelbinding.StatusActive), modelbinding.HasProviderWith(provider.StatusEQ(provider.StatusActive))).
+				WithProvider().WithCredential().
+				Order(ent.Asc(modelbinding.FieldPriority), ent.Asc(modelbinding.FieldID))
+		}).
 		Order(ent.Asc(entmodel.FieldModelID)).All(ctx)
 	if err != nil {
-		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "list unpublished models", err)
+		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "list published models", err)
 	}
-	for _, row := range models {
-		if listed[strings.ToLower(row.ModelID)] {
-			continue
-		}
-		if row.Status == entmodel.StatusInactive && len(row.Edges.Bindings) > 0 &&
-			!slices.ContainsFunc(row.Edges.Bindings, func(binding *ent.ModelBinding) bool {
-				return binding.Edges.Provider != nil && !catalog.IsBeichenBaseURL(binding.Edges.Provider.BaseURL)
-			}) {
-			continue // Retired Beichen-only models have their own view.
-		}
-		result = append(result, modelView(row))
-	}
-	return result, nil
-}
-
-func (s *Service) teacherModelLinesForProvider(ctx context.Context, providerRow *ent.Provider) ([]ModelView, error) {
-	credentials, err := s.db.ProviderCredential.Query().
-		Where(
-			providercredential.ProviderIDEQ(providerRow.ID),
-			providercredential.StatusEQ(providercredential.StatusActive),
-		).
-		Order(ent.Asc(providercredential.FieldLabel)).
-		All(ctx)
-	if err != nil {
-		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "list provider credentials", err)
-	}
-	var evidence map[uuid.UUID]map[string]catalog.ModelCapability
-	if catalog.IsBeichenBaseURL(providerRow.BaseURL) {
-		snapshot, err := catalog.ReadBeichenCapabilities(ctx, s.sqlDB, providerRow.ID, s.security)
-		if err != nil {
-			return nil, err
-		}
-		evidence = make(map[uuid.UUID]map[string]catalog.ModelCapability)
-		for _, row := range snapshot.Capabilities {
-			if row.CredentialID == nil {
-				continue
-			}
-			if evidence[*row.CredentialID] == nil {
-				evidence[*row.CredentialID] = make(map[string]catalog.ModelCapability)
-			}
-			evidence[*row.CredentialID][strings.ToLower(row.Model)] = row
-		}
-	}
-	result := make([]ModelView, 0)
-	for _, credential := range credentials {
-		lines, lineErr := s.teacherModelLinesForCredential(ctx, credential, providerRow, evidence[credential.ID], evidence != nil)
-		if lineErr != nil {
-			return nil, lineErr
-		}
-		result = append(result, lines...)
-	}
-	return result, nil
-}
-
-func (s *Service) teacherModelLinesForCredential(
-	ctx context.Context,
-	credential *ent.ProviderCredential,
-	providerRow *ent.Provider,
-	evidence map[string]catalog.ModelCapability,
-	beichenProvider bool,
-) ([]ModelView, error) {
-	catalogRows, err := s.db.ProviderModelCatalog.Query().
-		Where(
-			providermodelcatalog.CredentialIDEQ(credential.ID),
-			providermodelcatalog.StatusEQ(providermodelcatalog.StatusActive),
-		).
-		Order(ent.Asc(providermodelcatalog.FieldModelID)).
-		All(ctx)
-	if err != nil {
-		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "list provider catalog", err)
-	}
-	if len(catalogRows) == 0 {
-		return []ModelView{}, nil
-	}
-	uniqueCatalogRows := dedupeCatalogRows(catalogRows)
-	publicModelIDs := make([]string, 0, len(uniqueCatalogRows))
-	for _, row := range uniqueCatalogRows {
-		publicModelIDs = append(publicModelIDs, row.ModelID)
-		for _, binding := range evidence[strings.ToLower(row.ModelID)].Bindings {
-			publicModelIDs = append(publicModelIDs, binding.SchoolModel)
-		}
-	}
-	modelByPublicID, err := s.modelsByPublicID(ctx, publicModelIDs)
+	views, err := s.readModelListingViews(ctx, models)
 	if err != nil {
 		return nil, err
 	}
-	result := make([]ModelView, 0, len(uniqueCatalogRows))
-	for _, catalogRow := range uniqueCatalogRows {
-		modelID := strings.TrimSpace(catalogRow.ModelID)
-		item := teacherModelLineView(catalogRow, credential, providerRow, modelByPublicID[modelID])
-		if beichenProvider {
-			row, current := evidence[strings.ToLower(modelID)]
-			if !current {
+	result := make([]ModelView, 0, len(views))
+	for i, view := range views {
+		if !modelListingIncludes(view) {
+			continue
+		}
+		bindings := models[i].Edges.Bindings
+		if view.StudentOffers != nil {
+			// The dedicated view resolves the quoted binding by route_ref.
+			// A Beichen provider ID keeps this model out of the generic cards.
+			for _, binding := range bindings {
+				if binding.Edges.Provider != nil && catalog.IsBeichenBaseURL(binding.Edges.Provider.BaseURL) {
+					setStudentModelPrimaryBinding(&view, binding)
+					result = append(result, view)
+					break
+				}
+			}
+			continue
+		}
+		// Ordinary suppliers still expose their individual usable Key lines
+		// in the generic configuration cards.
+		routes, err := catalog.LoadModelRoutes(ctx, s.db, []uuid.UUID{view.SchoolModelID}, s.security)
+		if err != nil {
+			continue
+		}
+		listed := make(map[uuid.UUID]bool, len(bindings))
+		for _, binding := range bindings {
+			if binding.Edges.Provider == nil || catalog.IsBeichenBaseURL(binding.Edges.Provider.BaseURL) ||
+				!slices.Contains(view.AddableProtocols, string(binding.Adapter)) {
 				continue
 			}
-			var bound []catalog.ProtocolCapability
-			for _, binding := range row.Bindings {
-				if school := modelByPublicID[binding.SchoolModel]; school != nil && school.IsCommon {
-					item.IsCommon = true
-				}
-				if binding.Published && modelByPublicID[modelID] == nil {
-					item.Status = string(entmodel.StatusActive)
-				}
-				if binding.BindingReady {
-					bound = append(bound, binding.ProtocolCapability)
-				}
+			route := routes[binding.ID]
+			if route.DispatchCredential() == "" || listed[route.CredentialID] {
+				continue
 			}
-			availability := catalog.SummarizeModelAvailability(modelID, entmodel.StatusActive, bound)
-			availability.Availability, availability.AvailabilityReason = row.Availability, row.AvailabilityReason
-			availability.RecommendedProtocol, availability.ProbeState = row.RecommendedProtocol, row.ProbeState
-			item.setAvailability(availability)
-			item.SupportedProtocols = row.SupportedProtocols
-		} else if modelRow := modelByPublicID[modelID]; modelRow != nil {
-			ready, readyErr := s.modelHasDispatchRoute(ctx, s.db, modelRow.ID, credential.ID)
-			if readyErr != nil {
-				return nil, domain.WrapError(domain.CodeDependencyUnavailable, "query model route", readyErr)
+			listed[route.CredentialID] = true
+			line := view
+			setStudentModelPrimaryBinding(&line, binding)
+			line.CredentialID = route.CredentialID.String()
+			if credential := binding.Edges.Credential; credential != nil && credential.ID == route.CredentialID {
+				line.CredentialLabel = credential.Label
 			}
-			item.RouteReady = ready
+			result = append(result, line)
 		}
-		result = append(result, item)
 	}
 	return result, nil
-}
-
-func (s *Service) modelsByPublicID(ctx context.Context, publicModelIDs []string) (map[string]*ent.Model, error) {
-	if len(publicModelIDs) == 0 {
-		return map[string]*ent.Model{}, nil
-	}
-	modelRows, err := s.db.Model.Query().Where(entmodel.ModelIDIn(publicModelIDs...)).All(ctx)
-	if err != nil {
-		return nil, domain.WrapError(domain.CodeDependencyUnavailable, "list models", err)
-	}
-	modelByPublicID := make(map[string]*ent.Model, len(modelRows))
-	for _, row := range modelRows {
-		modelByPublicID[row.ModelID] = row
-	}
-	return modelByPublicID, nil
-}
-
-func teacherModelLineView(
-	catalogRow *ent.ProviderModelCatalog,
-	credential *ent.ProviderCredential,
-	providerRow *ent.Provider,
-	modelRow *ent.Model,
-) ModelView {
-	if modelRow != nil {
-		view := modelView(modelRow)
-		view.ProviderID = providerRow.ID.String()
-		view.ProviderName = providerRow.Name
-		view.CredentialID = credential.ID.String()
-		view.CredentialLabel = credential.Label
-		return view
-	}
-	displayName := catalogRow.ModelID
-	if catalogRow.DisplayName != nil && strings.TrimSpace(*catalogRow.DisplayName) != "" {
-		displayName = strings.TrimSpace(*catalogRow.DisplayName)
-	}
-	view := ModelView{
-		ModelID:         catalogRow.ModelID,
-		DisplayName:     displayName,
-		Category:        string(entmodel.DefaultCategory),
-		Status:          string(entmodel.StatusPendingConfiguration),
-		ProviderID:      providerRow.ID.String(),
-		ProviderName:    providerRow.Name,
-		CredentialID:    credential.ID.String(),
-		CredentialLabel: credential.Label,
-	}
-	if catalogRow.Description != nil && strings.TrimSpace(*catalogRow.Description) != "" {
-		description := strings.TrimSpace(*catalogRow.Description)
-		view.Description = &description
-	}
-	return view
-}
-
-func dedupeCatalogRows(rows []*ent.ProviderModelCatalog) []*ent.ProviderModelCatalog {
-	seen := make(map[string]struct{}, len(rows))
-	result := make([]*ent.ProviderModelCatalog, 0, len(rows))
-	for _, row := range rows {
-		modelID := strings.TrimSpace(row.ModelID)
-		if modelID == "" {
-			continue
-		}
-		if _, ok := seen[modelID]; ok {
-			continue
-		}
-		seen[modelID] = struct{}{}
-		result = append(result, row)
-	}
-	return result
 }
 
 func (s *Service) CreateModel(ctx context.Context, input ModelInput) (ModelView, error) {

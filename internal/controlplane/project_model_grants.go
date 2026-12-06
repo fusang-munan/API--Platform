@@ -9,6 +9,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/access"
 	"github.com/starprince1234/Nebula-api/internal/domain"
+	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
+	entmodel "github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/model"
 )
 
 type AllowedProject struct {
@@ -84,6 +86,10 @@ func lockPublishedModel(ctx context.Context, tx *sql.Tx, modelID uuid.UUID) erro
 		return domain.NewError(domain.CodeModelNotReady, "校内模型未发布或已停用")
 	}
 	return err
+}
+
+func (s *Service) publishedModels() *ent.ModelQuery {
+	return s.db.Model.Query().Where(entmodel.StatusEQ(entmodel.StatusActive), entmodel.CreditMultiplierMilliGT(0))
 }
 
 // writeModelGrant holds the project lock through the state transition and audit.

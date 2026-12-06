@@ -52,6 +52,8 @@ func TestStudentDirectorySharesAddEligibilityWithCatalogRows(t *testing.T) {
 		availability := catalog.SummarizeModelAvailability(id, entmodel.StatusActive, capabilities)
 		availability.SetStudentState(id, entmodel.StatusActive, nil)
 		view.ModelAvailability = &availability
+		addable := modelListingAvailable(view)
+		view.Addable = &addable
 		return view
 	}
 	cases := []struct {
@@ -78,7 +80,7 @@ func TestStudentDirectorySharesAddEligibilityWithCatalogRows(t *testing.T) {
 	}
 	unpriced := item("unpriced", catalog.AvailabilityAvailable, true)
 	unpriced.CreditMultiplier = nil
-	if studentModelAddable(unpriced) {
+	if modelListingAvailable(unpriced) {
 		t.Fatal("model without a student price must not be addable")
 	}
 }

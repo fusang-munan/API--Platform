@@ -261,7 +261,7 @@ data: {"revision":"01K2..."}
 | GET | `/api/v1/student/organizations` | 列出平台全部 ACTIVE 组织 |
 | GET | `/api/v1/student/organizations/{organization_id}/projects` | 列出该启用组织的项目、可申请状态和候选导师 |
 | GET | `/api/v1/student/models` | 模型广场 |
-| GET | `/api/v1/student/model-catalog` | 搜索可收藏的学校模型 |
+| GET | `/api/v1/student/model-catalog` | 搜索当前可结算的学校模型 |
 | POST | `/api/v1/student/api-keys` | 提交 Key 申请 |
 | GET | `/api/v1/student/api-keys` | 列出自己的申请和 Key |
 | GET | `/api/v1/student/api-keys/{api_key_id}/review` | 查看本人 Key 审核及进度 |
@@ -280,7 +280,7 @@ data: {"revision":"01K2..."}
 
 目录搜索的 `q` 可省略，最多接收 128 个 Unicode 字符。查询去除首尾空白并忽略大小写，在模型标识、显示名称和描述中做子串匹配。`page` 取 1 至 10000，缺省 1。`page_size` 取 1 至 50，缺省 20。超限、非法编码和非整数分页返回 `400 VALIDATION_ERROR`。响应的 `data` 包含 `items`、`total`、`page` 与 `page_size`，按模型标识排序。有效页码超出结果时返回空 `items` 和实际匹配总数。
 
-无搜索词的第一页还返回 `data.directory.models`。搜索项及首页每行均含 `school_model_id`（稳定 UUID）、`model_id`（调用时填写）和 `allowed_projects[]`（项目 ID、名称和组织 ID）。同名项目按 ID 识别。无有效授权时数组为空，数据库读取失败返回 503。目录保留已授权但暂时失去可派发线路的有效模型，线路状态以 `raw_entry` 的协议、探活和报价字段为准。`with_grant`、`without_grant` 和 `addable` 为旧版目录的线路展示字段。
+无搜索词的第一页还返回 `data.directory.models`。搜索项及首页每行均含 `school_model_id`（稳定 UUID）、`model_id`（调用时填写）和 `allowed_projects[]`（项目 ID、名称和组织 ID）。同名项目按 ID 识别。无有效授权时数组为空，授权读取失败返回 503。搜索总数、分页及首页目录统一使用后端的 `addable` 判定。北辰须有当前 Key 覆盖及稳定可结算报价，普通线路使用有效的 `raw_entry.credits_per_call`。首页响应可选的 `directory.unavailable_grants[]` 保留本人仍有效的暂不可用授权、原因和 `addable=false`。旧 `with_grant` 和 `without_grant` 字段继续随目录返回。
 
 提交申请：
 
@@ -347,7 +347,7 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 
 返回 `201` 和申请对象。对象包括 `id`、`type=model`、学生、`project`、`mentor`、`school_model_id`、公开 `model_id`、`status`、意见、审核人和时间、`needs_reassignment` 及 `allowed_actions[]`。待审申请的 `approval_blocked_reason` 可为 `PROJECT_INACTIVE`、`STUDENT_PROJECT_ACCESS_INACTIVE` 或 `MODEL_NOT_READY`。状态是 `pending_mentor`、`approved`、`rejected` 或 `withdrawn`。学生在未领取 Key 时也可以申请。只有有效成员才能获批，学生可先通过独立的 Key 审批获得成员资格。相同待审申请或已有授权返回 `409 INVALID_STATE_TRANSITION`。项目外导师返回 404。双角色自审、自授返回 403。未启用的校内模型返回 `409 MODEL_NOT_READY`。学生、导师、教师的模型申请列表及教师 Key 待办列表可传 `limit`（默认 50，最多 100）和 `before`（上一页最后一项的 `id`），按 ID 降序读取。
 
-旧学生添加和移除两条 POST 对已认证学生返回 `410 STUDENT_MODEL_WRITE_RETIRED`，调用不会产生授权、额度或派发变化。收藏模型继续使用 `/student/models`。本人 Key 的 `models[]` 是当前有效授权，`access_active` 表示 Key 与项目资格有效。模型列表里的 `callable_protocols` 表示可尝试，`available_protocols` 表示有当前成功探活。控制台白名单只展示有效 Key 当前可用的模型。有北辰报价的模型使用 `student_offers` 中稳定且已报价的协议，其余模型使用 `available_protocols`。已获授权且线路波动时，`allowed_projects[]` 仍显示授予事实。目录的学校参考价位于 `raw_entry.student_offers`。
+旧学生添加和移除两条 POST 对已认证学生返回 `410 STUDENT_MODEL_WRITE_RETIRED`，调用不会产生授权、额度或派发变化。收藏模型继续使用 `/student/models`。本人 Key 的 `models[]` 是当前有效授权，`access_active` 表示 Key 与项目资格有效。模型列表里的 `callable_protocols` 表示可尝试，`available_protocols` 表示有当前成功探活。控制台把 `addable=false` 的型号从白名单和接入说明中隐藏。北辰接入协议来自稳定报价，普通线路使用 `addable_protocols`。旧响应缺少 `addable` 时，白名单兼容读取原有报价和协议字段。目录报价位于 `raw_entry.student_offers`，申请按钮还依赖返回的校内模型 UUID 和对应报价。
 
 官方控制台把密钥审核与手工连接分成两个入口。审核只读取 `/student/api-keys/{id}/review`，本人主动查看时才请求连接详情，并按 `connection.can_view_key` 与 `connection.can_regenerate` 显示动作。OpenAI Chat 使用 `/v1/chat/completions` 和 Bearer 认证。Anthropic 使用 `/v1/messages`、`x-api-key` 或 Bearer 认证，请求版本为 `2023-06-01`。两者的 `model` 均填写公开 `model_id`，请求头携带密钥。
 
@@ -435,7 +435,7 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 | 供应商 | PATCH | `/api/v1/teacher/providers/{provider_id}` | 修改名称、URL、状态；可替换凭据 |
 | 供应商 | DELETE | `/api/v1/teacher/providers/{provider_id}` | 北辰停用供应商及其 Key。普通供应商仍检查历史和线路约束后执行删除 |
 | 供应商凭据 | POST / PATCH / DELETE | `/api/v1/teacher/providers/{provider_id}/credentials[/{credential_id}]` | 新增、修改或移除单把 Key。北辰的移除请求执行停用 |
-| 模型 | GET | `/api/v1/teacher/models` | 全部模型去重视图与 `route_ready` |
+| 模型 | GET | `/api/v1/teacher/models` | 通过当前 Key 覆盖、派发和计费资格的默认列表 |
 | 模型 | POST | `/api/v1/teacher/models` | 主动添加模型 |
 | 模型 | GET | `/api/v1/teacher/models/detail?model_id=...` | 按业务模型 ID 查询模型及 binding 详情 |
 | 模型 | PATCH | `/api/v1/teacher/models/configuration` | 请求体携带 `model_id`，配置模型元数据、常用标记和状态 |
@@ -534,7 +534,7 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 
 教师概览 `model_catalog[].student_offers` 与学生端共用 `scope=school_reference`、`model_id`、`status`、可选 `reason_code`、`recommended_protocol` 和 `quotes[]`。当至少一条线路同时具备发布、当前 Key／分组目录、派发资格、成功探活及普通档报价时，状态为 `stable`。成功探活已满 6 小时、时间在未来或当前探活失败的证据退出稳定判定。健康线路只有特定输入档位或推理条件有价时可返回 `limited` 报价，通用状态为 `temporarily_unavailable`，除非另有稳定协议。每个协议优先选稳定线路，同档资格按绑定优先级和绑定 ID 排序。只有教师概览另有 `student_offer_routes[]`，列出实际绑定、凭据修订、分组、派发资格、探活、各线报价及原因。
 
-教师模型管理按 `school_model_id` 合并当前目录。「可使用」消费已发布型号的同一条 `student_offer_routes[]` 记录，要求 `stable=true`、`dispatch_eligible=true`、`probe_state=passed`、`reason_codes=[]` 和匹配同一 `route_ref` 及协议的普通档报价。缺少该证据的旧响应归「暂不可使用」。已作废及仅官网可见条目各有入口。页面初次读取使用概览、官网 Key 清单和模型用量三个 GET 接口，分组、搜索和详情展开处理已读取的数据。
+教师模型管理按 `school_model_id` 合并当前目录。默认「可使用」从 `GET /api/v1/teacher/models` 读取 `addable=true` 和同一学校充分确认的参考价。在旧列表缺少 `addable` 或列表读取失败时，页面可使用概览中同一 `route_ref` 与协议的稳定普通档报价。诊断概览读取失败时，已成功读取的默认列表仍可显示学校参考价。点击「暂不可使用」可查看缺价等原因。已作废及仅官网可见条目各有入口。师生以推荐协议的普通档显示输入、输出和 `cache_read` 单价。教师展开行使用所选线路核实的上游生效价，未核实显示待核对。渠道与分组细节在型号诊断内读取已取得的数据。
 
 每条报价含 `protocol`、`route_ref`、`quote_version`、本次读取时刻 `quoted_at`、`effective_at`、可空 `valid_until`、`source=manual|follow`、`price_status=quoted|limited` 和 `bands[]`。单位 `credits_per_million_tokens` 用精确十进制字符串表示。费率为 `"0"` 时已确认零价，适用但缺项为 `null`，不适用项目列在 `not_applicable`。每档的 `min_input_tokens` 含端点，`max_input_tokens` 不含端点，空上限表示该档无额外上限。档位可带 `reasoning_effort`，Anthropic 缓存写按 5 分钟、1 小时和 12 小时拆分。旧手动价缺缓存项时，只有该线路有效的跟随报价才提供 `follow_fallback`。命中其中任一 `when_usage_includes` 项时，整笔使用 `follow_fallback.bands`。调用仍按实际派发时保存的快照结算。
 
@@ -819,7 +819,7 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 模型创建和修改可提交 `credit_multiplier` 十进制字符串，范围为 `0.01` 至 `1000000000`，最多两位小数。零、负数、超精度和空字符串返回 `400 VALIDATION_ERROR`。待配置模型可先省略倍率。启用时，请求新倍率或沿用数据库中已有倍率都必须通过同一规则；已有 `0.001`、`1.251` 等值时返回 `409 MODEL_NOT_READY`，消息写明“低于 0.01”或“超过两位小数，请先修正”。候选模型还需有可派发线路。教师页面的启用步骤提供倍率输入，可直接修正后点击启用，无需刷新或重新打开。已有倍率变化时追加倍率审计，`multiplier_change_reason` 省略时记录 `update`。原倍率为空时的首次设置无需原因。
 
-教师模型列表只读，包含尚无首条线路的待配置模型和失去目录覆盖的已停用通用模型。`GET /api/v1/teacher/models/detail` 的 `model.binding_revisions` 按协议返回当前线路版本，只有实体绑定的协议才返回对应键。即使详情按 `credential_id` 筛选，版本仍覆盖整个模型。新增路由的 `POST` 和编辑路由的 `PATCH` 可提交 `expected_binding_revisions`，直接传回详情中的版本对象，无绑定时发送 `{}`。省略字段时服务器在准备写入前读取版本。保存时核对受影响的协议，发现更新后返回 `409 INVALID_STATE_TRANSITION`，刷新模型详情后重试。
+教师默认模型列表只读，仅返回已发布、倍率为正并通过当前可用判定的型号。待配置、停用及失去覆盖的型号仍可按原编号读取详情。`GET /api/v1/teacher/models/detail` 的 `model.binding_revisions` 按协议返回当前线路版本，只有实体绑定的协议才返回对应键。即使详情按 `credential_id` 筛选，版本仍覆盖整个模型。新增路由的 `POST` 和编辑路由的 `PATCH` 可提交 `expected_binding_revisions`，直接传回详情中的版本对象，无绑定时发送 `{}`。省略字段时服务器在准备写入前读取版本。保存时核对受影响的协议，发现更新后返回 `409 INVALID_STATE_TRANSITION`，刷新模型详情后重试。
 
 通用供应商的 `POST /api/v1/teacher/providers/{provider_id}/reset-catalog` 按 Key 应用成功的完整目录。显式空数组表示目录已清空。失败或错误响应保留上次目录。成功的扫描将消失的绑定停用，只有缺少其他可用线路时才停用模型。仍在目录内的型号进入待配置，清空原倍率和常用标记。模型、授权、倍率审计及用量保留原标识，项目模型分项和学生账本继续查询历史调用。
 
