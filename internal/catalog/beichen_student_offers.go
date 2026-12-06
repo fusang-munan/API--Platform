@@ -18,8 +18,6 @@ import (
 const (
 	studentOfferStable      = "stable"
 	studentOfferUnavailable = "temporarily_unavailable"
-	// The automatic sweep skips a successful result for six hours.
-	studentProbeMaxAge = 6 * time.Hour
 )
 
 // StudentOffers is the school-wide display contract for one published model.
@@ -134,10 +132,13 @@ ORDER BY b.priority,b.id`, modelIDs)
 			item.Reasons = []string{"catalog_or_credential_unavailable"}
 		default:
 			var evidence bindingRouteEvidence
-			if err := json.Unmarshal(raw, &evidence); err != nil {
-				return nil, err
+			if err := json.Unmarshal(raw, (*bindingRouteEvidenceJSON)(&evidence)); err != nil {
+				item.Reasons = []string{"catalog_or_credential_unavailable"}
+				break
 			}
-			option := evidence.access(modelID, protocol, evidence.readCredential(credentials, manager)).option
+			qualified := evidence
+			qualified.Probe = evidence.qualificationProbe()
+			option := qualified.access(modelID, protocol, evidence.readCredential(credentials, manager)).option
 			item = *evidence.studentOffer(option, bindingID, priority, revision)
 		}
 		result[modelID] = append(result[modelID], item)
@@ -154,17 +155,17 @@ func (e bindingRouteEvidence) studentOffer(option ProtocolCapability, bindingID 
 			e.CredentialID, price.CredentialRevision.UTC(), price.EvidenceSince.UTC(), price.GroupID),
 		DispatchEligible: option.canDispatchAt(price.ReadAt), ProbeState: option.ProbeState, Reasons: []string{},
 	}
-	if option.Probe != nil {
-		checkedAt := option.Probe.CheckedAt.UTC()
+	if e.Probe != nil {
+		checkedAt := e.Probe.CheckedAt.UTC()
 		item.ProbeCheckedAt = &checkedAt
-		if option.ProbeState == probePassed && (checkedAt.After(price.ReadAt) || price.ReadAt.Sub(checkedAt) >= studentProbeMaxAge) {
+		if item.ProbeState == probePassed && checkedAt.After(price.ReadAt) {
 			item.ProbeState = "stale"
 		}
 	}
 	switch {
 	case e.GroupBlocked:
 		item.Reasons = append(item.Reasons, "group_blocked")
-	case e.AuthFailed || e.ProbeBlocked:
+	case e.AuthFailed:
 		item.Reasons = append(item.Reasons, "credential_blocked")
 	case !option.BindingReady:
 		item.Reasons = append(item.Reasons, "credential_unreadable")

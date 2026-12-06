@@ -52,8 +52,12 @@ func (s *Service) reserveProbeAttempts(ctx context.Context, job probeJob, target
 		}
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO beichen_probe_usage(id, provider_id, credential_id, model, protocol, job_id, checked_at, error_code,
-  credential_revision, evidence_since, group_id)
-VALUES ($1,$2,$3,$4,$5,$6,$7,'outcome_unknown',$8,$9,$10)`, id, job.provider, target.credential, target.model,
+  credential_revision, evidence_since, group_id, upstream_key_id, upstream_user_id)
+SELECT $1,$2,$3,$4,$5,$6,$7,'outcome_unknown',$8,$9,$10,a.upstream_key_id,NULLIF(cp.upstream_user_id,0)
+FROM (VALUES ($3::uuid)) k(id)
+LEFT JOIN beichen_receipt_active_bindings a ON a.credential_id=k.id AND a.updated_at=$8
+LEFT JOIN beichen_usage_checkpoints cp ON cp.credential_id=a.credential_id
+  AND cp.upstream_key_id=a.upstream_key_id AND cp.revision=a.updated_at`, id, job.provider, target.credential, target.model,
 			target.protocol, job.id, now, target.revision, evidenceSince, target.groupID); err != nil {
 			return nil, err
 		}
@@ -76,12 +80,14 @@ func (s *Service) runProbeRound(ctx context.Context, job probeJob, targets []pro
 		go func() {
 			defer wg.Done()
 			result := observeTarget(ctx, targets[i])
-			result.attemptID = id
 			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), probeDBTimeout)
 			defer cancel()
 			errs[i] = s.saveProbeAttempt(saveCtx, id, &result)
 			if errs[i] == nil {
 				results[i] = result
+				if !result.observed {
+					errs[i] = errors.New("探活尝试结果待确认")
+				}
 			}
 		}()
 	}
@@ -90,7 +96,7 @@ func (s *Service) runProbeRound(ctx context.Context, job probeJob, targets []pro
 	// before taking the locks for updating the latest route observations.
 	var observations []probeObservation
 	for _, result := range results {
-		if result.passed() || !result.retryAt.IsZero() {
+		if result.observed {
 			observations = append(observations, result)
 		}
 	}
@@ -118,16 +124,16 @@ func (s *Service) saveProbeAttempt(ctx context.Context, id uuid.UUID, result *pr
 	return s.db.QueryRowContext(ctx, `
 UPDATE beichen_probe_usage SET status_code=NULLIF($2::integer,0), error_code=NULLIF($3,''),
   input_tokens=$4, output_tokens=$5, cache_read_tokens=$6, cache_write_tokens=$7,
-  raw_usage=$8::jsonb,retry_at=$9,
+  raw_usage=$8::jsonb,retry_at=$9,upstream_request_id=NULLIF($13,''),
   terminal_result=CASE WHEN $10::boolean THEN jsonb_build_object('error_code',$11::text,'duration_ms',$12::bigint) END
 WHERE id=$1 RETURNING checked_at`, id, result.statusCode, usageError, input, output, cacheRead, cacheWrite, evidence, retryAt,
-		retryAt == nil && !probeFailureRetryable(*result), result.errorCode, result.durationMS).Scan(&result.checkedAt)
+		result.observed, result.errorCode, result.durationMS, result.upstreamRequestID).Scan(&result.checkedAt)
 }
 
 func (s *Service) terminalProbeResults(ctx context.Context, job probeJob) ([]probeObservation, error) {
 	// Use the original start because a resumed sweep can have a fresh budget ID.
-	// Select the latest attempt before filtering for terminal results so that a
-	// newer pending or deferred attempt cannot be hidden by an older verdict.
+	// Only recover a terminal result when it is the route's newest attempt.
+	// A newer unknown attempt leaves the route pending for the resumed sweep.
 	rows, err := s.db.QueryContext(ctx, `
 WITH attempts AS (
   SELECT DISTINCT ON (a.credential_id,a.model,a.protocol) a.*
@@ -139,7 +145,7 @@ WITH attempts AS (
   ORDER BY a.credential_id,a.model,a.protocol,a.checked_at DESC,a.id DESC
 )
 SELECT a.credential_id,a.credential_revision,a.evidence_since,a.group_id,a.model,a.protocol,
-       COALESCE(a.status_code,0),a.checked_at,a.terminal_result
+       COALESCE(a.status_code,0),a.checked_at,a.retry_at,a.terminal_result
 FROM attempts a
 JOIN provider_model_catalog m ON m.provider_id=a.provider_id AND m.credential_id=a.credential_id
   AND m.model_id=a.model::citext AND m.model_id::text=a.model AND m.status='active'
@@ -151,7 +157,7 @@ WHERE m.catalog_source IN `+catalog.BeichenKeyCatalogSourcesSQL+`
   AND (cardinality(m.supported_protocols)=0 OR a.protocol=ANY(m.supported_protocols))
   AND a.evidence_since=e.evidence_since AND a.group_id IS NOT DISTINCT FROM e.group_id
   AND a.checked_at>=a.evidence_since AND (r.checked_at IS NULL OR r.checked_at<a.checked_at)
-  AND a.retry_at IS NULL AND a.terminal_result IS NOT NULL
+  AND jsonb_typeof(a.terminal_result->'error_code')='string'
 ORDER BY a.credential_id,a.model,a.protocol`, job.provider, job.startedAt)
 	if err != nil {
 		return nil, err
@@ -160,10 +166,11 @@ ORDER BY a.credential_id,a.model,a.protocol`, job.provider, job.startedAt)
 	var results []probeObservation
 	for rows.Next() {
 		var result probeObservation
+		var retryAt sql.NullTime
 		var terminal []byte
 		target := &result.target
 		if err := rows.Scan(&target.credential, &target.revision, &target.evidenceAt, &target.groupID,
-			&target.model, &target.protocol, &result.statusCode, &result.checkedAt, &terminal); err != nil {
+			&target.model, &target.protocol, &result.statusCode, &result.checkedAt, &retryAt, &terminal); err != nil {
 			return nil, err
 		}
 		if _, ok := catalog.TokenProbeEndpoint(target.protocol); !ok || !validModel(target.model) {
@@ -173,10 +180,11 @@ ORDER BY a.credential_id,a.model,a.protocol`, job.provider, job.startedAt)
 			ErrorCode  string `json:"error_code"`
 			DurationMS int64  `json:"duration_ms"`
 		}
-		if err := json.Unmarshal(terminal, &verdict); err != nil {
-			return nil, err
+		if err := json.Unmarshal(terminal, &verdict); err != nil || verdict.DurationMS < 0 {
+			continue
 		}
 		result.errorCode, result.durationMS = verdict.ErrorCode, verdict.DurationMS
+		result.retryAt = retryAt.Time
 		result.recovered = true
 		results = append(results, result)
 	}

@@ -144,8 +144,9 @@ FROM provider_model_catalog WHERE provider_id=$1 AND credential_id=$2`, provider
 	status = http.StatusBadRequest
 	requestManual()
 	for _, result := range checkManual().Results {
-		if result.StatusCode != 400 || result.LastPassedAt != nil || !result.CheckedAt.After(passes[result.Model]) {
-			t.Fatalf("definitive HTTP feedback should invalidate sticky availability: %+v", result)
+		if result.StatusCode != 400 || result.LastPassedAt == nil || !result.LastPassedAt.Equal(passes[result.Model]) ||
+			!result.CheckedAt.After(passes[result.Model]) {
+			t.Fatalf("the new failure should keep the prior verified pass: %+v", result)
 		}
 	}
 	exec("UPDATE provider_credentials SET updated_at = clock_timestamp() WHERE id = $1", gm1)
@@ -284,7 +285,7 @@ VALUES($1,now()-interval '1 minute',now(),'retry_after',now()+interval '1 hour')
 				}
 				return job
 			}
-			waiting := func(view ProbesView, prior ProbeResult, deferred bool) ProbeResult {
+			waiting := func(view ProbesView, prior ProbeResult, unchanged bool) ProbeResult {
 				t.Helper()
 				result := find(view, modelA, chat)
 				var detail struct {
@@ -297,8 +298,9 @@ VALUES($1,now()-interval '1 minute',now(),'retry_after',now()+interval '1 hour')
 				if view.Run.State != "failed" || view.Run.ErrorCode == nil || *view.Run.ErrorCode != "retry_after" ||
 					view.Run.NextAttempt == nil || !view.Run.NextAttempt.Equal(retryDeadline) || !detail.RetryAt.Equal(retryDeadline) ||
 					result.StatusCode != tc.status || result.ErrorCode == nil || *result.ErrorCode != tc.code ||
-					!result.CheckedAt.After(prior.CheckedAt) || result.LastPassedAt == nil ||
-					!result.LastPassedAt.Equal(*prior.LastPassedAt) || detail.Deferred != deferred {
+					(unchanged && !result.CheckedAt.Equal(prior.CheckedAt)) ||
+					(!unchanged && !result.CheckedAt.After(prior.CheckedAt)) || result.LastPassedAt == nil ||
+					!result.LastPassedAt.Equal(*prior.LastPassedAt) || detail.Deferred {
 					t.Fatalf("waiting state or latest observation incorrect: run=%+v result=%+v detail=%+v", view.Run, result, detail)
 				}
 				return result
@@ -729,23 +731,23 @@ VALUES($1,$2,$3,'openai_compatible',200,1,statement_timestamp(),statement_timest
 		return results
 	}
 	current := state()
-	if current["recover-429"].Availability != "available" || current["temporary-503"].Availability != "degraded" ||
-		current["missing-404"].Availability != "maintenance" || current["invalid-401"].Availability != "maintenance" ||
-		current["denied-403"].CatalogState != "group_blocked" || current["denied-403"].BindingState != "invalid" {
-		t.Fatal("availability did not distinguish the recovered, temporary, and definitive results")
+	for name, row := range current {
+		if row.Availability != "available" || row.BindingState != "ready" || row.CatalogState != "key_listed" {
+			t.Fatalf("one failed attempt changed verified route %s: %+v", name, row)
+		}
 	}
 	overview, err := service.Overview(ctx, provider, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantReason := map[string]string{"missing-404": "上游未提供该协议端点", "temporary-503": "HTTP 503", "invalid-401": "未通过上游认证"}
 	for _, row := range overview.ModelCatalog {
-		if reason := wantReason[row.Model]; reason != "" && !strings.Contains(row.ModelAvailability.AvailabilityReason, reason) {
-			t.Fatalf("%s missing specific availability explanation: %s", row.Model, row.ModelAvailability.AvailabilityReason)
+		if code, exists := wantCodes[row.Model]; exists && (len(row.BoundRoutes) != 1 || row.BoundRoutes[0].Probe == nil ||
+			row.BoundRoutes[0].Probe.ErrorCode != code || row.ModelAvailability.Availability != "available") {
+			t.Fatalf("teacher overview should retain %s and its specific recent result %q: %+v", row.Model, code, row)
 		}
 	}
-	if err := service.RescanCatalog(ctx, provider, keys[1]); err != nil || state()["denied-403"].CatalogState != "group_blocked" {
-		t.Fatalf("a catalog read should not clear its generation probe's group denial: %v", err)
+	if err := service.RescanCatalog(ctx, provider, keys[1]); err != nil || state()["denied-403"].CatalogState != "key_listed" {
+		t.Fatalf("a successful catalog read should keep the Key available after a route denial: %v", err)
 	}
 	mu.Lock()
 	groupRecovered = true
@@ -840,10 +842,11 @@ SELECT gen_random_uuid(),owner_user_id,project_id,$4,now() FROM issued`,
 	recordProbe := func(code int, failure bool) {
 		t.Helper()
 		execCatalogTestSQL(t, ctx, db, `
-INSERT INTO upstream_probes(provider_id,credential_id,model,protocol,status_code,error_code,duration_ms,checked_at,last_passed_at)
-VALUES($1,$2,$3,'openai_responses',$4,CASE WHEN $5 THEN 'http_error' END,1,statement_timestamp(),statement_timestamp())
+INSERT INTO upstream_probes(provider_id,credential_id,model,protocol,status_code,error_code,duration_ms,checked_at,last_passed_at,detail)
+VALUES($1,$2,$3,'openai_responses',$4,CASE WHEN $5 THEN 'http_error' END,1,statement_timestamp(),
+  statement_timestamp()-interval '1 microsecond',jsonb_build_object('gateway_rejected',$4::int IN (401,403,404)))
 ON CONFLICT(provider_id,credential_id,model,protocol) DO UPDATE
-SET status_code=EXCLUDED.status_code,error_code=EXCLUDED.error_code,checked_at=EXCLUDED.checked_at`,
+SET status_code=EXCLUDED.status_code,error_code=EXCLUDED.error_code,checked_at=EXCLUDED.checked_at,detail=EXCLUDED.detail`,
 			provider, key, upstream, code, failure)
 	}
 	checkStudent := func(availability, state, reason string) {
@@ -879,7 +882,7 @@ SET status_code=EXCLUDED.status_code,error_code=EXCLUDED.error_code,checked_at=E
 	for _, status := range []int{403, 404, 429, 503, 200} {
 		recordProbe(status, status != 200)
 		expected := key
-		if status == 403 {
+		if status == 403 || status == 404 {
 			expected = uuid.Nil
 		}
 		check(&binding, expected)
@@ -887,11 +890,10 @@ SET status_code=EXCLUDED.status_code,error_code=EXCLUDED.error_code,checked_at=E
 		case 404:
 			checkStudent("maintenance", "probe_failed", "HTTP 404")
 		case 429, 503:
-			checkStudent("degraded", "degraded", "可能请求失败")
+			checkStudent("available", "available", "")
 		}
 	}
-	// The directory/group marker blocks the Key even on another adapter
-	// which has no failed generation probe.
+	// A probe marker only describes its route. A directory denial can block the Key.
 	denial := func(denied bool) {
 		t.Helper()
 		tx, err := db.BeginTx(ctx, nil)
@@ -911,11 +913,10 @@ SET status_code=EXCLUDED.status_code,error_code=EXCLUDED.error_code,checked_at=E
 		}
 	}
 	denial(true)
-	check(&binding, uuid.Nil)
-	checkRequestBlocked()
-	checkStudent("maintenance", "channel_unavailable", "分组权限")
-	check(&other, uuid.Nil)
-	check(&legacy, uuid.Nil)
+	check(&binding, key)
+	checkStudent("available", "available", "")
+	check(&other, key)
+	check(&legacy, key)
 	alternateRoute := binding
 	alternateRoute.CredentialID = &alternate
 	check(&alternateRoute, alternate)
@@ -1036,7 +1037,10 @@ VALUES($1,0.15,15,statement_timestamp()-interval '2 minutes')`, key)
 	if _, err := tx.ExecContext(ctx, "SELECT c.id FROM provider_credentials c WHERE c.id=$1 FOR UPDATE", key); err != nil {
 		t.Fatal(err)
 	}
-	if err := catalog.SaveBeichenProbeGroupDenial(ctx, tx, key, revision, upstream, "openai_responses", true); err != nil {
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO maintenance_state(id,name,last_error,created_at,updated_at)
+VALUES(gen_random_uuid(),$1,jsonb_build_object('code','GROUP_NOT_ALLOWED','credential_revision',$2::timestamptz,
+  'group_id',15)::text,clock_timestamp(),clock_timestamp())`, "beichen_group_denial/"+key.String(), revision); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
