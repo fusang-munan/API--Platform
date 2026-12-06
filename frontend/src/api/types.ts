@@ -59,6 +59,7 @@ export type BeichenStudentRouteDiagnostic = {
   route_ref?: string
   dispatch_eligible: boolean
   probe_state: 'passed' | 'failed' | 'unprobed' | 'stale'
+  probe_grace?: boolean
   probe_checked_at: string | null
   stable: boolean
   reason_codes: string[]
@@ -493,6 +494,13 @@ export type BeichenProbeRun = {
   finished_at: string | null
   error_code: string | null
   next_attempt?: string | null
+  local_failures?: Array<{
+    credential_id: string
+    model: string
+    protocol: string
+    error_code: string
+    detected_at: string
+  }>
 }
 export type BeichenAccountStatus = 'active' | 'pending' | 'expired' | 'error' | 'none'
 export type BeichenWebsiteKey = {
@@ -861,6 +869,7 @@ export type BeichenProtocolCapability = {
   protocol: string
   binding_ready: boolean
   probe_state: 'passed' | 'unprobed' | 'failed' | string
+  probe_grace?: boolean
   probe?: { checked_at: string; last_passed_at?: string; status_code: number; error_code?: string } | null
 }
 export type BeichenModelCapability = {

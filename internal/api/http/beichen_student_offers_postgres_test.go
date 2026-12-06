@@ -219,19 +219,19 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 	if afterGroup.RouteRef == beforeGroup.RouteRef || afterGroup.Version == beforeGroup.Version {
 		t.Fatal("the same Key inherited the previous group's offer identity")
 	}
-	f.exec(t, `UPDATE upstream_probes SET checked_at=now()-interval '6 hours'
+	f.exec(t, `UPDATE upstream_probes SET checked_at=now()-interval '6 hours',last_passed_at=now()-interval '6 hours'
 		WHERE credential_id=$1 AND protocol='anthropic'`, keyC)
-	offers, routes = compare("stable", responses)
+	offers, routes = compare("stable", responses, anthropic)
 	if !slices.ContainsFunc(routes, func(route catalog.StudentRouteDiagnostic) bool {
-		return route.Protocol == anthropic && route.DispatchEligible && route.ProbeState == "stale" && !route.Stable
+		return route.Protocol == anthropic && route.DispatchEligible && route.ProbeState == "passed" && route.Stable
 	}) {
-		t.Fatalf("old passing probes must remain diagnostic only: %+v", routes)
+		t.Fatalf("elapsed time without observed failures must preserve a verified offer: %+v", routes)
 	}
 	manual(keyD, 3_000_001)
 	probe(second, keyD, responses, 200)
 	f.exec(t, `UPDATE model_bindings SET credential_id=$2,updated_at=clock_timestamp()
 		WHERE model_id=$1 AND provider_id=$3`, model, keyD, second)
-	offers, _ = compare("stable", responses)
+	offers, _ = compare("stable", responses, anthropic)
 	rebound := offers.Quotes[0]
 	if rebound.Version == afterGroup.Version || rebound.RouteRef == afterGroup.RouteRef ||
 		rebound.Bands[0].Rates.Input == nil || *rebound.Bands[0].Rates.Input != "3.000001" {

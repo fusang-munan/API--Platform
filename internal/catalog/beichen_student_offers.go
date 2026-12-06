@@ -18,8 +18,6 @@ import (
 const (
 	studentOfferStable      = "stable"
 	studentOfferUnavailable = "temporarily_unavailable"
-	// The automatic sweep skips a successful result for six hours.
-	studentProbeMaxAge = 6 * time.Hour
 )
 
 // StudentOffers is the school-wide display contract for one published model.
@@ -58,6 +56,7 @@ type StudentRouteDiagnostic struct {
 	RouteRef           string        `json:"route_ref,omitempty"`
 	DispatchEligible   bool          `json:"dispatch_eligible"`
 	ProbeState         string        `json:"probe_state"`
+	ProbeGrace         bool          `json:"probe_grace,omitempty"`
 	ProbeCheckedAt     *time.Time    `json:"probe_checked_at"`
 	Stable             bool          `json:"stable"`
 	Reasons            []string      `json:"reason_codes"`
@@ -135,7 +134,8 @@ ORDER BY b.priority,b.id`, modelIDs)
 		default:
 			var evidence bindingRouteEvidence
 			if err := json.Unmarshal(raw, &evidence); err != nil {
-				return nil, err
+				item.Reasons = []string{"catalog_or_credential_unavailable"}
+				break
 			}
 			option := evidence.access(modelID, protocol, evidence.readCredential(credentials, manager)).option
 			item = *evidence.studentOffer(option, bindingID, priority, revision)
@@ -153,18 +153,19 @@ func (e bindingRouteEvidence) studentOffer(option ProtocolCapability, bindingID 
 		RouteRef: studentQuoteRef("r", bindingID, option.Protocol, strings.ToLower(e.UpstreamModel), revision.UTC(),
 			e.CredentialID, price.CredentialRevision.UTC(), price.EvidenceSince.UTC(), price.GroupID),
 		DispatchEligible: option.canDispatchAt(price.ReadAt), ProbeState: option.ProbeState, Reasons: []string{},
+		ProbeGrace: e.Beichen && !e.ProbeBlocked && beichenPriorPass(e.LatestProbe),
 	}
-	if option.Probe != nil {
-		checkedAt := option.Probe.CheckedAt.UTC()
+	if e.LatestProbe != nil {
+		checkedAt := e.LatestProbe.CheckedAt.UTC()
 		item.ProbeCheckedAt = &checkedAt
-		if option.ProbeState == probePassed && (checkedAt.After(price.ReadAt) || price.ReadAt.Sub(checkedAt) >= studentProbeMaxAge) {
+		if item.ProbeState == probePassed && checkedAt.After(price.ReadAt) {
 			item.ProbeState = "stale"
 		}
 	}
 	switch {
 	case e.GroupBlocked:
 		item.Reasons = append(item.Reasons, "group_blocked")
-	case e.AuthFailed || e.ProbeBlocked:
+	case e.AuthFailed:
 		item.Reasons = append(item.Reasons, "credential_blocked")
 	case !option.BindingReady:
 		item.Reasons = append(item.Reasons, "credential_unreadable")
@@ -177,6 +178,8 @@ func (e bindingRouteEvidence) studentOffer(option ProtocolCapability, bindingID 
 			reason = "probe_degraded"
 		}
 		item.Reasons = append(item.Reasons, reason)
+	} else if item.ProbeGrace {
+		item.Reasons = append(item.Reasons, "probe_degraded")
 	}
 	healthy := item.DispatchEligible && len(item.Reasons) == 0
 	quote, blocker := price.quote(option.Protocol, item.RouteRef)
@@ -184,7 +187,7 @@ func (e bindingRouteEvidence) studentOffer(option ProtocolCapability, bindingID 
 	if blocker != "" {
 		item.Reasons = append(item.Reasons, blocker)
 	}
-	item.Stable = healthy && blocker == ""
+	item.Stable = healthy && blocker == "" && !item.ProbeGrace
 	return item
 }
 
@@ -203,7 +206,18 @@ func SummarizeBeichenStudentOffers(modelID string, routes []StudentRouteDiagnost
 			continue
 		}
 		old, seen := best[route.Protocol]
-		if !seen || (route.Stable && !old.Stable) || (route.Stable == old.Stable && routeHasPriority(route, old)) {
+		better := !seen
+		if seen {
+			switch {
+			case route.ProbeGrace != old.ProbeGrace:
+				better = !route.ProbeGrace
+			case route.Stable != old.Stable:
+				better = route.Stable
+			default:
+				better = routeHasPriority(route, old)
+			}
+		}
+		if better {
 			best[route.Protocol] = route
 		}
 	}

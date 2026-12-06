@@ -9,6 +9,8 @@ package catalog
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
 	"strings"
 
 	entsql "entgo.io/ent/dialect/sql"
@@ -95,25 +97,57 @@ func normalizeUpstreamModelID(value string) string {
 	return strings.ToLower(strings.TrimSpace(value))
 }
 
-// BeichenProbeAuthFailureSQL is a definitive rejection of the Key rather than
-// a transient catalog or pricing failure.
-const BeichenProbeAuthFailureSQL = `(r.status_code IN (401,403) OR r.error_code='credential_unreadable'
- OR r.detail->>'failure_code'='credential_invalid')`
+const beichenProbeFailedSQL = `(r.status_code NOT BETWEEN 200 AND 299 OR r.error_code IS NOT NULL)`
+const beichenPriorPassSQL = `COALESCE(` + BeichenVerifiedLastPassSQL + `<r.checked_at,false)`
+const beichenGatewayRejectionSQL = `COALESCE(r.detail->'gateway_rejected'='true'::jsonb,false)`
 
-// BeichenProbeBlocksRouteSQL reads both historical status codes and the current
-// structured classification. The caller checks the Key/group evidence version.
-const BeichenProbeBlocksRouteSQL = `(` + BeichenProbeAuthFailureSQL + `
- OR r.detail->>'failure_code'='GROUP_NOT_ALLOWED')`
+// An auth response from a scheduled probe has route scope. A previously
+// unverified route stays unverified, and a gateway rejection retains its
+// existing immediate protection for the affected route.
+const BeichenProbeAuthFailureSQL = `(r.error_code='credential_unreadable' OR
+ ((r.status_code IN (401,403) OR r.detail->>'failure_code' IN ('credential_invalid','GROUP_NOT_ALLOWED'))
+  AND (` + beichenGatewayRejectionSQL + ` OR NOT ` + beichenPriorPassSQL + `)))`
 
-// A failed probe can remain dispatchable after a recent verified pass and a
-// temporary failure. The published protocol summary uses the same window.
-const BeichenProbeDisallowsDispatchSQL = `(
- COALESCE(` + BeichenProbeBlocksRouteSQL + `,false) OR
- ((r.status_code NOT BETWEEN 200 AND 299 OR r.error_code IS NOT NULL) AND NOT (
-   (r.status_code IN (408,429) OR r.status_code BETWEEN 500 AND 599 OR
-     (r.status_code=0 AND r.error_code IN ('timeout','network_error')))
-   AND COALESCE(` + beichenCurrentLastPassSQL + `
-     AND r.last_passed_at BETWEEN statement_timestamp()-interval '7 days' AND statement_timestamp(),false))))`
+const beichenProbeFailedDaysSQL = `(CASE WHEN e.credential_id IS NOT NULL AND ` + beichenProbeFailedSQL + ` THEN
+ beichen_probe_failed_three_days(r.provider_id,r.credential_id,r.model,r.protocol,e.revision,e.evidence_since,e.group_id,
+   ` + BeichenVerifiedLastPassSQL + `,statement_timestamp())
+ ELSE false END)`
+
+// The caller checks that the snapshot belongs to the current Key/group.
+const BeichenProbeBlocksRouteSQL = `(COALESCE(` + BeichenProbeAuthFailureSQL + `,false)
+ OR ` + beichenGatewayRejectionSQL + `
+ OR ` + beichenProbeFailedDaysSQL + `)`
+
+const BeichenProbeDisallowsDispatchSQL = `(` + BeichenProbeBlocksRouteSQL + `
+ OR (` + beichenProbeFailedSQL + ` AND NOT ` + beichenPriorPassSQL + `))`
+
+type bindingRouteEvidenceJSON bindingRouteEvidence
+
+// The published route selector takes a verified pass as its qualification
+// evidence. During the grace period that evidence is the previous pass. The
+// teacher diagnostics separately read the actual latest observation.
+func (e *bindingRouteEvidence) UnmarshalJSON(raw []byte) error {
+	if err := json.Unmarshal(raw, (*bindingRouteEvidenceJSON)(e)); err != nil {
+		return err
+	}
+	e.LatestProbe = e.Probe
+	e.Probe = e.qualificationProbe()
+	return nil
+}
+
+func (e bindingRouteEvidence) qualificationProbe() *ProbeEvidence {
+	p := e.Probe
+	if e.Beichen && !e.ProbeBlocked && beichenPriorPass(p) {
+		// last_passed_at already certifies a successful protocol response.
+		return &ProbeEvidence{StatusCode: http.StatusOK, CheckedAt: *p.LastPassedAt, LastPassedAt: p.LastPassedAt}
+	}
+	return p
+}
+
+func beichenPriorPass(p *ProbeEvidence) bool {
+	return p != nil && (p.ErrorCode != "" || p.StatusCode < 200 || p.StatusCode >= 300) &&
+		p.LastPassedAt != nil && p.LastPassedAt.Before(p.CheckedAt)
+}
 
 // These predicates use the same Key evidence (e) in gateway routing.
 const BeichenCatalogAuthFailureSQL = `EXISTS (

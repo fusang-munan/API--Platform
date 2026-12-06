@@ -551,15 +551,23 @@ Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式�
 
 教师概览的目录身份来自 `model_bindings.model_id` 对应的 `models.id`。同一原始上游名分别绑定多个校内模型时，概览按 `models.id` 拆成多行，返回各自的 `school_model` 与同名 UUID 字段 `school_model_id`；绑定证据和启用预览仍按原始上游名聚合，以保持单个启用动作和 Key 线路检查。目录合并以原始上游名到行号数组建立关联，把同一 Key 和官网证据分发给所有同名校内行。各行再按 `preferred_routes`、`bound_routes` 的渠道集合过滤 `catalog_keys`，并从剩余 Key 证据生成 `credential_ids`，避免把其他校内模型的 Key 混入。没有绑定或别名证据的官网目录没有可确认的校内 UUID，该字段省略。库存、价格和 Key 证据查询不新增表或列。
 
-`beichen_probe_jobs` 为每个供应商保留请求、开始、完成时间、错误代码和可续期的执行租约。新的手动请求清除任务级错误及等待时间。执行期间收到的后续手动请求可在租约释放后领取。等待重试时保留原开始时间和手动请求。到期领取时，如果旧 `job_id` 已用满 32 次，则分配新的 `job_id` 用于后续尝试。已续跑的任务再遇单轮上限时保留剩余组合，继续用原开始时间跳过已有终态结果的组合，并按北京时间自然日重新检查全站剩余预算。`beichen_website_catalogs` 按凭据保存最近核实的官网分组型号清单、Key 版本和时间，供按 Key 核对和能力诊断使用。
+`beichen_probe_jobs` 为每个供应商保留请求、开始、完成时间、错误代码和可续期的执行租约。手动提交可唤醒等待中的任务。执行中的手动请求合并，自动任务接到手动请求后在释放租约时保留它。未完成任务保留原开始时间，单批尝试用满 32 次后领取新的 `job_id`，跳过原开始时间以来已完成的线路。仍有可派发线路时约 5 秒后续跑，日预算用尽后等北京时间零点。`beichen_website_catalogs` 按凭据保存最近核实的官网分组型号清单、Key 版本和时间，供按 Key 核对和能力诊断使用。
+
+续批判断网关拒绝线路是否已复测时，尝试必须同时匹配当前 `credential_revision`、`group_id`、`evidence_since` 和派发时间边界。旧 Key 或旧分组下迟到完成、或缺少证据字段的历史尝试不作为本轮已完成，至少会再真实派发一次；同一当前证据下仍只复测一次。
 
 迁移 `0079_scan_progress_and_retry.sql` 记录普通供应商的 `provider_catalog_retries`、网页会话代号 `session_generation`、探活延期时间及逐笔回执进度。普通目录同步保存前复核地址、供应商版本、Key 版本和扫描顺序。目录失败只推进重试时间。供应商及其 Key 批量写入共用同一事务和供应商行锁，保存后仍需至少有一把 Key。探活用量外键继续保护历史。
 
 迁移 `0081_beichen_scan_evidence.sql` 增加 `beichen_datasets.catalog_complete_at`，只记录最近成功且有完整分页证据的 Key 清单。没有该时间的旧目录仍能证明已观察到的型号。目录比对还要求当前分组和凭据版本一致、没有未确认的型号缺席。官网 Key 分组历史中的无组记录同样参与失效时间计算，因此 A → 无组 → A 后不会重新采用第一次 A 组的目录或探活。
 
-探活先提交实际派发状态、凭据版本、派发时间、用量及适用的上游 `retry_at`，再按线路分别提交最近结果。单条最近结果写入失败只回滚该条事务，其他线路继续保存。任务保留原开始时间，以本轮已知的最早等待截止时间为准续跑，缺少等待截止时间时约 5 秒后续跑。写入最近结果前在凭据锁内复核分组证据时间，过期尝试只留下用量。针对 HTTP 402、408、429 和 5xx 保存上游给出的未来截止时间。调度按当前凭据版本、型号和协议取仍生效的最晚 `retry_at`。等待期间检查该组合时，最近结果保留上游状态和等待截止时间，并在 `detail` 记为 `deferred`。该检查无上游派发或用量，已有更新的上游结果时优先使用新的证据。临时错误和 HTTP 402 保留当前 Key 与分组范围内上次通过的 `last_passed_at`，成功时将它推进到本次探活时间。账户倍率表返回 402、429 或带 `Retry-After` 的暂时错误时，本轮 billing 不推进 `last_success`，保留上次倍率，`last_error` 记录 `rate_limited` 或 `budget_exhausted`，`next_attempt` 取上游截止时间。
+探活先预留当天和当批次数，收到可确认的观测后保存状态、用量、终态及适用的上游 `retry_at`，再按线路分别提交最近结果。单条写入故障后，其他线路可继续派发和保存。任务约 5 秒后补写失败的最近结果。写入前在凭据锁内复核 Key 版本和分组证据，过期尝试只保留在历史。针对 HTTP 402、408、429 和 5xx 保存上游给出的未来截止时间，按当前 Key、证据边界、型号与协议取有效的最长截止时间。冷却等待不写最近结果。失败保留当前 Key 与分组下的 `last_passed_at`，成功时推进到本次派发时间。账户倍率表返回 402、429 或带 `Retry-After` 的暂时错误时，本轮 billing 不推进 `last_success`，保留上次倍率，`last_error` 记录 `rate_limited` 或 `budget_exhausted`，`next_attempt` 取上游截止时间。
 
-迁移 `0095_beichen_probe_terminal_results.sql` 为 `beichen_probe_usage` 增加三个可空列。`terminal_result` 记录终态探活错误代码和耗时，`evidence_since` 与 `group_id` 记录派发所用的分组证据。迁移分开添加列和具名的 `NOT VALID` 检查约束，新写入的终态必须为 JSON 对象。续跑按原任务开始时间及供应商、Key、型号和协议查找最新尝试。仅当凭据版本、原证据时间和分组 ID 仍匹配，并且最近结果缺失或早于原派发时，才补写终态。旧记录缺少原证据时按正常探活处理。补写沿用原派发时间，逐条保存最近结果，并在同一事务按正常结果设置或清除对应的分组拒绝标记。用量行沿用原派发记录。持续写入失败的线路留待再次补写，其他待探线路继续处理。
+迁移 `0095_beichen_probe_terminal_results.sql` 增加终态 `terminal_result` 及分组证据 `evidence_since`、`group_id`。新探活的每次真实观测均写入终态，含有上游等待要求或后续即时重试的尝试也有独立结果。续跑按原任务开始时间及供应商、Key、型号和协议查找最新尝试。凭据版本、证据起点和分组一致且快照落后时可按原派发时间补写。分组拒绝标记中 `catalog_denied=true` 和旧版无线路来源的目录标记可作为整 Key 证据。`probe_routes` 仅记录对应型号和协议。
+
+迁移 `0096_beichen_probe_route_health.sql` 给 `beichen_probe_usage` 增加可空的 `upstream_request_id`、`upstream_key_id`、`upstream_user_id` 和 `dispatched_at`。可信的单个规范响应 UUID 按北辰流水原样保存为 `client:<UUID>`。Key ID 取预留时与凭据版本相符的生效面板绑定，账号 ID 从该版本和 Key 的流水检查点读取。缺失或歧义时保留 NULL。`checked_at` 保留用于预算的预留时间，`dispatched_at` 在实际发出请求前写入，跨零点失败日按后者归属。
+
+0096 只执行加列和创建函数的短事务，不建索引。部署提交后，在维护窗口分别执行两条 `CREATE INDEX CONCURRENTLY IF NOT EXISTS`。线路观测索引按供应商、凭据、型号、协议、凭据版本、证据起点和派发时间筛选，请求索引按供应商、上游 Key 和请求标识关联流水。索引名与完整语句记录在迁移文件注释和本分支的探活返工报告里。索引缺失不影响功能，只影响历史增长后的查询耗时。并发建索引失败会留下 `pg_index.indisvalid=false` 的无效索引；先检查该字段，执行 `DROP INDEX CONCURRENTLY` 删除无效索引后重建，再确认 `indisvalid=true`。
+
+`beichen_probe_failed_three_days` 读取同一供应商、凭据、型号、协议、版本、证据起点和分组的尝试。按实际派发时间先排除通过日期及之前的记录，再查三个相邻的已结束失败日。本地等待、仅预留、取消、本地解密失败和证据不足的历史行均不参与。旧版带真实 HTTP 失败和 `retry_at` 的记录仍可参与。已满足三天的线路在下一次通过前维持降级，新版本或分组重新建立证据。判断“曾通过”时同时读最新快照与当前证据边界内的尝试成功行，兼容 0.30.4 在后续 404 中清空快照 `last_passed_at` 的历史。
 
 迁移 `0048_beichen_website_directory.sql` 新增 `beichen_website_directories`，以 `provider_id` 为主键，外键指向供应商并随其删除。`platforms` 为 JSONB 数组，每项保存渠道编号与名称、渠道状态、平台、分组资料、型号原名、原始计价条件和采集时间。价格未知时保留 JSON `null`。一次完整采集原子替换快照并更新 `last_success`。部分解析失败或平台覆盖待核验时，按渠道和平台保留未重新核实的片段及原采集时间。分组可带 `observed_at` 和 `retained`，旧快照使用平台的采集时间。`beichen_crawl_runs.failures` 保存片段失败、沿用标记和各疑似缩水平台的确认记录。超时、授权失败或未返回可读型号时保留快照。`last_error` 记录可公开错误，`failure_count` 和 `next_attempt` 保存退避进度，自动重试间隔从 1 分钟逐步增加到 32 分钟。`lease_id` 和 `lease_until` 防止多实例重复执行和失效任务覆盖新快照。
 

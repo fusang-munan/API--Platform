@@ -77,30 +77,25 @@ type probeTarget struct {
 	evidenceAt time.Time
 	groupID    sql.NullInt64
 	lastCheck  time.Time
-	retry      probeRetry
+	retryAt    time.Time
 	model      string
 	protocol   string
 	registered string
 	client     *catalog.RouteProbe
 }
 
-type probeRetry struct {
-	At         time.Time `json:"retry_at"`
-	CheckedAt  time.Time `json:"checked_at"`
-	StatusCode int       `json:"status_code"`
-}
-
 type probeObservation struct {
-	usage        catalog.ProbeUsage
-	target       probeTarget
-	attemptID    uuid.UUID
-	statusCode   int
-	errorCode    string
-	durationMS   int64
-	checkedAt    time.Time
-	retryAt      time.Time
-	deferredFrom time.Time
-	recovered    bool
+	usage             catalog.ProbeUsage
+	target            probeTarget
+	statusCode        int
+	errorCode         string
+	durationMS        int64
+	checkedAt         time.Time
+	retryAt           time.Time
+	dispatchedAt      time.Time
+	upstreamRequestID string
+	observed          bool
+	recovered         bool
 }
 
 func (o probeObservation) passed() bool {
@@ -158,7 +153,7 @@ ON CONFLICT (provider_id) DO UPDATE
 SET started_at = CASE WHEN q.finished_at IS NULL AND q.started_at IS NOT NULL AND NOT `+freshProbeRequestSQL+`
                       THEN q.started_at ELSE GREATEST(EXCLUDED.started_at,q.requested_at) END,
     job_id = CASE WHEN q.finished_at IS NULL AND q.started_at IS NOT NULL AND NOT `+freshProbeRequestSQL+`
-                    AND (q.next_attempt IS NULL OR (SELECT count(*) FROM beichen_probe_usage a WHERE a.job_id=q.job_id) < $3)
+                    AND (SELECT count(*) FROM beichen_probe_usage a WHERE a.job_id=q.job_id) < $3
                   THEN q.job_id ELSE EXCLUDED.job_id END,
     finished_at = NULL, last_error = NULL, next_attempt = NULL, lease_id = EXCLUDED.lease_id, lease_until = EXCLUDED.lease_until
 WHERE (q.lease_until IS NULL OR q.lease_until <= clock_timestamp())
@@ -251,87 +246,79 @@ func (s *Service) executeProbeJob(ctx context.Context, job probeJob) (string, er
 	now := time.Now()
 	targets = slices.DeleteFunc(targets, func(target probeTarget) bool {
 		switch {
-		case target.retry.At.After(now):
-			rememberDelay(target.retry.At)
-			localResults = append(localResults, probeObservation{
-				target: target, statusCode: target.retry.StatusCode, retryAt: target.retry.At,
-				errorCode: classifiedProbeFailure(target.retry.StatusCode, ""), deferredFrom: target.retry.CheckedAt,
-			})
+		case target.retryAt.After(now):
+			rememberDelay(target.retryAt)
 			return true
 		case target.client == nil:
-			localResults = append(localResults, probeObservation{target: target, errorCode: "credential_unreadable"})
+			localResults = append(localResults, probeObservation{target: target, errorCode: "credential_unreadable", checkedAt: now})
 			return true
 		default:
 			return false
 		}
 	})
-	if err := s.saveProbeBatch(ctx, job, localResults); err != nil {
-		return "", catalog.WithRetryDeadline(err, deferred)
-	}
-	shortage := false
+	saveErr := errors.Join(recoveryErr, s.saveProbeBatch(ctx, job, localResults))
 	runRound := func(ctx context.Context, batch []probeTarget) ([]probeObservation, error) {
 		results, err := s.runProbeRound(ctx, job, batch)
-		shortage = shortage || len(results) < len(batch)
 		for _, result := range results {
 			rememberDelay(result.retryAt)
 		}
 		return results, err
 	}
+	var retryable []probeObservation
 	for len(targets) > 0 {
 		n := min(len(targets), probeParallelism)
 		observations, err := runRound(ctx, targets[:n])
-		if err != nil {
-			return "", catalog.WithRetryDeadline(err, deferred)
+		saveErr = errors.Join(saveErr, err)
+		for _, result := range observations {
+			if result.observed && result.retryAt.IsZero() && probeFailureRetryable(result) {
+				retryable = append(retryable, result)
+			}
 		}
-		if len(observations) == 0 {
-			break
-		}
-		targets = targets[n:]
-		if err := retryFailedProbes(ctx, observations, probeRetryDelay, runRound); err != nil {
-			return "", catalog.WithRetryDeadline(err, deferred)
-		}
-		final := slices.DeleteFunc(observations, func(result probeObservation) bool {
-			return result.passed() || !result.retryAt.IsZero() // Already saved by runProbeRound.
-		})
-		if err := s.saveProbeBatch(ctx, job, final); err != nil {
-			return "", catalog.WithRetryDeadline(err, deferred)
-		}
-		if shortage {
+		targets = targets[len(observations):]
+		if len(observations) < n || ctx.Err() != nil {
 			break
 		}
 	}
-	if recoveryErr != nil {
-		return "", catalog.WithRetryDeadline(recoveryErr, deferred)
+	if saveErr != nil {
+		return "", saveErr
 	}
-	if shortage {
+	// First observations get the available slots before optional transient retries.
+	if len(targets) == 0 {
+		retrySlotsExhausted := false
+		for len(retryable) > 0 && !retrySlotsExhausted {
+			n := min(len(retryable), probeParallelism)
+			err := retryFailedProbes(ctx, retryable[:n], probeRetryDelay, func(ctx context.Context, batch []probeTarget) ([]probeObservation, error) {
+				results, err := runRound(ctx, batch)
+				retrySlotsExhausted = len(results) < len(batch)
+				return results, err
+			})
+			if err != nil {
+				return "", err
+			}
+			retryable = retryable[n:]
+		}
+	}
+	if len(targets) > 0 || !deferred.IsZero() {
 		now := time.Now().In(beijing)
 		budget, err := readProbeBudget(ctx, s.db, now)
 		if err != nil {
-			return "", catalog.WithRetryDeadline(err, deferred)
+			return "", err
 		}
 		if budget.Exhausted {
 			tomorrow := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, beijing)
 			return "budget_exhausted", catalog.WithRetryDeadline(errors.New("当日探活额度已用完"), tomorrow)
 		}
-		// A continuation may need another batch even after all cooldowns expire.
-		if deferred.IsZero() && job.resumed {
-			deferred = time.Now().Add(probePollInterval)
-		}
-		if !deferred.IsZero() {
+		if len(targets) > 0 {
+			rememberDelay(now.Add(probePollInterval))
 			return "sweep_limit_reached", catalog.WithRetryDeadline(errors.New("本轮探活次数已达上限"), deferred)
 		}
-		return "sweep_limit_reached", nil
-	}
-	if !deferred.IsZero() {
 		return "retry_after", catalog.WithRetryDeadline(errors.New("北辰已要求稍后探活"), deferred)
 	}
 	return "", nil
 }
 
-// retryFailedProbes re-checks transient failures before they become the
-// availability verdict, so a short upstream blip cannot hide models until the
-// next hourly sweep. Deterministic failures (auth, missing model, validation)
-// are recorded on the first attempt.
+// retryFailedProbes gives transient failures another chance once the sweep
+// has visited its other eligible routes.
 func retryFailedProbes(ctx context.Context, observations []probeObservation, delay time.Duration,
 	runRound func(context.Context, []probeTarget) ([]probeObservation, error)) error {
 	for attempt := 0; attempt < probeFailureRetries; attempt++ {
@@ -418,6 +405,16 @@ JOIN LATERAL (`+catalog.BeichenKeyEvidenceSQL+` WHERE c.id=m.credential_id) e ON
 CROSS JOIN LATERAL (
   SELECT COALESCE(json_agg(r.protocol) FILTER (WHERE `+catalog.BeichenCurrentProbeSQL+`
     AND r.detail->>'retry_at' IS NULL
+    AND (r.detail->'gateway_rejected' IS DISTINCT FROM 'true'::jsonb OR EXISTS (
+      SELECT 1 FROM beichen_probe_usage a
+      WHERE a.provider_id=r.provider_id AND a.credential_id=r.credential_id
+        AND a.model=r.model AND a.protocol=r.protocol AND a.job_id IS NOT NULL
+        AND COALESCE(a.dispatched_at,a.checked_at)>=$2::timestamptz
+        AND a.credential_revision=e.revision AND a.evidence_since=e.evidence_since
+        AND a.group_id IS NOT DISTINCT FROM e.group_id
+        AND COALESCE(a.dispatched_at,a.checked_at)>=e.evidence_since
+        AND a.status_code IS NOT NULL AND a.terminal_result IS NOT NULL
+    ))
     AND (r.checked_at >= $2::timestamptz OR (NOT $3::boolean AND r.checked_at > statement_timestamp() -
       CASE WHEN r.status_code BETWEEN 200 AND 299 AND r.error_code IS NULL THEN interval '6 hours' ELSE interval '1 hour' END))), '[]') AS done,
     COALESCE(json_object_agg(r.protocol, r.checked_at), '{}') AS checks
@@ -425,13 +422,13 @@ CROSS JOIN LATERAL (
   WHERE r.provider_id = p.id AND r.credential_id = c.id AND r.model = m.model_id::text
 ) prior
 CROSS JOIN LATERAL (
-  SELECT COALESCE(json_object_agg(wait.protocol, json_build_object(
-      'retry_at',wait.retry_at,'checked_at',wait.checked_at,'status_code',wait.status_code)), '{}') AS delays
+  SELECT COALESCE(json_object_agg(wait.protocol,wait.retry_at), '{}') AS delays
   FROM (
-    SELECT DISTINCT ON (a.protocol) a.protocol,a.retry_at,a.checked_at,a.status_code
+    SELECT DISTINCT ON (a.protocol) a.protocol,a.retry_at
     FROM beichen_probe_usage a
     WHERE a.provider_id=p.id AND a.credential_id=c.id AND a.credential_revision=c.updated_at
       AND a.model=m.model_id::text AND a.checked_at>=e.evidence_since
+      AND (a.evidence_since IS NULL OR (a.evidence_since=e.evidence_since AND a.group_id IS NOT DISTINCT FROM e.group_id))
       AND a.retry_at>statement_timestamp() AND a.status_code IS NOT NULL
     ORDER BY a.protocol, a.retry_at DESC, a.checked_at DESC
   ) wait
@@ -457,10 +454,7 @@ ORDER BY c.id, m.model_id`, job.provider, job.startedAt, job.force)
 			return nil, false, err
 		}
 		entry, err := storedCatalogEntry(target.model, raw, protocols)
-		if err != nil {
-			return nil, false, err
-		}
-		if !validModel(target.model) {
+		if err != nil || !validModel(target.model) {
 			continue
 		}
 		if currentKey != target.credential {
@@ -480,7 +474,7 @@ ORDER BY c.id, m.model_id`, job.provider, job.startedAt, job.force)
 		if err := json.Unmarshal(priorChecks, &lastChecks); err != nil {
 			return nil, false, err
 		}
-		var delays map[string]probeRetry
+		var delays map[string]time.Time
 		if err := json.Unmarshal(retryDelays, &delays); err != nil {
 			return nil, false, err
 		}
@@ -501,7 +495,7 @@ ORDER BY c.id, m.model_id`, job.provider, job.startedAt, job.force)
 			if !slices.Contains(checked, protocol) {
 				target.protocol = protocol
 				target.lastCheck = lastChecks[protocol]
-				target.retry = delays[protocol]
+				target.retryAt = delays[protocol]
 				targets = append(targets, target)
 			}
 		}
@@ -515,7 +509,11 @@ func storedCatalogEntry(model string, raw, protocols []byte) (catalog.ProviderEn
 	entry := catalog.ProviderEntry{ID: model}
 	err := json.Unmarshal(protocols, &entry.SupportedProtocols)
 	if err == nil && len(entry.SupportedProtocols) == 0 {
-		err = json.Unmarshal(raw, &entry.Raw)
+		// Some historical entries have no usable metadata. RegisteredProtocols
+		// can still infer a protocol from the model ID.
+		if json.Unmarshal(raw, &entry.Raw) != nil {
+			entry.Raw = nil
+		}
 	}
 	return entry, err
 }
@@ -526,7 +524,8 @@ func observeTarget(ctx context.Context, target probeTarget) probeObservation {
 		result.errorCode = "credential_unreadable"
 		return result
 	}
-	ctx, cancel := context.WithTimeout(ctx, probeAttemptTimeout)
+	parent := ctx
+	ctx, cancel := context.WithTimeout(parent, probeAttemptTimeout)
 	defer cancel()
 	probe := *target.client
 	client := probe.Client
@@ -543,30 +542,44 @@ func observeTarget(ctx context.Context, target probeTarget) probeObservation {
 	probe.Client = &singleRequest
 	step, err := probe.ProbeTokenStep(ctx, target.model, target.protocol)
 	if err != nil {
-		result.errorCode = "network_error"
+		result.errorCode = "outcome_unknown"
 		return result
 	}
 	result.usage = step.Usage
 	result.retryAt = capture.retryAt
+	result.dispatchedAt = capture.dispatchedAt
+	result.upstreamRequestID = capture.upstreamRequestID
 	result.statusCode, result.durationMS = step.HTTPStatus, step.DurationMS
 	result.errorCode = classifiedProbeFailure(step.HTTPStatus, step.FailureCode)
 	if capture.groupDenied && step.HTTPStatus == http.StatusForbidden {
 		result.errorCode = "GROUP_NOT_ALLOWED"
 	}
+	result.observed = capture.dispatched && (parent.Err() == nil || result.passed() || step.HTTPStatus >= 300)
+	if !result.observed {
+		result.errorCode = "outcome_unknown"
+	}
 	return result
 }
 
 type probeResponseCapture struct {
-	transport   http.RoundTripper
-	groupDenied bool
-	retryAt     time.Time
+	transport         http.RoundTripper
+	groupDenied       bool
+	dispatched        bool
+	dispatchedAt      time.Time
+	retryAt           time.Time
+	upstreamRequestID string
 }
 
 func (c *probeResponseCapture) RoundTrip(req *http.Request) (*http.Response, error) {
+	c.dispatched = req.Context().Err() == nil
+	if c.dispatched {
+		c.dispatchedAt = time.Now()
+	}
 	resp, err := c.transport.RoundTrip(req)
-	if err != nil || resp == nil || req.URL.Host != "api.beichenapi.com" {
+	if err != nil || resp == nil || req.URL.Scheme != "https" || req.URL.Host != "api.beichenapi.com" {
 		return resp, err
 	}
+	c.upstreamRequestID = probeUpstreamRequestID(resp.Header)
 	switch classifiedProbeFailure(resp.StatusCode, "") {
 	case "payment_required", "timeout", "rate_limited", "upstream_error":
 		now := time.Now()
@@ -587,6 +600,25 @@ func (c *probeResponseCapture) RoundTrip(req *http.Request) (*http.Response, err
 	return resp, nil
 }
 
+// The archive identifies this Beichen response as client:<canonical UUID>.
+// Duplicate header values or other identifiers leave the association unknown.
+func probeUpstreamRequestID(header http.Header) string {
+	var values []string
+	for key, found := range header {
+		if strings.EqualFold(key, "X-Client-Request-ID") {
+			values = append(values, found...)
+		}
+	}
+	if len(values) != 1 || len(values[0]) != 36 {
+		return ""
+	}
+	id, err := uuid.Parse(values[0])
+	if err != nil || id == uuid.Nil || id.String() != values[0] {
+		return ""
+	}
+	return "client:" + id.String()
+}
+
 func renewProbeLease(ctx context.Context, db rowQueryer, job probeJob) error {
 	var owner uuid.UUID
 	return db.QueryRowContext(ctx, `
@@ -604,25 +636,49 @@ func (s *Service) saveProbeBatch(ctx context.Context, job probeJob, observations
 			failures = append(failures, err)
 			break
 		}
-		if err := s.saveProbeResult(ctx, job, result); err != nil {
+		var err error
+		if !result.observed && result.errorCode == "credential_unreadable" {
+			err = s.saveProbeLocalFailure(ctx, job, result)
+		} else {
+			err = s.saveProbeResult(ctx, job, result)
+		}
+		if err != nil {
 			failures = append(failures, err)
 		}
 	}
 	return errors.Join(failures...)
 }
 
-func (s *Service) saveProbeResult(ctx context.Context, job probeJob, result probeObservation) error {
+// A local Key read failure is a durable diagnostic, not an upstream
+// observation. It does not consume the shared dispatch budget or move the
+// last real probe timestamp.
+func (s *Service) saveProbeLocalFailure(ctx context.Context, job probeJob, result probeObservation) error {
 	ctx, cancel := context.WithTimeout(ctx, probeDBTimeout)
 	defer cancel()
-	if result.attemptID != uuid.Nil && result.retryAt.IsZero() && probeFailureRetryable(result) {
-		// A transient response becomes terminal when the round stops retrying.
-		// Commit that verdict before opening the independent observation transaction.
-		if _, err := s.db.ExecContext(ctx, `
-UPDATE beichen_probe_usage SET terminal_result=jsonb_build_object('error_code',$2::text,'duration_ms',$3::bigint)
-WHERE id=$1 AND terminal_result IS NULL`, result.attemptID, result.errorCode, result.durationMS); err != nil {
-			return err
-		}
+	checkedAt := result.checkedAt
+	if checkedAt.IsZero() {
+		checkedAt = time.Now()
 	}
+	var evidence any
+	if !result.target.evidenceAt.IsZero() {
+		evidence = result.target.evidenceAt
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO beichen_probe_usage(id,provider_id,credential_id,model,protocol,job_id,checked_at,
+  status_code,error_code,terminal_result,credential_revision,evidence_since,group_id)
+VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,NULL,'credential_unreadable',
+  jsonb_build_object('error_code','credential_unreadable','duration_ms',0),$7,$8,$9)`,
+		job.provider, result.target.credential, result.target.model, result.target.protocol, job.id,
+		checkedAt, result.target.revision, evidence, result.target.groupID)
+	return err
+}
+
+func (s *Service) saveProbeResult(ctx context.Context, job probeJob, result probeObservation) error {
+	if !result.observed {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, probeDBTimeout)
+	defer cancel()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -667,15 +723,12 @@ SELECT e.evidence_since,e.group_id,COALESCE(e.website_key_enabled,true) FROM (`+
 		!result.checkedAt.IsZero() && result.checkedAt.Before(evidenceAt) {
 		return tx.Commit()
 	}
-	var checkedAt, retryAt, deferredFrom *time.Time
+	var checkedAt, retryAt *time.Time
 	if !result.checkedAt.IsZero() {
 		checkedAt = &result.checkedAt
 	}
 	if !result.retryAt.IsZero() {
 		retryAt = &result.retryAt
-	}
-	if !result.deferredFrom.IsZero() {
-		deferredFrom = &result.deferredFrom
 	}
 	storedCode := result.errorCode
 	if result.statusCode >= 300 {
@@ -687,20 +740,33 @@ SELECT e.evidence_since,e.group_id,COALESCE(e.website_key_enabled,true) FROM (`+
 	if err := tx.QueryRowContext(ctx, `
 WITH saved AS (
   INSERT INTO upstream_probes(provider_id, credential_id, model, protocol, status_code, error_code, duration_ms, checked_at, detail, last_passed_at)
-  SELECT $1, $2, m.model_id::text, $4, $5, NULLIF($6, ''), $7, COALESCE($12::timestamptz,statement_timestamp()),
-    jsonb_strip_nulls(jsonb_build_object('max_output_tokens',1,'failure_code',NULLIF($11::text,$6::text),
-      'retry_at',$13::timestamptz,'deferred',CASE WHEN $14::timestamptz IS NOT NULL THEN true END)),
-    CASE WHEN NULLIF($6, '') IS NULL AND $5 BETWEEN 200 AND 299 THEN COALESCE($12::timestamptz,statement_timestamp()) END
+  SELECT $1, $2, m.model_id::text, $4, $5, NULLIF($6, ''), $7, COALESCE($11::timestamptz,statement_timestamp()),
+    jsonb_strip_nulls(jsonb_build_object('max_output_tokens',1,'failure_code',NULLIF($10::text,$6::text),
+      'retry_at',$12::timestamptz,'local',CASE WHEN $11::timestamptz IS NULL THEN true END)),
+    CASE WHEN NULLIF($6, '') IS NULL AND $5 BETWEEN 200 AND 299 THEN COALESCE($11::timestamptz,statement_timestamp())
+      ELSE (
+        SELECT a.checked_at FROM beichen_probe_usage a
+        WHERE a.provider_id=$1 AND a.credential_id=$2 AND a.model=m.model_id::text AND a.protocol=$4
+          AND a.credential_revision=$14 AND a.evidence_since=$9 AND a.group_id IS NOT DISTINCT FROM $15::bigint
+          AND a.checked_at >= $9 AND a.checked_at < COALESCE($11::timestamptz,statement_timestamp())
+          AND a.status_code BETWEEN 200 AND 299 AND a.terminal_result->>'error_code'=''
+          AND a.job_id IS NOT NULL AND a.error_code IS DISTINCT FROM 'outcome_unknown'
+        ORDER BY a.checked_at DESC LIMIT 1
+      ) END
   FROM provider_model_catalog m
   WHERE m.provider_id = $1 AND m.credential_id = $2 AND m.model_id = $3::citext
     AND m.model_id::text = $3::text AND m.status = 'active' AND m.catalog_source IN `+catalog.BeichenKeyCatalogSourcesSQL+`
   ON CONFLICT (provider_id, credential_id, model, protocol) DO UPDATE SET status_code = EXCLUDED.status_code,
-    error_code = EXCLUDED.error_code, duration_ms = EXCLUDED.duration_ms, checked_at = EXCLUDED.checked_at, detail = EXCLUDED.detail,
-    last_passed_at = COALESCE(EXCLUDED.last_passed_at,
-      CASE WHEN $10::boolean AND upstream_probes.last_passed_at >= $9::timestamptz THEN upstream_probes.last_passed_at END)
+    error_code = EXCLUDED.error_code, duration_ms = EXCLUDED.duration_ms, checked_at = EXCLUDED.checked_at,
+    detail = CASE WHEN NULLIF($6,'') IS NULL AND $5 BETWEEN 200 AND 299 THEN EXCLUDED.detail
+      ELSE EXCLUDED.detail || jsonb_strip_nulls(jsonb_build_object('gateway_rejected',
+        CASE WHEN upstream_probes.checked_at>=$9::timestamptz
+          AND upstream_probes.detail->'gateway_rejected'='true'::jsonb THEN true END)) END,
+    last_passed_at = GREATEST(EXCLUDED.last_passed_at,
+      CASE WHEN upstream_probes.last_passed_at BETWEEN $9::timestamptz AND EXCLUDED.checked_at THEN upstream_probes.last_passed_at
+           WHEN upstream_probes.checked_at >= $9::timestamptz AND upstream_probes.error_code IS NULL
+             AND upstream_probes.status_code BETWEEN 200 AND 299 THEN upstream_probes.checked_at END)
   WHERE upstream_probes.checked_at < EXCLUDED.checked_at
-    AND ($14::timestamptz IS NULL OR upstream_probes.checked_at <= $14
-      OR upstream_probes.detail->'retry_at' = EXCLUDED.detail->'retry_at')
   RETURNING error_code
 ), protocols AS (
 UPDATE provider_model_catalog m SET supported_protocols = CASE
@@ -708,13 +774,13 @@ UPDATE provider_model_catalog m SET supported_protocols = CASE
     THEN ARRAY(SELECT jsonb_array_elements_text(NULLIF($8::text, '')::jsonb))
   ELSE array_append(m.supported_protocols, $4) END
 WHERE m.provider_id = $1 AND m.credential_id = $2 AND m.model_id = $3::citext
-  AND NOT $15::boolean AND NOT ($4 = ANY(m.supported_protocols))
+  AND NOT $13::boolean AND NOT ($4 = ANY(m.supported_protocols))
   AND EXISTS (SELECT 1 FROM saved WHERE error_code IS NULL)
 )
 SELECT EXISTS (SELECT 1 FROM saved)`,
 		job.provider, key, target.model, target.protocol, result.statusCode, storedCode, result.durationMS,
-		target.registered, evidenceAt, probeFailureRetryable(result) || result.statusCode == http.StatusPaymentRequired,
-		result.errorCode, checkedAt, retryAt, deferredFrom, result.recovered).Scan(&saved); err != nil {
+		target.registered, evidenceAt, result.errorCode, checkedAt, retryAt, result.recovered,
+		target.revision, target.groupID).Scan(&saved); err != nil {
 		return err
 	}
 	denied := result.errorCode == "GROUP_NOT_ALLOWED"
