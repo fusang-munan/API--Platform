@@ -35,7 +35,7 @@ func TestRetirementCommandRequiresOneExactTarget(t *testing.T) {
 func TestRetirementCommandPostgres(t *testing.T) {
 	ctx, database := retirementTestDB(t)
 	target, peer, teacher := uuid.New(), uuid.New(), uuid.New()
-	org, project, key, peerKey, model := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	org, project, secondProject, key, peerKey, model := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	seed := func(query string, args ...any) {
 		t.Helper()
 		if _, err := database.ExecContext(ctx, query, args...); err != nil {
@@ -49,10 +49,12 @@ func TestRetirementCommandPostgres(t *testing.T) {
 	seed(`INSERT INTO student_profiles(id,user_id,created_at,updated_at) VALUES(gen_random_uuid(),$1,now(),now())`, target)
 	seed(`INSERT INTO mentor_profiles(id,user_id,created_at,updated_at) VALUES(gen_random_uuid(),$1,now(),now())`, target)
 	seed(`INSERT INTO organizations(id,name,created_at,updated_at) VALUES($1,'Org',now(),now())`, org)
-	seed(`INSERT INTO projects(id,organization_id,name,created_at,updated_at) VALUES($1,$2,'Project',now(),now())`, project, org)
+	seed(`INSERT INTO projects(id,organization_id,name,created_at,updated_at)
+		VALUES($1,$3,'Project',now(),now()),($2,$3,'Project Two',now(),now())`, project, secondProject, org)
 	seed(`INSERT INTO organization_members(id,organization_id,user_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, org, target)
 	seed(`INSERT INTO project_members(id,project_id,user_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, project, target)
 	seed(`INSERT INTO project_mentor_assignments(project_id,user_id) VALUES($1,$2)`, project, target)
+	seed(`INSERT INTO project_mentor_assignments(project_id,user_id) VALUES($1,$2)`, secondProject, target)
 	seed(`INSERT INTO mentor_project_applications(id,project_id,mentor_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, project, target)
 	seed(`INSERT INTO api_keys(id,project_id,owner_user_id,review_mentor_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at) VALUES
 		($1,$3,$4,NULL,'Old fixture','active',decode('07','hex'),'fixture',now(),now(),now()),
@@ -111,7 +113,7 @@ func TestRetirementCommandPostgres(t *testing.T) {
 		t.Fatalf("unexpected preview: %+v", preview)
 	}
 	wantReferences := map[string]int64{
-		"organization_members": 1, "project_members": 1, "project_mentor_assignments": 1, "mentor_project_applications": 1,
+		"organization_members": 1, "project_members": 1, "project_mentor_assignments": 2, "mentor_project_applications": 1,
 		"api_keys": 2, "api_key_audits": 2, "student_model_applications": 1, "student_project_model_grants": 1,
 		"project_access_audits": 1, "api_key_month_credit_buckets": 1, "project_member_month_credit_buckets": 1,
 		"gateway_calls": 1, "monthly_usage_cube": 1, "auth_audits": 1, "quota_adjustment_audits": 1,
@@ -121,28 +123,29 @@ func TestRetirementCommandPostgres(t *testing.T) {
 			t.Errorf("%s references = %d (present=%t), want %d", name, count, exists, want)
 		}
 	}
-	if len(preview.ProjectHandoff) != 1 || preview.ProjectHandoff[0] != (projectHandoff{
+	if len(preview.ProjectHandoff) != 2 || preview.ProjectHandoff[0] != (projectHandoff{
 		ID: project, Name: "Project", Active: true, Assigned: true, PendingKeyReviews: 1, PendingModelReviews: 1,
 	}) || preview.OpenRecords.OwnedKeysActive != 1 || preview.OpenRecords.UnrevokedModelGrants != 1 {
 		t.Fatalf("missing project or access evidence: %+v", preview)
 	}
-	if len(preview.ProjectsWithoutMentor) != 1 || preview.ProjectsWithoutMentor[0].ID != project {
+	if len(preview.ProjectsWithoutMentor) != 2 || preview.ProjectsWithoutMentor[0].ID != project ||
+		preview.ProjectsWithoutMentor[1].ID != secondProject {
 		t.Fatalf("missing last-mentor warning: %+v", preview.ProjectsWithoutMentor)
 	}
 	if err := run(ctx, []string{"--user-id", target.String(), "--apply"}, io.Discard, io.Discard); err == nil ||
-		!strings.Contains(err.Error(), "assign a replacement mentor") {
+		!strings.Contains(err.Error(), "use --force") {
 		t.Fatalf("retiring a sole mentor should require replacement or --force, got %v", err)
 	}
 
 	forced := runReport("--user-id", target.String(), "--apply", "--force")
 	if !forced.Changed || !forced.Forced || forced.AuditAuthVersion == nil || *forced.AuditAuthVersion != 1 ||
-		forced.After.Status != "disabled" || len(forced.ProjectsWithoutMentor) != 1 {
+		forced.After.Status != "disabled" || len(forced.ProjectsWithoutMentor) != 2 {
 		t.Fatalf("unexpected forced apply: %+v", forced)
 	}
 	var forcedAudited, orphanAudited bool
-	err := database.QueryRowContext(ctx, `SELECT forced, $2=ANY(forced_orphan_projects)
+	err := database.QueryRowContext(ctx, `SELECT forced, $2=ANY(forced_orphan_projects) AND $3=ANY(forced_orphan_projects)
 		FROM test_account_retirement_audits WHERE user_id=$1 AND auth_version_after=1`,
-		target, project).Scan(&forcedAudited, &orphanAudited)
+		target, project, secondProject).Scan(&forcedAudited, &orphanAudited)
 	if err != nil || !forcedAudited || !orphanAudited {
 		t.Fatalf("forced orphan project was not audited: forced=%t orphan=%t err=%v", forcedAudited, orphanAudited, err)
 	}
@@ -156,9 +159,16 @@ func TestRetirementCommandPostgres(t *testing.T) {
 	restore(*forced.AuditAuthVersion, true)
 	restore(*forced.AuditAuthVersion, false)
 
+	seed("UPDATE mentor_profiles SET status='disabled',updated_at=now() WHERE user_id=$1", target)
+	inactiveProfile := runReport("--user-id", target.String(), "--apply")
+	if inactiveProfile.Changed || inactiveProfile.After.Status != "active" {
+		t.Fatalf("non-effective mentor profile should be idempotent, got %+v", inactiveProfile)
+	}
+	seed("UPDATE mentor_profiles SET status='active',updated_at=now() WHERE user_id=$1", target)
 	seed("INSERT INTO mentor_profiles(id,user_id,created_at,updated_at) VALUES(gen_random_uuid(),$1,now(),now())", peer)
 	seed("INSERT INTO organization_members(id,organization_id,user_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())", org, peer)
 	seed("INSERT INTO project_mentor_assignments(project_id,user_id) VALUES($1,$2)", project, peer)
+	seed("INSERT INTO project_mentor_assignments(project_id,user_id) VALUES($1,$2)", secondProject, peer)
 	applied := runReport("--user-id", target.String(), "--apply")
 	if !applied.Changed || applied.Forced || applied.AuditAuthVersion == nil || *applied.AuditAuthVersion != 3 ||
 		applied.Before.Status != "active" || applied.After.Status != "disabled" || applied.After.AuthVersion != 3 ||
@@ -194,6 +204,79 @@ func TestRetirementCommandPostgres(t *testing.T) {
 	seed("UPDATE users SET auth_version=auth_version+1 WHERE id=$1", target)
 	if _, err := database.ExecContext(ctx, "SELECT restore_test_account_retirement($1,$2)", target, next.AuditAuthVersion); err == nil {
 		t.Fatal("restore overwrote a later account change")
+	}
+}
+
+func TestConcurrentMentorRetirementReportsFunctionLockedProjectsPostgres(t *testing.T) {
+	ctx, database := retirementTestDB(t)
+	first, second, org, project := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	seed := func(query string, args ...any) {
+		t.Helper()
+		if _, err := database.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed(`INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at) VALUES
+		($1,'First Mentor','first-concurrent@example.test','fixture','student',now(),now()),
+		($2,'Second Mentor','second-concurrent@example.test','fixture','student',now(),now())`, first, second)
+	seed(`INSERT INTO student_profiles(id,user_id,created_at,updated_at)
+		VALUES(gen_random_uuid(),$1,now(),now()),(gen_random_uuid(),$2,now(),now())`, first, second)
+	seed(`INSERT INTO mentor_profiles(id,user_id,created_at,updated_at)
+		VALUES(gen_random_uuid(),$1,now(),now()),(gen_random_uuid(),$2,now(),now())`, first, second)
+	seed(`INSERT INTO organizations(id,name,created_at,updated_at) VALUES($1,'Concurrent Org',now(),now())`, org)
+	seed(`INSERT INTO organization_members(id,organization_id,user_id,created_at)
+		VALUES(gen_random_uuid(),$1,$2,now()),(gen_random_uuid(),$1,$3,now())`, org, first, second)
+	seed(`INSERT INTO projects(id,organization_id,name,created_at,updated_at)
+		VALUES($1,$2,'Concurrent Project',now(),now())`, project, org)
+	seed(`INSERT INTO project_mentor_assignments(project_id,user_id)
+		VALUES($1,$2),($1,$3)`, project, first, second)
+
+	type retryResult struct {
+		id       uuid.UUID
+		version  sql.NullInt64
+		affected []uuid.UUID
+		err      error
+	}
+	start := make(chan struct{})
+	results := make(chan retryResult, 2)
+	for _, id := range []uuid.UUID{first, second} {
+		go func(target uuid.UUID) {
+			<-start
+			var result retryResult
+			result.id = target
+			var affectedText sql.NullString
+			err := database.QueryRowContext(ctx,
+				"SELECT changed_auth_version,affected_projects::text FROM retire_test_account($1,'explicit',true)", target).
+				Scan(&result.version, &affectedText)
+			if err == nil {
+				result.affected, err = parseUUIDArray(affectedText.String)
+			}
+			result.err = err
+			results <- result
+		}(id)
+	}
+	close(start)
+	projectReports := 0
+	for range 2 {
+		result := <-results
+		if result.err != nil || !result.version.Valid {
+			t.Fatalf("concurrent retirement for %s: version=%v err=%v", result.id, result.version, result.err)
+		}
+		for _, id := range result.affected {
+			if id == project {
+				projectReports++
+			}
+		}
+	}
+	if projectReports != 1 {
+		t.Fatalf("locked function reported the last-mentor project %d times, want once", projectReports)
+	}
+	var audits, auditedProjects int
+	err := database.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER (WHERE $2=ANY(forced_orphan_projects))
+		FROM test_account_retirement_audits WHERE user_id IN ($1,$3)`, first, project, second).
+		Scan(&audits, &auditedProjects)
+	if err != nil || audits != 2 || auditedProjects != 1 {
+		t.Fatalf("concurrent audit rows=%d with project=%d, err=%v", audits, auditedProjects, err)
 	}
 }
 

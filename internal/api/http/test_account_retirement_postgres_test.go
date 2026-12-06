@@ -17,19 +17,16 @@ func TestRetiredTestAccountAuthAndReviewHandoffHTTPPostgres(t *testing.T) {
 	teacherID, teacher := f.account(t, "teacher")
 	studentID, student := f.account(t, "student")
 	replacement, _ := f.account(t, "student")
-	org, project, availableProject, model := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	org, project, model := uuid.New(), uuid.New(), uuid.New()
 	retiredKey, studentKey, retiredApplication, studentApplication := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	f.exec(t, `INSERT INTO mentor_profiles(id,user_id,created_at,updated_at) VALUES
 		(gen_random_uuid(),$1,now(),now()),(gen_random_uuid(),$2,now(),now())`, retired, replacement)
 	f.exec(t, `INSERT INTO organizations(id,name,created_at,updated_at) VALUES($1,'Org',now(),now())`, org)
 	f.exec(t, `INSERT INTO projects(id,organization_id,name,created_at,updated_at)
-		VALUES($1,$3,'Handoff',now(),now()),($2,$3,'Available',now(),now())`, project, availableProject, org)
+		VALUES($1,$2,'Handoff',now(),now())`, project, org)
 	f.exec(t, `INSERT INTO organization_members(id,organization_id,user_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, org, retired)
-	f.exec(t, `INSERT INTO organization_members(id,organization_id,user_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, org, replacement)
 	f.exec(t, `INSERT INTO project_mentor_assignments(project_id,user_id) VALUES($1,$2)`, project, retired)
-	f.exec(t, `INSERT INTO project_mentor_assignments(project_id,user_id) VALUES($1,$2)`, availableProject, replacement)
 	f.exec(t, `INSERT INTO project_members(id,project_id,user_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, project, studentID)
-	f.exec(t, `INSERT INTO project_members(id,project_id,user_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, availableProject, studentID)
 	f.exec(t, `INSERT INTO mentor_project_applications(id,project_id,mentor_id,created_at) VALUES(gen_random_uuid(),$1,$2,now())`, project, retired)
 	f.exec(t, `INSERT INTO api_keys(id,project_id,owner_user_id,review_mentor_id,name,status,created_at,updated_at)
 		VALUES($1,$3,$4,NULL,'Test Key','pending_mentor',now(),now()),
@@ -75,7 +72,7 @@ func TestRetiredTestAccountAuthAndReviewHandoffHTTPPostgres(t *testing.T) {
 
 	studentProjects := "/student/organizations/" + org.String() + "/projects"
 	listed := readUsageHTTPData[[]controlplane.StudentProjectView](t, request("GET", studentProjects, student, nil))
-	if len(listed) != 2 {
+	if len(listed) != 1 {
 		t.Fatalf("unexpected student projects after handoff: %+v", listed)
 	}
 	for _, item := range listed {
@@ -126,8 +123,9 @@ func TestRetiredTestAccountAuthAndReviewHandoffHTTPPostgres(t *testing.T) {
 		WHERE subject_id=$1 AND action='reassigned' AND previous_mentor_id=$2`, studentApplication, retired).Scan(&actor); err != nil || actor != teacherID {
 		t.Fatalf("handoff audit missing: %v", err)
 	}
+	f.exec(t, "UPDATE api_keys SET status='rejected',review_mentor_id=NULL,updated_at=now() WHERE id=$1", studentKey)
 	expectAuthStatus(t, request("POST", "/student/api-keys", student, map[string]string{
-		"name": "After handoff", "organization_id": org.String(), "project_id": availableProject.String(),
+		"name": "After handoff", "organization_id": org.String(), "project_id": project.String(),
 	}), http.StatusCreated)
 }
 

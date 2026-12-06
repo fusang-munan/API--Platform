@@ -191,21 +191,43 @@ func retire(ctx context.Context, database *sql.DB, target options) (report, erro
 	if err != nil {
 		return report{}, err
 	}
-	for _, project := range result.ProjectHandoff {
-		if project.Active && project.Assigned && project.OtherActiveMentors == 0 {
-			result.ProjectsWithoutMentor = append(result.ProjectsWithoutMentor, blockedProject{ID: project.ID, Name: project.Name})
+	targetEffectiveMentor := result.Before.Status == "active" && result.Before.MentorProfileStatus != nil &&
+		*result.Before.MentorProfileStatus == "active"
+	if !target.apply && targetEffectiveMentor {
+		for _, project := range result.ProjectHandoff {
+			if project.Active && project.Assigned && project.OtherActiveMentors == 0 {
+				result.ProjectsWithoutMentor = append(result.ProjectsWithoutMentor, blockedProject{ID: project.ID, Name: project.Name})
+			}
 		}
 	}
 	if target.apply {
-		if len(result.ProjectsWithoutMentor) > 0 && !target.force {
-			return report{}, errors.New("refusing to retire the last active mentor of an enabled project; assign a replacement mentor first, or rerun with --apply --force after confirming new applications will be blocked")
-		}
 		var audit sql.NullInt64
-		if err := tx.QueryRowContext(ctx, "SELECT retire_test_account($1, 'explicit', $2)", id, target.force).Scan(&audit); err != nil {
+		var affectedText sql.NullString
+		rows, err := tx.QueryContext(ctx, `SELECT changed_auth_version,affected_projects::text
+			FROM retire_test_account($1,'explicit',$2)`, id, target.force)
+		if err != nil {
 			return report{}, dbFailure("disable account and record audit", err)
+		}
+		if rows.Next() {
+			if err := rows.Scan(&audit, &affectedText); err != nil {
+				rows.Close()
+				return report{}, dbFailure("read retirement result", err)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return report{}, dbFailure("read retirement result", err)
 		}
 		if audit.Valid {
 			result.Changed, result.AuditAuthVersion = true, &audit.Int64
+			affected, err := parseUUIDArray(affectedText.String)
+			if err != nil {
+				return report{}, err
+			}
+			result.ProjectsWithoutMentor, err = readBlockedProjects(ctx, tx, affected)
+			if err != nil {
+				return report{}, err
+			}
 			result.Forced = target.force && len(result.ProjectsWithoutMentor) > 0
 			result.After, err = readState(ctx, tx, id)
 			if err != nil {
@@ -217,6 +239,26 @@ func retire(ctx context.Context, database *sql.DB, target options) (report, erro
 		return report{}, dbFailure("confirm transaction commit; verify account and audit before retrying", err)
 	}
 	return result, nil
+}
+
+func parseUUIDArray(value string) ([]uuid.UUID, error) {
+	value = strings.TrimSpace(value)
+	if value == "" || value == "{}" {
+		return []uuid.UUID{}, nil
+	}
+	if len(value) < 2 || value[0] != '{' || value[len(value)-1] != '}' {
+		return nil, errors.New("invalid project UUID array from retirement function")
+	}
+	items := strings.Split(value[1:len(value)-1], ",")
+	ids := make([]uuid.UUID, 0, len(items))
+	for _, item := range items {
+		parsed, err := uuid.Parse(strings.Trim(strings.TrimSpace(item), "\""))
+		if err != nil {
+			return nil, errors.New("invalid project UUID from retirement function")
+		}
+		ids = append(ids, parsed)
+	}
+	return ids, nil
 }
 
 func readState(ctx context.Context, tx *sql.Tx, id uuid.UUID) (accountState, error) {

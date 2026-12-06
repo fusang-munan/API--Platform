@@ -101,6 +101,29 @@ func countQuotaAdjustments(ctx context.Context, tx *sql.Tx, id uuid.UUID) (quota
 	return result, nil
 }
 
+func readBlockedProjects(ctx context.Context, tx *sql.Tx, ids []uuid.UUID) ([]blockedProject, error) {
+	if len(ids) == 0 {
+		return []blockedProject{}, nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id,name FROM projects WHERE id=ANY($1) ORDER BY name,id`, ids)
+	if err != nil {
+		return nil, dbFailure("read projects returned by retirement", err)
+	}
+	defer rows.Close()
+	projects := []blockedProject{}
+	for rows.Next() {
+		var project blockedProject
+		if err := rows.Scan(&project.ID, &project.Name); err != nil {
+			return nil, dbFailure("read affected retirement project", err)
+		}
+		projects = append(projects, project)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, dbFailure("read affected retirement projects", err)
+	}
+	return projects, nil
+}
+
 type openRecords struct {
 	OwnedKeysPending     int64 `json:"owned_keys_pending"`
 	OwnedKeysActive      int64 `json:"owned_keys_active"`

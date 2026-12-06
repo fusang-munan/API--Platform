@@ -15,7 +15,8 @@ CREATE TABLE test_account_retirement_audits (
 );
 
 -- Both operator entry points use the same transaction, lock order and audit.
-CREATE FUNCTION retire_test_account(target_id uuid, retirement_source text, force_retirement boolean) RETURNS bigint
+CREATE FUNCTION retire_test_account(target_id uuid, retirement_source text, force_retirement boolean)
+RETURNS TABLE(changed_auth_version bigint, affected_projects uuid[])
 LANGUAGE plpgsql AS $$
 DECLARE
   old_user_status text;
@@ -46,12 +47,17 @@ BEGIN
       OR (account_email='mentor@megaflow' AND account_name='Test Mentor' AND bootstrap_mentor IS TRUE)
     )
   ) THEN
-    RETURN NULL;
+    RETURN;
   END IF;
   IF old_user_status='disabled'
       AND old_student_status IS DISTINCT FROM 'active'
       AND old_mentor_status IS DISTINCT FROM 'active' THEN
-    RETURN NULL;
+    RETURN;
+  END IF;
+  -- A partially retired mentor profile must not be treated as the current
+  -- last mentor. Pure student accounts have no mentor profile and continue.
+  IF old_mentor_status IS NOT NULL AND old_mentor_status <> 'active' THEN
+    RETURN;
   END IF;
 
   -- Serialize with project mentor assignment changes before deciding whether
@@ -86,7 +92,9 @@ BEGIN
     target_id, retired_time, retirement_source, old_user_status, old_student_status, old_mentor_status,
     new_version, cardinality(orphan_projects)>0, orphan_projects
   );
-  RETURN new_version;
+  changed_auth_version := new_version;
+  affected_projects := orphan_projects;
+  RETURN NEXT;
 END;
 $$;
 

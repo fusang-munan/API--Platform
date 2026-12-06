@@ -27,8 +27,9 @@ func TestOptionalTestAccountRetirement0101Postgres(t *testing.T) {
 		changed := 0
 		for rows.Next() {
 			var userID uuid.UUID
+			var affected sql.NullString
 			var audit sql.NullInt64
-			if err := rows.Scan(&userID, &audit); err != nil {
+			if err := rows.Scan(&userID, &affected, &audit); err != nil {
 				t.Fatal(err)
 			}
 			if audit.Valid {

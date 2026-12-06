@@ -9,4 +9,6 @@ WITH targets AS MATERIALIZED (
   )
   ORDER BY u.id FOR NO KEY UPDATE OF u
 )
-SELECT id AS user_id, retire_test_account(id, '0101', false) AS audit_auth_version FROM targets;
+SELECT t.id AS user_id, retirement.affected_projects, retirement.changed_auth_version AS audit_auth_version
+FROM targets t
+CROSS JOIN LATERAL retire_test_account(t.id, '0101', false) AS retirement;
