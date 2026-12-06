@@ -15,7 +15,7 @@ import { useLoadState } from '../../composables/useLoadState'
 import { useToast } from '../../composables/useToast'
 import { useAuthStore } from '../../store/auth'
 import { formatCredits, shiftDecimal } from '../../utils/credits'
-import { accessError, mentorQuotaIssue, selfQuotaReason } from '../../utils/projectAccess'
+import { accessError, mentorQuotaIssue } from '../../utils/projectAccess'
 
 type MemberUsage = ProjectUsage['members'][number]
 
@@ -107,6 +107,10 @@ function canAdjust(member: MemberUsage) {
   return Boolean(auth.user?.id && !isSelf(member) && member.is_student && currentUsage.value && activeProject.value?.is_responsible)
 }
 
+function canViewGrants(member: MemberUsage) {
+  return Boolean(currentUsage.value && auth.user?.id && member.student_status !== 'historical')
+}
+
 function openQuota(member: MemberUsage, event: MouseEvent) {
   if (!canAdjust(member)) return
   memberOpener = event.currentTarget as HTMLElement
@@ -158,7 +162,7 @@ async function refreshQuota() {
 }
 
 function openGrants(member: MemberUsage, event: MouseEvent) {
-  if (!currentUsage.value || isSelf(member) || !auth.user?.id) return
+  if (!canViewGrants(member)) return
   memberOpener = event.currentTarget as HTMLElement
   grantMember.value = member
 }
@@ -297,13 +301,15 @@ onBeforeUnmount(() => { usageRequest += 1 })
                     已分配 {{ formatCredits(member.quota) }} · 已扣 {{ shiftDecimal(member.credits, 0) }} · 剩余 {{ shiftDecimal(member.available, 0) }}
                     <template v-if="member.pending_review">· 待核 {{ member.pending_review_calls }} 笔 · {{ pendingReviewReserveLabel(member.pending_review_credits) }}</template>
                   </p>
-                  <p v-if="currentUsage && member.is_student">教师上限 {{ member.teacher_quota_ceiling == null ? '未设置' : formatCredits(member.teacher_quota_ceiling) }}</p>
-                  <p v-if="currentUsage && isSelf(member)">{{ selfQuotaReason }}。</p>
+                  <p v-if="currentUsage && member.is_student">导师设定的上限 {{ member.teacher_quota_ceiling == null ? '未设置' : formatCredits(member.teacher_quota_ceiling) }}</p>
+                  <p v-if="currentUsage && isSelf(member) && member.is_student">
+                    请由其他项目导师调额或变更授权。若没有其他项目导师，请联系导师在「项目管理 → 学生额度」处理。
+                  </p>
                 </div>
               </header>
-              <div v-if="currentUsage && auth.user?.id && !isSelf(member) && member.student_status !== 'historical'" class="member-controls">
+              <div v-if="canViewGrants(member)" class="member-controls">
                 <button v-if="canAdjust(member)" type="button" class="button ghost" @click="openQuota(member, $event)">调整月额度</button>
-                <button type="button" class="button ghost" @click="openGrants(member, $event)">模型授权</button>
+                <button type="button" class="button ghost" @click="openGrants(member, $event)">{{ canAdjust(member) ? '模型授权' : '查看模型授权' }}</button>
               </div>
               <div v-if="member.keys.length" class="member-key-stack">
                 <article v-for="key in member.keys" :key="key.id" class="member-key-row">
@@ -330,7 +336,7 @@ onBeforeUnmount(() => { usageRequest += 1 })
   >
     <form v-if="quotaMember && projectUsage" @submit.prevent="adjustQuota">
       <ProjectQuotaSummary :balance="projectUsage" />
-      <p class="muted">已分配 {{ formatCredits(quotaMember.quota) }} · 教师上限 {{ quotaMember.teacher_quota_ceiling == null ? '未设置' : formatCredits(quotaMember.teacher_quota_ceiling) }}</p>
+      <p class="muted">已分配 {{ formatCredits(quotaMember.quota) }} · 导师设定的上限 {{ quotaMember.teacher_quota_ceiling == null ? '未设置' : formatCredits(quotaMember.teacher_quota_ceiling) }}</p>
       <label>新月额度（积分）
         <input v-model="quota" inputmode="decimal" :disabled="quotaSaving" :aria-invalid="Boolean(quotaValidation)" :aria-describedby="quotaValidation ? 'mentor-quota-validation' : undefined">
       </label>
@@ -344,7 +350,7 @@ onBeforeUnmount(() => { usageRequest += 1 })
   <AppDialog
     :open="Boolean(grantMember)"
     :title="`${grantMember?.user_name || ''} · 模型授权`"
-    description="查看和调整该学生在当前项目的模型授权。"
+    :description="grantMember && canAdjust(grantMember) ? '查看和调整该学生在当前项目的模型授权。' : '查看该学生在当前项目的模型授权。'"
     @update:open="open => !open && !grantSaving && closeMember()"
   >
     <ProjectModelGrants

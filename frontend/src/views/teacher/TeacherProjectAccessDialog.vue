@@ -19,8 +19,18 @@ const visibleRows = computed(() => rows.value.filter(row => view.value === 'lega
 const actions: Record<string, string> = {
   submission_blocked: '提交受阻', reassigned: '改派申请', submitted: '提交申请', approved: '模型申请通过',
   rejected: '模型申请驳回', withdrawn: '学生撤回申请', granted: '授予模型', revoked: '撤销模型授权',
-  legacy_backfilled: '回填历史授权', mentor_approved: '导师通过 Key', mentor_rejected: '导师驳回 Key',
-  teacher_approved: '教师通过 Key', teacher_rejected: '教师驳回 Key',
+  legacy_backfilled: '回填历史授权', mentor_approved: '项目导师通过 Key', mentor_rejected: '项目导师驳回 Key',
+  teacher_approved: '导师通过 Key', teacher_rejected: '导师驳回 Key',
+}
+const actorRoles = { student: '学生', mentor: '项目导师', teacher: '导师' }
+
+function actorIdentity(row: ProjectAccessAudit) {
+  if (!row.actor_role) return ''
+  if (row.actor_role === 'mentor' && row.actor_user_id === row.student_id && row.subject_type === 'model_application') {
+    if (row.action === 'reassigned') return '本人以项目导师身份改派'
+    if (row.action === 'approved' || row.action === 'rejected') return '本人以项目导师身份审批'
+  }
+  return actorRoles[row.actor_role]
 }
 const dispositions: Record<string, string> = {
   backfilled: '已回填项目授权',
@@ -63,6 +73,7 @@ watch(view, () => { if (view.value !== 'reviews') void load() })
         <li v-for="row in visibleRows" :key="row.id">
           <template v-if="'action' in row">
             <div class="audit-row"><strong>{{ actions[row.action] ?? '权限变更' }}</strong><time class="muted" :datetime="row.created_at">{{ fullTime(row.created_at) }}</time></div>
+            <p v-if="actorIdentity(row)" class="muted">{{ actorIdentity(row) }}</p>
             <p v-if="row.reason">{{ row.reason }}</p>
             <details>
               <summary>查看记录详情</summary>
@@ -73,8 +84,8 @@ watch(view, () => { if (view.value !== 'reviews') void load() })
                 <div v-if="row.subject_id"><dt>记录对象 ID</dt><dd>{{ row.subject_id }}</dd></div>
                 <div v-if="row.from_status"><dt>原状态</dt><dd>{{ auditStatus(row.from_status, row.subject_type) }}</dd></div>
                 <div v-if="row.to_status"><dt>新状态</dt><dd>{{ auditStatus(row.to_status, row.subject_type) }}</dd></div>
-                <div v-if="row.previous_mentor_id"><dt>原导师 ID</dt><dd>{{ row.previous_mentor_id }}</dd></div>
-                <div v-if="row.mentor_id"><dt>导师 ID</dt><dd>{{ row.mentor_id }}</dd></div>
+                <div v-if="row.previous_mentor_id"><dt>原项目导师 ID</dt><dd>{{ row.previous_mentor_id }}</dd></div>
+                <div v-if="row.mentor_id"><dt>项目导师 ID</dt><dd>{{ row.mentor_id }}</dd></div>
               </dl>
             </details>
           </template>

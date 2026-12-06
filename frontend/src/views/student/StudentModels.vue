@@ -91,10 +91,11 @@ const canApplyForCurrentModel = computed(() => {
 const canSubmit = computed(() => {
   const project = selectedProject.value
   return Boolean(canApplyForCurrentModel.value && project && !projectOptionNote(project) &&
-    project.mentors.some(mentor => mentor.id === mentorID.value))
+    project.mentors?.some(mentor => mentor.id === mentorID.value))
 })
 
 function projectOptionNote(project: StudentApplicationProject) {
+  if (project.apply_blocked_reason === 'STUDENT_PROJECT_ACCESS_INACTIVE') return '先完成该项目的 Key 审批'
   return grantedProjectIDs.value.has(project.id) ? '已允许' : studentProjectBlockNote(project)
 }
 
@@ -113,7 +114,7 @@ async function loadProjects() {
     organizations.value = orgs
     const results = await Promise.allSettled(orgs.map(async organization => ({
       organization,
-      projects: await studentAPI.projects(organization.id, read.signal),
+      projects: await studentAPI.projects(organization.id, read.signal, 'model'),
     })))
     if (read.signal.aborted) return
     for (const result of results) {
@@ -170,9 +171,14 @@ async function submitApplication() {
     }
   } catch (caught) {
     if (application.value !== current) return
-    const duplicate = caught instanceof APIError && caught.code === 'INVALID_STATE_TRANSITION'
-    submitError.value = duplicate ? '该项目已有模型授权或待审核的申请，请查看模型申请记录。' :
-      apiErrorMessage(caught, '模型申请提交失败，请重试。')
+    if (caught instanceof APIError && caught.code === 'INVALID_STATE_TRANSITION') {
+      const details = caught.details
+      submitError.value = details && 'reason' in details && details.reason === 'STUDENT_PROJECT_ACCESS_INACTIVE'
+        ? '你尚未取得该项目的学生成员资格，请先完成该项目的 Key 申请审批。'
+        : '该项目已有模型授权或待审核的申请，请查看模型申请记录。'
+    } else {
+      submitError.value = apiErrorMessage(caught, '模型申请提交失败，请重试。')
+    }
   } finally {
     submitting.value = false
   }
@@ -208,7 +214,7 @@ onBeforeUnmount(() => {
           <input v-model="query" type="search" placeholder="搜索模型名称或 ID" maxlength="128">
         </label>
       </div>
-      <p class="muted catalog-guide">选择模型、项目与该项目的导师即可申请，密钥另行申请。</p>
+      <p class="muted catalog-guide">选择模型、项目与该项目的项目导师即可申请，密钥另行申请。</p>
       <p v-if="catalogError" class="error banner" role="alert">
         {{ catalogError }}<template v-if="catalogReady"> 当前显示上次读取的目录。</template>
       </p>
@@ -266,16 +272,16 @@ onBeforeUnmount(() => {
       </LoadingRegion>
     </section>
 
-    <AppDialog :open="Boolean(application)" title="申请模型" description="选择使用模型的项目和负责审核的导师" content-class="student-dialog"
+    <AppDialog :open="Boolean(application)" title="申请模型" description="选择使用模型的项目和负责审核的项目导师" content-class="student-dialog"
       @update:open="open => { if (!open) closeApplication() }" @close-auto-focus="restoreFocus">
       <template v-if="application">
         <p class="apply-model-name">{{ application.model.display_name || application.model.model_id }}</p>
         <template v-if="submitted">
-          <p ref="successNotice" role="status" tabindex="-1">已提交给 {{ submitted.mentor.name }} 审核。</p>
+          <p ref="successNotice" role="status" tabindex="-1">已提交给 {{ submitted.mentor.name }}{{ submitted.mentor.is_self ? '（本人，项目导师身份）' : '' }} 审核。</p>
           <RouterLink class="button primary" :to="{ name: 'student-api-keys', query: { tab: 'models' } }">查看模型申请</RouterLink>
         </template>
         <template v-else>
-          <p v-if="projectLoading" class="muted" role="status">正在读取项目与导师…</p>
+          <p v-if="projectLoading" class="muted" role="status">正在读取项目与项目导师…</p>
           <div v-if="projectError" class="error banner" role="alert">
             {{ projectError }} <button type="button" class="button ghost" @click="loadProjects">重读项目</button>
           </div>
@@ -292,10 +298,10 @@ onBeforeUnmount(() => {
                   </optgroup>
                 </select>
               </label>
-              <label>审核导师
+              <label>本项目的审核项目导师
                 <select v-model="mentorID" :disabled="!selectedProject" required>
-                  <option value="" disabled>请选择导师</option>
-                  <option v-for="mentor in selectedProject?.mentors" :key="mentor.id" :value="mentor.id">{{ mentor.name }}</option>
+                  <option value="" disabled>请选择项目导师</option>
+                  <option v-for="mentor in selectedProject?.mentors" :key="mentor.id" :value="mentor.id">{{ mentor.name }}{{ mentor.is_self ? '（本人，项目导师身份）' : '' }}</option>
                 </select>
               </label>
               <label>申请说明（选填）

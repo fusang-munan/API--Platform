@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/access"
 	"github.com/starprince1234/Nebula-api/internal/domain"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/mentorprofile"
@@ -18,6 +19,21 @@ type MentorSummaryView struct {
 	ID    string `json:"id"`
 	Name  string `json:"name"`
 	Email string `json:"email"`
+}
+
+// A model application can use the student's own assignment if both project
+// identities are active. A Key application still needs an independent reviewer.
+func lockModelReviewerAvailable(ctx context.Context, tx *sql.Tx, projectID, studentID uuid.UUID) (bool, error) {
+	var found bool
+	err := tx.QueryRowContext(ctx, `
+		SELECT true FROM active_project_mentors am WHERE am.project_id=$1
+		AND (am.user_id<>$2 OR EXISTS (SELECT 1 `+access.StudentProjectScope+`
+			WHERE p.id=$1 AND u.id=$2 AND `+access.ActiveStudentProject+`))
+		ORDER BY am.user_id LIMIT 1 FOR SHARE OF am`, projectID, studentID).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return found, err
 }
 
 func (s *Service) ProjectMentorCandidates(

@@ -32,17 +32,17 @@ type ProjectModelGrantView struct {
 type projectAccessAudit struct {
 	projectID, studentID, actorID, modelID, subjectID uuid.UUID
 	previousMentorID, mentorID                        uuid.UUID
-	subjectType, action, from, to, reason             string
+	subjectType, action, from, to, reason, actorRole  string
 }
 
 func (a projectAccessAudit) write(ctx context.Context, tx *sql.Tx) error {
 	_, err := tx.ExecContext(ctx, `INSERT INTO project_access_audits
 		(id,project_id,student_id,actor_user_id,model_id,subject_type,subject_id,action,
-		 from_status,to_status,previous_mentor_id,mentor_id,reason)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,''),NULLIF($10,''),$11,$12,NULLIF($13,''))`,
+		 from_status,to_status,previous_mentor_id,mentor_id,reason,actor_role)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,''),NULLIF($10,''),$11,$12,NULLIF($13,''),NULLIF($14,''))`,
 		uuid.Must(uuid.NewV7()), a.projectID, a.studentID, optionalID(a.actorID), optionalID(a.modelID),
 		a.subjectType, optionalID(a.subjectID), a.action, a.from, a.to,
-		optionalID(a.previousMentorID), optionalID(a.mentorID), a.reason)
+		optionalID(a.previousMentorID), optionalID(a.mentorID), a.reason, a.actorRole)
 	return err
 }
 
@@ -65,17 +65,23 @@ func accessOperationError(err error) error {
 }
 
 func verifyGrantTarget(ctx context.Context, tx *sql.Tx, studentID, projectID, modelID uuid.UUID) error {
+	if err := lockStudentProjectMembership(ctx, tx, studentID, projectID); err != nil {
+		return err
+	}
+	return lockPublishedModel(ctx, tx, modelID)
+}
+
+func lockStudentProjectMembership(ctx context.Context, tx *sql.Tx, studentID, projectID uuid.UUID) error {
 	var id uuid.UUID
 	err := tx.QueryRowContext(ctx, `SELECT u.id `+access.StudentProjectScope+
 		` WHERE p.id=$1 AND u.id=$2 AND `+access.ActiveStudentProject+
 		` FOR SHARE OF pm,u,sp`, projectID, studentID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return domain.NewError(domain.CodeInvalidTransition, "学生尚未获得有效的项目成员资格")
+		problem := domain.NewError(domain.CodeInvalidTransition, "学生尚未获得有效的项目成员资格")
+		problem.Details = map[string]any{"reason": "STUDENT_PROJECT_ACCESS_INACTIVE"}
+		return problem
 	}
-	if err != nil {
-		return err
-	}
-	return lockPublishedModel(ctx, tx, modelID)
+	return err
 }
 
 func lockPublishedModel(ctx context.Context, tx *sql.Tx, modelID uuid.UUID) error {
@@ -152,6 +158,9 @@ func (s *Service) SetProjectModelGrant(ctx context.Context, actorID, studentID, 
 	if _, err := access.LockActiveProject(ctx, tx, projectID); err != nil {
 		return err
 	}
+	if actorID == studentID {
+		return domain.NewError(domain.CodeForbidden, "本人模型授权请由其他项目导师处理")
+	}
 	if err := access.LockReviewer(ctx, tx, projectID, studentID, actorID, uuid.Nil, asTeacher); err != nil {
 		return err
 	}
@@ -170,7 +179,12 @@ func (s *Service) SetProjectModelGrant(ctx context.Context, actorID, studentID, 
 			return domain.NewError(domain.CodeInvalidTransition, "该模型有待审核的申请，请使用审核入口")
 		}
 	}
-	event := projectAccessAudit{projectID: projectID, studentID: studentID, actorID: actorID, modelID: modelID, reason: reason}
+	actorRole := "mentor"
+	if asTeacher {
+		actorRole = "teacher"
+	}
+	event := projectAccessAudit{projectID: projectID, studentID: studentID, actorID: actorID,
+		modelID: modelID, reason: reason, actorRole: actorRole}
 	if err := writeModelGrant(ctx, tx, event, grant); err != nil {
 		return err
 	}

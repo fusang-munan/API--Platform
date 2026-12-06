@@ -43,7 +43,7 @@ func (s *Service) StudentOrganizations(ctx context.Context) ([]OrganizationView,
 	return result, nil
 }
 
-func (s *Service) StudentProjects(ctx context.Context, studentID, organizationID uuid.UUID) ([]StudentProjectView, error) {
+func (s *Service) StudentProjects(ctx context.Context, studentID, organizationID uuid.UUID, forModel bool) ([]StudentProjectView, error) {
 	orgExists, err := s.db.Organization.Query().Where(
 		organization.IDEQ(organizationID),
 		organization.StatusEQ(organization.StatusActive),
@@ -69,14 +69,22 @@ func (s *Service) StudentProjects(ctx context.Context, studentID, organizationID
 	if err != nil {
 		return nil, err
 	}
+	var memberships map[uuid.UUID]bool
+	if forModel && len(projectIDs) > 0 {
+		memberships, err = s.activeStudentProjectMemberships(ctx, studentID, projectIDs)
+		if err != nil {
+			return nil, err
+		}
+	}
 	result := make([]StudentProjectView, 0, len(rows))
 	for _, row := range rows {
 		view := studentProjectView(row, false)
 		view.Mentors = []ReviewMentor{}
 		if row.Status == project.StatusActive {
 			for _, mentor := range mentorProjects[row.ID] {
-				if mentor.ID != studentID.String() {
-					view.Mentors = append(view.Mentors, ReviewMentor{ID: uuid.MustParse(mentor.ID), Name: mentor.Name})
+				id, err := uuid.Parse(mentor.ID)
+				if err == nil && (forModel || id != studentID) {
+					view.Mentors = append(view.Mentors, ReviewMentor{ID: id, Name: mentor.Name, IsSelf: id == studentID})
 				}
 			}
 			view.HasMentor = len(view.Mentors) > 0
@@ -85,12 +93,33 @@ func (s *Service) StudentProjects(ctx context.Context, studentID, organizationID
 		switch {
 		case row.Status != project.StatusActive:
 			view.ApplyBlockedReason = "PROJECT_INACTIVE"
+		case forModel && !memberships[row.ID]:
+			view.CanApply = false
+			view.ApplyBlockedReason = "STUDENT_PROJECT_ACCESS_INACTIVE"
 		case !view.HasMentor:
 			view.ApplyBlockedReason = domain.CodeProjectNoMentor
 		}
 		result = append(result, view)
 	}
 	return result, nil
+}
+
+func (s *Service) activeStudentProjectMemberships(ctx context.Context, studentID uuid.UUID, projectIDs []uuid.UUID) (map[uuid.UUID]bool, error) {
+	rows, err := s.sqlDB.QueryContext(ctx, `SELECT p.id `+access.StudentProjectScope+
+		` WHERE p.id=ANY($1) AND u.id=$2 AND `+access.ActiveStudentProject, projectIDs, studentID)
+	if err != nil {
+		return nil, accessOperationError(err)
+	}
+	defer rows.Close()
+	memberships := make(map[uuid.UUID]bool)
+	for rows.Next() {
+		var projectID uuid.UUID
+		if err := rows.Scan(&projectID); err != nil {
+			return nil, accessOperationError(err)
+		}
+		memberships[projectID] = true
+	}
+	return memberships, accessOperationError(rows.Err())
 }
 
 func (s *Service) StudentModels(ctx context.Context, studentID uuid.UUID) (StudentModelPlazaView, error) {

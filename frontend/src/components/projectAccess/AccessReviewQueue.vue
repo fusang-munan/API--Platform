@@ -56,21 +56,22 @@ function switchKind(next: 'key' | 'model') {
   showHistory.value = false
 }
 
-function self(row: AccessReview) {
-  return Boolean(auth.user?.id && auth.user.id === applicantId(row))
+function selfKey(row: AccessReview) {
+  return row.type === 'key' && Boolean(auth.user?.id && auth.user.id === applicantId(row))
 }
 
 function rowIssue(row: AccessReview) {
-  if (self(row)) return row.type === 'key' && !isPendingReview(row) ? '本人 Key，请用学生身份管理。' : `${selfReviewReason}。`
+  if (selfKey(row)) return !isPendingReview(row) ? '本人 Key，请用学生身份管理。' : `${selfReviewReason}。`
+  if (row.type === 'model' && row.reviewed_role === 'mentor' && row.reviewed_by === row.student_id) return '本人以项目导师身份审批'
   if (row.type === 'model' && isPendingReview(row)) {
-    if (row.needs_reassignment && row.allowed_actions.includes('reassign')) return '原导师指派已失效。'
+    if (row.needs_reassignment && row.allowed_actions.includes('reassign')) return '原项目导师指派已失效。'
     return modelReviewReason(row)
   }
   return ''
 }
 
 function open(row: AccessReview, event: MouseEvent) {
-  if (self(row)) return
+  if (selfKey(row)) return
   opener = event.currentTarget as HTMLElement
   selected.value = row
 }
@@ -167,8 +168,8 @@ onBeforeUnmount(() => window.removeEventListener('nebula:refresh', refresh))
           </div>
           <div class="queue-actions">
             <StatusBadge :status="reviewStatus(row)" :label="row.type === 'model' && row.status === 'approved' ? '已通过' : undefined" />
-            <button v-if="!self(row)" type="button" class="button ghost" :aria-label="`查看 ${reviewName(row)} 的申请详情`" @click="open(row, $event)">
-              {{ role === 'teacher' && row.allowed_actions?.includes('reassign') ? '查看与改派' : '查看详情' }}
+            <button v-if="!selfKey(row)" type="button" class="button ghost" :aria-label="`查看 ${reviewName(row)} 的申请详情`" @click="open(row, $event)">
+              {{ row.allowed_actions?.includes('reassign') ? '查看与改派' : '查看详情' }}
             </button>
           </div>
         </li>

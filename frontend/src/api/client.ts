@@ -43,7 +43,7 @@ const errorMessages: Record<string, string> = {
   REFRESH_IN_PROGRESS: '此会话刚在另一个页面刷新，请稍后重试',
   SESSION_CHANGED: '当前登录身份已变化，请在刷新后的页面重新操作',
   FORBIDDEN: '当前账号没有执行此操作的权限',
-  ACCOUNT_DISABLED: '账号已被停用，请联系老师',
+  ACCOUNT_DISABLED: '账号已被停用，请联系导师',
   RESOURCE_NOT_FOUND: '请求的资源不存在，可能已被停用或删除',
   EMAIL_ALREADY_REGISTERED: '该邮箱已注册，请直接登录',
   RESOURCE_NAME_CONFLICT: '名称已存在，请更换后重试',
@@ -133,13 +133,13 @@ function translateServerMessage(message: string): string | undefined {
 	[/invalid model capability/, '模型能力不在允许列表中'],
     [/API key name is already in use/, 'Key 名称已存在，请更换名称'],
     [/project already has an active api key application/, '该项目已有进行中的密钥申请或有效 Key，每个项目只能申请一个'],
-    [/project has no active mentor/, '该项目暂无有效导师，请等待导师加入并由老师批准'],
+    [/project has no active mentor/, '该项目暂无有效导师，请等待导师加入'],
     [/^api key must be active to add models$/, '只有已生效的 Key 可以添加模型，请刷新后确认 Key 状态'],
-    [/^api key project access is inactive$/, '这把 Key 的项目权限当前不可用，请联系老师确认'],
+    [/^api key project access is inactive$/, '这把 Key 的项目权限当前不可用，请联系导师确认'],
     [/^model is not available in your model plaza$/, '该模型不在你的模型广场中，请刷新目录后重试'],
-    [/^model is not enabled for students$/, '老师尚未向学生启用该模型'],
-    [/^model is missing a student price$/, '老师尚未配置该模型的报价'],
-    [/^model has no usable route(?: for this api key)?$/, '该模型暂时没有可用线路，请等待老师恢复'],
+    [/^model is not enabled for students$/, '导师尚未向学生启用该模型'],
+    [/^model is missing a student price$/, '导师尚未配置该模型的报价'],
+    [/^model has no usable route(?: for this api key)?$/, '该模型暂时没有可用线路，请等待导师恢复'],
     [/organization not found/, '组织不存在或已停用'],
     [/project not found/, '项目不存在或已停用'],
     [/mentor does not belong to the project organization/, '该导师尚未加入项目所属组织，请先在“组织管理”中分配导师'],
@@ -167,7 +167,7 @@ function translateServerMessage(message: string): string | undefined {
 function detailsMessage(code: string, details: ApiErrorDetails | undefined): string | undefined {
   if (!details) return undefined
   if (code === 'PROJECT_QUOTA_ALLOCATION_EXCEEDED' && !Array.isArray(details) && typeof details.teacher_quota_ceiling === 'string') {
-    return `成员额度超出教师设定的 ${details.teacher_quota_ceiling} 积分上限。`
+    return `成员额度超出导师设定的 ${details.teacher_quota_ceiling} 积分上限。`
   }
   if ((code === 'MODEL_NOT_READY' || code === 'MODEL_ROUTING_REQUIRED') && !Array.isArray(details) && Array.isArray(details.model_ids)) {
     const modelIds = details.model_ids.filter((value): value is string => typeof value === 'string')

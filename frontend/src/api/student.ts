@@ -6,7 +6,7 @@ import type {
 } from './types'
 
 export type StudentAllowedProject = { id: string; name: string; organization_id: string }
-type StudentReviewMentor = { id: string; name: string }
+type StudentReviewMentor = { id: string; name: string; is_self?: boolean }
 export type StudentApplicationProject = StudentProject & {
   can_apply: boolean
   apply_blocked_reason?: string
@@ -52,6 +52,7 @@ export type StudentModelApplication = {
   id: string
   type: 'model'
   project: StudentAllowedProject
+  student_id?: string
   mentor: StudentReviewMentor
   school_model_id: string
   model_id: string
@@ -59,6 +60,8 @@ export type StudentModelApplication = {
   status: StudentModelApplicationStatus
   request_note: string | null
   decision_note: string | null
+  reviewed_by?: string | null
+  reviewed_role?: 'mentor' | 'teacher'
   reviewed_at: string | null
   created_at: string
   updated_at: string
@@ -150,8 +153,8 @@ export type StudentCallReceipt = {
 
 export const studentAPI = {
   organizations: (signal?: AbortSignal) => request<Organization[]>('/api/v1/student/organizations', { signal }),
-  projects: (org: string, signal?: AbortSignal) =>
-    request<StudentApplicationProject[]>(`/api/v1/student/organizations/${encodeURIComponent(org)}/projects`, { signal }),
+  projects: (org: string, signal?: AbortSignal, purpose?: 'model') =>
+    request<StudentApplicationProject[]>(`/api/v1/student/organizations/${encodeURIComponent(org)}/projects${purpose ? '?purpose=model' : ''}`, { signal }),
   modelCatalog: async (query = '', page = 1, pageSize = 20, signal?: AbortSignal) => {
     const response = await request<StudentModelCatalogPage>(`/api/v1/student/model-catalog?${new URLSearchParams({ q: query, page: String(page), page_size: String(pageSize) })}`, { signal })
     if (!Array.isArray(response.directory?.models)) return response

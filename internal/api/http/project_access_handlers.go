@@ -15,9 +15,7 @@ func (s *Server) registerModelReviewAndGrantRoutes(group *gin.RouterGroup, role 
 	group.GET("/model-reviews/:application_id", privateNoStore, s.modelApplication(role))
 	group.POST("/model-reviews/:application_id/approve", s.changeModelApplication(role, "approve"))
 	group.POST("/model-reviews/:application_id/reject", s.changeModelApplication(role, "reject"))
-	if role == "teacher" {
-		group.POST("/model-reviews/:application_id/reassign", s.changeModelApplication(role, "reassign"))
-	}
+	group.POST("/model-reviews/:application_id/reassign", s.changeModelApplication(role, "reassign"))
 	grants := group.Group("/projects/:project_id/members/:user_id/model-grants", privateNoStore)
 	grants.GET("", s.projectModelGrants(role == "teacher"))
 	grants.POST("/:school_model_id/grant", s.setProjectModelGrant(role == "teacher", true))

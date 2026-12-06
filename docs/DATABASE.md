@@ -283,10 +283,11 @@ Matrix 候选目录以 `model_id citext UNIQUE` 保存合并后的描述、owner
 迁移 `0093_student_project_model_access.sql` 在 `0092_beichen_pending_settlements.sql` 之后执行。授权回填依照项目成员、有效 Key 和模型资格，自动结算使用原调用的派发证据和月账本。
 
 - `student_project_model_grants` 用 `(student_id, project_id, model_id)` 约束唯一关系，`model_id` 指向校内模型 UUID。保存 `id`、`granted_at` 与可空 `revoked_at`。撤权保留行，重新授权更新 `id`，已连接的旧 WebSocket 仍持有过期授权标识。学生和网关目录从 `active_student_project_model_grants` 取有效项目授权，网关预留与派发锁定相同授权和资格行。模型发布、学生档案、账号、项目成员、项目或组织状态都会影响关系是否有效。
-- `student_model_applications` 保存学生、项目、模型、指定导师、申请和决定意见、审核人及时间。状态是 `pending_mentor`、`approved`、`rejected` 或 `withdrawn`。同一学生项目模型最多一张待审申请。申请人与导师、审核人不得相同。提交事务锁定已发布的模型，再查询当前线路、Key 目录与报价，符合广场资格才写入申请和提交审计。批准前要有有效项目成员资格。批准、授权和审计在同一事务提交。
-- `project_access_audits` 追加项目、学生、执行人、模型、对象类型和 ID、动作、前后状态、原导师、新导师、原因及时间。无导师提交失败写 `submission_blocked`，没有申请 ID。迁移来源写 `legacy_backfilled`，人工授权、撤权和重新授予均有记录。
+- `student_model_applications` 保存学生、项目、模型、指定导师、申请和决定意见、审核人及时间。状态是 `pending_mentor`、`approved`、`rejected` 或 `withdrawn`。同一学生项目模型最多一张待审申请。提交与批准锁定有效的学生项目成员关系。提交事务同时锁定已发布的模型，再查询当前线路、Key 目录与报价，符合广场资格才写入申请和提交审计。导师审批锁定该项目的有效指派，并校验当前指定导师。双身份导师接手或改派本人申请时锁定本人学生资格和导师指派，再检查同项目目标导师。旧待审记录可继续读取和撤回，取得资格后可批准。批准、授权和审计在同一事务提交。
+- 迁移 `0100_model_application_dual_identity.sql` 移除模型申请原有的学生与指定导师、学生与审核人账号不等约束。新增 `reviewed_role`，记录新决定使用的 `mentor` 或 `teacher` 身份。`student_model_review_identity` 要求记录审批身份时有审核人。`student_model_same_account_review` 要求同账号审核时明确记录 `mentor`，且审核人等于指定导师。写时触发器 `student_model_dual_identity_scope` 监听审核字段以及 `status`、`reviewed_at`：待审行指派给本人，或本人以项目导师身份进入 `approved` 时，该账号在申请项目中必须同时具备有效的学生成员关系和 `active_project_mentors` 指派。终态写入会重新校验，不能先写审核人、再删除资格后只更新状态绕过。触发器不扫描、不回填旧行，历史审批保持可读；也允许原指派失效后由导师执行兜底。原状态约束、外键和待审唯一索引继续生效，旧审批身份保留 NULL。
+- `project_access_audits` 追加项目、学生、执行人、模型、对象类型和 ID、动作、前后状态、原导师、新导师、原因及时间。迁移 `0100` 新增可空 `actor_role`，模型申请的提交和撤回记 `student`，审批和改派记录实际使用的 `mentor` 或 `teacher`，随模型审批产生的授权也记录审批身份。历史记录保持原字段数据，缺失的身份保留 NULL。无导师提交失败写 `submission_blocked`，没有申请 ID。迁移来源写 `legacy_backfilled`，人工授权、撤权和重新授予均有记录。
 - `legacy_key_model_migration` 为每条旧关联记录 Key、学生、项目、模型和迁移结果。只有该学生项目恰有一个占位 Key 且为有效 `active`、有哈希、学生及项目资格可核实、在该组织有成员记录、模型启用且倍率为正时才回填。迁移标签为 `backfilled`、`multiple_live_keys`、`inactive_key`、`ineligible_project_student` 或 `inactive_model`。后四类仅供教师追溯。存在多个独立且已核实的项目时分别判断各项目。
-- `project_members.teacher_quota_ceiling_milli` 保存教师给成员的上限，NULL 表示仅受项目预算等约束，零表示明确的零上限。迁移从已标记为教师分配的当前额度初始化上限。项目有可独立处理的导师时，提高上限保留导师的实际分配，降低上限最多把分配收至新上限，并检查已扣、在途和待核约束。无有效导师时教师可兜底设置分配和上限。 `quota_adjustment_audits` 记录前后额度和前后上限。
+- `project_members.teacher_quota_ceiling_milli` 保存导师给成员的上限，NULL 表示仅受项目预算等约束，零表示明确的零上限。迁移从已标记为导师分配的当前额度初始化上限。项目有可独立处理的导师时，提高上限保留导师的实际分配，降低上限最多把分配收至新上限，并检查已扣、在途和待核约束。无独立项目导师时导师可兜底设置分配和上限。`quota_adjustment_audits` 记录前后额度和前后上限。成员用量按 `student_profiles`、账号状态及成员关系识别可管理的学生，兼容基础角色为 `mentor` 的双身份学生并保留历史账行。
 
 ### 4.12 `api_key_audits`
 
@@ -351,14 +352,14 @@ erDiagram
 ```text
 pending_mentor --负责导师批准--> approved --学生领取--> active
 pending_mentor --导师驳回--> rejected
-pending_teacher --教师改派--> pending_mentor
-pending_mentor/pending_teacher --无独立导师时教师兜底--> approved/rejected
+pending_teacher --导师改派--> pending_mentor
+pending_mentor/pending_teacher --无独立导师时导师兜底--> approved/rejected
 pending_mentor/pending_teacher --学生带原因撤回--> rejected（进度 withdrawn）
 active --负责导师停用--> inactive --负责导师恢复--> active
 ```
 
-- 项目的有效导师可审核项目待办，改派后由对应导师审核。教师兜底仅在项目无可独立审核的导师时可用。通过与驳回以旧状态条件更新，并写审核记录。
-- 批准事务校验组织、项目、申请状态和成员额度，建立学生组织和项目成员关系。额度须覆盖已扣、在途和待核，且在项目预算及教师上限内。允许零模型与零额度的 Key 获批。
+- 项目的有效导师可审核 Key 待办，改派后由对应导师审核。导师兜底仅在项目无可独立审核的导师时可用。通过与驳回以旧状态条件更新，并写审核记录。
+- 批准事务校验组织、项目、申请状态和成员额度，建立学生组织和项目成员关系。额度须覆盖已扣、在途和待核，且在项目预算及导师上限内。允许零模型与零额度的 Key 获批。
 - 撤回以待审状态为条件更新，并在同一事务写入审计。Key、模型授权、额度和历史记录继续保留。
 - 领取和重置在同一事务校验项目资格，再按原状态及 `key_version` 更新哈希、密文和前缀，最后写审计。提交后发布状态事件。仅当解密结果与已保存哈希匹配时，详情才返回明文。
 - 停用仅允许 `active -> inactive`，同时写入 `revoked_at`、版本和审计。停用前尚未派发的调用释放预留。已派发调用沿原结算流程完成。

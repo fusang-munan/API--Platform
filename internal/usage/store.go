@@ -987,12 +987,14 @@ func (s *Store) ProjectUsage(ctx context.Context, projectID uuid.UUID, month tim
 		       trim_scale(GREATEST(0,LEAST($5::numeric,(m.quota-m.charged-m.inflight-m.review)*0.001)))::text,
 		       trim_scale((m.charged*0.001))::text,trim_scale((m.inflight+m.review)*0.001)::text,
 		       trim_scale(m.inflight*0.001)::text,trim_scale(m.review*0.001)::text,m.review_calls,m.review_tokens::text,
-		       CASE WHEN m.is_member AND u.role='student' AND u.status='active' AND sp.status='active' THEN 'active'
-		            WHEN m.is_member AND u.role='student' THEN 'disabled' ELSE 'historical' END,
+		       CASE WHEN m.is_member AND u.role IN ('student','mentor') AND u.status='active' AND sp.status='active' THEN 'active'
+		            WHEN m.is_member AND (u.role='student' OR (u.role='mentor' AND sp.user_id IS NOT NULL))
+		            THEN 'disabled' ELSE 'historical' END,
 		       CASE WHEN $3 AND m.is_member THEN pm.teacher_quota_ceiling_milli END
 		FROM members m JOIN users u ON u.id=m.user_id LEFT JOIN student_profiles sp ON sp.user_id=u.id
 		LEFT JOIN project_members pm ON pm.project_id=$1 AND pm.user_id=m.user_id
-		WHERE u.role='student' OR m.quota>0 OR m.charged>0 OR m.inflight>0 OR m.review_calls>0
+		WHERE u.role='student' OR (u.role='mentor' AND sp.user_id IS NOT NULL)
+		   OR m.quota>0 OR m.charged>0 OR m.inflight>0 OR m.review_calls>0
 		   OR EXISTS(SELECT 1 FROM monthly_usage_cube c WHERE c.project_id=$1 AND c.month=$2 AND c.user_id=u.id)
 		ORDER BY u.name,u.id`, projectID, month, current, MonthEnd(month), v.Spendable)
 	if err != nil {

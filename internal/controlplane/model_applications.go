@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,30 +15,33 @@ import (
 )
 
 type ReviewMentor struct {
-	ID   uuid.UUID `json:"id"`
-	Name string    `json:"name"`
+	ID     uuid.UUID `json:"id"`
+	Name   string    `json:"name"`
+	IsSelf bool      `json:"is_self,omitempty"`
 }
 
 type ModelApplicationView struct {
-	ID                    uuid.UUID      `json:"id"`
-	Type                  string         `json:"type"`
-	StudentID             uuid.UUID      `json:"student_id"`
-	StudentName           string         `json:"student_name"`
-	Project               AllowedProject `json:"project"`
-	Mentor                ReviewMentor   `json:"mentor"`
-	SchoolModelID         uuid.UUID      `json:"school_model_id"`
-	ModelID               string         `json:"model_id"`
-	DisplayName           string         `json:"display_name"`
-	Status                string         `json:"status"`
-	RequestNote           *string        `json:"request_note"`
-	DecisionNote          *string        `json:"decision_note"`
-	ReviewedBy            uuid.NullUUID  `json:"reviewed_by"`
-	ReviewedAt            *time.Time     `json:"reviewed_at"`
-	CreatedAt             time.Time      `json:"created_at"`
-	UpdatedAt             time.Time      `json:"updated_at"`
-	NeedsReassignment     bool           `json:"needs_reassignment"`
-	ApprovalBlockedReason string         `json:"approval_blocked_reason,omitempty"`
-	AllowedActions        []string       `json:"allowed_actions"`
+	ID                    uuid.UUID       `json:"id"`
+	Type                  string          `json:"type"`
+	StudentID             uuid.UUID       `json:"student_id"`
+	StudentName           string          `json:"student_name"`
+	Project               AllowedProject  `json:"project"`
+	Mentor                ReviewMentor    `json:"mentor"`
+	SchoolModelID         uuid.UUID       `json:"school_model_id"`
+	ModelID               string          `json:"model_id"`
+	DisplayName           string          `json:"display_name"`
+	Status                string          `json:"status"`
+	RequestNote           *string         `json:"request_note"`
+	DecisionNote          *string         `json:"decision_note"`
+	ReviewedBy            uuid.NullUUID   `json:"reviewed_by"`
+	ReviewedRole          *string         `json:"reviewed_role,omitempty"`
+	ReviewedAt            *time.Time      `json:"reviewed_at"`
+	CreatedAt             time.Time       `json:"created_at"`
+	UpdatedAt             time.Time       `json:"updated_at"`
+	NeedsReassignment     bool            `json:"needs_reassignment"`
+	ApprovalBlockedReason string          `json:"approval_blocked_reason,omitempty"`
+	AllowedActions        []string        `json:"allowed_actions"`
+	ReassignmentMentors   *[]ReviewMentor `json:"reassignment_mentors,omitempty"`
 }
 
 type ModelApplicationInput struct {
@@ -62,9 +66,6 @@ func (s *Service) SubmitModelApplication(ctx context.Context, studentID uuid.UUI
 	if err != nil {
 		return ModelApplicationView{}, err
 	}
-	if studentID == input.MentorID {
-		return ModelApplicationView{}, domain.NewError(domain.CodeForbidden, "不能指定自己审核")
-	}
 	tx, err := s.sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return ModelApplicationView{}, err
@@ -76,24 +77,27 @@ func (s *Service) SubmitModelApplication(ctx context.Context, studentID uuid.UUI
 	if err := access.LockActiveStudent(ctx, tx, studentID); err != nil {
 		return ModelApplicationView{}, err
 	}
+	if err := lockStudentProjectMembership(ctx, tx, studentID, input.ProjectID); err != nil {
+		return ModelApplicationView{}, err
+	}
 	if err := lockPublishedModel(ctx, tx, input.SchoolModelID); err != nil {
 		return ModelApplicationView{}, err
 	}
-	event := projectAccessAudit{projectID: input.ProjectID, studentID: studentID, actorID: studentID,
+	event := projectAccessAudit{projectID: input.ProjectID, studentID: studentID, actorID: studentID, actorRole: "student",
 		modelID: input.SchoolModelID, subjectType: "model_application", mentorID: input.MentorID}
-	available, err := access.IndependentMentorExists(ctx, tx, input.ProjectID, studentID)
-	if err != nil {
-		return ModelApplicationView{}, err
-	}
-	if !available {
-		event.mentorID = uuid.Nil
-		return ModelApplicationView{}, event.blockSubmission(ctx, tx)
-	}
 	valid, err := access.LockProjectMentor(ctx, tx, input.ProjectID, input.MentorID)
 	if err != nil {
 		return ModelApplicationView{}, err
 	}
 	if !valid {
+		available, err := lockModelReviewerAvailable(ctx, tx, input.ProjectID, studentID)
+		if err != nil {
+			return ModelApplicationView{}, err
+		}
+		if !available {
+			event.mentorID = uuid.Nil
+			return ModelApplicationView{}, event.blockSubmission(ctx, tx)
+		}
 		return ModelApplicationView{}, domain.NewError(domain.CodeNotFound, "指定导师在该项目没有有效指派")
 	}
 	var granted bool
@@ -174,7 +178,23 @@ func (s *Service) ModelApplication(ctx context.Context, actorID, id uuid.UUID, r
 	if len(items) == 0 {
 		return ModelApplicationView{}, domain.NewError(domain.CodeNotFound, "模型申请未找到")
 	}
-	return items[0], nil
+	item := items[0]
+	if slices.Contains(item.AllowedActions, "reassign") {
+		byProject, err := s.projectMentorsByProjectIDs(ctx, []uuid.UUID{item.Project.ID})
+		if err != nil {
+			// The detail remains readable and the client can retry obtaining candidates.
+			return item, nil
+		}
+		mentors := make([]ReviewMentor, 0, len(byProject[item.Project.ID]))
+		for _, mentor := range byProject[item.Project.ID] {
+			id, err := uuid.Parse(mentor.ID)
+			if err == nil && (id != item.StudentID || item.ApprovalBlockedReason != "STUDENT_PROJECT_ACCESS_INACTIVE") {
+				mentors = append(mentors, ReviewMentor{ID: id, Name: mentor.Name})
+			}
+		}
+		item.ReassignmentMentors = &mentors
+	}
+	return item, nil
 }
 
 func (s *Service) ModelApplications(ctx context.Context, actorID uuid.UUID, role string, before uuid.UUID, limit int) ([]ModelApplicationView, error) {
@@ -183,22 +203,26 @@ func (s *Service) ModelApplications(ctx context.Context, actorID uuid.UUID, role
 
 func (s *Service) readModelApplications(ctx context.Context, actorID uuid.UUID, role string, id, before uuid.UUID, limit int) (_ []ModelApplicationView, err error) {
 	defer func() { err = accessOperationError(err) }()
+	const studentEligibleSQL = `pm.user_id IS NOT NULL AND sp.user_id IS NOT NULL AND student.status='active'`
 	rows, err := s.sqlDB.QueryContext(ctx, `SELECT a.id,a.student_id,student.name,p.id,p.name,p.organization_id,
 		a.mentor_id,mentor.name,a.model_id,m.model_id,m.display_name,a.status,a.request_note,a.decision_note,
-		a.reviewed_by,a.reviewed_at,a.created_at,a.updated_at,
+		a.reviewed_by,a.reviewed_role,a.reviewed_at,a.created_at,a.updated_at,
 		p.status='active' AND o.status='active',
 		`+access.ProjectMentorScope("a.project_id", "a.mentor_id")+`,
-		EXISTS(SELECT 1 FROM active_project_mentors am WHERE am.project_id=p.id AND am.user_id<>a.student_id),
-		EXISTS(SELECT 1 FROM project_members pm JOIN student_profiles sp ON sp.user_id=pm.user_id
-			WHERE pm.project_id=p.id AND pm.user_id=a.student_id AND sp.status='active') AND student.status='active',
+		EXISTS(SELECT 1 FROM active_project_mentors am WHERE am.project_id=p.id
+			AND (am.user_id<>a.student_id OR (`+studentEligibleSQL+`))),
+		`+studentEligibleSQL+`,
 		m.status='active' AND COALESCE(m.credit_multiplier_milli,0)>0
 		FROM student_model_applications a JOIN projects p ON p.id=a.project_id
 		JOIN organizations o ON o.id=p.organization_id JOIN models m ON m.id=a.model_id
 		JOIN users student ON student.id=a.student_id JOIN users mentor ON mentor.id=a.mentor_id
+		LEFT JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=a.student_id
+		LEFT JOIN student_profiles sp ON sp.user_id=a.student_id AND sp.status='active'
 		WHERE ($3::uuid IS NULL OR a.id=$3) AND ($4::uuid IS NULL OR a.id<$4)
 		  AND CASE $2 WHEN 'student' THEN a.student_id=$1
 		    WHEN 'teacher' THEN true
-		    WHEN 'mentor' THEN a.mentor_id=$1 AND p.status='active' AND o.status='active'
+		    WHEN 'mentor' THEN p.status='active' AND o.status='active'
+		      AND (a.mentor_id=$1 OR (a.student_id=$1 AND a.status='pending_mentor' AND `+studentEligibleSQL+`))
 		      AND `+access.ProjectMentorScope("a.project_id", "$1")+` ELSE false END
 		ORDER BY a.id DESC LIMIT $5`, actorID, role, optionalID(id), optionalID(before), limit)
 	if err != nil {
@@ -211,12 +235,13 @@ func (s *Service) readModelApplications(ctx context.Context, actorID uuid.UUID, 
 		var projectActive, mentorActive, mentorAvailable, studentEligible, modelPublished bool
 		err := rows.Scan(&item.ID, &item.StudentID, &item.StudentName, &item.Project.ID, &item.Project.Name,
 			&item.Project.OrganizationID, &item.Mentor.ID, &item.Mentor.Name, &item.SchoolModelID, &item.ModelID,
-			&item.DisplayName, &item.Status, &item.RequestNote, &item.DecisionNote, &item.ReviewedBy, &item.ReviewedAt,
+			&item.DisplayName, &item.Status, &item.RequestNote, &item.DecisionNote, &item.ReviewedBy, &item.ReviewedRole, &item.ReviewedAt,
 			&item.CreatedAt, &item.UpdatedAt, &projectActive, &mentorActive, &mentorAvailable, &studentEligible, &modelPublished)
 		if err != nil {
 			return nil, err
 		}
 		item.Type = "model"
+		item.Mentor.IsSelf = role == "student" && item.Mentor.ID == actorID
 		item.AllowedActions = []string{}
 		if item.Status == "pending_mentor" {
 			item.NeedsReassignment = !projectActive || !mentorActive
@@ -228,16 +253,21 @@ func (s *Service) readModelApplications(ctx context.Context, actorID uuid.UUID, 
 			case !modelPublished:
 				item.ApprovalBlockedReason = domain.CodeModelNotReady
 			}
-			switch {
-			case role == "student":
+			self := item.StudentID == actorID
+			if role == "student" {
 				item.AllowedActions = append(item.AllowedActions, "withdraw")
-			case projectActive && role == "teacher" && mentorAvailable:
-				item.AllowedActions = append(item.AllowedActions, "reassign")
-			case projectActive:
-				if item.ApprovalBlockedReason == "" {
-					item.AllowedActions = append(item.AllowedActions, "approve")
+			} else if projectActive {
+				if (role == "teacher" && mentorAvailable) || (role == "mentor" && self && studentEligible) {
+					item.AllowedActions = append(item.AllowedActions, "reassign")
 				}
-				item.AllowedActions = append(item.AllowedActions, "reject")
+				canDecide := (role == "teacher" && !mentorAvailable) ||
+					(role == "mentor" && item.Mentor.ID == actorID && (!self || studentEligible))
+				if canDecide {
+					if item.ApprovalBlockedReason == "" {
+						item.AllowedActions = append(item.AllowedActions, "approve")
+					}
+					item.AllowedActions = append(item.AllowedActions, "reject")
+				}
 			}
 		}
 		items = append(items, item)
@@ -259,7 +289,7 @@ func (s *Service) ChangeModelApplication(ctx context.Context, actorID, id uuid.U
 		return err
 	}
 	defer tx.Rollback()
-	event := projectAccessAudit{actorID: actorID, subjectType: "model_application", subjectID: id, reason: note}
+	event := projectAccessAudit{actorID: actorID, actorRole: role, subjectType: "model_application", subjectID: id, reason: note}
 	err = tx.QueryRowContext(ctx, `SELECT project_id FROM student_model_applications WHERE id=$1`, id).Scan(&event.projectID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.NewError(domain.CodeNotFound, "模型申请未找到")
@@ -286,24 +316,11 @@ func (s *Service) ChangeModelApplication(ctx context.Context, actorID, id uuid.U
 			return err
 		}
 	case "reassign":
-		if role != "teacher" || actorID == event.studentID || mentorID == event.studentID {
-			return domain.NewError(domain.CodeForbidden, "不能指定申请人审核")
-		}
-		if err := access.LockTeacher(ctx, tx, actorID); err != nil {
+		if err := lockModelReassignment(ctx, tx, event, mentorID); err != nil {
 			return err
-		}
-		valid, err := access.LockProjectMentor(ctx, tx, event.projectID, mentorID)
-		if err != nil {
-			return err
-		}
-		if !valid {
-			return domain.NewError(domain.CodeNotFound, "指定导师在该项目没有有效指派")
 		}
 	case "approve", "reject":
-		if role != "mentor" && role != "teacher" {
-			return domain.NewError(domain.CodeForbidden, "需要导师或教师审核权限")
-		}
-		if err := access.LockReviewer(ctx, tx, event.projectID, event.studentID, actorID, event.mentorID, role == "teacher"); err != nil {
+		if err := lockModelDecision(ctx, tx, event); err != nil {
 			return err
 		}
 	default:
@@ -322,7 +339,7 @@ func (s *Service) ChangeModelApplication(ctx context.Context, actorID, id uuid.U
 		_, err = tx.ExecContext(ctx, `UPDATE student_model_applications SET mentor_id=$2,updated_at=$3
 			WHERE id=$1 AND status='pending_mentor'`, id, mentorID, now)
 	} else {
-		var reviewer, reviewedAt any
+		var reviewer, reviewedRole, reviewedAt any
 		switch action {
 		case "approve":
 			if err := verifyGrantTarget(ctx, tx, event.studentID, event.projectID, event.modelID); err != nil {
@@ -331,22 +348,27 @@ func (s *Service) ChangeModelApplication(ctx context.Context, actorID, id uuid.U
 			event.to = "approved"
 			if err := writeModelGrant(ctx, tx, projectAccessAudit{
 				projectID: event.projectID, studentID: event.studentID, actorID: actorID, modelID: event.modelID,
-				mentorID: event.mentorID, reason: note,
+				mentorID: event.mentorID, reason: note, actorRole: role,
 			}, true); err != nil {
 				return err
 			}
 		case "reject":
+			if role == "mentor" && actorID == event.studentID {
+				if err := lockStudentProjectMembership(ctx, tx, event.studentID, event.projectID); err != nil {
+					return err
+				}
+			}
 			event.to = "rejected"
 		case "withdraw":
 			event.to = "withdrawn"
 		}
 		if action != "withdraw" {
-			reviewer, reviewedAt = actorID, now
+			reviewer, reviewedRole, reviewedAt = actorID, role, now
 		}
 		event.action = event.to
 		_, err = tx.ExecContext(ctx, `UPDATE student_model_applications SET status=$2,decision_note=NULLIF($3,''),
-			reviewed_by=$4,reviewed_at=$5,updated_at=$6 WHERE id=$1 AND status='pending_mentor'`,
-			id, event.to, note, reviewer, reviewedAt, now)
+			reviewed_by=$4,reviewed_role=$5,reviewed_at=$6,updated_at=$7 WHERE id=$1 AND status='pending_mentor'`,
+			id, event.to, note, reviewer, reviewedRole, reviewedAt, now)
 	}
 	if err != nil {
 		return err
@@ -355,4 +377,66 @@ func (s *Service) ChangeModelApplication(ctx context.Context, actorID, id uuid.U
 		return err
 	}
 	return tx.Commit()
+}
+
+func lockModelDecision(ctx context.Context, tx *sql.Tx, event projectAccessAudit) error {
+	switch event.actorRole {
+	case "teacher":
+		if err := access.LockTeacher(ctx, tx, event.actorID); err != nil {
+			return err
+		}
+		available, err := lockModelReviewerAvailable(ctx, tx, event.projectID, event.studentID)
+		if err != nil {
+			return err
+		}
+		if available {
+			return domain.NewError(domain.CodeInvalidTransition, "项目有有效导师，请交由导师处理或先改派")
+		}
+	case "mentor":
+		if event.actorID != event.mentorID {
+			return domain.NewError(domain.CodeNotFound, "申请未分派给当前导师")
+		}
+		return requireProjectModelMentor(ctx, tx, event.projectID, event.actorID)
+	default:
+		return domain.NewError(domain.CodeForbidden, "需要项目导师或导师的审核权限")
+	}
+	return nil
+}
+
+func lockModelReassignment(ctx context.Context, tx *sql.Tx, event projectAccessAudit, mentorID uuid.UUID) error {
+	switch event.actorRole {
+	case "teacher":
+		if err := access.LockTeacher(ctx, tx, event.actorID); err != nil {
+			return err
+		}
+		if mentorID == event.studentID {
+			if err := lockStudentProjectMembership(ctx, tx, event.studentID, event.projectID); err != nil {
+				return err
+			}
+		}
+	case "mentor":
+		if event.actorID != event.studentID {
+			return domain.NewError(domain.CodeNotFound, "模型申请未找到")
+		}
+		if err := requireProjectModelMentor(ctx, tx, event.projectID, event.actorID); err != nil {
+			return err
+		}
+		if err := lockStudentProjectMembership(ctx, tx, event.studentID, event.projectID); err != nil {
+			return err
+		}
+	default:
+		return domain.NewError(domain.CodeForbidden, "需要改派模型申请的权限")
+	}
+	return requireProjectModelMentor(ctx, tx, event.projectID, mentorID)
+}
+
+func requireProjectModelMentor(ctx context.Context, tx *sql.Tx, projectID, mentorID uuid.UUID) error {
+	valid, err := access.LockProjectMentor(ctx, tx, projectID, mentorID)
+	if err != nil {
+		return err
+	}
+	if !valid {
+		return domain.NewError(domain.CodeNotFound, "指定导师在该项目没有有效指派")
+	}
+	return nil
 }
