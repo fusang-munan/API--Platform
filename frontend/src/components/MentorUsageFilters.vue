@@ -15,6 +15,7 @@ export type MentorResourceFilter = {
 const props = defineProps<{
   filter: MentorResourceFilter
   statusOptions: Array<{ value: string; label: string }>
+  reloadKey?: number
 }>()
 const emit = defineEmits<{ error: [message: string] }>()
 const projects = ref<Project[]>([])
@@ -153,6 +154,8 @@ watch(() => props.filter.project_id, async (projectId, previousProjectId) => {
     if (request === usageRequest) loading.value = false
   }
 }, { immediate: true })
+
+watch(() => props.reloadKey, () => { void loadProjects() })
 
 function changeMember() {
   props.filter.api_key_id = ''

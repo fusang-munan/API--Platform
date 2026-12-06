@@ -29,6 +29,7 @@ const listError = ref('')
 const detailError = ref('')
 const notice = ref('')
 const timePreset = ref<TimePreset>('custom')
+const filterReloadKey = ref(0)
 const expanded = ref<Record<string, boolean>>({})
 const fullPrompts = ref<Record<string, string>>({})
 let requestNumber = 0
@@ -93,7 +94,7 @@ function chooseTime(preset: TimePreset) {
 type ParsedPage = { items: CallTurn[]; skipped: number; cursorInvalid: boolean }
 function parsePage(value: unknown): ParsedPage {
   if (!value || typeof value !== 'object' || !Array.isArray((value as { items?: unknown }).items)) {
-    throw new Error('调用审查数据格式异常，已保留当前结果')
+    throw new Error('调用审查数据格式异常')
   }
   const rawItems = (value as { items: unknown[] }).items
   const items = rawItems.filter((row): row is CallTurn =>
@@ -109,27 +110,47 @@ function partialListMessage(skipped: number, cursorInvalid: boolean) {
   return messages.length ? `部分调用审查数据格式异常：${messages.join('；')}` : ''
 }
 
-async function load(append = false, replacePending = false) {
+async function load(append = false, replacePending = false, nextFilter?: ReviewFilter, resetView = false) {
   if (loading.value && !replacePending) return
   const cursor = append ? nextCursor.value : null
   if (append && !cursor) return
   const request = ++requestNumber
-  const snapshot = { ...appliedFilter.value }
+  const snapshot = append ? { ...appliedFilter.value } : { ...(nextFilter ?? appliedFilter.value) }
   loading.value = true
   try {
     const page: unknown = await mentorAPI.callTurns(query(snapshot, cursor ?? ''))
     if (request !== requestNumber) return
     const parsed = parsePage(page)
     const items = parsed.items
+    const hadRows = rows.value.length > 0
+    if (!append && items.length === 0 && parsed.skipped > 0 && hadRows) {
+      listError.value = '调用审查数据格式异常，未能识别本页记录，已保留当前结果'
+      return
+    }
     if (append) {
       const existing = new Set(rows.value.map(row => row.id))
       rows.value = rows.value.concat(items.filter(row => !existing.has(row.id)))
-    } else rows.value = items
+    } else {
+      appliedFilter.value = snapshot
+      rows.value = items
+    }
     const next = (page as { next_cursor?: unknown }).next_cursor
     nextCursor.value = typeof next === 'string' && next ? next : null
+    if (resetView && !append) {
+      detailRequest++
+      selected.value = null
+      detailError.value = ''
+      expanded.value = {}
+      fullPrompts.value = {}
+    }
     listError.value = partialListMessage(parsed.skipped, parsed.cursorInvalid)
   } catch (caught) {
-    if (request === requestNumber) listError.value = caught instanceof APIError ? caught.message : caught instanceof Error ? caught.message : '加载调用审查失败'
+    if (request === requestNumber) {
+      const message = caught instanceof APIError ? caught.message : caught instanceof Error ? caught.message : '加载调用审查失败'
+      listError.value = message === '调用审查数据格式异常'
+        ? `${message}${rows.value.length ? '，已保留当前结果' : '，请重试'}`
+        : message
+    }
   } finally {
     if (request === requestNumber) loading.value = false
   }
@@ -147,25 +168,15 @@ function applyFilters() {
     return
   }
   validationError.value = ''
-  appliedFilter.value = { ...filter }
-  detailRequest++
-  selected.value = null
-  rows.value = []
-  nextCursor.value = null
-  expanded.value = {}
-  fullPrompts.value = {}
   notice.value = ''
-  detailError.value = ''
-  listError.value = ''
-  void load(false, true)
+  void load(false, true, { ...filter }, true)
 }
 
 function resetFilters() {
   Object.assign(filter, emptyFilter())
   timePreset.value = 'custom'
   validationError.value = ''
-  optionError.value = ''
-  detailError.value = ''
+  filterReloadKey.value += 1
   const remainingQuery = { ...route.query }
   delete remainingQuery.project_id
   delete remainingQuery.user_id
@@ -240,7 +251,7 @@ useVisibilityPolling(() => load())
     <p v-if="detailError" class="error banner" role="alert">{{ detailError }}</p>
     <p v-if="notice" class="success" role="status">{{ notice }}</p>
     <form class="panel review-filters" @submit.prevent="applyFilters">
-      <MentorUsageFilters :filter="filter" :status-options="statusOptions" @error="optionError = $event" />
+      <MentorUsageFilters :filter="filter" :status-options="statusOptions" :reload-key="filterReloadKey" @error="optionError = $event" />
       <div class="review-filter-bottom">
         <div class="review-time-range">
           <div class="review-time-presets" aria-label="时间快捷筛选">
@@ -281,7 +292,7 @@ useVisibilityPolling(() => load())
         </table>
       </div>
       <p v-else-if="loading" class="muted review-loading" role="status">正在加载调用审查…</p>
-      <EmptyState v-else title="暂无调用任务" />
+      <EmptyState v-else-if="!listError" title="暂无调用任务" />
       <button v-if="nextCursor" class="button secondary wide review-load-more" type="button" :disabled="loading" @click="load(true)">加载更多</button>
     </section>
     <AppDialog :open="Boolean(selected)" title="任务详情" wide @update:open="selected = $event ? selected : null">

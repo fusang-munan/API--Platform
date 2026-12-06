@@ -99,6 +99,49 @@ it('列表结构异常显示错误并保留已有记录，筛选项结构异常�
   expect(wrapper!.findAll('select')[0].findAll('option')).toHaveLength(1)
 })
 
+it('查询和刷新异常不清空已有记录，首次缺 items 不显示空状态', async () => {
+  await openView()
+  api.callTurns.mockResolvedValueOnce({} as never)
+  await wrapper!.findAll('select')[4].setValue('upstream_failed')
+  await wrapper!.get('form').trigger('submit')
+  await flushPromises()
+  expect(wrapper!.findAll('tbody tr')).toHaveLength(1)
+  expect(wrapper!.text()).toContain('已保留当前结果')
+  api.callTurns.mockResolvedValueOnce({ items: [{ ...row, id: 'turn-2' }], next_cursor: null })
+  await button('加载更多').trigger('click')
+  await flushPromises()
+  expect(Object.fromEntries(params())).toEqual({ cursor: 'next-page' })
+  expect(wrapper!.findAll('tbody tr')).toHaveLength(2)
+
+  wrapper!.unmount()
+  api.callTurns.mockResolvedValue({} as never)
+  await openView()
+  expect(wrapper!.text()).toContain('调用审查数据格式异常，请重试')
+  expect(wrapper!.text()).not.toContain('暂无调用任务')
+})
+
+it('刷新返回的整页记录都无法识别时，只提示错误并保留旧列表', async () => {
+  await openView()
+  api.callTurns.mockResolvedValueOnce({ items: [null, null], next_cursor: null } as never)
+  await button('刷新').trigger('click')
+  await flushPromises()
+  expect(wrapper!.findAll('tbody tr')).toHaveLength(1)
+  expect(wrapper!.text()).toContain('未能识别本页记录，已保留当前结果')
+})
+
+it('重置会重新拉取项目选项，成功后清除旧的选项结构错误', async () => {
+  api.projects.mockResolvedValue({ unexpected: true } as never)
+  await openView()
+  expect(wrapper!.text()).toContain('项目筛选项数据格式异常')
+  const before = api.projects.mock.calls.length
+  api.projects.mockResolvedValue([projectA])
+  await button('重置').trigger('click')
+  await flushPromises()
+  expect(api.projects.mock.calls.length).toBeGreaterThan(before)
+  expect(wrapper!.text()).not.toContain('项目筛选项数据格式异常')
+  expect(wrapper!.findAll('select')[0].text()).toContain('项目甲')
+})
+
 it('筛选校验错误不会被成功的 30 秒刷新清掉，列表错误恢复后单独消失', async () => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
   await openView()
