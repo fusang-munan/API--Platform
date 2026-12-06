@@ -244,6 +244,12 @@ describe('学生项目模型目录', () => {
     await flushPromises()
     expect(dialog.get('[role="alert"]').text()).toContain('已有模型授权或待审核')
     expect(dialog.get('button[type="submit"]').element.hasAttribute('disabled')).toBe(false)
+    responses.set(`POST ${endpoint}/model-applications`, () => Response.json({
+      error: { code: 'INVALID_STATE_TRANSITION', details: { reason: 'STUDENT_PROJECT_ACCESS_INACTIVE' } },
+    }, { status: 409 }))
+    await dialog.get('form').trigger('submit')
+    await flushPromises()
+    expect(dialog.get('[role="alert"]').text()).toContain('请先完成该项目的 Key 申请审批')
   })
 
   it('关掉弹窗时取消候选请求，迟到的项目不会覆盖新弹窗', async () => {

@@ -424,7 +424,11 @@ npm --prefix frontend test -- StudentModels
 go test -p 1 ./internal/dataplane ./internal/infrastructure/db ./internal/usage -run 'Test(ProjectAccessReviewHTTP|StudentKeyApplicationWithoutModels|StudentKeyModelAuthorization|StudentProjectModelAccessMigration|KeyGatewayAccess|KeyVideoResourceOwnership|GatewayQuota)Postgres' -count=1 -v
 ```
 
-测试覆盖两种申请、无导师提交审计、教师改派和兜底、双角色自审、零上限及导师调额、同项目多 Key 继承、不同项目隔离、两种目录与真实转发、撤权和审计失败回滚。迁移测试从旧库结构出发，验证中途失败回滚、重试、可核实数据回填、歧义隔离和旧关联只读。视频测试核对同一把创建 Key 和真实模型授权。
+测试覆盖两种申请、无导师提交审计、学校导师改派和兜底、双角色自审限制、零上限及导师调额、本人只读授权、同项目多 Key 继承、不同项目隔离、两种目录与真实转发、撤权和审计失败回滚。迁移测试从旧库结构出发，验证中途失败回滚、重试、可核实数据回填、歧义隔离和旧关联只读。视频测试核对同一把创建 Key 和真实模型授权。
+
+模型申请提示缺少成员资格时，核对申请学生和目标项目的 `project_members` 关系及学生档案状态。学生可提交该项目的 Key 申请，审批通过后重新提交模型申请。已存在的待审模型申请可在取得资格后继续审核。改派列表缺失时，核对该申请的项目 ID 与项目导师指派，并使用弹窗里的「重新读取资料」刷新。
+
+在「额度与授权」的本人行点击「查看模型授权」。调额和授权变更由其他项目导师处理。没有其他项目导师时，联系学校导师从「项目管理」使用兜底权限。可在隔离测试库运行 `go test ./internal/dataplane -run '^TestProjectAccessReviewHTTPPostgres$' -count=1 -v` 核对范围及写入权限，再运行 `npm --prefix frontend test -- projectAccessFlow StudentModels` 核对弹窗和成员行。
 
 升级演练先停止测试实例的旧版授权写入，使用独立数据库运行 `cmd/migrate`。用教师 `legacy-model-grants` 对照每条旧关联的分类，检查数据库中的隔离对象及当前项目授权。重新执行迁移后核对行数和授权范围。若回填范围异常，暂停发布并复核原记录、成员关系和 `multiple_live_keys` 分类。恢复演练需保全新审批与撤权审计，并继续保持学生旧写入口关闭。
 

@@ -74,6 +74,9 @@ func (s *Service) SubmitModelApplication(ctx context.Context, studentID uuid.UUI
 	if err := access.LockActiveStudent(ctx, tx, studentID); err != nil {
 		return ModelApplicationView{}, err
 	}
+	if err := lockStudentProjectMembership(ctx, tx, studentID, input.ProjectID); err != nil {
+		return ModelApplicationView{}, err
+	}
 	if err := lockPublishedModel(ctx, tx, input.SchoolModelID); err != nil {
 		return ModelApplicationView{}, err
 	}
@@ -261,7 +264,7 @@ func (s *Service) ChangeModelApplication(ctx context.Context, actorID, id uuid.U
 		}
 	case "approve", "reject":
 		if role != "mentor" && role != "teacher" {
-			return domain.NewError(domain.CodeForbidden, "需要导师或教师审核权限")
+			return domain.NewError(domain.CodeForbidden, "需要项目导师或学校导师的审核权限")
 		}
 		if err := access.LockReviewer(ctx, tx, event.projectID, event.studentID, actorID, event.mentorID, role == "teacher"); err != nil {
 			return err

@@ -80,7 +80,7 @@ func (s *Store) updateMemberQuota(ctx context.Context, actorID, projectID, userI
 	}
 	defer func() { _ = tx.Rollback() }()
 	if actorID == userID {
-		return domain.NewError(domain.CodeForbidden, "不能调整自己的项目额度")
+		return domain.NewError(domain.CodeForbidden, "不能调整自己的项目额度，请由其他项目导师处理")
 	}
 	if _, err := access.LockActiveProject(ctx, tx, projectID); err != nil {
 		return err
@@ -120,7 +120,7 @@ func (s *Store) updateMemberQuota(ctx context.Context, actorID, projectID, userI
 	var ceilingToCheck sql.NullInt64
 	if asTeacher {
 		if change.CheckTeacherCeiling && !quotaCeilingMatches(ceiling, change.ExpectedTeacherCeiling) {
-			conflict := domain.NewError(domain.CodeInvalidTransition, "教师额度上限已变化，请核对最新值后重试")
+			conflict := domain.NewError(domain.CodeInvalidTransition, "学校导师设置的额度上限已变化，请核对最新值后重试")
 			var current any
 			if ceiling.Valid {
 				current = domain.FormatCredits(ceiling.Int64)
@@ -187,7 +187,7 @@ func quotaCeilingMatches(ceiling sql.NullInt64, expected *int64) bool {
 
 func checkTeacherQuotaCeiling(ceiling sql.NullInt64, quota int64) error {
 	if ceiling.Valid && quota > ceiling.Int64 {
-		appErr := domain.NewError(domain.CodeProjectQuotaAllocation, "成员额度超出教师设定的上限")
+		appErr := domain.NewError(domain.CodeProjectQuotaAllocation, "成员额度超出学校导师设置的上限")
 		appErr.Details = map[string]any{"teacher_quota_ceiling": domain.FormatCredits(ceiling.Int64)}
 		return appErr
 	}

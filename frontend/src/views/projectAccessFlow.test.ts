@@ -13,9 +13,11 @@ const organization = { id: 'org', name: '学校', status: 'active' as const }
 const mentor = { id: 'mentor', name: '李导师', email: 'mentor@example.test' }
 const student = { id: 'student', name: '林同学', email: 'student@example.test', role: 'student', status: 'active', created_at: created } satisfies User
 const nextMentor = { id: 'next-mentor', name: '周导师', email: 'next@example.test' }
+const testMentor = { id: 'test-mentor', name: 'Test Mentor', email: 'test-mentor@example.test' }
+const outsideMentor = { id: 'outside-mentor', name: '另一项目导师', email: 'outside@example.test' }
 const project: Project = {
   id: 'project', organization_id: organization.id, name: '实验项目', status: 'active', has_mentor: true, is_responsible: true,
-  mentors: [mentor, nextMentor, student], monthly_credit_quota: '100.000', updated_at: created,
+  mentors: [mentor, testMentor, nextMentor, student], monthly_credit_quota: '100.000', updated_at: created,
 }
 const key: KeyReview = {
   id: 'key-review', type: 'key', name: '训练 Key', status: 'pending_mentor', review_mentor: mentor, allowed_actions: ['approve', 'reject'],
@@ -84,6 +86,7 @@ async function fixture(url: string, init?: RequestInit): Promise<Response> {
     return json(path.endsWith('/model-review') ? item : [item])
   }
   if (path.endsWith('/organizations')) return json([organization])
+  if (path === '/api/v1/teacher/projects') return json([project, { ...project, id: 'other', mentors: [outsideMentor] }])
   if (path.endsWith('/projects')) return json([project])
   if (path.endsWith('/project-applications') || path.endsWith('/mentor-project-applications')) return json([])
   if (path.endsWith('/project-budgets')) return json([{ ...usage, ...project }])
@@ -151,7 +154,7 @@ describe('B1 项目申请与授权', () => {
     let detail = page.get('[role="dialog"]')
     const summary = detail.get('.project-quota-summary')
     expect(summary.findAll('dt').map(node => node.text())).toEqual(['项目月预算', '已分配', '可再分配', '已扣', '在途预留', '待核承诺'])
-    expect(detail.text()).toContain('教师上限 25')
+    expect(detail.text()).toContain('学校导师设定的上限 25')
     const input = detail.get<HTMLInputElement>('input[inputmode="decimal"]')
     expect(input.element.value).toBe('')
     await input.setValue('26')
@@ -190,7 +193,7 @@ describe('B1 项目申请与授权', () => {
     const page = await render(MentorReviews)
     await button(page, '查看详情').trigger('click')
     await flushPromises()
-    expect(page.text()).toContain('教师上限 0')
+    expect(page.text()).toContain('学校导师设定的上限 0')
     await page.get('[role="dialog"] input[inputmode="decimal"]').setValue('1')
     expect(button(page, '通过 Key 审批').attributes('disabled')).toBeDefined()
     await button(page, '关闭').trigger('click')
@@ -267,13 +270,21 @@ describe('B1 项目申请与授权', () => {
     expect(writes).toEqual([])
   })
 
-  it('导师给没有 Key 的成员调额，本人和历史月份只读', async () => {
+  it('导师给没有 Key 的成员调额，本人可查看授权，历史月份只读', async () => {
     const page = await render(MentorProjects)
     await button(page, '查看额度与授权').trigger('click')
     await flushPromises()
     const projectDialog = page.get('[role="dialog"]')
-    expect(projectDialog.text()).toContain('不能调整自己的项目额度')
+    expect(projectDialog.text()).toContain('请由其他项目导师调额或变更授权')
     expect(projectDialog.findAll('button').filter(node => node.text() === '调整月额度')).toHaveLength(1)
+    await button(projectDialog, '查看模型授权').trigger('click')
+    await flushPromises()
+    const grantDialog = page.findAll('[role="dialog"]').at(-1)!
+    expect(grantDialog.text()).toContain('李导师 · 模型授权')
+    expect(grantDialog.text()).toContain('模型甲')
+    expect(grantDialog.text()).not.toContain('撤销授权')
+    expect(writes).toEqual([])
+    await button(grantDialog, '关闭').trigger('click')
     await button(projectDialog, '调整月额度').trigger('click')
     await flushPromises()
     const quotaDialog = page.findAll('[role="dialog"]').at(-1)!
@@ -308,7 +319,8 @@ describe('B1 项目申请与授权', () => {
     const detail = page.findAll('[role="dialog"]').at(-1)!
     expect(detail.text()).not.toContain('通过 Key 审批')
     expect(detail.text()).not.toContain('批准模型授权')
-    expect(detail.findAll('option').map(option => option.attributes('value'))).toEqual(['', nextMentor.id])
+    expect(detail.findAll('option').map(option => option.attributes('value'))).toEqual(['', testMentor.id, nextMentor.id])
+    expect(detail.get('select').element.value).toBe(testMentor.id)
     await detail.get('select').setValue(nextMentor.id)
     await detail.get('form').trigger('submit')
     expect(writes).toHaveLength(0)

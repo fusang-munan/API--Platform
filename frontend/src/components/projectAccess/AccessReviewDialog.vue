@@ -39,7 +39,7 @@ const toast = useToast()
 let revision = 0
 const accessAuditActions: Record<string, string> = {
   submitted: '已提交', student_submitted: '学生已提交', mentor_approved: '导师已通过',
-  teacher_approved: '教师已通过', mentor_rejected: '导师已驳回', teacher_rejected: '教师已驳回',
+  teacher_approved: '学校导师已通过', mentor_rejected: '导师已驳回', teacher_rejected: '学校导师已驳回',
   student_withdrawn: '学生已撤回', student_claimed: '学生已领取', mentor_deactivated: '导师已停用',
   mentor_activated: '导师已恢复', student_regenerated: '学生已重置 Key',
 }
@@ -115,7 +115,14 @@ async function loadDetail() {
     try {
       if (permits('reassign')) {
         const projects = await teacherAPI.projects()
-        if (request === revision) mentors.value = projects.find(project => project.id === result.project.id)?.mentors ?? []
+        if (request !== revision) return
+        const project = projects.find(project => project.id === result.project.id)
+        if (!project || (project.has_mentor && !Array.isArray(project.mentors))) {
+          contextIssue.value = '暂未取得该项目的导师名单，请重新读取。'
+          return
+        }
+        mentors.value = project.status === 'active' && Array.isArray(project.mentors) ? project.mentors : []
+        selectedMentor.value = eligibleMentors.value[0]?.id ?? ''
       } else if (result.type === 'key' && (permits('approve') || managedKey.value)) {
         const month = schoolMonth()
         const balance = await (props.role === 'mentor' ? mentorAPI.usage(result.project.id, month) : teacherAPI.projectUsage(result.project.id, month))
@@ -270,7 +277,7 @@ onBeforeUnmount(() => { revision += 1 })
             </ul>
           </details>
           <p v-if="modelIssue" class="muted" role="status">{{ modelIssue }}</p>
-          <p v-else-if="detail.type === 'model' && detail.needs_reassignment && isPendingReview(detail)" class="muted">原导师的指派已失效，请由教师处理。</p>
+          <p v-else-if="detail.type === 'model' && detail.needs_reassignment && isPendingReview(detail)" class="muted">原导师的指派已失效，请由学校导师处理。</p>
           <p v-if="!isSelf && isPendingReview(detail) && !actions.length && !stale && !modelIssue" class="muted">当前没有可执行的审核动作。</p>
           <div v-if="contextIssue" role="alert">
             <p class="error">{{ contextIssue }}</p>
@@ -281,7 +288,7 @@ onBeforeUnmount(() => { revision += 1 })
             <h3 class="review-subheading">{{ usage.month }} 项目额度 <span class="muted">积分</span></h3>
             <ProjectQuotaSummary :balance="usage" />
             <p v-if="member" class="muted">
-              学生当前分配 {{ formatCredits(member.quota) }} · 教师上限
+              学生当前分配 {{ formatCredits(member.quota) }} · 学校导师设定的上限
               {{ member.teacher_quota_ceiling == null ? '未设置' : formatCredits(member.teacher_quota_ceiling) }}
             </p>
             <p v-else class="muted">该学生暂无成员额度。</p>
@@ -301,7 +308,7 @@ onBeforeUnmount(() => { revision += 1 })
               </select>
             </div>
             <template v-if="!permits('reassign') || eligibleMentors.length">
-              <label>{{ permits('reassign') ? '改派原因' : role === 'teacher' ? '教师兜底原因' : '审核意见（驳回时必填）' }}
+              <label>{{ permits('reassign') ? '改派原因' : role === 'teacher' ? '学校导师审核原因' : '审核意见（驳回时必填）' }}
                 <textarea v-model="comment" maxlength="1000" rows="2" :disabled="locked"></textarea>
               </label>
               <div class="actions">
@@ -336,7 +343,7 @@ onBeforeUnmount(() => { revision += 1 })
             <button type="button" class="button ghost" :disabled="locked" @click="emit('models', detail.project.id, studentId)">查看该学生的模型申请</button>
           </template>
 
-          <p v-if="role === 'mentor' && detail.type === 'model' && isPendingReview(detail) && !isSelf" class="muted review-handoff">如需交接，请联系教师处理。</p>
+          <p v-if="role === 'mentor' && detail.type === 'model' && isPendingReview(detail) && !isSelf" class="muted review-handoff">如需交接，请联系学校导师处理。</p>
           <div v-if="canManageKey && managedKey?.status !== 'approved'" class="actions">
             <button type="button" class="button" :class="managedKey?.status === 'active' ? 'danger' : 'secondary'" :disabled="locked" @click="toggleKey">
               {{ managedKey?.status === 'active' ? '停用 Key' : '恢复 Key' }}

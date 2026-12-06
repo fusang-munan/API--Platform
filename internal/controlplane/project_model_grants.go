@@ -63,17 +63,23 @@ func accessOperationError(err error) error {
 }
 
 func verifyGrantTarget(ctx context.Context, tx *sql.Tx, studentID, projectID, modelID uuid.UUID) error {
+	if err := lockStudentProjectMembership(ctx, tx, studentID, projectID); err != nil {
+		return err
+	}
+	return lockPublishedModel(ctx, tx, modelID)
+}
+
+func lockStudentProjectMembership(ctx context.Context, tx *sql.Tx, studentID, projectID uuid.UUID) error {
 	var id uuid.UUID
 	err := tx.QueryRowContext(ctx, `SELECT u.id `+access.StudentProjectScope+
 		` WHERE p.id=$1 AND u.id=$2 AND `+access.ActiveStudentProject+
 		` FOR SHARE OF pm,u,sp`, projectID, studentID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return domain.NewError(domain.CodeInvalidTransition, "学生尚未获得有效的项目成员资格")
+		problem := domain.NewError(domain.CodeInvalidTransition, "学生尚未获得有效的项目成员资格")
+		problem.Details = map[string]any{"reason": "STUDENT_PROJECT_ACCESS_INACTIVE"}
+		return problem
 	}
-	if err != nil {
-		return err
-	}
-	return lockPublishedModel(ctx, tx, modelID)
+	return err
 }
 
 func lockPublishedModel(ctx context.Context, tx *sql.Tx, modelID uuid.UUID) error {
@@ -145,6 +151,9 @@ func (s *Service) SetProjectModelGrant(ctx context.Context, actorID, studentID, 
 	defer tx.Rollback()
 	if _, err := access.LockActiveProject(ctx, tx, projectID); err != nil {
 		return err
+	}
+	if actorID == studentID {
+		return domain.NewError(domain.CodeForbidden, "本人模型授权请由其他项目导师处理")
 	}
 	if err := access.LockReviewer(ctx, tx, projectID, studentID, actorID, uuid.Nil, asTeacher); err != nil {
 		return err

@@ -19,16 +19,18 @@ import (
 
 func TestProjectAccessReviewHTTPPostgres(t *testing.T) {
 	f := newLifecycleFixture(t)
-	teacher, secondMentor, otherOrg := uuid.New(), uuid.New(), uuid.New()
+	teacher, secondMentor, outsideMentor, otherOrg := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	f.exec(t, `INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at) VALUES
 		($1,'Teacher','project-teacher@example.test','fixture','teacher',now(),now()),
-		($2,'Second mentor','project-second@example.test','fixture','student',now(),now())`, teacher, secondMentor)
-	f.exec(t, `INSERT INTO mentor_profiles(id,user_id,created_at,updated_at) SELECT gen_random_uuid(),id,now(),now() FROM users WHERE id IN ($1,$2)`,
-		secondMentor, f.student)
+		($2,'Second mentor','project-second@example.test','fixture','student',now(),now()),
+		($3,'Outside mentor','project-outside@example.test','fixture','student',now(),now())`, teacher, secondMentor, outsideMentor)
+	f.exec(t, `INSERT INTO mentor_profiles(id,user_id,created_at,updated_at) SELECT gen_random_uuid(),id,now(),now() FROM users WHERE id IN ($1,$2,$3)`,
+		secondMentor, f.student, outsideMentor)
 	f.exec(t, `INSERT INTO organizations(id,name,created_at,updated_at) VALUES($1,'Second organization',now(),now())`, otherOrg)
 	otherProject := f.addProject(t, "Other fixture", f.student)
 	f.exec(t, `UPDATE projects SET organization_id=$2,name='Course' WHERE id=$1`, otherProject, otherOrg)
-	f.exec(t, `DELETE FROM project_members WHERE project_id=$1 AND user_id=$2`, f.project, f.student)
+	outsideProject := f.addProject(t, "Outside", f.student)
+	f.exec(t, `DELETE FROM project_members WHERE project_id=$1 AND user_id=$2`, outsideProject, f.student)
 
 	var hits atomic.Int64
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -50,6 +52,7 @@ func TestProjectAccessReviewHTTPPostgres(t *testing.T) {
 	}
 	studentToken, selfMentor := token(f.student, "student"), token(f.student, "mentor")
 	teacherToken, firstToken, secondToken := token(teacher, "teacher"), token(f.mentor, "mentor"), token(secondMentor, "mentor")
+	outsideToken := token(outsideMentor, "mentor")
 	respond := func(method, path, credential, body string) *httptest.ResponseRecorder {
 		return serveLifecycleRequest(f.ctx, handler, method, "/api/v1"+path, credential, body)
 	}
@@ -65,6 +68,7 @@ func TestProjectAccessReviewHTTPPostgres(t *testing.T) {
 	call("POST", teacherProject(f.project)+"/mentors/"+secondMentor.String(), teacherToken, "", 204)
 	call("POST", teacherProject(f.project)+"/mentors/"+f.student.String(), teacherToken, "", 204)
 	call("POST", teacherProject(otherProject)+"/mentors/"+f.student.String(), teacherToken, "", 204)
+	call("POST", teacherProject(outsideProject)+"/mentors/"+outsideMentor.String(), teacherToken, "", 204)
 	projectResponse := call("GET", "/student/organizations/"+f.org.String()+"/projects", studentToken, "", 200)
 	if !strings.Contains(projectResponse, `"can_apply":true`) || !strings.Contains(projectResponse, secondMentor.String()) ||
 		strings.Contains(projectResponse, "project-second@example.test") || strings.Contains(projectResponse, f.student.String()) {
@@ -83,6 +87,10 @@ func TestProjectAccessReviewHTTPPostgres(t *testing.T) {
 	call("POST", keys, studentToken, keyBody(otherOrg, otherProject, "No independent mentor"), 409)
 	call("POST", keys, studentToken, keyBody(otherOrg, f.project, "Wrong organization"), 404)
 	call("POST", apps, studentToken, appBody(f.project, uuid.New()), 404)
+	call("POST", apps, studentToken, appBody(f.project, outsideMentor), 404)
+	if body := call("POST", apps, studentToken, appBody(outsideProject, outsideMentor), 409); !strings.Contains(body, `"reason":"STUDENT_PROJECT_ACCESS_INACTIVE"`) {
+		t.Fatalf("cross-project submission must identify the missing membership: %s", body)
+	}
 	f.assertBool(t, `SELECT count(*)=2 FROM project_access_audits WHERE project_id=$1 AND action='submission_blocked'
 		AND reason='PROJECT_HAS_NO_MENTOR' AND actor_user_id=$2 AND subject_id IS NULL`, otherProject, f.student)
 	var app struct {
@@ -99,7 +107,9 @@ func TestProjectAccessReviewHTTPPostgres(t *testing.T) {
 	call("POST", apps, studentToken, appBody(f.project, f.mentor), 409)
 	call("GET", review, secondToken, "", 404)
 	call("POST", review+"/approve", secondToken, "", 404)
+	call("POST", review+"/approve", outsideToken, "", 404)
 	call("POST", review+"/approve", selfMentor, "", 403)
+	f.exec(t, `DELETE FROM project_members WHERE project_id=$1 AND user_id=$2`, f.project, f.student)
 	if body := call("GET", review, firstToken, "", 200); !strings.Contains(body, `"approval_blocked_reason":"STUDENT_PROJECT_ACCESS_INACTIVE"`) {
 		t.Fatalf("model review should explain why approval is blocked: %s", body)
 	}
@@ -120,6 +130,7 @@ func TestProjectAccessReviewHTTPPostgres(t *testing.T) {
 	teacherKey := "/teacher/api-key-reviews/" + keyID
 	call("POST", mentorKey+"/approve", selfMentor, `{"monthly_credits":"2"}`, 403)
 	call("POST", teacherKey+"/reassign", teacherToken, reassign(f.student), 403)
+	call("POST", fallback+"/reassign", teacherToken, reassign(outsideMentor), 404)
 	call("POST", teacherKey+"/reassign", teacherToken, reassign(secondMentor), 204)
 	call("POST", mentorKey+"/approve", firstToken, `{"monthly_credits":"2"}`, 404)
 	call("POST", mentorKey+"/approve", secondToken, `{"monthly_credits":"2"}`, 204)
@@ -132,6 +143,10 @@ func TestProjectAccessReviewHTTPPostgres(t *testing.T) {
 	call("POST", review+"/approve", firstToken, "", 404)
 	call("POST", fallback+"/reassign", teacherToken, reassign(secondMentor), 204)
 	call("POST", review+"/approve", secondToken, "", 204)
+	grantsPath := strings.TrimSuffix(secondGrantPath, "/"+modelID.String())
+	call("GET", grantsPath, selfMentor, "", 200)
+	call("GET", grantsPath, outsideToken, "", 404)
+	call("POST", secondGrantPath+"/revoke", selfMentor, `{"comment":"self revoke"}`, 403)
 	f.assertBool(t, `SELECT EXISTS(SELECT 1 FROM active_student_project_model_grants
 		WHERE student_id=$1 AND project_id=$2 AND model_id=$3) AND NOT EXISTS(
 		SELECT 1 FROM api_keys WHERE owner_user_id=$1 AND project_id=$2 AND status='active')`, f.student, f.project, modelID)
@@ -169,6 +184,7 @@ func TestProjectAccessReviewHTTPPostgres(t *testing.T) {
 	memberQuota("mentor", secondToken, "4", "6", 204)
 	memberQuota("mentor", secondToken, "6", "9", 409)
 	memberQuota("mentor", selfMentor, "6", "7", 403)
+	memberQuota("mentor", outsideToken, "6", "7", 404)
 	f.assertBool(t, `SELECT monthly_credit_quota_milli=6000 AND teacher_quota_ceiling_milli=8000
 		FROM project_members WHERE project_id=$1 AND user_id=$2`, f.project, f.student)
 

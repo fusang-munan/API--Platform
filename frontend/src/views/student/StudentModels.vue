@@ -81,7 +81,7 @@ const hasProjectOptions = computed(() => projectGroups.value.some(item =>
 const canSubmit = computed(() => {
   const project = selectedProject.value
   return Boolean(application.value?.model.school_model_id && project && !projectOptionNote(project) &&
-    project.mentors.some(mentor => mentor.id === mentorID.value))
+    project.mentors?.some(mentor => mentor.id === mentorID.value))
 })
 
 function projectOptionNote(project: StudentApplicationProject) {
@@ -160,9 +160,14 @@ async function submitApplication() {
     }
   } catch (caught) {
     if (application.value !== current) return
-    const duplicate = caught instanceof APIError && caught.code === 'INVALID_STATE_TRANSITION'
-    submitError.value = duplicate ? '该项目已有模型授权或待审核的申请，请查看模型申请记录。' :
-      apiErrorMessage(caught, '模型申请提交失败，请重试。')
+    if (caught instanceof APIError && caught.code === 'INVALID_STATE_TRANSITION') {
+      const details = caught.details
+      submitError.value = details && 'reason' in details && details.reason === 'STUDENT_PROJECT_ACCESS_INACTIVE'
+        ? '你尚未取得该项目的学生成员资格，请先完成该项目的 Key 申请审批。'
+        : '该项目已有模型授权或待审核的申请，请查看模型申请记录。'
+    } else {
+      submitError.value = apiErrorMessage(caught, '模型申请提交失败，请重试。')
+    }
   } finally {
     submitting.value = false
   }
@@ -269,7 +274,7 @@ onBeforeUnmount(() => {
                   </optgroup>
                 </select>
               </label>
-              <label>审核导师
+              <label>本项目的审核导师
                 <select v-model="mentorID" :disabled="!selectedProject" required>
                   <option value="" disabled>请选择导师</option>
                   <option v-for="mentor in selectedProject?.mentors" :key="mentor.id" :value="mentor.id">{{ mentor.name }}</option>
