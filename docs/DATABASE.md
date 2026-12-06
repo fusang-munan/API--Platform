@@ -281,10 +281,11 @@ Matrix 候选目录以 `model_id citext UNIQUE` 保存合并后的描述、owner
 迁移 `0093_student_project_model_access.sql` 在 `0092_beichen_pending_settlements.sql` 之后执行。授权回填依照项目成员、有效 Key 和模型资格，自动结算使用原调用的派发证据和月账本。
 
 - `student_project_model_grants` 用 `(student_id, project_id, model_id)` 约束唯一关系，`model_id` 指向校内模型 UUID。保存 `id`、`granted_at` 与可空 `revoked_at`。撤权保留行，重新授权更新 `id`，已连接的旧 WebSocket 仍持有过期授权标识。学生和网关目录从 `active_student_project_model_grants` 取有效项目授权，网关预留与派发锁定相同授权和资格行。模型发布、学生档案、账号、项目成员、项目或组织状态都会影响关系是否有效。
-- `student_model_applications` 保存学生、项目、模型、指定导师、申请和决定意见、审核人及时间。状态是 `pending_mentor`、`approved`、`rejected` 或 `withdrawn`。同一学生项目模型最多一张待审申请。申请人与导师、审核人不得相同。提交和批准均在事务内锁定有效的学生项目成员关系。旧待审记录继续可读，可撤回、可由有权限的导师驳回，取得成员资格后可批准。批准、授权和审计在同一事务提交。
-- `project_access_audits` 追加项目、学生、执行人、模型、对象类型和 ID、动作、前后状态、原导师、新导师、原因及时间。无导师提交失败写 `submission_blocked`，没有申请 ID。迁移来源写 `legacy_backfilled`，人工授权、撤权和重新授予均有记录。
+- `student_model_applications` 保存学生、项目、模型、指定导师、申请和决定意见、审核人及时间。状态是 `pending_mentor`、`approved`、`rejected` 或 `withdrawn`。同一学生项目模型最多一张待审申请。提交与批准锁定有效的学生项目成员关系。导师审批锁定该项目的有效指派，并校验当前指定导师。双身份导师接手或改派本人申请时锁定本人学生资格和导师指派，再检查同项目目标导师。旧待审记录可继续读取和撤回，取得资格后可批准。批准、授权和审计在同一事务提交。
+- 迁移 `0100_model_application_dual_identity.sql` 移除模型申请原有的学生与指定导师、学生与审核人账号不等约束。新增 `reviewed_role`，记录新决定使用的 `mentor` 或 `teacher` 身份。`student_model_review_identity` 要求记录审批身份时有审核人。`student_model_same_account_review` 要求同账号审核时明确记录 `mentor`，且审核人等于指定导师。原状态约束、外键和待审唯一索引继续生效，旧审批身份保留 NULL。
+- `project_access_audits` 追加项目、学生、执行人、模型、对象类型和 ID、动作、前后状态、原导师、新导师、原因及时间。迁移 `0100` 新增可空 `actor_role`，模型申请的提交和撤回记 `student`，审批和改派记录实际使用的 `mentor` 或 `teacher`，随模型审批产生的授权也记录审批身份。历史记录保持原字段数据，缺失的身份保留 NULL。无导师提交失败写 `submission_blocked`，没有申请 ID。迁移来源写 `legacy_backfilled`。
 - `legacy_key_model_migration` 为每条旧关联记录 Key、学生、项目、模型和迁移结果。只有该学生项目恰有一个占位 Key 且为有效 `active`、有哈希、学生及项目资格可核实、在该组织有成员记录、模型启用且倍率为正时才回填。迁移标签为 `backfilled`、`multiple_live_keys`、`inactive_key`、`ineligible_project_student` 或 `inactive_model`。后四类仅供教师追溯。存在多个独立且已核实的项目时分别判断各项目。
-- `project_members.teacher_quota_ceiling_milli` 保存教师给成员的上限，NULL 表示仅受项目预算等约束，零表示明确的零上限。迁移从已标记为教师分配的当前额度初始化上限。项目有可独立处理的导师时，提高上限保留导师的实际分配，降低上限最多把分配收至新上限，并检查已扣、在途和待核约束。无有效导师时教师可兜底设置分配和上限。 `quota_adjustment_audits` 记录前后额度和前后上限。
+- `project_members.teacher_quota_ceiling_milli` 保存学校导师给成员的上限，NULL 表示仅受项目预算等约束，零表示明确的零上限。迁移从已标记为学校导师分配的当前额度初始化上限。项目有可独立处理的导师时，提高上限保留导师的实际分配，降低上限最多把分配收至新上限，并检查已扣、在途和待核约束。无独立项目导师时学校导师可兜底设置分配和上限。`quota_adjustment_audits` 记录前后额度和前后上限。成员用量按 `student_profiles`、账号状态及成员关系识别可管理的学生，兼容基础角色为 `mentor` 的双身份学生并保留历史账行。
 
 ### 4.12 `api_key_audits`
 

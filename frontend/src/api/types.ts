@@ -178,8 +178,10 @@ export type ModelReview = {
   school_model_id: string; model_id: string; display_name: string
   status: 'pending_mentor' | 'approved' | 'rejected' | 'withdrawn'
   request_note: string | null; decision_note: string | null; reviewed_by: string | null; reviewed_at: string | null
+  reviewed_role?: 'mentor' | 'teacher'
   created_at: string; updated_at: string; needs_reassignment: boolean; approval_blocked_reason?: string
   allowed_actions: ReviewAction[]
+  reassignment_mentors?: ReviewMentor[]
 }
 export type ProjectModelGrant = {
   id: string; school_model_id: string; model_id: string; display_name: string
@@ -187,6 +189,7 @@ export type ProjectModelGrant = {
 }
 export type ProjectAccessAudit = {
   id: string; student_id: string; actor_user_id: string | null; school_model_id: string | null
+  actor_role?: Role
   subject_type: string; subject_id: string | null; action: string; from_status: string | null; to_status: string | null
   previous_mentor_id: string | null; mentor_id: string | null; reason: string | null; created_at: string
 }

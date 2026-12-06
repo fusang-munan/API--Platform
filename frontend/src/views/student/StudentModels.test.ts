@@ -15,7 +15,7 @@ const granted = [
   { id: 'project-a', name: '联合研究', organization_id: 'org-a' },
   { id: 'project-b', name: '联合研究', organization_id: 'org-b' },
 ]
-const routes = (org: string) => `GET ${endpoint}/organizations/${org}/projects`
+const routes = (org: string) => `GET ${endpoint}/organizations/${org}/projects?purpose=model`
 const mentorA = { id: 'mentor-a', name: '陈老师' }
 const mentorB = { id: 'mentor-b', name: '王老师' }
 const projectA: StudentApplicationProject = {
@@ -250,6 +250,33 @@ describe('学生项目模型目录', () => {
     await dialog.get('form').trigger('submit')
     await flushPromises()
     expect(dialog.get('[role="alert"]').text()).toContain('请先完成该项目的 Key 申请审批')
+  })
+
+  it('可选择本项目内的本人导师身份，未加入的项目显示 Key 入项提示', async () => {
+    const ownMentor = { id: 'self', name: '双身份用户', is_self: true }
+    const { requests } = server({
+      [`GET ${directoryURL}`]: catalog([model({ allowed_projects: [] })]),
+      [routes('org-a')]: [{ ...projectA, mentors: [ownMentor] }],
+      [routes('org-b')]: [{ ...projectB, can_apply: false, apply_blocked_reason: 'STUDENT_PROJECT_ACCESS_INACTIVE' }],
+      [`POST ${endpoint}/model-applications`]: { id: 'application-id', mentor: ownMentor, status: 'pending_mentor' },
+    })
+    const page = await render()
+    await page.get('button[aria-label="申请模型 研究模型"]').trigger('click')
+    await flushPromises()
+    const dialog = page.get('[role="dialog"]')
+    const [project, mentor] = dialog.findAll('select')
+    expect(project.get('option[value="project-b"]').attributes('disabled')).toBeDefined()
+    expect(project.get('option[value="project-b"]').text()).toContain('先完成该项目的 Key 审批')
+    await project.setValue('project-a')
+    expect(mentor.get('option[value="self"]').text()).toContain('本人，导师身份')
+    expect(mentor.find('option[value="mentor-b"]').exists()).toBe(false)
+    await mentor.setValue('self')
+    await dialog.get('form').trigger('submit')
+    await flushPromises()
+    expect(requests.find(call => call.route === `POST ${endpoint}/model-applications`)?.body).toEqual({
+      school_model_id: 'school-uuid', project_id: 'project-a', mentor_id: 'self',
+    })
+    expect(dialog.get('[role="status"]').text()).toContain('本人，导师身份')
   })
 
   it('关掉弹窗时取消候选请求，迟到的项目不会覆盖新弹窗', async () => {

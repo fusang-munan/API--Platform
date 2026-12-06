@@ -421,14 +421,14 @@ npm --prefix frontend test -- StudentModels
 设置 `NEBULA_TEST_POSTGRES` 为独占的本机测试库，使用假密钥及回环模拟上游。
 
 ```powershell
-go test -p 1 ./internal/dataplane ./internal/infrastructure/db ./internal/usage -run 'Test(ProjectAccessReviewHTTP|StudentKeyApplicationWithoutModels|StudentKeyModelAuthorization|StudentProjectModelAccessMigration|KeyGatewayAccess|KeyVideoResourceOwnership|GatewayQuota)Postgres' -count=1 -v
+go test -p 1 ./internal/dataplane ./internal/infrastructure/db ./internal/usage -run 'Test(ProjectAccessReviewHTTP|StudentKeyApplicationWithoutModels|StudentKeyModelAuthorization|StudentProjectModelAccessMigration|ModelApplicationDualIdentityMigration|KeyGatewayAccess|KeyVideoResourceOwnership|GatewayQuota)Postgres' -count=1 -v
 ```
 
-测试覆盖两种申请、无导师提交审计、学校导师改派和兜底、双角色自审限制、零上限及导师调额、本人只读授权、同项目多 Key 继承、不同项目隔离、两种目录与真实转发、撤权和审计失败回滚。迁移测试从旧库结构出发，验证中途失败回滚、重试、可核实数据回填、歧义隔离和旧关联只读。视频测试核对同一把创建 Key 和真实模型授权。
+测试覆盖同账号以学生身份选择本人提交模型申请、以导师身份转交和接手、审批、双方身份审计，以及本人领取的 Key 列出模型并调用模拟上游。还覆盖项目隔离、Key 自审限制、零上限及导师调额、基础角色为导师的双身份成员用量、同项目多 Key 继承、撤权和审计回滚。迁移测试核对历史审批和审计身份保留为空，以及同账号审批须使用指定导师身份的数据库约束。
 
-模型申请提示缺少成员资格时，核对申请学生和目标项目的 `project_members` 关系及学生档案状态。学生可提交该项目的 Key 申请，审批通过后重新提交模型申请。已存在的待审模型申请可在取得资格后继续审核。改派列表缺失时，核对该申请的项目 ID 与项目导师指派，并使用弹窗里的「重新读取资料」刷新。
+模型申请提示缺少成员资格时，核对申请学生和目标项目的 `project_members` 关系及学生档案状态。学生可先由独立导师审批 Key 入项。学生弹窗看不到本人时，核对是否请求了 `purpose=model`，以及该项目的 `active_project_mentors` 中是否包含本人。用导师身份打开自己的待审模型申请，当前审核人为其他导师时，先从「接手导师」选本人并填写改派原因。审批后在模型历史和权限审计核对「本人以导师身份审批」。改派列表缺失时，核对申请项目 ID 与项目导师指派，并使用「重新读取资料」刷新。
 
-在「额度与授权」的本人行点击「查看模型授权」。调额和授权变更由其他项目导师处理。没有其他项目导师时，联系学校导师从「项目管理」使用兜底权限。可在隔离测试库运行 `go test ./internal/dataplane -run '^TestProjectAccessReviewHTTPPostgres$' -count=1 -v` 核对范围及写入权限，再运行 `npm --prefix frontend test -- projectAccessFlow StudentModels` 核对弹窗和成员行。
+在「额度与授权」的本人行点击「查看模型授权」。调额和直接授权由其他项目导师处理。没有其他项目导师时，联系学校导师从「项目管理」使用兜底权限。可在隔离测试库运行 `go test -p 1 ./internal/dataplane ./internal/infrastructure/db -run 'Test(ProjectAccessReviewHTTP|ModelApplicationDualIdentityMigration)Postgres' -count=1 -v` 核对范围、约束和身份，再运行 `npm --prefix frontend test -- projectAccessFlow StudentModels StudentKeys` 核对弹窗、历史和成员行。
 
 升级演练先停止测试实例的旧版授权写入，使用独立数据库运行 `cmd/migrate`。用教师 `legacy-model-grants` 对照每条旧关联的分类，检查数据库中的隔离对象及当前项目授权。重新执行迁移后核对行数和授权范围。若回填范围异常，暂停发布并复核原记录、成员关系和 `multiple_live_keys` 分类。恢复演练需保全新审批与撤权审计，并继续保持学生旧写入口关闭。
 
@@ -916,7 +916,7 @@ ORDER BY j.channel;
 | 导师看不到待审 Key | 导师不是目标项目的有效成员、本人是申请人、申请已由教师改派或已经处理 | 由教师确认项目指派或改派，再刷新待办 | 查 `active_project_mentors`、`review_mentor_id` 和 Key 当前状态 |
 | 导师/老师重复审批得到 409 | 条件更新阻止并发重复状态迁移 | 刷新详情，不要重复提交 | 检查审计时间线和当前状态，不要直接改数据库 |
 | 导师审批返回 `503 DEPENDENCY_UNAVAILABLE` | 项目、账月、成员或审计事务失败 | 检查 `request_id` 对应错误以及 `0093` 是否已迁移 | 在隔离库运行 `TestStudentKeyApplicationWithoutModelsPostgres` |
-| 提交申请返回 `409 PROJECT_HAS_NO_MENTOR` | 项目缺少有效且可独立审核的导师 | 由教师核对项目组织和导师指派，再重新提交 | 读取学生项目的 `can_apply` 及教师项目 `access-audits` |
+| 提交申请返回 `409 PROJECT_HAS_NO_MENTOR` | 模型项目缺少可审核的导师，或 Key 入项缺少独立导师 | 由学校导师核对项目组织和导师指派，再重新提交 | 读取对应用途的学生项目 `can_apply` 及项目 `access-audits` |
 | 学生模型写入口返回 `410 STUDENT_MODEL_WRITE_RETIRED` | 客户端仍发送旧 Key 模型写入请求 | 通过独立模型申请由项目导师审核 | 验证项目授权及额度前后相同 |
 | 老师驳回申请返回原因缺失 | 驳回请求没有填写非空审核意见；通过请求的审核意见可以省略 | 在驳回弹窗填写具体原因；通过时可以留空意见 | 期望错误码为 `REJECTION_REASON_REQUIRED`；通过请求空 body 应返回 `204` |
 | 老师审批导师项目申请提示导师关系异常 | 审批时发现导师未加入项目所属组织，或导师已经是项目成员；空 body 则可能是请求体解析错误 | `MENTOR_NOT_IN_ORGANIZATION`：在“组织管理”重新分配导师；`MENTOR_ALREADY_PROJECT_MEMBER`：无需重复审批并刷新列表 | 查看响应 `error.code`；核对 `organization_members`、`project_members` 和申请状态 |

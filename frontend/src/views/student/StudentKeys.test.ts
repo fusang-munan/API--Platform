@@ -347,7 +347,10 @@ describe('独立模型申请记录', () => {
 
   it('显示服务端状态和审核意见，按允许动作撤回，模型页不查询密钥', async () => {
     const submitted = application({ needs_reassignment: true, approval_blocked_reason: 'STUDENT_PROJECT_ACCESS_INACTIVE' })
-    const approved = application({ id: 'application-2', status: 'approved', display_name: '已批模型', decision_note: '同意使用', allowed_actions: [] })
+    const approved = application({
+      id: 'application-2', status: 'approved', display_name: '已批模型', decision_note: '同意使用', allowed_actions: [],
+      student_id: 'dual-user', reviewed_by: 'dual-user', reviewed_role: 'mentor',
+    })
     const { requests, responses } = server({
       [`GET ${applicationsPath}?limit=21`]: [submitted, approved],
       [`POST ${applicationsPath}/application-1/withdraw`]: () => {
@@ -361,6 +364,7 @@ describe('独立模型申请记录', () => {
     expect(page.text()).toContain('我的模型申请')
     expect(page.text()).toContain('待导师审核')
     expect(page.text()).toContain('已批准')
+    expect(page.text()).toContain('本人以导师身份审批')
     expect(page.text()).toContain('需要重新指派审核导师')
     expect(page.text()).toContain('批准前需要有效的项目成员资格')
     expect(page.text()).toContain('同意使用')

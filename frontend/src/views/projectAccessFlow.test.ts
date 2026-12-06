@@ -97,12 +97,15 @@ async function fixture(url: string, init?: RequestInit): Promise<Response> {
   }])
   if (path === '/api/v1/teacher/api-key-reviews/key-review') return json({ ...key, allowed_actions: ['reassign'] })
   if (path === '/api/v1/teacher/model-reviews' || path === '/api/v1/teacher/model-reviews/model-review') {
-    const item = { ...model, allowed_actions: ['reassign'], needs_reassignment: true }
+    const item = { ...model, allowed_actions: ['reassign'], needs_reassignment: true, reassignment_mentors: project.mentors }
     return json(path.endsWith('/model-review') ? item : [item])
   }
   if (path === '/api/v1/teacher/projects/project/access-audits') return json([{
     id: 'audit-record', student_id: student.id, actor_user_id: 'teacher', action: 'reassigned',
     subject_type: 'model_application', subject_id: model.id, reason: '更换负责导师', mentor_id: nextMentor.id, created_at: created,
+  }, {
+    id: 'dual-role-audit', student_id: student.id, actor_user_id: student.id, actor_role: 'mentor', action: 'approved',
+    subject_type: 'model_application', subject_id: model.id, mentor_id: student.id, created_at: created,
   }])
   if (path === '/api/v1/teacher/projects/project/legacy-model-grants') return json([])
   throw new Error(`未预期的请求 ${path}`)
@@ -158,7 +161,7 @@ describe('B1 项目申请与授权', () => {
     const input = detail.get<HTMLInputElement>('input[inputmode="decimal"]')
     expect(input.element.value).toBe('')
     await input.setValue('26')
-    expect(detail.text()).toContain('教师设定的上限为 25 积分')
+    expect(detail.text()).toContain('学校导师设定的上限为 25 积分')
     await detail.get('form.review-form').trigger('submit')
     await input.setValue('23')
     expect(detail.text()).toContain('增加的额度超过项目可再分配的 10 积分')
@@ -255,19 +258,52 @@ describe('B1 项目申请与授权', () => {
     expect(page.get('.queue-row').text()).toContain('已通过')
   })
 
-  it('双角色用户看到自己的模型申请时也无法自审', async () => {
+  it('双身份导师接手本人申请后以导师身份审批，历史保留身份', async () => {
+    let assignee = nextMentor
     vi.mocked(globalThis.fetch).mockImplementation(async (url, init) => {
-      if (String(url).startsWith('/api/v1/mentor/model-reviews?')) {
-        return json([{ ...model, student_id: mentor.id, student_name: mentor.name }])
+      const path = String(url)
+      if (path.endsWith('/model-review/reassign') && init?.method === 'POST') assignee = mentor
+      if ((!init?.method || init.method === 'GET') && path.startsWith('/api/v1/mentor/model-reviews')) {
+        const row = {
+          ...model, student_id: mentor.id, student_name: mentor.name, mentor: assignee,
+          status: modelStatus, allowed_actions: modelStatus !== 'pending_mentor' ? []
+            : assignee === mentor ? ['reassign', 'approve', 'reject'] : ['reassign'],
+          reassignment_mentors: [testMentor, nextMentor, mentor],
+          ...(modelStatus === 'approved' ? { reviewed_by: mentor.id, reviewed_role: 'mentor', reviewed_at: created } : {}),
+        }
+        return json(path.endsWith('/model-review') ? row : [row])
       }
-      return fixture(String(url), init)
+      return fixture(path, init)
     })
     const page = await render(MentorReviews)
     await button(page, '模型申请').trigger('click')
     await flushPromises()
-    expect(page.get('.queue-row').text()).toContain('不能审核自己的申请')
-    expect(page.get('.queue-row').findAll('button')).toHaveLength(0)
-    expect(writes).toEqual([])
+    await button(page, '查看与改派').trigger('click')
+    await flushPromises()
+    const takeover = page.get('[role="dialog"]')
+    expect(takeover.text()).toContain('本人，学生身份')
+    expect(takeover.text()).not.toContain('以导师身份批准模型授权')
+    expect(takeover.get(`option[value="${mentor.id}"]`).text()).toContain('本人，导师身份')
+    expect(takeover.find(`option[value="${outsideMentor.id}"]`).exists()).toBe(false)
+    await takeover.get('select').setValue(mentor.id)
+    await takeover.get('textarea').setValue('由本人切换导师身份接手')
+    await button(takeover, '以导师身份接手').trigger('click')
+    await flushPromises()
+    await button(page, '查看与改派').trigger('click')
+    await flushPromises()
+    const assigned = page.get('[role="dialog"]')
+    await button(assigned, '以导师身份批准模型授权').trigger('click')
+    await flushPromises()
+    expect(writes).toEqual([
+      { path: '/api/v1/mentor/model-reviews/model-review/reassign', body: { mentor_id: mentor.id, comment: '由本人切换导师身份接手' } },
+      { path: '/api/v1/mentor/model-reviews/model-review/approve', body: { comment: '' } },
+    ])
+    await button(page, '历史记录').trigger('click')
+    await flushPromises()
+    expect(page.get('.queue-row').text()).toContain('本人以导师身份审批')
+    await button(page, '查看详情').trigger('click')
+    await flushPromises()
+    expect(page.get('[role="dialog"]').text()).toContain('本人以导师身份审批')
   })
 
   it('导师给没有 Key 的成员调额，本人可查看授权，历史月份只读', async () => {
@@ -319,7 +355,9 @@ describe('B1 项目申请与授权', () => {
     const detail = page.findAll('[role="dialog"]').at(-1)!
     expect(detail.text()).not.toContain('通过 Key 审批')
     expect(detail.text()).not.toContain('批准模型授权')
-    expect(detail.findAll('option').map(option => option.attributes('value'))).toEqual(['', testMentor.id, nextMentor.id])
+    expect(detail.findAll('option').map(option => option.attributes('value'))).toEqual(
+      kind === 'model' ? ['', testMentor.id, nextMentor.id, student.id] : ['', testMentor.id, nextMentor.id],
+    )
     expect(detail.get('select').element.value).toBe(testMentor.id)
     await detail.get('select').setValue(nextMentor.id)
     await detail.get('form').trigger('submit')
@@ -334,6 +372,7 @@ describe('B1 项目申请与授权', () => {
     await button(page, '权限审计').trigger('click')
     await flushPromises()
     expect(page.get('.audit-list').text()).toContain('更换负责导师')
+    expect(page.get('.audit-list').text()).toContain('本人以导师身份审批')
     await button(page, '历史授权回填').trigger('click')
     await flushPromises()
     expect(page.text()).toContain('暂无历史授权回填记录')

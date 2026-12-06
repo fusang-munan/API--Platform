@@ -259,7 +259,7 @@ data: {"revision":"01K2..."}
 | 方法 | 路由 | 用途 |
 | --- | --- | --- |
 | GET | `/api/v1/student/organizations` | 列出平台全部 ACTIVE 组织 |
-| GET | `/api/v1/student/organizations/{organization_id}/projects` | 列出该启用组织的项目、可申请状态和候选导师 |
+| GET | `/api/v1/student/organizations/{organization_id}/projects` | 默认读取 Key 入项项目和导师。传 `purpose=model` 读取模型申请项目和导师 |
 | GET | `/api/v1/student/models` | 模型广场 |
 | GET | `/api/v1/student/model-catalog` | 搜索可收藏的学校模型 |
 | POST | `/api/v1/student/api-keys` | 提交 Key 申请 |
@@ -274,7 +274,7 @@ data: {"revision":"01K2..."}
 | POST | `/api/v1/student/api-keys/{api_key_id}/regenerate` | 为本人的已领取 Key 重置凭据 |
 | POST | `/api/v1/student/api-keys/{api_key_id}/withdraw` | 带原因撤回待审申请 |
 
-组织和项目列表可供学生浏览。项目返回 `id`、`organization_id`、`name`、`status`、`has_mentor`、`can_apply` 和 `mentors[]`。候选导师只含 `id` 与 `name`，来自当前有效的项目指派，已排除申请人本人。停用项目返回 `apply_blocked_reason=PROJECT_INACTIVE`，缺少可独立审核的导师时返回 `PROJECT_HAS_NO_MENTOR`。提交时重新检查项目、组织及导师。无可审核导师返回 409 并留审计。
+组织和项目列表可供学生浏览。项目返回 `id`、`organization_id`、`name`、`status`、`has_mentor`、`can_apply` 和 `mentors[]`。候选含 `id`、`name`，取自各自项目的当前有效指派。默认 Key 入项模式排除学生本人。传 `purpose=model` 时纳入有项目导师身份的本人，标记 `is_self=true`。该模式要求有效的学生项目成员资格，缺少时返回 `can_apply=false` 及 `apply_blocked_reason=STUDENT_PROJECT_ACCESS_INACTIVE`。停用项目的原因是 `PROJECT_INACTIVE`，缺少对应流程可审核的导师时为 `PROJECT_HAS_NO_MENTOR`。提交时复核范围及身份。无可审核导师返回 409 并留审计。
 
 `GET /api/v1/student/models` 提供预置模型与学生个人模型库，`POST /api/v1/student/models` 可收藏模型。官方控制台模型广场从 `/api/v1/student/model-catalog` 的完整目录读取「所有」和「已允许」，以 `allowed_projects[]` 为授权事实，并用组织列表将组织 ID 显示为名称。旧 `/student/models?key=…` 去掉 `key` 参数后进入同一目录。
 
@@ -345,7 +345,9 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 {"project_id":"uuid","mentor_id":"uuid","school_model_id":"uuid","note":"项目用途"}
 ```
 
-返回 `201` 和申请对象。对象包括 `id`、`type=model`、学生、`project`、`mentor`、`school_model_id`、公开 `model_id`、`status`、意见、审核人和时间、`needs_reassignment` 及 `allowed_actions[]`。待审申请的 `approval_blocked_reason` 可为 `PROJECT_INACTIVE`、`STUDENT_PROJECT_ACCESS_INACTIVE` 或 `MODEL_NOT_READY`。状态是 `pending_mentor`、`approved`、`rejected` 或 `withdrawn`。提交及批准需要该项目的有效学生成员资格。学生可先通过 Key 审批取得成员资格，随后在领取 Key 前申请模型。成员资格失效时返回 `409 INVALID_STATE_TRANSITION`，详情的 `reason` 为 `STUDENT_PROJECT_ACCESS_INACTIVE`。相同待审申请或已有授权也返回 `409 INVALID_STATE_TRANSITION`。项目外导师返回 404。双角色自审、自授返回 403。未启用的校内模型返回 `409 MODEL_NOT_READY`。学生、项目导师和学校导师的模型申请列表及学校导师的 Key 待办可传 `limit`（默认 50，最多 100）和 `before`（上一页最后一项的 `id`），按 ID 降序读取。
+返回 `201` 和申请对象。对象包括 `id`、`type=model`、`student_id`、`project`、`mentor`、`school_model_id`、公开 `model_id`、`status`、意见、`reviewed_by`、时间、`needs_reassignment` 及 `allowed_actions[]`。新审批记录包含 `reviewed_role`（`mentor` 或 `teacher`），旧记录可省略。待审申请的 `approval_blocked_reason` 可为 `PROJECT_INACTIVE`、`STUDENT_PROJECT_ACCESS_INACTIVE` 或 `MODEL_NOT_READY`。状态是 `pending_mentor`、`approved`、`rejected` 或 `withdrawn`。
+
+提交及批准需要该项目的有效学生成员资格。学生可先通过 Key 审批取得成员资格，随后在领取 Key 前申请模型。同一账号的学生身份可以指定本人在该项目的有效导师身份。成员资格失效时返回 `409 INVALID_STATE_TRANSITION`，详情的 `reason` 为 `STUDENT_PROJECT_ACCESS_INACTIVE`。相同待审申请或已有授权也返回 `409 INVALID_STATE_TRANSITION`。项目外导师返回 404，未启用的校内模型返回 `409 MODEL_NOT_READY`。模型申请列表及学校导师的 Key 待办可传 `limit`（默认 50，最多 100）和 `before`（上一页最后一项的 `id`），按 ID 降序读取。
 
 旧学生添加和移除两条 POST 对已认证学生返回 `410 STUDENT_MODEL_WRITE_RETIRED`，调用不会产生授权、额度或派发变化。收藏模型继续使用 `/student/models`。本人 Key 的 `models[]` 是当前有效授权，`access_active` 表示 Key 与项目资格有效。模型列表里的 `callable_protocols` 表示可尝试，`available_protocols` 表示有当前成功探活。控制台白名单只展示有效 Key 当前可用的模型。有北辰报价的模型使用 `student_offers` 中稳定且已报价的协议，其余模型使用 `available_protocols`。已获授权且线路波动时，`allowed_projects[]` 仍显示授予事实。目录的学校参考价位于 `raw_entry.student_offers`。
 
@@ -386,20 +388,22 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 
 ### 6.1 项目模型审批和授权管理
 
-下表路径省略 `/api/v1`。学校导师（`teacher`）可读取所有待审 Key 和模型申请、执行改派，并在项目没有可独立审核的导师时处理申请或项目授权。项目中存在可独立审核的导师时，学校导师写入兜底返回 409。
+下表路径省略 `/api/v1`。学校导师（`teacher`）可读取待审 Key 和模型申请、执行改派。模型兜底仅在项目没有可审核该申请的导师时开放，双身份申请人的有效项目导师身份也计入。Key 和直接授权继续按独立项目导师规则兜底。有合资格的项目导师时，学校导师执行兜底写入返回 409。
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| GET | `/{mentor,teacher}/model-reviews` 和 `/{mentor,teacher}/model-reviews/{application_id}` | 查看模型申请。导师仅能读取当前有效指派内由本人审核的申请 |
-| POST | `/{mentor,teacher}/model-reviews/{application_id}/{approve,reject}` | 审核模型申请，驳回或教师兜底须填写 `comment` |
-| POST | `/teacher/model-reviews/{application_id}/reassign` | 使用 `mentor_id` 和 `comment` 改派给同项目的有效导师 |
+| GET | `/{mentor,teacher}/model-reviews` 和 `/{mentor,teacher}/model-reviews/{application_id}` | 项目导师可读指派给本人的申请，以及本人作为有效学生成员提交的待审申请 |
+| POST | `/{mentor,teacher}/model-reviews/{application_id}/{approve,reject}` | 由当前指定导师审批，符合兜底条件时由学校导师审批。驳回或学校导师兜底须填写 `comment` |
+| POST | `/{mentor,teacher}/model-reviews/{application_id}/reassign` | 使用 `mentor_id` 和 `comment` 改派给同项目的有效导师。项目导师入口只允许处理本人作为学生提交的待审模型申请，可接手或转交同项目导师 |
 | GET | `/teacher/api-key-reviews` 和 `/teacher/api-key-reviews/{api_key_id}` | 查看待审 Key 或指定 Key 审核详情 |
 | POST | `/teacher/api-key-reviews/{api_key_id}/{approve,reject,reassign}` | 兜底审核或为含历史 `pending_teacher` 的待审 Key 改派。兜底和改派须填 `comment`，改派须填 `mentor_id` |
 | GET | `/{mentor,teacher}/projects/{project_id}/members/{user_id}/model-grants` | 读取该成员的项目授权，包括状态、有效性、公开模型与授予时间。项目导师可查看本人授权 |
-| POST | `/{mentor,teacher}/projects/{project_id}/members/{user_id}/model-grants/{school_model_id}/{grant,revoke}` | 直接授予或撤销。已有待审模型申请时走审批。撤销及教师兜底须给 `comment` |
+| POST | `/{mentor,teacher}/projects/{project_id}/members/{user_id}/model-grants/{school_model_id}/{grant,revoke}` | 直接授予或撤销。已有待审模型申请时走审批。撤销及学校导师兜底须给 `comment` |
 | GET | `/teacher/projects/{project_id}/{access-audits,legacy-model-grants}` | 查项目权限审计及旧授权回填结果。分页使用 `limit` 和 `before` |
 
-写入成功返回 204。跨项目或交由其他导师的申请返回 404，申请已终结时返回 409。导师也可通过 `PATCH /mentor/projects/{project_id}/members/{user_id}/monthly-credit-quota` 调额，兼容通过 Key ID 调额的入口。成员 DTO 的 `teacher_quota_ceiling` 是教师上限，当前账月设置为零时返回 `"0.000"`，无个人上限时省略。教师原调额入口设置上限。有效导师负责分配时，提高上限保留现有分配，降低上限可约束现有分配。无可独立处理的导师时教师也设置实际分配。可附 `expected_teacher_quota_ceiling`（积分字符串或 `null`）防止并发覆盖上限。导师在上限和项目预算内分配。实际分配的改变须覆盖已扣、在途和待核承诺。
+有改派权限的模型详情可附 `reassignment_mentors[]`，含当前项目有效候选的 `id` 和 `name`。列表缺失时可重读详情。导师接手本人模型申请后成为当前审核人。模型审计保留 `student_id`、`actor_user_id` 及新的 `actor_role`，同账号的学生提交和导师审批分别记录 `student` 与 `mentor`。历史审计可省略身份。
+
+写入成功返回 204。跨项目导师、越权改派和未经接手就审批他人待审单返回 404，申请已终结时返回 409。本人 Key 审核、本人直接授予或撤销模型、本人额度修改返回 403。导师可通过 `PATCH /mentor/projects/{project_id}/members/{user_id}/monthly-credit-quota` 调额，兼容通过 Key ID 调额的入口。成员 DTO 的 `teacher_quota_ceiling` 是学校导师设置的上限，当前账月设置为零时返回 `"0.000"`，无个人上限时省略。有效导师负责分配时，提高上限保留现有分配，降低上限可约束现有分配。无可独立处理的导师时学校导师也设置实际分配。可附 `expected_teacher_quota_ceiling`（积分字符串或 `null`）防止并发覆盖上限。导师在上限和项目预算内分配。实际分配的改变须覆盖已扣、在途和待核承诺。
 
 ## 7. 老师接口
 

@@ -67,12 +67,36 @@ func TestProjectAccessReviewHTTPPostgres(t *testing.T) {
 	teacherProject := func(id uuid.UUID) string { return "/teacher/projects/" + id.String() }
 	call("POST", teacherProject(f.project)+"/mentors/"+secondMentor.String(), teacherToken, "", 204)
 	call("POST", teacherProject(f.project)+"/mentors/"+f.student.String(), teacherToken, "", 204)
-	call("POST", teacherProject(otherProject)+"/mentors/"+f.student.String(), teacherToken, "", 204)
 	call("POST", teacherProject(outsideProject)+"/mentors/"+outsideMentor.String(), teacherToken, "", 204)
-	projectResponse := call("GET", "/student/organizations/"+f.org.String()+"/projects", studentToken, "", 200)
+	projectsPath := "/student/organizations/" + f.org.String() + "/projects"
+	projectResponse := call("GET", projectsPath, studentToken, "", 200)
 	if !strings.Contains(projectResponse, `"can_apply":true`) || !strings.Contains(projectResponse, secondMentor.String()) ||
 		strings.Contains(projectResponse, "project-second@example.test") || strings.Contains(projectResponse, f.student.String()) {
 		t.Fatalf("student mentor selector leaked or omitted data: %s", projectResponse)
+	}
+	var choices struct {
+		Data []controlplane.StudentProjectView
+	}
+	if err := json.Unmarshal([]byte(call("GET", projectsPath+"?purpose=model", studentToken, "", 200)), &choices); err != nil {
+		t.Fatal(err)
+	}
+	var selfCandidate, mainCandidate, outsideBlocked bool
+	for _, project := range choices.Data {
+		if project.ID == f.project.String() {
+			mainCandidate = project.CanApply
+			for _, mentor := range project.Mentors {
+				selfCandidate = selfCandidate || (mentor.ID == f.student && mentor.IsSelf)
+				if mentor.ID == outsideMentor {
+					t.Fatal("model candidate from another project")
+				}
+			}
+		}
+		if project.ID == outsideProject.String() {
+			outsideBlocked = !project.CanApply && project.ApplyBlockedReason == "STUDENT_PROJECT_ACCESS_INACTIVE"
+		}
+	}
+	if !mainCandidate || !selfCandidate || !outsideBlocked {
+		t.Fatalf("wrong eligibility for model application projects: %+v", choices.Data)
 	}
 
 	appBody := func(project, mentor uuid.UUID) string {
@@ -82,8 +106,9 @@ func TestProjectAccessReviewHTTPPostgres(t *testing.T) {
 		return fmt.Sprintf(`{"organization_id":%q,"project_id":%q,"name":%q}`, org.String(), project.String(), name)
 	}
 	const apps, keys = "/student/model-applications", "/student/api-keys"
-	call("POST", apps, studentToken, appBody(f.project, f.student), 403)
 	call("POST", apps, studentToken, appBody(otherProject, f.mentor), 409)
+	call("POST", teacherProject(otherProject)+"/mentors/"+f.student.String(), teacherToken, "", 204)
+	call("POST", apps, studentToken, appBody(otherProject, f.mentor), 404)
 	call("POST", keys, studentToken, keyBody(otherOrg, otherProject, "No independent mentor"), 409)
 	call("POST", keys, studentToken, keyBody(otherOrg, f.project, "Wrong organization"), 404)
 	call("POST", apps, studentToken, appBody(f.project, uuid.New()), 404)
@@ -96,19 +121,27 @@ func TestProjectAccessReviewHTTPPostgres(t *testing.T) {
 	var app struct {
 		Data controlplane.ModelApplicationView
 	}
-	result := call("POST", apps, studentToken, appBody(f.project, f.mentor), 201)
-	if err := json.Unmarshal([]byte(result), &app); err != nil || app.Data.Mentor.ID != f.mentor ||
+	result := call("POST", apps, studentToken, appBody(f.project, f.student), 201)
+	if err := json.Unmarshal([]byte(result), &app); err != nil || app.Data.Mentor.ID != f.student || !app.Data.Mentor.IsSelf ||
 		app.Data.Type != "model" || app.Data.Status != "pending_mentor" || app.Data.SchoolModelID != modelID {
 		t.Fatalf("invalid model application: %s (%v)", result, err)
 	}
 	appID := app.Data.ID.String()
 	review := "/mentor/model-reviews/" + appID
 	fallback := "/teacher/model-reviews/" + appID
+	reassign := func(mentor uuid.UUID) string {
+		return fmt.Sprintf(`{"mentor_id":%q,"comment":"fixture reassignment"}`, mentor.String())
+	}
+	call("POST", review+"/approve", studentToken, "", 403)
+	call("POST", review+"/reassign", outsideToken, reassign(outsideMentor), 404)
+	call("POST", review+"/reassign", selfMentor, reassign(outsideMentor), 404)
+	call("POST", review+"/reassign", selfMentor, reassign(f.mentor), 204)
 	call("POST", apps, studentToken, appBody(f.project, f.mentor), 409)
 	call("GET", review, secondToken, "", 404)
 	call("POST", review+"/approve", secondToken, "", 404)
 	call("POST", review+"/approve", outsideToken, "", 404)
-	call("POST", review+"/approve", selfMentor, "", 403)
+	call("POST", review+"/approve", selfMentor, "", 404)
+	call("POST", review+"/reassign", secondToken, reassign(secondMentor), 404)
 	f.exec(t, `DELETE FROM project_members WHERE project_id=$1 AND user_id=$2`, f.project, f.student)
 	if body := call("GET", review, firstToken, "", 200); !strings.Contains(body, `"approval_blocked_reason":"STUDENT_PROJECT_ACCESS_INACTIVE"`) {
 		t.Fatalf("model review should explain why approval is blocked: %s", body)
@@ -123,9 +156,6 @@ func TestProjectAccessReviewHTTPPostgres(t *testing.T) {
 		t.Fatalf("invalid key application: %s (%v)", result, err)
 	}
 	keyID := key.Data.ID
-	reassign := func(mentor uuid.UUID) string {
-		return fmt.Sprintf(`{"mentor_id":%q,"comment":"fixture reassignment"}`, mentor.String())
-	}
 	mentorKey := "/mentor/api-key-reviews/" + keyID
 	teacherKey := "/teacher/api-key-reviews/" + keyID
 	call("POST", mentorKey+"/approve", selfMentor, `{"monthly_credits":"2"}`, 403)
@@ -142,7 +172,39 @@ func TestProjectAccessReviewHTTPPostgres(t *testing.T) {
 	}
 	call("POST", review+"/approve", firstToken, "", 404)
 	call("POST", fallback+"/reassign", teacherToken, reassign(secondMentor), 204)
-	call("POST", review+"/approve", secondToken, "", 204)
+	var takeover struct {
+		Data controlplane.ModelApplicationView
+	}
+	if err := json.Unmarshal([]byte(call("GET", review, selfMentor, "", 200)), &takeover); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(takeover.Data.AllowedActions, ",") != "reassign" || takeover.Data.ReassignmentMentors == nil {
+		t.Fatalf("self takeover has incorrect candidates or actions: %+v", takeover.Data)
+	}
+	var mayTakeOver bool
+	for _, candidate := range *takeover.Data.ReassignmentMentors {
+		mayTakeOver = mayTakeOver || candidate.ID == f.student
+		if candidate.ID == outsideMentor {
+			t.Fatal("model takeover exposed an outside mentor")
+		}
+	}
+	if !mayTakeOver {
+		t.Fatal("model takeover omitted the applicant's qualified mentor identity")
+	}
+	call("POST", review+"/reassign", selfMentor, reassign(f.student), 204)
+	call("POST", review+"/approve", secondToken, "", 404)
+	call("DELETE", teacherProject(f.project)+"/mentors/"+f.student.String(), teacherToken, "", 204)
+	call("POST", review+"/approve", selfMentor, "", 404)
+	call("POST", teacherProject(f.project)+"/mentors/"+f.student.String(), teacherToken, "", 204)
+	call("POST", review+"/approve", selfMentor, "", 204)
+	result = call("GET", apps+"/"+appID, studentToken, "", 200)
+	if err := json.Unmarshal([]byte(result), &app); err != nil || app.Data.Status != "approved" ||
+		app.Data.ReviewedRole == nil || *app.Data.ReviewedRole != "mentor" || app.Data.ReviewedBy.UUID != f.student {
+		t.Fatalf("self review lost the decision identity: %s (%v)", result, err)
+	}
+	f.assertBool(t, `SELECT count(*)=4 FROM project_access_audits WHERE subject_id=$1 AND student_id=$2 AND actor_user_id=$2
+		AND ((action='submitted' AND actor_role='student') OR (action IN ('approved','reassigned') AND actor_role='mentor'))`,
+		app.Data.ID, f.student)
 	grantsPath := strings.TrimSuffix(secondGrantPath, "/"+modelID.String())
 	call("GET", grantsPath, selfMentor, "", 200)
 	call("GET", grantsPath, outsideToken, "", 404)
@@ -161,6 +223,29 @@ func TestProjectAccessReviewHTTPPostgres(t *testing.T) {
 		return row.Data.APIKey
 	}
 	secret := claim(keyID)
+	f.exec(t, `UPDATE users SET role='mentor' WHERE id=$1`, f.student)
+	var usage struct {
+		Data struct {
+			Members []struct {
+				UserID        string `json:"user_id"`
+				IsStudent     bool   `json:"is_student"`
+				StudentStatus string `json:"student_status"`
+			}
+		}
+	}
+	result = call("GET", "/mentor/projects/"+f.project.String()+"/usage", selfMentor, "", 200)
+	if err := json.Unmarshal([]byte(result), &usage); err != nil {
+		t.Fatal(err)
+	}
+	var activeDualMember bool
+	for _, member := range usage.Data.Members {
+		if member.UserID == f.student.String() {
+			activeDualMember = member.IsStudent && member.StudentStatus == "active"
+		}
+	}
+	if !activeDualMember {
+		t.Fatalf("the student's base mentor role hid the member row: %s", result)
+	}
 	for _, item := range []struct{ path, token string }{{keys + "/" + keyID + "/review", studentToken}, {teacherKey, teacherToken}} {
 		data := call("GET", item.path, item.token, "", 200)
 		if strings.Contains(data, secret) || strings.Contains(data, `"api_key":`) {
@@ -225,7 +310,11 @@ func TestProjectAccessReviewHTTPPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	call("DELETE", teacherProject(otherProject)+"/mentors/"+f.mentor.String(), teacherToken, "", 204)
-	call("POST", "/teacher/model-reviews/"+app.Data.ID.String()+"/approve", teacherToken, `{"comment":"No independent mentor"}`, 204)
+	otherReview := "/teacher/model-reviews/" + app.Data.ID.String()
+	call("POST", otherReview+"/approve", teacherToken, `{"comment":"Self mentor is still eligible"}`, 409)
+	call("POST", otherReview+"/reassign", teacherToken, reassign(f.student), 204)
+	call("DELETE", teacherProject(otherProject)+"/mentors/"+f.student.String(), teacherToken, "", 204)
+	call("POST", otherReview+"/approve", teacherToken, `{"comment":"No project mentor"}`, 204)
 	data := call("GET", "/student/model-catalog?q=connection-model", studentToken, "", 200)
 	var catalog struct {
 		Data controlplane.StudentCatalogPage
@@ -246,6 +335,9 @@ func TestProjectAccessReviewHTTPPostgres(t *testing.T) {
 		if !strings.Contains(audits, `"action":"`+action+`"`) {
 			t.Fatalf("missing %q audit: %s", action, audits)
 		}
+	}
+	if !strings.Contains(audits, `"actor_role":"student"`) || !strings.Contains(audits, `"actor_role":"mentor"`) {
+		t.Fatalf("audit API did not expose recorded identities: %s", audits)
 	}
 
 	result = call("POST", apps, studentToken, appBody(f.project, secondMentor), 201)

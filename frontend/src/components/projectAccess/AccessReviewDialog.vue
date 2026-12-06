@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, useId } from 'vue'
 import { APIError } from '../../api/client'
 import { mentorAPI } from '../../api/mentor'
 import { teacherAPI } from '../../api/teacher'
-import type { MentorSummary, ProjectUsage, ReviewAction } from '../../api/types'
+import type { ProjectUsage, ReviewAction, ReviewMentor } from '../../api/types'
 import { useToast } from '../../composables/useToast'
 import { formatCredits } from '../../utils/credits'
 import { fullTime, schoolMonth } from '../../utils/format'
@@ -21,9 +21,10 @@ const props = defineProps<{ row: AccessReview; role: 'mentor' | 'teacher'; actor
 const emit = defineEmits<{ close: []; changed: []; models: [projectId: string, studentId: string] }>()
 const detail = ref<AccessReview | null>(null)
 const usage = ref<ProjectUsage | null>(null)
-const mentors = ref<MentorSummary[]>([])
+const mentors = ref<(ReviewMentor & { email?: string })[]>([])
 const selectedMentor = ref('')
 const comment = ref('')
+const reassignComment = ref('')
 const quota = ref('')
 const loading = ref(true)
 const saving = ref(false)
@@ -47,10 +48,11 @@ const accessAuditActions: Record<string, string> = {
 const subject = computed(() => detail.value ?? props.row)
 const studentId = computed(() => applicantId(subject.value))
 const isSelf = computed(() => Boolean(props.actorId && props.actorId === studentId.value))
-const mayAct = computed(() => Boolean(props.actorId && studentId.value && !isSelf.value))
+const isSelfKey = computed(() => isSelf.value && subject.value.type === 'key')
+const mayAct = computed(() => Boolean(props.actorId && studentId.value && !isSelfKey.value))
 const member = computed(() => usage.value?.members.find(item => item.user_id === studentId.value))
 const currentMentor = computed(() => subject.value.type === 'model' ? subject.value.mentor : subject.value.review_mentor)
-const eligibleMentors = computed(() => mentors.value.filter(item => item.id !== studentId.value && item.id !== currentMentor.value?.id))
+const eligibleMentors = computed(() => mentors.value.filter(item => item?.id && item.id !== currentMentor.value?.id))
 const managedKey = computed(() => {
   const row = detail.value
   return props.role === 'mentor' && row?.type === 'key' && ['approved', 'active', 'inactive'].includes(row.status) ? row : null
@@ -67,6 +69,7 @@ const quotaIssue = computed(() => {
 })
 const modelIssue = computed(() => subject.value.type === 'model' ? modelReviewReason(subject.value) : '')
 const actions = computed(() => (['approve', 'reject', 'reassign'] as const).filter(permits))
+const canDecide = computed(() => permits('approve') || permits('reject'))
 const locked = computed(() => saving.value || grantSaving.value)
 
 function permits(action: ReviewAction) {
@@ -114,14 +117,23 @@ async function loadDetail() {
     if (!mayAct.value) return
     try {
       if (permits('reassign')) {
-        const projects = await teacherAPI.projects()
-        if (request !== revision) return
-        const project = projects.find(project => project.id === result.project.id)
-        if (!project || (project.has_mentor && !Array.isArray(project.mentors))) {
+        if (result.type === 'model' && Array.isArray(result.reassignment_mentors)) {
+          mentors.value = result.reassignment_mentors
+        } else if (props.role === 'teacher') {
+          const projects = await teacherAPI.projects()
+          if (request !== revision) return
+          const project = projects.find(project => project.id === result.project.id)
+          if (!project || (project.has_mentor && !Array.isArray(project.mentors))) {
+            contextIssue.value = '暂未取得该项目的导师名单，请重新读取。'
+            return
+          }
+          if (project.status === 'active' && Array.isArray(project.mentors)) {
+            mentors.value = project.mentors.filter(item => item?.id && item.id !== studentId.value)
+          }
+        } else {
           contextIssue.value = '暂未取得该项目的导师名单，请重新读取。'
           return
         }
-        mentors.value = project.status === 'active' && Array.isArray(project.mentors) ? project.mentors : []
         selectedMentor.value = eligibleMentors.value[0]?.id ?? ''
       } else if (result.type === 'key' && (permits('approve') || managedKey.value)) {
         const month = schoolMonth()
@@ -161,7 +173,7 @@ async function decide(action: ReviewAction) {
     return
   }
   if (action === 'approve' && !canApprove()) return
-  const note = comment.value.trim()
+  const note = (action === 'reassign' ? reassignComment.value : comment.value).trim()
   if (!note && (action !== 'approve' || props.role === 'teacher')) {
     writeIssue.value = action === 'reassign' ? '请填写改派原因。' : '请填写审核原因。'
     return
@@ -172,6 +184,7 @@ async function decide(action: ReviewAction) {
     if (action === 'reassign') {
       const body = { mentor_id: selectedMentor.value, comment: note }
       if (row.type === 'key') await teacherAPI.reassignKeyReview(row.id, body)
+      else if (props.role === 'mentor') await mentorAPI.reassignModelReview(row.id, body)
       else await teacherAPI.reassignModelReview(row.id, body)
     } else if (row.type === 'model') {
       await (props.role === 'mentor' ? mentorAPI.decideModelReview(row.id, action, note) : teacherAPI.decideModelReview(row.id, action, note))
@@ -244,16 +257,16 @@ onBeforeUnmount(() => { revision += 1 })
   >
     <div class="access-review-detail">
       <p class="review-meta">
-        <span>{{ applicantName(subject) || '申请人未知' }} · {{ subject.project.name }}</span>
+        <span>{{ applicantName(subject) || '申请人未知' }}{{ isSelf && subject.type === 'model' ? '（本人，学生身份）' : '' }} · {{ subject.project.name }}</span>
         <StatusBadge :status="reviewStatus(subject)" :label="subject.type === 'model' && subject.status === 'approved' ? '已通过' : undefined" />
       </p>
-      <p v-if="isSelf" class="error" role="status">{{ selfReviewReason }}。<template v-if="subject.type === 'key'">本人 Key 请使用学生身份管理。</template></p>
+      <p v-if="isSelfKey" class="error" role="status">{{ selfReviewReason }}。本人 Key 请使用学生身份管理。</p>
       <p v-if="justApproved" class="success" role="status">Key 已通过审批，学生可以领取。</p>
       <LoadingRegion :initial-loading="loading" variant="form" :rows="3" label="正在读取申请详情">
         <div v-if="readIssue" role="alert">
           <p class="error">{{ readIssue }}</p>
           <button v-if="readUnavailable" type="button" class="button secondary" @click="refreshList">返回并刷新列表</button>
-          <button v-else-if="!isSelf" type="button" class="button secondary" @click="loadDetail">重新读取申请</button>
+          <button v-else-if="!isSelfKey" type="button" class="button secondary" @click="loadDetail">重新读取申请</button>
         </div>
         <template v-else-if="detail">
           <dl class="review-facts">
@@ -265,6 +278,10 @@ onBeforeUnmount(() => { revision += 1 })
             <div><dt>提交时间</dt><dd>{{ fullTime(detail.created_at) }}</dd></div>
             <div v-if="detail.type === 'model' && detail.request_note"><dt>申请说明</dt><dd>{{ detail.request_note }}</dd></div>
             <div v-if="detail.type === 'model' && detail.reviewed_at"><dt>审核时间</dt><dd>{{ fullTime(detail.reviewed_at) }}</dd></div>
+            <div v-if="detail.type === 'model' && detail.reviewed_role">
+              <dt>审批身份</dt>
+              <dd>{{ detail.reviewed_role === 'teacher' ? '学校导师' : detail.reviewed_by === detail.student_id ? '本人以导师身份审批' : '项目导师' }}</dd>
+            </div>
             <div v-if="detail.type === 'model' && detail.decision_note"><dt>审核意见</dt><dd>{{ detail.decision_note }}</dd></div>
             <div v-if="detail.type === 'key' && detail.key_prefix"><dt>Key 前缀</dt><dd>{{ detail.key_prefix }}…</dd></div>
           </dl>
@@ -277,8 +294,10 @@ onBeforeUnmount(() => { revision += 1 })
             </ul>
           </details>
           <p v-if="modelIssue" class="muted" role="status">{{ modelIssue }}</p>
-          <p v-else-if="detail.type === 'model' && detail.needs_reassignment && isPendingReview(detail)" class="muted">原导师的指派已失效，请由学校导师处理。</p>
-          <p v-if="!isSelf && isPendingReview(detail) && !actions.length && !stale && !modelIssue" class="muted">当前没有可执行的审核动作。</p>
+          <p v-else-if="detail.type === 'model' && detail.needs_reassignment && isPendingReview(detail)" class="muted">
+            {{ permits('reassign') ? '原导师的指派已失效，请选择接手导师。' : '原导师的指派已失效，请由学校导师处理。' }}
+          </p>
+          <p v-if="!isSelfKey && isPendingReview(detail) && !actions.length && !stale && !modelIssue" class="muted">当前没有可执行的审核动作。</p>
           <div v-if="contextIssue" role="alert">
             <p class="error">{{ contextIssue }}</p>
             <button v-if="!stale" type="button" class="button secondary" @click="loadDetail">重新读取资料</button>
@@ -294,30 +313,38 @@ onBeforeUnmount(() => { revision += 1 })
             <p v-else class="muted">该学生暂无成员额度。</p>
           </template>
 
-          <form v-if="actions.length && !stale" class="review-form" @submit.prevent="decide(permits('reassign') ? 'reassign' : 'approve')">
+          <form v-if="canDecide" class="review-form" @submit.prevent="decide('approve')">
             <div v-if="hasQuotaInput">
               <label :for="`${fieldId}-approve-quota`">审批后学生月额度（积分）</label>
               <input :id="`${fieldId}-approve-quota`" v-model="quota" inputmode="decimal" :disabled="locked" :aria-invalid="Boolean(quotaIssue)" :aria-describedby="`${fieldId}-quota-help`">
               <small :id="`${fieldId}-quota-help`" :class="quotaIssue ? 'error' : 'muted'">{{ quotaIssue || '留空沿用当前额度。' }}</small>
             </div>
-            <div v-if="permits('reassign') && eligibleMentors.length">
+            <label>{{ role === 'teacher' ? '学校导师审核原因' : '审核意见（驳回时必填）' }}
+              <textarea v-model="comment" maxlength="1000" rows="2" :disabled="locked"></textarea>
+            </label>
+            <div class="actions">
+              <button v-if="permits('reject')" type="button" class="button danger" :disabled="locked" @click="decide('reject')">驳回</button>
+              <button v-if="permits('approve')" type="submit" class="button primary" :disabled="locked || !canApprove()">
+                {{ detail.type === 'key' ? '通过 Key 审批' : isSelf ? '以导师身份批准模型授权' : '批准模型授权' }}
+              </button>
+            </div>
+          </form>
+
+          <form v-if="permits('reassign')" class="review-form review-reassignment" @submit.prevent="decide('reassign')">
+            <template v-if="eligibleMentors.length">
               <label :for="`${fieldId}-mentor`">接手导师</label>
               <select :id="`${fieldId}-mentor`" v-model="selectedMentor" :disabled="locked" required>
                 <option value="">请选择</option>
-                <option v-for="item in eligibleMentors" :key="item.id" :value="item.id">{{ item.name }} · {{ item.email }}</option>
+                <option v-for="item in eligibleMentors" :key="item.id" :value="item.id">
+                  {{ item.name }}{{ item.email ? ` · ${item.email}` : '' }}{{ item.id === actorId ? '（本人，导师身份）' : item.id === studentId ? '（申请人，导师身份）' : '' }}
+                </option>
               </select>
-            </div>
-            <template v-if="!permits('reassign') || eligibleMentors.length">
-              <label>{{ permits('reassign') ? '改派原因' : role === 'teacher' ? '学校导师审核原因' : '审核意见（驳回时必填）' }}
-                <textarea v-model="comment" maxlength="1000" rows="2" :disabled="locked"></textarea>
+              <label>改派原因
+                <textarea v-model="reassignComment" maxlength="1000" rows="2" :disabled="locked"></textarea>
               </label>
-              <div class="actions">
-                <button v-if="permits('reject')" type="button" class="button danger" :disabled="locked" @click="decide('reject')">驳回</button>
-                <button v-if="permits('approve')" type="submit" class="button primary" :disabled="locked || !canApprove()">
-                  {{ detail.type === 'model' ? '批准模型授权' : '通过 Key 审批' }}
-                </button>
-                <button v-if="permits('reassign')" type="submit" class="button primary" :disabled="locked || !selectedMentor">确认改派</button>
-              </div>
+              <button type="submit" class="button primary" :disabled="locked || !selectedMentor">
+                {{ selectedMentor === actorId ? '以导师身份接手' : '确认改派' }}
+              </button>
             </template>
             <p v-else-if="!contextIssue" class="muted">暂无其他可接手的导师。可在项目页指派导师后重试。</p>
           </form>

@@ -1,5 +1,5 @@
 import { get, patch, post } from './client'
-import { accessPageQuery } from './projectAccess'
+import { accessPageQuery, type ReviewReassignment } from './projectAccess'
 import type { ApiKey, Application, CallTurn, KeyReview, MemberQuotaUpdate, ModelReview, Organization, Project, ProjectModelGrant, ProjectUsage } from './types'
 export const mentorAPI = {
   organizations: () => get<Organization[]>('/api/v1/mentor/organizations'),
@@ -22,6 +22,7 @@ export const mentorAPI = {
   modelReview: (id: string) => get<ModelReview>(`/api/v1/mentor/model-reviews/${id}`),
   decideModelReview: (id: string, action: 'approve' | 'reject', comment: string) =>
     post<void>(`/api/v1/mentor/model-reviews/${id}/${action}`, { comment }),
+  reassignModelReview: (id: string, body: ReviewReassignment) => post<void>(`/api/v1/mentor/model-reviews/${id}/reassign`, body),
   projectModelGrants: (project: string, user: string) =>
     get<ProjectModelGrant[]>(`/api/v1/mentor/projects/${project}/members/${user}/model-grants`),
   changeModelGrant: (project: string, user: string, model: string, action: 'grant' | 'revoke', comment: string) =>

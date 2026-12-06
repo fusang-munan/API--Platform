@@ -25,7 +25,12 @@ func (s *Server) studentProjects(c *gin.Context) {
 	if !ok {
 		return
 	}
-	rows, err := s.service.StudentProjects(c.Request.Context(), identity(c).UserID, organizationID)
+	purpose := c.Query("purpose")
+	if purpose != "" && purpose != "model" {
+		writeError(c, domain.NewError(domain.CodeValidation, "purpose 只接受 model"))
+		return
+	}
+	rows, err := s.service.StudentProjects(c.Request.Context(), identity(c).UserID, organizationID, purpose == "model")
 	if err != nil {
 		writeError(c, err)
 		return

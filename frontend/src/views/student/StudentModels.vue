@@ -85,6 +85,7 @@ const canSubmit = computed(() => {
 })
 
 function projectOptionNote(project: StudentApplicationProject) {
+  if (project.apply_blocked_reason === 'STUDENT_PROJECT_ACCESS_INACTIVE') return '先完成该项目的 Key 审批'
   return grantedProjectIDs.value.has(project.id) ? '已允许' : studentProjectBlockNote(project)
 }
 
@@ -103,7 +104,7 @@ async function loadProjects() {
     organizations.value = orgs
     const results = await Promise.allSettled(orgs.map(async organization => ({
       organization,
-      projects: await studentAPI.projects(organization.id, read.signal),
+      projects: await studentAPI.projects(organization.id, read.signal, 'model'),
     })))
     if (read.signal.aborted) return
     for (const result of results) {
@@ -253,7 +254,7 @@ onBeforeUnmount(() => {
       <template v-if="application">
         <p class="apply-model-name">{{ application.model.display_name || application.model.model_id }}</p>
         <template v-if="submitted">
-          <p ref="successNotice" role="status" tabindex="-1">已提交给 {{ submitted.mentor.name }} 审核。</p>
+          <p ref="successNotice" role="status" tabindex="-1">已提交给 {{ submitted.mentor.name }}{{ submitted.mentor.is_self ? '（本人，导师身份）' : '' }} 审核。</p>
           <RouterLink class="button primary" :to="{ name: 'student-api-keys', query: { tab: 'models' } }">查看模型申请</RouterLink>
         </template>
         <template v-else>
@@ -277,7 +278,7 @@ onBeforeUnmount(() => {
               <label>本项目的审核导师
                 <select v-model="mentorID" :disabled="!selectedProject" required>
                   <option value="" disabled>请选择导师</option>
-                  <option v-for="mentor in selectedProject?.mentors" :key="mentor.id" :value="mentor.id">{{ mentor.name }}</option>
+                  <option v-for="mentor in selectedProject?.mentors" :key="mentor.id" :value="mentor.id">{{ mentor.name }}{{ mentor.is_self ? '（本人，导师身份）' : '' }}</option>
                 </select>
               </label>
               <label>申请说明（选填）

@@ -30,17 +30,17 @@ type ProjectModelGrantView struct {
 type projectAccessAudit struct {
 	projectID, studentID, actorID, modelID, subjectID uuid.UUID
 	previousMentorID, mentorID                        uuid.UUID
-	subjectType, action, from, to, reason             string
+	subjectType, action, from, to, reason, actorRole  string
 }
 
 func (a projectAccessAudit) write(ctx context.Context, tx *sql.Tx) error {
 	_, err := tx.ExecContext(ctx, `INSERT INTO project_access_audits
 		(id,project_id,student_id,actor_user_id,model_id,subject_type,subject_id,action,
-		 from_status,to_status,previous_mentor_id,mentor_id,reason)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,''),NULLIF($10,''),$11,$12,NULLIF($13,''))`,
+		 from_status,to_status,previous_mentor_id,mentor_id,reason,actor_role)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,''),NULLIF($10,''),$11,$12,NULLIF($13,''),NULLIF($14,''))`,
 		uuid.Must(uuid.NewV7()), a.projectID, a.studentID, optionalID(a.actorID), optionalID(a.modelID),
 		a.subjectType, optionalID(a.subjectID), a.action, a.from, a.to,
-		optionalID(a.previousMentorID), optionalID(a.mentorID), a.reason)
+		optionalID(a.previousMentorID), optionalID(a.mentorID), a.reason, a.actorRole)
 	return err
 }
 
@@ -173,7 +173,12 @@ func (s *Service) SetProjectModelGrant(ctx context.Context, actorID, studentID, 
 			return domain.NewError(domain.CodeInvalidTransition, "该模型有待审核的申请，请使用审核入口")
 		}
 	}
-	event := projectAccessAudit{projectID: projectID, studentID: studentID, actorID: actorID, modelID: modelID, reason: reason}
+	actorRole := "mentor"
+	if asTeacher {
+		actorRole = "teacher"
+	}
+	event := projectAccessAudit{projectID: projectID, studentID: studentID, actorID: actorID,
+		modelID: modelID, reason: reason, actorRole: actorRole}
 	if err := writeModelGrant(ctx, tx, event, grant); err != nil {
 		return err
 	}
