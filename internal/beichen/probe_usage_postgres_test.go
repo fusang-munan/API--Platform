@@ -283,7 +283,7 @@ func TestProbeRetryDeadlineSurvivesObservationWriteFailurePostgres(t *testing.T)
 	var status int
 	var code string
 	var retryAt, checkedAt time.Time
-	if err := db.QueryRowContext(ctx, `SELECT status_code,error_code,retry_at,checked_at FROM beichen_probe_usage WHERE job_id=$1`, job.id).
+	if err := db.QueryRowContext(ctx, `SELECT status_code,error_code,retry_at,COALESCE(dispatched_at,checked_at) FROM beichen_probe_usage WHERE job_id=$1`, job.id).
 		Scan(&status, &code, &retryAt, &checkedAt); err != nil || status != http.StatusBadGateway || code != "upstream_error" ||
 		retryAt.Before(started.Add(14*time.Minute+59*time.Second)) || retryAt.After(time.Now().Add(15*time.Minute)) {
 		t.Fatalf("attempt or retry deadline was lost after failing to write the observation: %d %q %s %v", status, code, retryAt, err)
@@ -298,13 +298,10 @@ func TestProbeRetryDeadlineSurvivesObservationWriteFailurePostgres(t *testing.T)
 	view, err = s.LatestProbes(ctx, provider)
 	if err != nil || calls.Load() != 1 || len(view.Results) != 1 || view.Results[0].StatusCode != status ||
 		view.Run.NextAttempt == nil || !view.Run.NextAttempt.Equal(retryAt) || view.Run.Budget.Used != 1 {
-		t.Fatalf("manual refresh should reconstruct the wait without another dispatch: %+v, %v, calls=%d", view, err, calls.Load())
+		t.Fatalf("manual refresh must recover the real observation without another dispatch: %+v, %v, calls=%d", view, err, calls.Load())
 	}
-	var detail struct {
-		Deferred bool `json:"deferred"`
-	}
-	if err := json.Unmarshal(view.Results[0].Detail, &detail); err != nil || detail.Deferred || !view.Results[0].CheckedAt.Equal(checkedAt) {
-		t.Fatalf("recovery should use the original dispatch time: %+v, %v", view.Results[0], err)
+	if !view.Results[0].CheckedAt.Equal(checkedAt) {
+		t.Fatalf("recovery should keep the original dispatch time: %+v", view.Results[0])
 	}
 }
 
@@ -396,7 +393,7 @@ func TestProbeObservationWriteFailureWithoutCooldownResumesPostgres(t *testing.T
 			view, err, calls)
 	}
 	var attemptedAt time.Time
-	if err := db.QueryRowContext(ctx, `SELECT checked_at FROM beichen_probe_usage WHERE job_id=$1 AND model=$2`,
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE(dispatched_at,checked_at) FROM beichen_probe_usage WHERE job_id=$1 AND model=$2`,
 		job.id, failed).Scan(&attemptedAt); err != nil {
 		t.Fatal(err)
 	}
@@ -607,7 +604,7 @@ WHERE provider_id=$1`, provider)
 		view, err = s.LatestProbes(ctx, provider)
 		if err != nil || view.Run.State != "completed" || view.Run.Budget.Used != wantUsed ||
 			len(view.Results) != 2 || !readAllowed() {
-			t.Fatalf("a restored single-route result must leave its Key group ready: %+v, %v", view, err)
+			t.Fatalf("a restored route denial must leave its Key group ready: %+v, %v", view, err)
 		}
 	}
 	verifyRecovery(2)

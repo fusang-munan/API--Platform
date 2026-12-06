@@ -345,7 +345,7 @@ describe('北辰模型管理', () => {
     expect(wrapper.get('[data-model="lab/crossed"]').find('[data-testid="student-reference"]').exists()).toBe(false)
     expect(reason('higher')).toContain('仅特定档位有价')
     expect(wrapper.get('[data-model="lab/higher"] [data-testid="student-reference"]').text()).toMatch(/500[\s,]?000/)
-    expect(reason('stale')).toContain('探活结果已过期')
+    expect(reason('stale')).toContain('探活时间待核对')
     expect(reason('blocked')).toContain('Key 分组受限')
     expect(reason('maintenance')).toBe('探活结果待确认')
     expect(reason('unpublished')).toBe('未发布')
@@ -1821,6 +1821,31 @@ describe('北辰模型管理', () => {
     const row = wrapper.get('[data-model="lab/diagnostic"]')
     expect(row.get('.model-probe .status-pill').text()).toBe(label)
     expect(row.get('[aria-label="实际绑定线路"] li').text()).toContain(label)
+  })
+
+  it('宽限线路仍显示可用并同时展示最近一次真实失败', async () => {
+    const model = 'lab/probe-grace'
+    const route = boundRoute(model, 'G3', 10, {
+      probe_state: 'passed',
+      probe_grace: true,
+      probe: {
+        checked_at: '2026-12-06T00:10:00Z',
+        last_passed_at: '2026-12-03T00:00:00Z',
+        status_code: 401,
+        error_code: 'credential_invalid',
+      },
+    })
+    api.beichenOverview.mockResolvedValue(overview([{ model, active: true, catalog: {
+      probe_state: 'passed', bound_routes: [route], route_availability: responsesAvailable,
+    } }]))
+    const wrapper = view()
+    await flushPromises()
+    const row = wrapper.get('[data-model="lab/probe-grace"]')
+    expect(row.get('.model-probe .status-pill').text()).toBe('可用 · 最近一次失败，宽限中')
+    expect(row.get('[data-testid="probe-grace-note"]').text()).toContain('12/06 08:10')
+    expect(row.get('[data-testid="probe-grace-note"]').text()).toContain('HTTP 401')
+    expect(row.get('[aria-label="实际绑定线路"] li').text()).toContain('可用 · 最近一次失败，宽限中')
+    expect(row.get('[data-testid="route-probe-grace"]').text()).toContain('HTTP 401')
   })
 
   it('通过的线路缺报价且另一条线路探活失败时，组内原因取失败线路', async () => {

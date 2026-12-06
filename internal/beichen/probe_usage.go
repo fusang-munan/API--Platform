@@ -31,7 +31,9 @@ func (s *Service) reserveProbeAttempts(ctx context.Context, job probeJob, target
 	}
 	var now time.Time
 	var used int
-	if err := tx.QueryRowContext(ctx, "SELECT statement_timestamp(), count(*) FROM beichen_probe_usage WHERE job_id = $1", job.id).Scan(&now, &used); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT statement_timestamp(), count(*) FROM beichen_probe_usage
+WHERE job_id = $1 AND NOT (dispatched_at IS NULL AND status_code IS NULL AND error_code='credential_unreadable')`,
+		job.id).Scan(&now, &used); err != nil {
 		return nil, err
 	}
 	budget, err := readProbeBudget(ctx, tx, now)
@@ -121,13 +123,18 @@ func (s *Service) saveProbeAttempt(ctx context.Context, id uuid.UUID, result *pr
 	if !result.retryAt.IsZero() {
 		retryAt = &result.retryAt
 	}
+	var dispatchedAt *time.Time
+	if !result.dispatchedAt.IsZero() {
+		dispatchedAt = &result.dispatchedAt
+	}
+	terminal := result.observed || result.errorCode == "credential_unreadable"
 	return s.db.QueryRowContext(ctx, `
 UPDATE beichen_probe_usage SET status_code=NULLIF($2::integer,0), error_code=NULLIF($3,''),
   input_tokens=$4, output_tokens=$5, cache_read_tokens=$6, cache_write_tokens=$7,
-  raw_usage=$8::jsonb,retry_at=$9,upstream_request_id=NULLIF($13,''),
+  raw_usage=$8::jsonb,retry_at=$9,upstream_request_id=NULLIF($13,''),dispatched_at=$14,
   terminal_result=CASE WHEN $10::boolean THEN jsonb_build_object('error_code',$11::text,'duration_ms',$12::bigint) END
-WHERE id=$1 RETURNING checked_at`, id, result.statusCode, usageError, input, output, cacheRead, cacheWrite, evidence, retryAt,
-		result.observed, result.errorCode, result.durationMS, result.upstreamRequestID).Scan(&result.checkedAt)
+WHERE id=$1 RETURNING COALESCE(dispatched_at,checked_at)`, id, result.statusCode, usageError, input, output, cacheRead, cacheWrite, evidence, retryAt,
+		terminal, result.errorCode, result.durationMS, result.upstreamRequestID, dispatchedAt).Scan(&result.checkedAt)
 }
 
 func (s *Service) terminalProbeResults(ctx context.Context, job probeJob) ([]probeObservation, error) {
@@ -141,11 +148,11 @@ WITH attempts AS (
   JOIN provider_credentials c ON c.id=a.credential_id AND c.provider_id=a.provider_id
     AND c.updated_at=a.credential_revision AND c.status='active'
   JOIN providers p ON p.id=a.provider_id AND p.status='active' AND `+beichenProvider+`
-  WHERE a.provider_id=$1 AND a.checked_at>=$2 AND a.job_id IS NOT NULL
-  ORDER BY a.credential_id,a.model,a.protocol,a.checked_at DESC,a.id DESC
+  WHERE a.provider_id=$1 AND COALESCE(a.dispatched_at,a.checked_at)>=$2 AND a.job_id IS NOT NULL
+  ORDER BY a.credential_id,a.model,a.protocol,COALESCE(a.dispatched_at,a.checked_at) DESC,a.id DESC
 )
 SELECT a.credential_id,a.credential_revision,a.evidence_since,a.group_id,a.model,a.protocol,
-       COALESCE(a.status_code,0),a.checked_at,a.retry_at,a.terminal_result
+       COALESCE(a.status_code,0),COALESCE(a.dispatched_at,a.checked_at),a.retry_at,a.terminal_result
 FROM attempts a
 JOIN provider_model_catalog m ON m.provider_id=a.provider_id AND m.credential_id=a.credential_id
   AND m.model_id=a.model::citext AND m.model_id::text=a.model AND m.status='active'
@@ -156,7 +163,8 @@ WHERE m.catalog_source IN `+catalog.BeichenKeyCatalogSourcesSQL+`
   AND m.last_seen_at>=e.evidence_since AND COALESCE(e.website_key_enabled,true) AND `+catalog.BeichenCatalogAuthReadySQL+`
   AND (cardinality(m.supported_protocols)=0 OR a.protocol=ANY(m.supported_protocols))
   AND a.evidence_since=e.evidence_since AND a.group_id IS NOT DISTINCT FROM e.group_id
-  AND a.checked_at>=a.evidence_since AND (r.checked_at IS NULL OR r.checked_at<a.checked_at)
+  AND COALESCE(a.dispatched_at,a.checked_at)>=a.evidence_since
+  AND (r.checked_at IS NULL OR r.checked_at<COALESCE(a.dispatched_at,a.checked_at))
   AND jsonb_typeof(a.terminal_result->'error_code')='string'
 ORDER BY a.credential_id,a.model,a.protocol`, job.provider, job.startedAt)
 	if err != nil {
@@ -185,6 +193,7 @@ ORDER BY a.credential_id,a.model,a.protocol`, job.provider, job.startedAt)
 		}
 		result.errorCode, result.durationMS = verdict.ErrorCode, verdict.DurationMS
 		result.retryAt = retryAt.Time
+		result.observed = true
 		result.recovered = true
 		results = append(results, result)
 	}

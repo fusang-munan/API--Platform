@@ -16,7 +16,7 @@ import (
 )
 
 const probeEvidenceSQL = `jsonb_build_object('checked_at',r.checked_at,
- 'last_passed_at',CASE WHEN ` + beichenCurrentLastPassSQL + ` THEN r.last_passed_at END,
+ 'last_passed_at',` + BeichenVerifiedLastPassSQL + `,
  'status_code',r.status_code,'error_code',r.error_code)`
 
 const publishedBeichenProviderSQL = `lower(btrim(p.base_url)) IN

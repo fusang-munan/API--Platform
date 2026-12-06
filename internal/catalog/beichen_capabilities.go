@@ -228,6 +228,25 @@ const BeichenCurrentProbeSQL = `(r.checked_at>=e.evidence_since AND (e.evidence_
 const beichenCurrentLastPassSQL = `(r.last_passed_at BETWEEN e.evidence_since AND statement_timestamp() AND (e.evidence_since=e.revision OR
  COALESCE((` + beichenProbeAttemptSQL + `r.last_passed_at ORDER BY a.checked_at DESC LIMIT 1),r.last_passed_at)>=e.evidence_since))`
 
+// A definitive failure in older releases could clear last_passed_at from the
+// latest snapshot. The terminal success in the attempt ledger remains the
+// durable evidence for the same Key revision and group boundary.
+const beichenAttemptLastPassSQL = `(
+ SELECT max(COALESCE(a.dispatched_at,a.checked_at))
+ FROM beichen_probe_usage a
+ WHERE a.provider_id=r.provider_id AND a.credential_id=r.credential_id
+   AND a.model=r.model AND a.protocol=r.protocol
+   AND a.credential_revision=e.revision AND a.evidence_since=e.evidence_since
+   AND a.group_id IS NOT DISTINCT FROM e.group_id AND a.job_id IS NOT NULL
+   AND COALESCE(a.dispatched_at,a.checked_at)>=e.evidence_since
+   AND a.status_code BETWEEN 200 AND 299
+   AND ((a.terminal_result IS NOT NULL AND COALESCE(a.terminal_result->>'error_code','')='')
+     OR (a.terminal_result IS NULL AND a.error_code IS NULL))
+)`
+
+const BeichenVerifiedLastPassSQL = `COALESCE(CASE WHEN ` + beichenCurrentLastPassSQL +
+	` THEN r.last_passed_at END,` + beichenAttemptLastPassSQL + `)`
+
 const beichenPanelQuoteIdentitySQL = `(COALESCE(snap.credential_ciphertext_sha256=sha256(c.credential_ciphertext),snap.credential_revision=c.updated_at)
  AND (e.group_id IS NULL OR snap.group_id=e.group_id)
  AND (e.evidence_since=e.revision OR snap.effective_at>=e.evidence_since))`
@@ -366,7 +385,7 @@ CROSS JOIN LATERAL beichen_price_at(c.id,k.model_id::text,statement_timestamp())
 LEFT JOIN beichen_price_versions version ON version.id=price.upstream_version
 CROSS JOIN LATERAL (
  SELECT COALESCE(jsonb_object_agg(r.protocol,jsonb_build_object('checked_at',r.checked_at,
-   'last_passed_at',CASE WHEN ` + beichenCurrentLastPassSQL + ` THEN r.last_passed_at END,
+   'last_passed_at',` + BeichenVerifiedLastPassSQL + `,
    'status_code',r.status_code,'error_code',COALESCE(r.detail->>'failure_code',r.error_code),
    'probe_blocked',` + BeichenProbeBlocksRouteSQL + `) ORDER BY r.checked_at,r.model DESC),'{}'::jsonb) AS observations
  FROM upstream_probes r
@@ -750,6 +769,7 @@ func (p beichenCapabilityProbe) capability(protocol, model string, ready bool) P
 		_, option.blockReason = availabilityProbeFailure(*p.ProbeEvidence)
 	case !p.Blocked && beichenPriorPass(p.ProbeEvidence):
 		option.ProbeState = probePassed
+		option.ProbeGrace = true
 	}
 	return option
 }

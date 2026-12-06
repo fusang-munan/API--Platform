@@ -584,13 +584,13 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 `website_directory.groups` 按平台和分组返回 `observed_at` 与 `retained`。`retained=true` 表示整组或组内部分型号沿用以前的快照。`incomplete` 表示该片段本轮未完整解析。`website_directory.last_run.failures` 记录待核验的平台及其连续确认轮数，也会单独记录报价错误。覆盖待核验时 `expected_model_count` 纳入前一次保存的覆盖规模，已确认下线的平台退出快照。抓取所用的数据库网页登录或版本交付会话在保存前更换时，`failures` 出现 `path=session`，已保存的目录标记为 `stale`，展示上次成功时间。`kind=catalog` 的 `last_error` 会说明目录缩水的确认进度或模型分页失败的页码。对 Key 日用量，`kind=key_usage` 的 `last_error` 及 Key 用量错误可列出失败账日、页码和沿用快照的采集时间。
 
-探活 POST 返回任务对象，GET 返回 `{run, results}`。概览中的 `probe_run` 使用相同任务对象。任务对象含 `state`（`idle`、`queued`、`running`、`completed` 或 `failed`）、`started_at`、`finished_at` 和 `error_code`。同一供应商在排队或执行时收到重复 POST 会合并。没有启用且已同步目录的 Key 时 POST 返回 400，供应商不存在或并非北辰时返回 404。未登录返回 401，角色不符返回 403。两个接口均返回 `Cache-Control: private, no-store`。
+探活 POST 返回任务对象，GET 返回 `{run, results}`。概览中的 `probe_run` 使用相同任务对象。任务对象含 `state`（`idle`、`queued`、`running`、`completed` 或 `failed`）、`started_at`、`finished_at`、`error_code` 和可空 `local_failures`。`local_failures[]` 以 `credential_id`、`model`、`protocol`、`error_code`、`detected_at` 单独列出无法在本地派发的线路，例如 Key 无法解密；这些本地诊断不占派发预算，也不更新最近上游探活时间。同一供应商在排队或执行时收到重复 POST 会合并。没有启用且已同步目录的 Key 时 POST 返回 400，供应商不存在或并非北辰时返回 404。未登录返回 401，角色不符返回 403。两个接口均返回 `Cache-Control: private, no-store`。
 
 `budget_exhausted` 表示仍有探活待派发且当日预算用尽，`next_attempt` 为北京时间零点。`sweep_limit_reached` 表示达到当批 32 次且还有可派发线路，返回 `state=queued` 和 `next_attempt`，后台通常约 5 秒后续跑。`retry_after` 表示剩余 Key、型号和协议组合须遵守上游截止时间，适用于带有效未来截止时间的 HTTP 402、408、429 或 5xx。日预算和上游等待返回 `state=failed` 与下次尝试时间。手动提交可提前排队，日预算和各线路上游截止时间仍生效。
 
 写入故障导致本轮待续跑时，`error_code` 为 `incomplete`，`next_attempt` 通常约 5 秒后。已成功保存的线路可在 `results` 中查看。原 Key 和分组证据仍匹配的终态按原始派发时间 `checked_at` 补写。补写沿用原尝试的预算记录，分组证据变化的线路重新探活。
 
-`results` 按 `checked_at` 倒序，每个当前组合只保留最新结果。每项包括 `provider_id`、`credential_id`、`model`、`protocol`、`status_code`、`error_code`、`duration_ms`、`checked_at` 和 `detail`。尚未收到 HTTP 状态时 `status_code=0`，通过时 `error_code=null`。HTTP 402 的探活错误为 `payment_required`。`detail` 提供探活载荷限制、适用的失败分类和 `retry_at`。等待期间维持真实观测的 `checked_at`。历史结果可能仍包含 `deferred: true`，本地凭据读取失败用 `local: true` 标记。`last_passed_at` 可在失败结果中返回，取当前 Key 与分组下最近的通过。上游对账标识只写尝试表。
+`results` 按 `checked_at` 倒序，每个当前组合只保留最新结果。每项包括 `provider_id`、`credential_id`、`model`、`protocol`、`status_code`、`error_code`、`duration_ms`、`checked_at` 和 `detail`。尚未收到 HTTP 状态时 `status_code=0`，通过时 `error_code=null`。HTTP 402 的探活错误为 `payment_required`。`detail` 提供探活载荷限制、适用的失败分类和 `retry_at`。等待期间维持真实观测的 `checked_at`。历史结果可能仍包含 `deferred: true`，本地凭据读取失败用 `local: true` 标记。`last_passed_at` 可在失败结果中返回，取当前 Key 与分组下最近的通过，并可从尝试历史的成功终态回退。网关明确拒绝后的失败复测保留拒绝标记，只有真实通过可以清除。上游对账标识只写尝试表。
 
 维护用的 `beichen/access/{credential_id}` 可读该凭据的同步状态、分组与北辰 Key 数字 ID。学校自动部署通过官网普通账号建立这些关联。旧版专用读取凭据的接口保留兼容。
 
@@ -655,7 +655,7 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 ### 7.1 北辰批量启用与按模型定价
 
-概览的 `bound_routes[].dispatch_ready` 表示该已发布线路具备派发资格，包含报价与探活判断。已验证通过的线路在连续三个完整北京时间自然日都观察到失败且没有通过之前，仍可凭当前通过证据维持可用。排队、冷却、日预算和缺测不会生成失败日。`bound_routes[].probe` 与探活 GET 保留最近观测，稳定报价诊断的 `probe_state` 描述派发所凭的验证状态，`probe_checked_at` 为最近观测时间。停用、目录级认证或分组权限限制及报价要求仍独立生效。学生真实调用触发的明确网关拒绝继续保护对应线路。
+概览的 `bound_routes[].dispatch_ready` 表示该已发布线路具备派发资格，包含报价与探活判断。已验证通过的线路在连续三个完整北京时间自然日都观察到失败且没有通过之前，仍可凭任一当前证据边界内的真实通过维持可用。排队、冷却、日预算和缺测不会生成失败日。`bound_routes[].probe` 与探活 GET 保留最近观测，稳定报价诊断的 `probe_state` 描述派发所凭的验证状态，`probe_checked_at` 为最近观测时间。宽限线路返回 `probe_state=passed`、`probe_grace=true`，同时保留最新失败的 `probe.checked_at`、状态和原因；教师页显示“可用 · 最近一次失败，宽限中”并列出失败时间与原因。停用、目录级认证或分组权限限制及报价要求仍独立生效。学生真实调用触发的明确网关拒绝继续保护对应线路，失败复测不会解除。
 
 新版批量启用可附加 `upstream_models`（校内 UUID 对应预览所选上游名称的映射）。每项在自己的事务中按确认行重新校验，缺价、目录失效或写入失败单独返回。已有发布也要通过报价校验后才返回 `already_active`。重建预览的 `skipped` 记录缺价或候选不唯一的线路，被跳过的线路保留原绑定。
 

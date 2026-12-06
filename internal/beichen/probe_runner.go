@@ -92,6 +92,7 @@ type probeObservation struct {
 	durationMS        int64
 	checkedAt         time.Time
 	retryAt           time.Time
+	dispatchedAt      time.Time
 	upstreamRequestID string
 	observed          bool
 	recovered         bool
@@ -249,7 +250,7 @@ func (s *Service) executeProbeJob(ctx context.Context, job probeJob) (string, er
 			rememberDelay(target.retryAt)
 			return true
 		case target.client == nil:
-			localResults = append(localResults, probeObservation{target: target, errorCode: "credential_unreadable"})
+			localResults = append(localResults, probeObservation{target: target, errorCode: "credential_unreadable", checkedAt: now})
 			return true
 		default:
 			return false
@@ -537,6 +538,7 @@ func observeTarget(ctx context.Context, target probeTarget) probeObservation {
 	}
 	result.usage = step.Usage
 	result.retryAt = capture.retryAt
+	result.dispatchedAt = capture.dispatchedAt
 	result.upstreamRequestID = capture.upstreamRequestID
 	result.statusCode, result.durationMS = step.HTTPStatus, step.DurationMS
 	result.errorCode = classifiedProbeFailure(step.HTTPStatus, step.FailureCode)
@@ -554,12 +556,16 @@ type probeResponseCapture struct {
 	transport         http.RoundTripper
 	groupDenied       bool
 	dispatched        bool
+	dispatchedAt      time.Time
 	retryAt           time.Time
 	upstreamRequestID string
 }
 
 func (c *probeResponseCapture) RoundTrip(req *http.Request) (*http.Response, error) {
 	c.dispatched = req.Context().Err() == nil
+	if c.dispatched {
+		c.dispatchedAt = time.Now()
+	}
 	resp, err := c.transport.RoundTrip(req)
 	if err != nil || resp == nil || req.URL.Scheme != "https" || req.URL.Host != "api.beichenapi.com" {
 		return resp, err
@@ -621,14 +627,47 @@ func (s *Service) saveProbeBatch(ctx context.Context, job probeJob, observations
 			failures = append(failures, err)
 			break
 		}
-		if err := s.saveProbeResult(ctx, job, result); err != nil {
+		var err error
+		if !result.observed && result.errorCode == "credential_unreadable" {
+			err = s.saveProbeLocalFailure(ctx, job, result)
+		} else {
+			err = s.saveProbeResult(ctx, job, result)
+		}
+		if err != nil {
 			failures = append(failures, err)
 		}
 	}
 	return errors.Join(failures...)
 }
 
+// A local Key read failure is a durable diagnostic, not an upstream
+// observation. It does not consume the shared dispatch budget or move the
+// last real probe timestamp.
+func (s *Service) saveProbeLocalFailure(ctx context.Context, job probeJob, result probeObservation) error {
+	ctx, cancel := context.WithTimeout(ctx, probeDBTimeout)
+	defer cancel()
+	checkedAt := result.checkedAt
+	if checkedAt.IsZero() {
+		checkedAt = time.Now()
+	}
+	var evidence any
+	if !result.target.evidenceAt.IsZero() {
+		evidence = result.target.evidenceAt
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO beichen_probe_usage(id,provider_id,credential_id,model,protocol,job_id,checked_at,
+  status_code,error_code,terminal_result,credential_revision,evidence_since,group_id)
+VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,NULL,'credential_unreadable',
+  jsonb_build_object('error_code','credential_unreadable','duration_ms',0),$7,$8,$9)`,
+		job.provider, result.target.credential, result.target.model, result.target.protocol, job.id,
+		checkedAt, result.target.revision, evidence, result.target.groupID)
+	return err
+}
+
 func (s *Service) saveProbeResult(ctx context.Context, job probeJob, result probeObservation) error {
+	if !result.observed {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, probeDBTimeout)
 	defer cancel()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -709,7 +748,11 @@ WITH saved AS (
   WHERE m.provider_id = $1 AND m.credential_id = $2 AND m.model_id = $3::citext
     AND m.model_id::text = $3::text AND m.status = 'active' AND m.catalog_source IN `+catalog.BeichenKeyCatalogSourcesSQL+`
   ON CONFLICT (provider_id, credential_id, model, protocol) DO UPDATE SET status_code = EXCLUDED.status_code,
-    error_code = EXCLUDED.error_code, duration_ms = EXCLUDED.duration_ms, checked_at = EXCLUDED.checked_at, detail = EXCLUDED.detail,
+    error_code = EXCLUDED.error_code, duration_ms = EXCLUDED.duration_ms, checked_at = EXCLUDED.checked_at,
+    detail = CASE WHEN NULLIF($6,'') IS NULL AND $5 BETWEEN 200 AND 299 THEN EXCLUDED.detail
+      ELSE EXCLUDED.detail || jsonb_strip_nulls(jsonb_build_object('gateway_rejected',
+        CASE WHEN upstream_probes.checked_at>=$9::timestamptz
+          AND upstream_probes.detail->'gateway_rejected'='true'::jsonb THEN true END)) END,
     last_passed_at = GREATEST(EXCLUDED.last_passed_at,
       CASE WHEN upstream_probes.last_passed_at BETWEEN $9::timestamptz AND EXCLUDED.checked_at THEN upstream_probes.last_passed_at
            WHEN upstream_probes.checked_at >= $9::timestamptz AND upstream_probes.error_code IS NULL

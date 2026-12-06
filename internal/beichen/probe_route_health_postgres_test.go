@@ -1,6 +1,7 @@
 package beichen
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,27 @@ import (
 	entmodel "github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/model"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
 )
+
+func probeRouteFixturePostgres(t *testing.T, model string) (context.Context, *sql.DB, *Service, uuid.UUID, uuid.UUID, uuid.UUID) {
+	t.Helper()
+	ctx, db, s, provider := probeRetryWorkerPostgres(t, []string{model})
+	var key uuid.UUID
+	if err := db.QueryRowContext(ctx, `SELECT credential_id FROM provider_model_catalog
+WHERE provider_id=$1 AND model_id=$2::citext`, provider, model).Scan(&key); err != nil {
+		t.Fatal(err)
+	}
+	school, binding := uuid.New(), uuid.New()
+	execCatalogTestSQL(t, ctx, db, `
+INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
+VALUES($1,$2::text,$2::text,'active',1000,now(),now())`, school, model)
+	execCatalogTestSQL(t, ctx, db, `
+INSERT INTO model_bindings(id,model_id,provider_id,credential_id,upstream_model_name,adapter,priority,created_at,updated_at)
+VALUES($1,$2,$3,$4,$5,'openai_compatible',1,now(),now())`, binding, school, provider, key, model)
+	execCatalogTestSQL(t, ctx, db, `
+INSERT INTO beichen_price_versions(credential_id,model,track,basis,source,actor_id,input_rate,output_rate)
+SELECT $1,$2,'school','manual','teacher',id,1000000,1000000 FROM users WHERE email='actions@example.test'`, key, model)
+	return ctx, db, s, provider, key, school
+}
 
 func TestManualProbeContinuesWithoutCooldownPostgres(t *testing.T) {
 	models := make([]string, probeSweepLimit+1)
@@ -76,6 +98,18 @@ SELECT credential_id, updated_at, upstream_key_id, 17 FROM beichen_receipt_activ
 	if err != nil || view.Run.State != "completed" || view.Run.Budget.Used != len(models) ||
 		len(view.Results) != len(models) || calls[models[len(models)-1]] != 1 {
 		t.Fatalf("unvisited route did not dispatch and save its result: %+v, %v, calls=%v", view.Run, err, calls)
+	}
+	returned := make(map[string]bool, len(view.Results))
+	for _, result := range view.Results {
+		returned[result.Model] = true
+		if calls[result.Model] == 0 {
+			t.Fatalf("reported model %s was never dispatched: calls=%v", result.Model, calls)
+		}
+	}
+	for _, model := range models {
+		if !returned[model] {
+			t.Fatalf("completed sweep omitted expected model %s: %+v", model, returned)
+		}
 	}
 	var requestID, ambiguous sql.NullString
 	var keyID, userID int64
@@ -205,4 +239,184 @@ VALUES(gen_random_uuid(),$1,$2,$3,$4,gen_random_uuid(),$5,$6,$6,$7,$8,$9,$10::js
 		t.Fatalf("manual pass should refresh the observed timestamp and restore normal operation: %+v, %v", view, err)
 	}
 	check(true)
+}
+
+func TestGatewayRejectionSurvivesFailedProbeUntilVerifiedPassPostgres(t *testing.T) {
+	const model = "fixture-gateway-rejection"
+	ctx, db, s, provider, key, school := probeRouteFixturePostgres(t, model)
+	status := http.StatusOK
+	s.client.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
+		if status == http.StatusOK {
+			return scanResponse(status, `{"choices":[]}`), nil
+		}
+		return scanResponse(status, `{"error":{"type":"fixture"}}`), nil
+	})
+	run := func() {
+		t.Helper()
+		job := queueProbeRetryTestJob(t, ctx, s, provider)
+		s.runProbeJob(ctx, job)
+	}
+	// The model routes map is keyed by binding ID; search the sole result.
+	check := func(want bool) {
+		t.Helper()
+		client := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+		routes, err := catalog.LoadModelRoutes(ctx, client, []uuid.UUID{school}, s.crypto)
+		if err != nil || len(routes) != 1 {
+			t.Fatalf("load route: %+v %v", routes, err)
+		}
+		for _, route := range routes {
+			if (route.DispatchCredential() != "") != want {
+				t.Fatalf("dispatch allowed=%t want=%t", route.DispatchCredential() != "", want)
+			}
+		}
+	}
+	run()
+	check(true)
+	execCatalogTestSQL(t, ctx, db, `
+UPDATE upstream_probes SET status_code=401,error_code='http_error',duration_ms=1,
+  checked_at=clock_timestamp(),detail=jsonb_build_object('failure_code','credential_invalid','gateway_rejected',true)
+WHERE provider_id=$1 AND credential_id=$2 AND model=$3 AND protocol='openai_compatible'`, provider, key, model)
+	var priorPass time.Time
+	if err := db.QueryRowContext(ctx, `SELECT last_passed_at FROM upstream_probes
+WHERE provider_id=$1 AND credential_id=$2 AND model=$3 AND protocol='openai_compatible'`, provider, key, model).Scan(&priorPass); err != nil || priorPass.IsZero() {
+		t.Fatalf("fixture requires a real prior pass: %s %v", priorPass, err)
+	}
+	check(false)
+	status = http.StatusUnauthorized
+	run()
+	check(false)
+	var marker bool
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE(detail->'gateway_rejected'='true'::jsonb,false)
+FROM upstream_probes WHERE provider_id=$1 AND credential_id=$2 AND model=$3 AND protocol='openai_compatible'`,
+		provider, key, model).Scan(&marker); err != nil || !marker {
+		t.Fatalf("failed retest cleared the gateway rejection marker: %t %v", marker, err)
+	}
+	status = http.StatusOK
+	run()
+	check(true)
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE(detail->'gateway_rejected'='true'::jsonb,false)
+FROM upstream_probes WHERE provider_id=$1 AND credential_id=$2 AND model=$3 AND protocol='openai_compatible'`,
+		provider, key, model).Scan(&marker); err != nil || marker {
+		t.Fatalf("verified pass must clear the gateway rejection marker: %t %v", marker, err)
+	}
+}
+
+func TestUpgradeUsesAttemptSuccessAfterSnapshotPassWasClearedPostgres(t *testing.T) {
+	const model = "fixture-upgrade-pass"
+	ctx, db, s, provider, key, school := probeRouteFixturePostgres(t, model)
+	now := time.Now().In(beijing)
+	passAt := now.AddDate(0, 0, -12)
+	revision := passAt
+	failureAt := now.Add(-time.Hour)
+	execCatalogTestSQL(t, ctx, db, "UPDATE provider_credentials SET updated_at=$2 WHERE id=$1", key, revision)
+	execCatalogTestSQL(t, ctx, db, "UPDATE provider_model_catalog SET last_seen_at=clock_timestamp() WHERE credential_id=$1", key)
+	execCatalogTestSQL(t, ctx, db, `
+INSERT INTO beichen_probe_usage(id,provider_id,credential_id,model,protocol,job_id,checked_at,dispatched_at,
+  status_code,error_code,terminal_result,credential_revision,evidence_since)
+VALUES(gen_random_uuid(),$1,$2,$3,'openai_compatible',gen_random_uuid(),$4,$4,200,NULL,
+  '{"error_code":"","duration_ms":1}'::jsonb,$5,$5)`, provider, key, model, passAt, revision)
+	execCatalogTestSQL(t, ctx, db, `
+INSERT INTO beichen_probe_usage(id,provider_id,credential_id,model,protocol,job_id,checked_at,dispatched_at,
+  status_code,error_code,terminal_result,credential_revision,evidence_since)
+VALUES(gen_random_uuid(),$1,$2,$3,'openai_compatible',gen_random_uuid(),$4,$4,503,'upstream_error',
+  '{"error_code":"upstream_error","duration_ms":1}'::jsonb,$5,$5)`, provider, key, model, failureAt, revision)
+	execCatalogTestSQL(t, ctx, db, `
+INSERT INTO upstream_probes(provider_id,credential_id,model,protocol,status_code,error_code,duration_ms,checked_at)
+VALUES($1,$2,$3,'openai_compatible',404,'http_error',1,$4)`, provider, key, model, failureAt)
+
+	client := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	routes, err := catalog.LoadModelRoutes(ctx, client, []uuid.UUID{school}, s.crypto)
+	if err != nil || len(routes) != 1 {
+		t.Fatalf("load upgrade route: %+v %v", routes, err)
+	}
+	for _, route := range routes {
+		if route.DispatchCredential() == "" {
+			t.Fatal("one recent failure must not hide a durable success from the attempt ledger")
+		}
+	}
+	view, err := catalog.ReadBeichenCapabilities(ctx, db, provider, s.crypto)
+	if err != nil || len(view.Capabilities) != 1 || len(view.Capabilities[0].Bindings) != 1 {
+		t.Fatalf("capabilities: %+v %v", view, err)
+	}
+	binding := view.Capabilities[0].Bindings[0]
+	if binding.ProbeState != "passed" || !binding.ProbeGrace || binding.Probe == nil ||
+		binding.Probe.StatusCode != 404 {
+		t.Fatalf("upgrade evidence should be available with the latest real failure visible: %+v", binding)
+	}
+}
+
+func TestProbeFailureDaysUseActualDispatchAcrossMidnightPostgres(t *testing.T) {
+	const model = "fixture-midnight-probe"
+	ctx, db, _, provider, key, _ := probeRouteFixturePostgres(t, model)
+	midnight := time.Date(2026, 11, 1, 0, 0, 0, 0, beijing)
+	day := func(offset int, clock string) time.Time {
+		t.Helper()
+		parsed, err := time.ParseInLocation("15:04:05", clock, beijing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return time.Date(midnight.Year(), midnight.Month(), midnight.Day()+offset,
+			parsed.Hour(), parsed.Minute(), parsed.Second(), 0, beijing)
+	}
+	revision := day(-20, "10:00:00")
+	attempt := func(checkedAt time.Time, dispatchedAt any, status int, code string) {
+		t.Helper()
+		execCatalogTestSQL(t, ctx, db, `
+INSERT INTO beichen_probe_usage(id,provider_id,credential_id,model,protocol,job_id,checked_at,dispatched_at,
+  status_code,error_code,terminal_result,credential_revision,evidence_since)
+VALUES(gen_random_uuid(),$1,$2,$3,'openai_compatible',gen_random_uuid(),$4,$5,$6,$7,
+  jsonb_build_object('error_code',$7::text,'duration_ms',1),$8,$8)`,
+			provider, key, model, checkedAt, dispatchedAt, status, code, revision)
+	}
+	attempt(day(-3, "10:00:00"), day(-3, "10:00:00"), 429, "rate_limited")
+	attempt(day(-2, "10:00:00"), day(-2, "10:00:00"), 503, "upstream_error")
+	// Reserved before midnight, dispatched after midnight.
+	attempt(day(-1, "23:59:50"), day(0, "00:00:02"), 429, "rate_limited")
+	failed := func() bool {
+		t.Helper()
+		var value bool
+		if err := db.QueryRowContext(ctx, `SELECT beichen_probe_failed_three_days($1,$2,$3,'openai_compatible',$4,$4,NULL,NULL,$5)`,
+			provider, key, model, revision, day(0, "12:00:00")).Scan(&value); err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	if failed() {
+		t.Fatal("reservation on two prior dates must not count as three failed dispatch days")
+	}
+	attempt(day(-1, "12:00:00"), day(-1, "12:00:00"), 429, "rate_limited")
+	if !failed() {
+		t.Fatal("three actual dispatched failure days should degrade the route")
+	}
+}
+
+func TestLocalUnreadableKeyDoesNotRefreshLastProbePostgres(t *testing.T) {
+	const model = "fixture-unreadable-key"
+	ctx, db, s, provider, key, _ := probeRouteFixturePostgres(t, model)
+	s.client.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
+		return scanResponse(http.StatusOK, `{"choices":[]}`), nil
+	})
+	s.runProbeJob(ctx, queueProbeRetryTestJob(t, ctx, s, provider))
+	var observedAt time.Time
+	if err := db.QueryRowContext(ctx, `SELECT checked_at FROM upstream_probes
+WHERE provider_id=$1 AND credential_id=$2 AND model=$3 AND protocol='openai_compatible'`,
+		provider, key, model).Scan(&observedAt); err != nil {
+		t.Fatal(err)
+	}
+	execCatalogTestSQL(t, ctx, db, "UPDATE provider_credentials SET credential_ciphertext='broken-ciphertext' WHERE id=$1", key)
+	s.runProbeJob(ctx, queueProbeRetryTestJob(t, ctx, s, provider))
+	view, err := s.LatestProbes(ctx, provider)
+	if err != nil || len(view.Results) != 1 || !view.Results[0].CheckedAt.Equal(observedAt) {
+		t.Fatalf("local decrypt failure refreshed the upstream observation: %+v %v", view, err)
+	}
+	if len(view.Run.LocalFailures) != 1 || view.Run.LocalFailures[0].CredentialID != key ||
+		view.Run.LocalFailures[0].Model != model || view.Run.LocalFailures[0].ErrorCode != "credential_unreadable" {
+		t.Fatalf("local failure was not isolated in diagnostics: %+v", view.Run.LocalFailures)
+	}
+	var dispatched sql.NullTime
+	if err := db.QueryRowContext(ctx, `SELECT dispatched_at FROM beichen_probe_usage
+WHERE credential_id=$1 AND model=$2 AND error_code='credential_unreadable'
+ORDER BY checked_at DESC LIMIT 1`, key, model).Scan(&dispatched); err != nil || dispatched.Valid {
+		t.Fatalf("local failure must not be recorded as an upstream dispatch: %+v %v", dispatched, err)
+	}
 }

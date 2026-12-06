@@ -561,9 +561,11 @@ Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式�
 
 迁移 `0095_beichen_probe_terminal_results.sql` 增加终态 `terminal_result` 及分组证据 `evidence_since`、`group_id`。新探活的每次真实观测均写入终态，含有上游等待要求或后续即时重试的尝试也有独立结果。续跑按原任务开始时间及供应商、Key、型号和协议查找最新尝试。凭据版本、证据起点和分组一致且快照落后时可按原派发时间补写。分组拒绝标记中 `catalog_denied=true` 和旧版无线路来源的目录标记可作为整 Key 证据。`probe_routes` 仅记录对应型号和协议。
 
-迁移 `0096_beichen_probe_route_health.sql` 给 `beichen_probe_usage` 增加可空的 `upstream_request_id`、`upstream_key_id`、`upstream_user_id`。可信的单个规范响应 UUID 按北辰流水原样保存为 `client:<UUID>`。Key ID 取预留时与凭据版本相符的生效面板绑定，账号 ID 从该版本和 Key 的流水检查点读取。缺失或歧义时保留 NULL。请求号索引允许重复，便于对账端识别冲突并单独待核。
+迁移 `0096_beichen_probe_route_health.sql` 给 `beichen_probe_usage` 增加可空的 `upstream_request_id`、`upstream_key_id`、`upstream_user_id` 和 `dispatched_at`。可信的单个规范响应 UUID 按北辰流水原样保存为 `client:<UUID>`。Key ID 取预留时与凭据版本相符的生效面板绑定，账号 ID 从该版本和 Key 的流水检查点读取。缺失或歧义时保留 NULL。`checked_at` 保留用于预算的预留时间，`dispatched_at` 在实际发出请求前写入，跨零点失败日按后者归属。
 
-0096 还添加线路、凭据版本、证据起点和派发时间的观测索引。`beichen_probe_failed_three_days` 读取同一供应商、凭据、型号、协议、版本、证据起点和分组的尝试。按北京时间先排除通过日期及之前的记录，再查三个相邻的已结束失败日。本地等待、仅预留、取消和证据不足的历史行均不参与。旧版带真实 HTTP 失败和 `retry_at` 的记录仍可参与。已满足三天的线路在下一次通过前维持降级，新版本或分组重新建立证据。
+0096 只执行加列和创建函数的短事务，不建索引。部署提交后，在维护窗口分别执行两条 `CREATE INDEX CONCURRENTLY IF NOT EXISTS`。线路观测索引按供应商、凭据、型号、协议、凭据版本、证据起点和派发时间筛选，请求索引按供应商、上游 Key 和请求标识关联流水。索引名与完整语句记录在迁移文件注释和本分支的探活返工报告里。索引缺失不影响功能，只影响历史增长后的查询耗时。
+
+`beichen_probe_failed_three_days` 读取同一供应商、凭据、型号、协议、版本、证据起点和分组的尝试。按实际派发时间先排除通过日期及之前的记录，再查三个相邻的已结束失败日。本地等待、仅预留、取消、本地解密失败和证据不足的历史行均不参与。旧版带真实 HTTP 失败和 `retry_at` 的记录仍可参与。已满足三天的线路在下一次通过前维持降级，新版本或分组重新建立证据。判断“曾通过”时同时读最新快照与当前证据边界内的尝试成功行，兼容 0.30.4 在后续 404 中清空快照 `last_passed_at` 的历史。
 
 迁移 `0048_beichen_website_directory.sql` 新增 `beichen_website_directories`，以 `provider_id` 为主键，外键指向供应商并随其删除。`platforms` 为 JSONB 数组，每项保存渠道编号与名称、渠道状态、平台、分组资料、型号原名、原始计价条件和采集时间。价格未知时保留 JSON `null`。一次完整采集原子替换快照并更新 `last_success`。部分解析失败或平台覆盖待核验时，按渠道和平台保留未重新核实的片段及原采集时间。分组可带 `observed_at` 和 `retained`，旧快照使用平台的采集时间。`beichen_crawl_runs.failures` 保存片段失败、沿用标记和各疑似缩水平台的确认记录。超时、授权失败或未返回可读型号时保留快照。`last_error` 记录可公开错误，`failure_count` 和 `next_attempt` 保存退避进度，自动重试间隔从 1 分钟逐步增加到 32 分钟。`lease_id` 和 `lease_until` 防止多实例重复执行和失效任务覆盖新快照。
 

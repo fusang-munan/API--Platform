@@ -32,6 +32,8 @@ func TestRequestProbesQueuesRefreshWhenDailyBudgetIsExhausted(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"state", "started_at", "finished_at", "last_error", "next_attempt"}).
 			AddRow("queued", nil, nil, nil, nil))
 	mock.ExpectQuery(regexp.QuoteMeta(probeBudgetUsedSQL)).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(500))
+	mock.ExpectQuery("SELECT DISTINCT ON \\(a\\.credential_id,a\\.model,a\\.protocol\\)").
+		WillReturnRows(sqlmock.NewRows([]string{"credential_id", "model", "protocol", "error_code", "checked_at"}))
 
 	run, err := New(db, manager).RequestProbes(context.Background(), provider)
 	if err != nil {

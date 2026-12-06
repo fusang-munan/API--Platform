@@ -98,7 +98,7 @@ func normalizeUpstreamModelID(value string) string {
 }
 
 const beichenProbeFailedSQL = `(r.status_code NOT BETWEEN 200 AND 299 OR r.error_code IS NOT NULL)`
-const beichenPriorPassSQL = `COALESCE(` + beichenCurrentLastPassSQL + ` AND r.last_passed_at<r.checked_at,false)`
+const beichenPriorPassSQL = `COALESCE(` + BeichenVerifiedLastPassSQL + `<r.checked_at,false)`
 const beichenGatewayRejectionSQL = `COALESCE(r.detail->'gateway_rejected'='true'::jsonb,false)`
 
 // An auth response from a scheduled probe has route scope. A previously
@@ -110,12 +110,12 @@ const BeichenProbeAuthFailureSQL = `(r.error_code='credential_unreadable' OR
 
 const beichenProbeFailedDaysSQL = `(CASE WHEN e.credential_id IS NOT NULL AND ` + beichenProbeFailedSQL + ` THEN
  beichen_probe_failed_three_days(r.provider_id,r.credential_id,r.model,r.protocol,e.revision,e.evidence_since,e.group_id,
-   CASE WHEN ` + beichenPriorPassSQL + ` THEN r.last_passed_at END,statement_timestamp())
+   ` + BeichenVerifiedLastPassSQL + `,statement_timestamp())
  ELSE false END)`
 
 // The caller checks that the snapshot belongs to the current Key/group.
 const BeichenProbeBlocksRouteSQL = `(COALESCE(` + BeichenProbeAuthFailureSQL + `,false)
- OR (` + beichenGatewayRejectionSQL + ` AND r.status_code=404)
+ OR ` + beichenGatewayRejectionSQL + `
  OR ` + beichenProbeFailedDaysSQL + `)`
 
 const BeichenProbeDisallowsDispatchSQL = `(` + BeichenProbeBlocksRouteSQL + `
