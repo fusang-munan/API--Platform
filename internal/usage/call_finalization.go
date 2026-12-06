@@ -24,6 +24,8 @@ type queuedCallFinalization struct {
 	CacheWrites map[string]int64
 }
 
+var errInvalidQueuedTerminal = errors.New("invalid queued gateway terminal result")
+
 // QueueCallFinalization keeps the observed terminal decision independently of
 // the quota transaction. Its payload contains route IDs and usage, not input.
 func (s *Store) QueueCallFinalization(ctx context.Context, callID uuid.UUID, final CallFinalization) error {
@@ -50,34 +52,40 @@ func (s *Store) retryCallFinalizations(ctx context.Context) error {
 	type item struct {
 		reservation Reservation
 		data        []byte
+		scanErr     error
 	}
 	var queue []item
 	for rows.Next() {
 		var row item
 		r := &row.reservation
-		if err := rows.Scan(&r.CallID, &r.RequestID, &r.Month, &r.OrganizationID, &r.ProjectID, &r.UserID, &r.APIKeyID, &r.ModelID,
+		row.scanErr = rows.Scan(&r.CallID, &r.RequestID, &r.Month, &r.OrganizationID, &r.ProjectID, &r.UserID, &r.APIKeyID, &r.ModelID,
 			&r.OrganizationName, &r.ProjectName, &r.UserName, &r.APIKeyName, &r.ModelName, &r.MultiplierMilli, &r.TurnID, &r.CallIndex,
-			&row.data); err != nil {
-			rows.Close()
-			return err
-		}
+			&row.data)
 		queue = append(queue, row)
 	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return err
-	}
-	var failed error
+	failed := errors.Join(rows.Err(), rows.Close())
 	for _, row := range queue {
 		if ctx.Err() != nil {
 			break
 		}
 		r := row.reservation
-		attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
-		err := s.replayCallFinalization(attempt, r, row.data)
-		cancel()
+		err := row.scanErr
+		if err == nil {
+			attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
+			err = s.replayCallFinalization(attempt, r, row.data)
+			cancel()
+		}
 		if err != nil {
-			_, updateErr := s.db.ExecContext(ctx, `UPDATE gateway_call_finalizations SET retry_at=now()+interval '1 minute' WHERE call_id=$1`, r.CallID)
-			failed = errors.Join(failed, fmt.Errorf("retry gateway finalization for call %s: %w", r.CallID, err), updateErr)
+			code := pendingTrialErrorCode(err)
+			if errors.Is(err, errInvalidQueuedTerminal) {
+				code = "invalid_terminal_payload"
+			}
+			update, cancel := context.WithTimeout(ctx, 3*time.Second)
+			_, updateErr := s.db.ExecContext(update, `UPDATE gateway_call_finalizations
+				SET retry_at=now()+interval '1 minute',failed_attempts=failed_attempts+1,last_error_code=$2
+				WHERE call_id=$1`, r.CallID, code)
+			cancel()
+			failed = errors.Join(failed, fmt.Errorf("retry gateway finalization for call %s: %s", r.CallID, code), updateErr)
 		}
 	}
 	return failed
@@ -86,7 +94,7 @@ func (s *Store) retryCallFinalizations(ctx context.Context) error {
 func (s *Store) replayCallFinalization(ctx context.Context, r Reservation, data []byte) error {
 	var saved queuedCallFinalization
 	if err := json.Unmarshal(data, &saved); err != nil {
-		return err
+		return errInvalidQueuedTerminal
 	}
 	for name, value := range saved.CacheWrites {
 		switch name {
@@ -98,9 +106,5 @@ func (s *Store) replayCallFinalization(ctx context.Context, r Reservation, data 
 			saved.Metrics.cacheWriteReported = &value
 		}
 	}
-	if err := s.Finalize(ctx, r, saved.Success, saved.Outcome, saved.Category, saved.Message, saved.Route, saved.Metrics); err != nil {
-		return err
-	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM gateway_call_finalizations WHERE call_id=$1`, r.CallID)
-	return err
+	return s.finalize(ctx, r, saved.CallFinalization, data)
 }

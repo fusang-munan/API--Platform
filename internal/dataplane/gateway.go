@@ -61,6 +61,7 @@ type Gateway struct {
 	webSocketCounts map[uuid.UUID]int
 	firstFrameWait  time.Duration
 	leaseInterval   time.Duration
+	usageRetrySlots chan struct{}
 }
 
 type route struct {
@@ -113,6 +114,7 @@ func NewGateway(db *ent.Client, usageStore *usage.Store, securityManager *securi
 		bodyIdleTimeout: 2 * time.Minute,
 		firstFrameWait:  15 * time.Second,
 		leaseInterval:   5 * time.Minute,
+		usageRetrySlots: make(chan struct{}, 32),
 	}
 }
 

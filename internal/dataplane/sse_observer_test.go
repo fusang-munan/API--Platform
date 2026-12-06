@@ -51,7 +51,7 @@ func TestSSEObserverSkipsOversizeAndParsesNextMultilineEvent(t *testing.T) {
 	observer.observe([]byte("\n\r"))
 	observer.observe([]byte("\ndata: {\"id\":\"chat_1\",\rdata: \"usage\":{\"prompt_tokens\":0}}\r\r"))
 	// An event with short lines can still exceed the aggregate event limit.
-	for range 100 {
+	for range maxSSEEventBytes/1024 + 1 {
 		observer.observe([]byte("data: " + strings.Repeat("a", 1024) + "\n"))
 	}
 	observer.observe([]byte("\ndata: [DO"))
@@ -61,6 +61,80 @@ func TestSSEObserverSkipsOversizeAndParsesNextMultilineEvent(t *testing.T) {
 	}
 	if !observer.terminal || observer.metrics.UpstreamResponseID != "chat_1" || !tokenIs(observer.metrics.PromptTokens, 0) {
 		t.Fatalf("usage after overflow was lost: %+v", observer.metrics)
+	}
+}
+
+func TestSSEObserverTrailingUsageKeepsResponseIdentity(t *testing.T) {
+	observer := sseObserver{adapter: modelbinding.AdapterOpenaiResponses}
+	observer.observe([]byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_one\"}}\n\n"))
+	observer.observe([]byte("data: {\"type\":\"response.usage\",\"response_id\":\"resp_other\",\"usage\":{\"input_tokens\":99}}\n\n"))
+	if observer.metrics.HasUsage() || !observer.wantsTrailingUsage() {
+		t.Fatal("usage from a different response was accepted")
+	}
+	observer.observe([]byte("data: {\"type\":\"response.usage\",\"response_id\":\"resp_one\",\"usage\":{\"input_tokens\":11}}"))
+	observer.finish(true)
+	result := observer.metrics.finished(false)
+	if !tokenIs(result.PromptTokens, 11) || result.State != usage.UsagePartial || result.UsageReason != "usage_after_terminal" {
+		t.Fatalf("same-response usage was lost: %+v", result)
+	}
+}
+
+func TestSSEObserverAnthropicStartOutputIsProvisional(t *testing.T) {
+	observer := sseObserver{adapter: modelbinding.AdapterAnthropic}
+	observer.observe([]byte("data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_zero\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0,\"cache_read_input_tokens\":2}}}\n\n" +
+		"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n" +
+		"data: {\"type\":\"message_stop\"}\n\n"))
+	observer.finish(true)
+	metrics := observer.metrics.finished(false)
+	if metrics.CompletionTokens != nil || metrics.State != usage.UsagePartial || metrics.UsageReason != "terminal_usage_incomplete" {
+		t.Fatalf("provisional output became final: %+v", metrics)
+	}
+}
+
+func TestSSEObserverAnthropicEventNameAndRepeatedStart(t *testing.T) {
+	observer := sseObserver{adapter: modelbinding.AdapterAnthropic}
+	observer.observe([]byte("event: message_start\ndata: {\"message\":{\"id\":\"msg_named\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n" +
+		"event: message_delta\ndata: {\"usage\":{\"output_tokens\":2}}\n\n" +
+		"event: message_start\ndata: {\"message\":{\"usage\":{\"output_tokens\":0}}}\n\n" +
+		"event: message_stop\ndata: {}\n\n"))
+	observer.finish(true)
+	metrics := observer.metrics.finished(false)
+	if !observer.anthropicFinal || !tokenIs(metrics.CompletionTokens, 2) || metrics.State != usage.UsageReported {
+		t.Fatalf("event-only Anthropic start erased confirmed output: %+v", metrics)
+	}
+}
+
+func TestSSEObserverResponsesTrailingUsageWaitsForCompleteSnapshot(t *testing.T) {
+	observer := sseObserver{adapter: modelbinding.AdapterOpenaiResponses}
+	observer.observe([]byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_tail\"}}\n\n"))
+	observer.observe([]byte("data: {\"type\":\"response.usage\",\"response_id\":\"resp_tail\",\"usage\":{\"input_tokens\":5}}\n\n"))
+	if !observer.wantsTrailingUsage() {
+		t.Fatal("input-only supplemental usage closed the observation")
+	}
+	observer.observe([]byte("data: {\"type\":\"response.usage\",\"response_id\":\"resp_tail\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}\n\n"))
+	metrics := observer.metrics.finished(false)
+	if !tokenIs(metrics.PromptTokens, 5) || !tokenIs(metrics.CompletionTokens, 2) || metrics.State != usage.UsageReported {
+		t.Fatalf("complete supplemental snapshot was skipped: %+v", metrics)
+	}
+}
+
+func TestSSEObserverResponsesEventAfterDataUsesSameEvent(t *testing.T) {
+	observer := sseObserver{adapter: modelbinding.AdapterOpenaiResponses}
+	observer.observe([]byte("data: {\"response\":{\"id\":\"resp_order\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\nevent: response.completed\n\n"))
+	metrics := observer.metrics.finished(false)
+	if !observer.terminal || !tokenIs(metrics.PromptTokens, 5) || !tokenIs(metrics.CompletionTokens, 2) {
+		t.Fatalf("event field after data was not applied: %+v", metrics)
+	}
+}
+
+func TestSSEObserverResponsesEventOnlyTrailingUsage(t *testing.T) {
+	observer := sseObserver{adapter: modelbinding.AdapterOpenaiResponses}
+	observer.observe([]byte("event: response.completed\ndata: {\"response\":{\"id\":\"resp_named\"}}\n\n" +
+		"event: response.usage\ndata: {\"response_id\":\"resp_named\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}\n\n"))
+	metrics := observer.metrics.finished(false)
+	if !tokenIs(metrics.PromptTokens, 5) || !tokenIs(metrics.CompletionTokens, 2) ||
+		metrics.State != usage.UsageReported || metrics.UsageReason != "" {
+		t.Fatalf("event-only trailing usage was lost: %+v", metrics)
 	}
 }
 

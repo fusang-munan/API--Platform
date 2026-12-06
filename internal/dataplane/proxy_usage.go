@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/domain"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
+	"github.com/starprince1234/Nebula-api/internal/lifecycle"
 	"github.com/starprince1234/Nebula-api/internal/usage"
 )
 
@@ -91,6 +92,15 @@ func (g *Gateway) finalizeCall(ctx context.Context, reservation usage.Reservatio
 	if success {
 		outcome = "succeeded"
 	}
+	if metrics.UsageReason == "" {
+		switch metrics.State {
+		case usage.UsageMissing:
+			metrics.UsageReason = "usage_not_reported"
+		case usage.UsageInterrupted:
+			metrics.UsageReason = "response_interrupted"
+		}
+	}
+	final := usage.CallFinalization{Success: success, Outcome: outcome, Category: category, Message: message, Route: candidate, Metrics: metrics}
 	err := retryUsageWrite(ctx, func(writeCtx context.Context) error {
 		return g.usage.Finalize(writeCtx, reservation, success, outcome, category, message, candidate, metrics)
 	})
@@ -98,12 +108,11 @@ func (g *Gateway) finalizeCall(ctx context.Context, reservation usage.Reservatio
 		return nil
 	}
 	queueErr := retryUsageWrite(ctx, func(writeCtx context.Context) error {
-		return g.usage.QueueCallFinalization(writeCtx, reservation.CallID, usage.CallFinalization{
-			Success: success, Outcome: outcome, Category: category, Message: message, Route: candidate, Metrics: metrics,
-		})
+		return g.usage.QueueCallFinalization(writeCtx, reservation.CallID, final)
 	})
 	if queueErr != nil {
-		slog.Error("unable to save gateway terminal usage", "call_id", reservation.CallID, "retry_queued", false, "error", queueErr)
+		retrying := g.retryUnqueuedUsage(ctx, reservation, final)
+		slog.Error("unable to save gateway terminal usage", "call_id", reservation.CallID, "retry_queued", false, "retry_in_memory", retrying)
 		return errors.Join(err, queueErr)
 	}
 	slog.Warn("gateway terminal usage queued for retry", "call_id", reservation.CallID)
@@ -112,6 +121,46 @@ func (g *Gateway) finalizeCall(ctx context.Context, reservation usage.Reservatio
 	return nil
 }
 
+func (g *Gateway) retryUnqueuedUsage(ctx context.Context, reservation usage.Reservation, final usage.CallFinalization) bool {
+	select {
+	case g.usageRetrySlots <- struct{}{}:
+	default:
+		return false
+	}
+	go func() {
+		defer func() { <-g.usageRetrySlots }()
+		forced := lifecycle.Forced(ctx)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		for _, delay := range []time.Duration{time.Second, 3 * time.Second, 8 * time.Second} {
+			timer := time.NewTimer(delay)
+			select {
+			case <-forced:
+				timer.Stop()
+				return
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			writeCtx, done := context.WithTimeout(ctx, usageFinishTimeout)
+			err := g.usage.QueueCallFinalization(writeCtx, reservation.CallID, final)
+			done()
+			if err == nil {
+				slog.Info("gateway terminal usage queued after database recovery", "call_id", reservation.CallID)
+				return
+			}
+			writeCtx, done = context.WithTimeout(ctx, usageFinishTimeout)
+			err = g.usage.Finalize(writeCtx, reservation, final.Success, final.Outcome, final.Category, final.Message, final.Route, final.Metrics)
+			done()
+			if err == nil {
+				return
+			}
+		}
+		slog.Error("gateway terminal usage retry exhausted", "call_id", reservation.CallID)
+	}()
+	return true
+}
 func retryUsageWrite(ctx context.Context, write func(context.Context) error) error {
 	ctx, cancel := usageFinishContext(ctx)
 	defer cancel()
@@ -250,7 +299,11 @@ func (g *Gateway) proxyHTTP(w http.ResponseWriter, original *http.Request, repla
 					break
 				}
 			}
+			grace := time.Duration(0)
 			if north && beichenNonStreamingRequest(original, replay) {
+				grace = g.disconnectGrace
+			}
+			if grace > 0 {
 				if ctx.Err() != nil {
 					if request.Body != nil {
 						_ = request.Body.Close()
@@ -259,7 +312,7 @@ func (g *Gateway) proxyHTTP(w http.ResponseWriter, original *http.Request, repla
 					g.finishAttempt(ctx, attemptID, started, false, nil, category, message)
 					break
 				}
-				request, writeObservation, cancelAttempt = beichenHTTPAttempt(request, g.disconnectGrace)
+				request, writeObservation, cancelAttempt = beichenHTTPAttempt(request, grace)
 			}
 		}
 		if writeObservation == nil {
@@ -290,11 +343,6 @@ func (g *Gateway) proxyHTTP(w http.ResponseWriter, original *http.Request, repla
 		if cancelAttempt != nil && err == nil {
 			// A routed response is final. Keep its context through the body read.
 			defer cancelAttempt()
-			if isSSEResponse(response) {
-				// Unexpected SSE must retain the original disconnect behavior.
-				stop := context.AfterFunc(ctx, cancelAttempt)
-				defer stop()
-			}
 		}
 		sentAt, connected := writeObservation()
 		attempted.SentAt = sentAt
@@ -392,7 +440,13 @@ func (g *Gateway) proxyHTTP(w http.ResponseWriter, original *http.Request, repla
 			// attempt. Routed calls never switch or retry once it responds.
 			g.recordBeichenReceipt(ctx, reservation.CallID, attempted.CredentialID, response.Header)
 		}
-		if reservation != nil && success && isSSEResponse(response) {
+		observeGeneration := generatedUsage(candidate.Binding.Adapter, original.URL.Path)
+		streamResponse := reservation != nil && success && observeAsSSE(response, observeGeneration)
+		if cancelAttempt != nil && streamResponse {
+			stop := limitSSECancellation(ctx, attemptCtx, cancelAttempt)
+			defer stop()
+		}
+		if streamResponse {
 			observer := sseObserver{adapter: candidate.Binding.Adapter, beichen: north, expectedModel: attempted.UpstreamModelName, review: review}
 			buffer := make([]byte, 32<<10)
 			n, readErr := response.Body.Read(buffer)
@@ -502,6 +556,7 @@ func (g *Gateway) proxyHTTPBody(attemptCtx context.Context, w http.ResponseWrite
 	var bodyErr error
 	streamed := false
 	_, isCreation := createdResourceType(original.Method, original.URL.Path)
+	observeGeneration := generatedUsage(adapter, original.URL.Path)
 	if success {
 		category, message = "", ""
 		limit := int64(maxHTTPMetricsBody)
@@ -519,10 +574,26 @@ func (g *Gateway) proxyHTTPBody(attemptCtx context.Context, w http.ResponseWrite
 		switch {
 		case err != nil || (north && attemptCtx.Err() != nil):
 			metrics.State, metrics.UsageReason = usage.UsageInterrupted, "response_interrupted"
+			if observeGeneration && identityResponse(response) {
+				parsed := parseJSONResponseMetrics(adapter, prefix)
+				if parsed.UsageReason == "invalid_usage_payload" {
+					parsed = parsePartialJSONResponseMetrics(adapter, prefix)
+				}
+				metrics = parsed.finished(true)
+			}
 			bodyErr = &upstreamCopyError{}
+		case observeGeneration && !identityResponse(response):
+			metrics.UsageReason = "unsupported_usage_encoding"
 		case int64(len(prefix)) <= limit:
 			interrupted := false
 			parsed := parseJSONResponseMetrics(adapter, prefix)
+			if observeGeneration && parsed.UsageReason == "invalid_usage_payload" {
+				observed := parsePartialJSONResponseMetrics(adapter, prefix)
+				if observed.HasUsage() {
+					observed.UsageReason = parsed.UsageReason
+					parsed = observed
+				}
+			}
 			if north && review == "" {
 				if adapter == modelbinding.AdapterGoogleGeminiV1beta {
 					review = parsed.beichenGeminiResponseReview(candidate.UpstreamModelName)
@@ -547,6 +618,13 @@ func (g *Gateway) proxyHTTPBody(attemptCtx context.Context, w http.ResponseWrite
 			}
 		default:
 			metrics.UsageReason = "usage_observation_limit"
+			if observeGeneration {
+				parsed := parsePartialJSONResponseMetrics(adapter, prefix)
+				if parsed.HasUsage() {
+					metrics = parsed.finished(false)
+					metrics.State, metrics.UsageReason = usage.UsagePartial, "usage_observation_limit"
+				}
+			}
 			// Observe the entire transfer before recording its result. These
 			// bytes can no longer be replaced with a different upstream.
 			streamed = true
@@ -554,9 +632,9 @@ func (g *Gateway) proxyHTTPBody(attemptCtx context.Context, w http.ResponseWrite
 			var upstreamErr *upstreamCopyError
 			if errors.As(transferErr, &upstreamErr) {
 				bodyErr = upstreamErr
-				metrics.State, metrics.UsageReason = usage.UsageInterrupted, "response_interrupted"
+				metrics.State = usage.UsageInterrupted
 			} else if transferErr != nil {
-				metrics.State, metrics.UsageReason = usage.UsageInterrupted, "client_disconnected"
+				metrics.State = usage.UsageInterrupted
 			}
 		}
 	}
@@ -576,7 +654,7 @@ func (g *Gateway) proxyHTTPBody(attemptCtx context.Context, w http.ResponseWrite
 			category, message = "stream", "Upstream response did not reach a terminal state."
 		}
 	}
-	if err := g.finalizeCall(ctx, *reservation, success, category, message, candidate, metrics); err != nil {
+	if err := g.finalizeCall(ctx, *reservation, success, category, message, candidate, metrics); err != nil && !observeGeneration {
 		_ = response.Body.Close()
 		if ctx.Err() == nil {
 			if streamed {
@@ -604,14 +682,10 @@ func (g *Gateway) proxySSE(w http.ResponseWriter, original *http.Request, respon
 	started, writeFailed := false, false
 	for {
 		if ctx.Err() != nil {
-			readErr = ctx.Err()
+			writeFailed = true
 			break
 		}
 		if !started && n > 0 {
-			if ctx.Err() != nil {
-				readErr = ctx.Err()
-				break
-			}
 			copyHeaders(w.Header(), response.Header)
 			removeHopByHop(w.Header())
 			w.WriteHeader(response.StatusCode)
@@ -629,13 +703,28 @@ func (g *Gateway) proxySSE(w http.ResponseWriter, original *http.Request, respon
 		if readErr != nil || observer.failed {
 			break
 		}
-		if readErr = ctx.Err(); readErr != nil {
-			break
-		}
 		n, readErr = response.Body.Read(buffer)
 		observer.observe(buffer[:n])
 	}
-	_ = response.Body.Close()
+	observeGeneration := generatedUsage(observer.adapter, original.URL.Path)
+	if readErr == nil && observeGeneration && !observer.failed &&
+		(observer.wantsTrailingUsage() || writeFailed && (!observer.terminal || observer.adapter == modelbinding.AdapterGoogleGeminiV1beta)) {
+		readErr = observeSSETail(ctx, response.Body, observer, buffer)
+	}
+	observer.finish(readErr == io.EOF)
+	closeUpstreamBody(response.Body)
+	if observer.adapter == modelbinding.AdapterOpenaiResponses && observer.terminal &&
+		!observer.terminalUsage && observer.metrics.HasTokenUsage() && observer.metrics.UsageReason == "" {
+		observer.metrics.UsageReason = "terminal_usage_incomplete"
+	}
+	if observer.metrics.UsageReason == "" && (!observer.terminal || observer.wantsTrailingUsage() || !observer.metrics.HasTokenUsage()) {
+		switch {
+		case errors.Is(readErr, errUsageTailLimit):
+			observer.metrics.UsageReason = "usage_observation_limit"
+		case errors.Is(readErr, errUsageTailTimeout) && !observer.terminal, errors.Is(readErr, errUpstreamBodyIdle):
+			observer.metrics.UsageReason = "usage_observation_timeout"
+		}
+	}
 	interrupted = observer.failed || observer.incomplete || !observer.terminal
 	if observer.adapter == modelbinding.AdapterGoogleGeminiV1beta && readErr != io.EOF {
 		interrupted = true
@@ -673,6 +762,9 @@ func (g *Gateway) proxySSE(w http.ResponseWriter, original *http.Request, respon
 		}
 	}
 	finalizeErr := g.finalizeCall(ctx, reservation, success, category, message, candidate, metrics)
+	if observeGeneration {
+		finalizeErr = nil
+	}
 	if ctx.Err() != nil || writeFailed {
 		return interrupted || finalizeErr != nil, false
 	}

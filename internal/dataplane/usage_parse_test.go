@@ -254,6 +254,16 @@ func TestGeminiUsageMapsExplicitMetadata(t *testing.T) {
 	}
 }
 
+func TestGeminiMissingCacheReadDoesNotBecomeZero(t *testing.T) {
+	body := []byte(`data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}` + "\n\n")
+	observer := observeSSE(modelbinding.AdapterGoogleGeminiV1beta, body)
+	metrics := observer.metrics.finished(false).ClassifyBeichenUsage(string(modelbinding.AdapterGoogleGeminiV1beta))
+	if metrics.State != usage.UsagePartial || metrics.UsageReason != "cache_read_not_in_usage_metadata" ||
+		metrics.CacheHitTokens != nil || metrics.CacheMissTokens != nil {
+		t.Fatalf("unreported Gemini cache read became a confirmed zero: %+v", metrics)
+	}
+}
+
 func TestBeichenUsageProtocolMatrix(t *testing.T) {
 	cases := []struct {
 		name, transport, payload, reason string

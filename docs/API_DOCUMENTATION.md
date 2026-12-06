@@ -971,7 +971,7 @@ Gemini 原生 `generateContent` 和 `streamGenerateContent` 的纯文本调用�
 
 - 保持协议原生 request/response、状态码、SSE 事件、multipart 文件和 WebSocket frame，不使用控制面 envelope。每类协议只选择同协议 adapter，不做跨协议 DTO 转换。
 - `/v1/responses/compact` 是独立无状态 compact：网关不得裁剪返回 `output`，也不得解析或替换 opaque `encrypted_content`；Codex CLI 使用的 tools、reasoning、text、prompt cache 与 service tier 字段仅改写顶层 model。
-- Responses WebSocket 的每个 `response.create` 单独受理。网关关联响应 ID，在对应终帧或断开后结算。北辰 Responses 同一连接只接受一笔在途生成。关联错误会结束这笔生成，客户端可以发下一轮。
+- Responses WebSocket 的每个 `response.create` 单独受理。网关关联响应 ID，在对应终帧或断开后结算。北辰 Responses 同一连接只接受一笔在途生成。已完成响应的重复终帧会被过滤。无法唯一关联的业务帧仍走原协议错误。
 - Realtime 的显式发起和服务器语音检测（VAD）发起都需要生成预留。空连接和仅收发 session、音频输入、转写等控制事件不创建预留。显式 `response.create` 在转发前准入；VAD 或空闲检测生成在上游 `response.created` 到达时准入，准入成功后才把该事件和随后的生成帧转给客户端。没有 VAD 活动或不存在可关联预留的 `response.*` 业务帧返回 `untracked_response` 并以 1011 关闭，不写账、不透传计费。北辰 Realtime 逐笔保留用量供查账。活动调用每 5 分钟续租。
 - Videos 创建或 remix 成功后，账本或持久化调用终态保存新 ID、创建 Key、学生、项目、模型、线路和凭据。查询、内容下载和再次 remix 均回到原线路。视频状态与内容 GET 可省略请求正文和 Content-Type。
 - OpenAI 和 Cohere 请求体中的公共 `model` 会替换为 Binding 的上游模型名；Gemini 的路径模型会替换为上游模型名，`batchEmbedContents.requests[*].model` 同步改写为 `models/{upstream_model_name}`。
@@ -979,7 +979,9 @@ Gemini 原生 `generateContent` 和 `streamGenerateContent` 的纯文本调用�
 - 按候选次序推进，最多尝试三次。确定未连接且未派发时可切换同协议备用线路。普通供应商明确返回 HTTP `429` 时允许安全重试，优先下一线路，单线路保留限流重试。遵守 `Retry-After`；超过 5 秒或客户端剩余时限时保留上游限流响应。
 - 可能已派发、北辰已返回响应、鉴权/参数错误或上游 `5xx` 时结束本次尝试，避免重复生成和重复扣账。
 - 网关直接连接经解析检查的公网 IP，使用原供应商主机名校验 TLS。上游重定向会返回 502 `upstream_redirect`。响应正文连续 2 分钟读不到数据时中断。
-- SSE 逐块转发并刷新。收到终帧或断流后才结算和释放并发，已观察到的普通线路可计费用量在客户端断开后仍写账。上游明确报错时，客户端收到原协议错误事件。已发送字节且缺终帧时，网关中断 HTTP 传输。开始发送前发现正文读取失败时返回 502。流式传输已经发出的字节始终来自同一线路。终态事务写入失败时，网关重试写入持久重放队列；队列写入成功后，客户端响应和流不因首次计费写入失败而改变，分钟维护继续结算。终态事务和队列都不可用时才返回 `billing_unavailable`。
+- SSE 逐块转发并刷新。收到终帧或断流后才结算和释放并发。上游明确报错时，客户端收到原协议错误事件。已发送字节且缺终帧时，网关中断 HTTP 传输。开始发送前发现正文读取失败时返回 502。流式传输已经发出的字节始终来自同一线路。
+- OpenAI Chat、Responses、Anthropic Messages 和 Gemini 的 HTTP 生成可根据首段正文识别误标的 JSON 或 SSE。首段不能识别时沿用响应头，原响应头和转发字节保持一致。正文末尾是完整的 SSE 数据时，连接正常结束即使缺空行也可观察，仍须核对各协议的终态。只有已确认的 SSE 响应使用 500 毫秒和 256 KiB 的补读硬上限；即使请求正文声明 `stream:false`，实际返回 SSE 也按该上限停止。已确认的非流式 JSON 生成请求和北辰资源类 HTTP 请求保留原有的取消宽限，以便完整正文到达后正常结算。Responses WebSocket 在客户端断开或生成超时时可在同样预算内观察已有调用的帧，读取阶段按分片扣减 256 KiB，单帧恰好等于上限仍可成功，超过上限即停止。断开后的观察只用于记录，上游正文关闭在后台收尾，终态写入不等待 Close 返回。
+- 用量终态写入失败先重试原事务，再尝试项目原有的持久重放队列。两处都写不进去时，进程有空闲名额可暂存后重试。上述四种生成保留上游协议结果。缺失 Token 保持空值，显式零保留。Anthropic 的 `message_start.output_tokens` 仅作暂态，事件名只写在 `event: message_start` 时也同样处理，重复开始帧不能覆盖已确认输出；未收到 `message_delta` 或终态输出时保留 `terminal_usage_incomplete`。Gemini 缺少 `cachedContentTokenCount` 时不把缓存读写成零，保留 `cache_read_not_in_usage_metadata`。原因可通过现有用量查询的 `usage_reason` 查看。
 - WebSocket 转发上游发送的合法关闭码和原因，传输异常使用 1011。上游明确以 401、403 或 429 拒绝派发时，该尝试保存原状态，调用记为 `upstream_failed`。
 - 所有候选失败时，以目标协议的原生错误结构返回最后一个可解释错误，并附服务端 `request_id` 响应 Header；不得泄露供应商凭据或内部 URL。
 
