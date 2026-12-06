@@ -39,10 +39,10 @@ const fieldId = useId()
 const toast = useToast()
 let revision = 0
 const accessAuditActions: Record<string, string> = {
-  submitted: '已提交', student_submitted: '学生已提交', mentor_approved: '导师已通过',
-  teacher_approved: '导师已通过', mentor_rejected: '导师已驳回', teacher_rejected: '导师已驳回',
-  student_withdrawn: '学生已撤回', student_claimed: '学生已领取', mentor_deactivated: '导师已停用',
-  mentor_activated: '导师已恢复', student_regenerated: '学生已重置 Key',
+  submitted: '已提交', student_submitted: '学生已提交', mentor_approved: '项目导师已通过',
+  teacher_approved: '导师已通过', mentor_rejected: '项目导师已驳回', teacher_rejected: '导师已驳回',
+  student_withdrawn: '学生已撤回', student_claimed: '学生已领取', mentor_deactivated: '项目导师已停用',
+  mentor_activated: '项目导师已恢复', student_regenerated: '学生已重置 Key',
 }
 
 const subject = computed(() => detail.value ?? props.row)
@@ -124,14 +124,14 @@ async function loadDetail() {
           if (request !== revision) return
           const project = projects.find(project => project.id === result.project.id)
           if (!project || (project.has_mentor && !Array.isArray(project.mentors))) {
-            contextIssue.value = '暂未取得该项目的导师名单，请重新读取。'
+            contextIssue.value = '暂未取得该项目的项目导师名单，请重新读取。'
             return
           }
           if (project.status === 'active' && Array.isArray(project.mentors)) {
             mentors.value = project.mentors.filter(item => item?.id && item.id !== studentId.value)
           }
         } else {
-          contextIssue.value = '暂未取得该项目的导师名单，请重新读取。'
+          contextIssue.value = '暂未取得该项目的项目导师名单，请重新读取。'
           return
         }
         selectedMentor.value = eligibleMentors.value[0]?.id ?? ''
@@ -270,8 +270,8 @@ onBeforeUnmount(() => { revision += 1 })
         </div>
         <template v-else-if="detail">
           <dl class="review-facts">
-            <div v-if="currentMentor"><dt>审核导师</dt><dd>{{ currentMentor.name }}{{ currentMentor.id === actorId && role === 'mentor' ? '（你）' : '' }}</dd></div>
-            <div v-else-if="detail.type === 'key' && isPendingReview(detail)"><dt>审核导师</dt><dd>未指定</dd></div>
+            <div v-if="currentMentor"><dt>审核项目导师</dt><dd>{{ currentMentor.name }}{{ currentMentor.id === actorId && role === 'mentor' ? '（你）' : '' }}</dd></div>
+            <div v-else-if="detail.type === 'key' && isPendingReview(detail)"><dt>审核项目导师</dt><dd>未指定</dd></div>
             <div v-if="detail.type === 'model' && detail.display_name && detail.display_name !== detail.model_id">
               <dt>模型 ID</dt><dd>{{ detail.model_id }}</dd>
             </div>
@@ -295,7 +295,7 @@ onBeforeUnmount(() => { revision += 1 })
           </details>
           <p v-if="modelIssue" class="muted" role="status">{{ modelIssue }}</p>
           <p v-else-if="detail.type === 'model' && detail.needs_reassignment && isPendingReview(detail)" class="muted">
-            {{ permits('reassign') ? '原导师的指派已失效，请选择接手导师。' : '原导师的指派已失效，请由导师处理。' }}
+            {{ permits('reassign') ? '原项目导师的指派已失效，请选择接手项目导师。' : '原项目导师的指派已失效，请由导师处理。' }}
           </p>
           <p v-if="!isSelfKey && isPendingReview(detail) && !actions.length && !stale && !modelIssue" class="muted">当前没有可执行的审核动作。</p>
           <div v-if="contextIssue" role="alert">
@@ -325,28 +325,28 @@ onBeforeUnmount(() => { revision += 1 })
             <div class="actions">
               <button v-if="permits('reject')" type="button" class="button danger" :disabled="locked" @click="decide('reject')">驳回</button>
               <button v-if="permits('approve')" type="submit" class="button primary" :disabled="locked || !canApprove()">
-                {{ detail.type === 'key' ? '通过 Key 审批' : isSelf ? '以导师身份批准模型授权' : '批准模型授权' }}
+                {{ detail.type === 'key' ? '通过 Key 审批' : isSelf ? '以项目导师身份批准模型授权' : '批准模型授权' }}
               </button>
             </div>
           </form>
 
           <form v-if="permits('reassign')" class="review-form review-reassignment" @submit.prevent="decide('reassign')">
             <template v-if="eligibleMentors.length">
-              <label :for="`${fieldId}-mentor`">接手导师</label>
+              <label :for="`${fieldId}-mentor`">接手项目导师</label>
               <select :id="`${fieldId}-mentor`" v-model="selectedMentor" :disabled="locked" required>
                 <option value="">请选择</option>
                 <option v-for="item in eligibleMentors" :key="item.id" :value="item.id">
-                  {{ item.name }}{{ item.email ? ` · ${item.email}` : '' }}{{ item.id === actorId ? '（本人，导师身份）' : item.id === studentId ? '（申请人，导师身份）' : '' }}
+                  {{ item.name }}{{ item.email ? ` · ${item.email}` : '' }}{{ item.id === actorId ? '（本人，项目导师身份）' : item.id === studentId ? '（申请人，项目导师身份）' : '' }}
                 </option>
               </select>
               <label>改派原因
                 <textarea v-model="reassignComment" maxlength="1000" rows="2" :disabled="locked"></textarea>
               </label>
               <button type="submit" class="button primary" :disabled="locked || !selectedMentor">
-                {{ selectedMentor === actorId ? '以导师身份接手' : '确认改派' }}
+                {{ selectedMentor === actorId ? '以项目导师身份接手' : '确认改派' }}
               </button>
             </template>
-            <p v-else-if="!contextIssue" class="muted">暂无其他可接手的导师。可在项目页指派导师后重试。</p>
+            <p v-else-if="!contextIssue" class="muted">暂无其他可接手的项目导师。可在项目页指派项目导师后重试。</p>
           </form>
 
           <form v-if="hasQuotaInput && canManageKey && member?.is_student" class="review-form" @submit.prevent="adjustQuota">

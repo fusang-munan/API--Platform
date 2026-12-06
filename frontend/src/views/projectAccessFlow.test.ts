@@ -282,20 +282,20 @@ describe('B1 项目申请与授权', () => {
     await flushPromises()
     const takeover = page.get('[role="dialog"]')
     expect(takeover.text()).toContain('本人，学生身份')
-    expect(takeover.text()).not.toContain('以导师身份批准模型授权')
-    expect(takeover.get(`option[value="${mentor.id}"]`).text()).toContain('本人，导师身份')
+    expect(takeover.text()).not.toContain('以项目导师身份批准模型授权')
+    expect(takeover.get(`option[value="${mentor.id}"]`).text()).toContain('本人，项目导师身份')
     expect(takeover.find(`option[value="${outsideMentor.id}"]`).exists()).toBe(false)
     await takeover.get('select').setValue(mentor.id)
-    await takeover.get('textarea').setValue('由本人切换导师身份接手')
-    await button(takeover, '以导师身份接手').trigger('click')
+    await takeover.get('textarea').setValue('由本人切换项目导师身份接手')
+    await button(takeover, '以项目导师身份接手').trigger('click')
     await flushPromises()
     await button(page, '查看与改派').trigger('click')
     await flushPromises()
     const assigned = page.get('[role="dialog"]')
-    await button(assigned, '以导师身份批准模型授权').trigger('click')
+    await button(assigned, '以项目导师身份批准模型授权').trigger('click')
     await flushPromises()
     expect(writes).toEqual([
-      { path: '/api/v1/mentor/model-reviews/model-review/reassign', body: { mentor_id: mentor.id, comment: '由本人切换导师身份接手' } },
+      { path: '/api/v1/mentor/model-reviews/model-review/reassign', body: { mentor_id: mentor.id, comment: '由本人切换项目导师身份接手' } },
       { path: '/api/v1/mentor/model-reviews/model-review/approve', body: { comment: '' } },
     ])
     await button(page, '历史记录').trigger('click')
@@ -393,7 +393,7 @@ describe('B1 项目申请与授权', () => {
     await button(page, '查看详情').trigger('click')
     await flushPromises()
     const detail = page.findAll('[role="dialog"]').at(-1)!
-    expect(detail.text()).not.toContain('接手导师')
+    expect(detail.text()).not.toContain('接手项目导师')
     await detail.get('form').trigger('submit')
     expect(detail.get('[role="alert"]').text()).toContain('请填写审核原因')
     expect(writes).toEqual([])

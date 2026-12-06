@@ -4,7 +4,7 @@ import AccessReviewQueue from '../../components/projectAccess/AccessReviewQueue.
 
 <template>
   <section class="page">
-    <section class="panel" aria-label="导师审核">
+    <section class="panel" aria-label="项目导师审核">
       <AccessReviewQueue role="mentor" />
     </section>
   </section>

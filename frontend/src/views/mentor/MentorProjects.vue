@@ -303,7 +303,7 @@ onBeforeUnmount(() => { usageRequest += 1 })
                   </p>
                   <p v-if="currentUsage && member.is_student">导师设定的上限 {{ member.teacher_quota_ceiling == null ? '未设置' : formatCredits(member.teacher_quota_ceiling) }}</p>
                   <p v-if="currentUsage && isSelf(member) && member.is_student">
-                    请由其他项目导师调额或变更授权。若没有其他项目导师，请联系导师在「项目管理」处理。
+                    请由其他项目导师调额或变更授权。若没有其他项目导师，请联系导师在「项目管理 → 学生额度」处理。
                   </p>
                 </div>
               </header>

@@ -465,7 +465,7 @@ onBeforeUnmount(() => {
           <p>{{ review.name }} · {{ review.project.name }} · {{ review.organization.name }}</p>
           <StatusProgress :current="review.progress.current" :completed="review.progress.completed_steps" />
           <p v-if="keyStateNote(review)" class="muted">{{ keyStateNote(review) }}</p>
-          <p v-if="review.review_mentor">审核导师 {{ review.review_mentor.name }}</p>
+          <p v-if="review.review_mentor">审核项目导师 {{ review.review_mentor.name }}</p>
           <p>提交于 <time :datetime="review.created_at">{{ fullTime(review.created_at) }}</time></p>
           <p v-if="reviewDecision?.comment">{{ keyStatus(review) === 'withdrawn' ? '撤回原因' : '审核意见' }} {{ reviewDecision.comment }}</p>
           <p v-if="review.member_used_credits != null || review.available_effective != null" class="muted review-balance">

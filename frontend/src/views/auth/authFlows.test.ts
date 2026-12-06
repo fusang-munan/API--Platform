@@ -32,7 +32,7 @@ describe('public authentication pages', () => {
       Response.json({ data: { id: 'teacher', role: 'teacher' } }, { status: 201 }))
     vi.stubGlobal('fetch', fetchMock)
     const view = await open('/activate-teacher#token=fixture-invite')
-    expect(view.text()).toContain('激活教师账号')
+    expect(view.text()).toContain('激活导师账号')
     expect(fetchMock).not.toHaveBeenCalled()
     await view.get('input[autocomplete="name"]').setValue('Teacher')
     for (const field of view.findAll('input[type="password"]')) await field.setValue('Fixture1234')

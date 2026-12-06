@@ -354,9 +354,9 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 官方控制台把密钥审核与手工连接分成两个入口。审核只读取 `/student/api-keys/{id}/review`，本人主动查看时才请求连接详情，并按 `connection.can_view_key` 与 `connection.can_regenerate` 显示动作。OpenAI Chat 使用 `/v1/chat/completions` 和 Bearer 认证。Anthropic 使用 `/v1/messages`、`x-api-key` 或 Bearer 认证，请求版本为 `2023-06-01`。两者的 `model` 均填写公开 `model_id`，请求头携带密钥。
 
 
-## 6. 导师接口
+## 6. 项目导师接口
 
-导师审批、调用日志、调用轮次、输入监控及项目用量的范围，以活跃导师档案、当前组织成员关系和明确的项目指派共同决定。导师在目标组织没有独立项目指派时，组织项目列表、项目申请和项目用量返回 `409 MENTOR_NOT_IN_ORGANIZATION`，响应不含组织或项目数据。已有组织资格但未负责具体项目时，项目详情返回 `404`。导师使用独立的管理授权读取项目报表。
+项目导师审批、调用日志、调用轮次、输入监控及项目用量的范围，以活跃导师档案、当前组织成员关系和明确的项目指派共同决定。项目导师在目标组织没有独立项目指派时，组织项目列表、项目申请和项目用量返回 `409 MENTOR_NOT_IN_ORGANIZATION`，响应不含组织或项目数据。已有组织资格但未负责具体项目时，项目详情返回 `404`。导师使用独立的管理授权读取项目报表。
 
 以下接口要求 `role=mentor` 且用户为 `active`。
 
@@ -380,9 +380,9 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 {"project_id":"uuid"}
 ```
 
-导师需要在该启用组织中已有有效项目指派，才可申请其启用项目。首次项目指派由导师完成。组织列表中的未负责项目和导师申请历史省略 `monthly_credit_quota`。同项目已有负责关系或待审申请时返回 `409 INVALID_STATE_TRANSITION`。
+项目导师需要在该启用组织中已有有效项目指派，才可申请其启用项目。首次项目指派由导师完成。组织列表中的未负责项目和项目导师申请历史省略 `monthly_credit_quota`。同项目已有负责关系或待审申请时返回 `409 INVALID_STATE_TRANSITION`。
 
-审核列表和详情展示申请学生、组织、项目、额度及时间。Key 待办由非申请人的有效项目导师审核，导师明确改派后仅目标导师可看和处理。并发后续请求返回 `409 INVALID_STATE_TRANSITION`。
+审核列表和详情展示申请学生、组织、项目、额度及时间。Key 待办由非申请人的有效项目导师审核，导师明确改派后仅目标项目导师可看和处理。并发后续请求返回 `409 INVALID_STATE_TRANSITION`。
 
 通过请求接受 `{"monthly_credits":"20.00","comment":"optional"}`。额度省略时沿用成员现有分配，新成员为零。显式零和零模型均可通过。批准事务检查项目余额约束、导师上限和账务承诺，写入成员关系、额度和审计。成功返回 204。依赖失败时返回 `503 DEPENDENCY_UNAVAILABLE`，详情含 `{"operation":"api_key_approval","state_changed":false}`。驳回须提供原因。停用保留项目授权和历史账，尚未派发的预留释放。
 
@@ -405,9 +405,9 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 
 写入成功返回 204。跨项目导师、越权改派和未经接手就审批他人待审单返回 404，申请已终结时返回 409。本人 Key 审核、本人直接授予或撤销模型、本人额度修改返回 403。导师可通过 `PATCH /mentor/projects/{project_id}/members/{user_id}/monthly-credit-quota` 调额，兼容通过 Key ID 调额的入口。成员 DTO 的 `teacher_quota_ceiling` 是导师设置的上限，当前账月设置为零时返回 `"0.000"`，无个人上限时省略。有效导师负责分配时，提高上限保留现有分配，降低上限可约束现有分配。无可独立处理的导师时导师也设置实际分配。可附 `expected_teacher_quota_ceiling`（积分字符串或 `null`）防止并发覆盖上限。导师在上限和项目预算内分配。实际分配的改变须覆盖已扣、在途和待核承诺。
 
-## 7. 老师接口
+## 7. 导师接口
 
-以下接口要求 `role=teacher` 且用户为 `active`。老师使用平台级管理权限读取项目和成员用量，并通过专用接口调整项目成员额度。
+以下接口要求 `role=teacher` 且用户为 `active`。导师使用平台级管理权限读取项目和成员用量，并通过专用接口调整项目成员额度。
 
 ### 7.1 路由
 

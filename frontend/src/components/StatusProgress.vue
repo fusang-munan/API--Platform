@@ -2,7 +2,7 @@
 import { Check } from 'lucide-vue-next'
 import type { ProgressCurrent, ProgressStep } from '../api/types'
 const props = defineProps<{ current: ProgressCurrent; completed: ProgressStep[] }>()
-const steps: Array<{ key: ProgressStep; label: string }> = [{ key: 'submitted', label: '已提交' }, { key: 'mentor_review', label: '导师审核' }, { key: 'claimed', label: '领取生效' }]
+const steps: Array<{ key: ProgressStep; label: string }> = [{ key: 'submitted', label: '已提交' }, { key: 'mentor_review', label: '项目导师审核' }, { key: 'claimed', label: '领取生效' }]
 const currentMap: Record<ProgressCurrent, ProgressStep> = { mentor_review: 'mentor_review', teacher_review: 'mentor_review', claim: 'claimed', active: 'claimed', rejected: 'mentor_review', rejected_teacher: 'mentor_review', inactive: 'claimed', withdrawn: 'mentor_review' }
 const isDone = (key: ProgressStep) => props.completed.includes(key) || (key === 'teacher_review' && props.completed.includes('mentor_review'))
 const isCurrent = (key: ProgressStep) => currentMap[props.current] === key && !isDone(key)

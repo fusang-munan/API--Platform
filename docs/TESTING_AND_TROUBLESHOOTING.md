@@ -424,7 +424,7 @@ npm --prefix frontend test -- StudentModels
 go test -p 1 ./internal/dataplane ./internal/infrastructure/db ./internal/usage -run 'Test(ProjectAccessReviewHTTP|StudentKeyApplicationWithoutModels|StudentKeyModelAuthorization|StudentProjectModelAccessMigration|ModelApplicationDualIdentityMigration|KeyGatewayAccess|KeyVideoResourceOwnership|GatewayQuota)Postgres' -count=1 -v
 ```
 
-测试覆盖同账号以学生身份选择本人提交模型申请、以导师身份转交和接手、审批、双方身份审计，以及本人领取的 Key 列出模型并调用模拟上游。还覆盖项目隔离、Key 自审限制、零上限及导师调额、基础角色为导师的双身份成员用量、同项目多 Key 继承、撤权和审计回滚。迁移反例核对同账号审批缺少学生项目成员关系或缺少项目导师指派时均返回 `23514` 并保留待审状态。历史审批和审计身份保留为空，旧记录可读，同账号审批须使用指定导师身份。
+测试覆盖同账号以学生身份选择本人提交模型申请、以项目导师身份转交和接手、审批、双方身份审计，以及本人领取的 Key 列出模型并调用模拟上游。还覆盖项目隔离、Key 自审限制、零上限及项目导师调额、基础角色为项目导师的双身份成员用量、同项目多 Key 继承、撤权和审计回滚。迁移反例核对同账号审批缺少学生项目成员关系或缺少项目导师指派时均返回 `23514` 并保留待审状态；分步写入反例先保存审核人、再删除资格、最后只更新 `status` 和 `reviewed_at`，两种缺失同样被终态触发器拒绝。历史审批和审计身份保留为空，旧记录可读，同账号审批须使用指定项目导师身份。
 
 模型申请提示缺少成员资格时，核对申请学生和目标项目的 `project_members` 关系及学生档案状态。学生可先由独立导师审批 Key 入项。学生弹窗看不到本人时，核对是否请求了 `purpose=model`，以及该项目的 `active_project_mentors` 中是否包含本人。用导师身份打开自己的待审模型申请，当前审核人为其他导师时，先从「接手导师」选本人并填写改派原因。审批后在模型历史和权限审计核对「本人以导师身份审批」。改派列表缺失时，核对申请项目 ID 与项目导师指派，并使用「重新读取资料」刷新。
 

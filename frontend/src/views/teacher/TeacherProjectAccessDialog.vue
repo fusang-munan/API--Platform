@@ -19,7 +19,7 @@ const visibleRows = computed(() => rows.value.filter(row => view.value === 'lega
 const actions: Record<string, string> = {
   submission_blocked: '提交受阻', reassigned: '改派申请', submitted: '提交申请', approved: '模型申请通过',
   rejected: '模型申请驳回', withdrawn: '学生撤回申请', granted: '授予模型', revoked: '撤销模型授权',
-  legacy_backfilled: '回填历史授权', mentor_approved: '导师通过 Key', mentor_rejected: '导师驳回 Key',
+  legacy_backfilled: '回填历史授权', mentor_approved: '项目导师通过 Key', mentor_rejected: '项目导师驳回 Key',
   teacher_approved: '导师通过 Key', teacher_rejected: '导师驳回 Key',
 }
 const actorRoles = { student: '学生', mentor: '项目导师', teacher: '导师' }
@@ -84,8 +84,8 @@ watch(view, () => { if (view.value !== 'reviews') void load() })
                 <div v-if="row.subject_id"><dt>记录对象 ID</dt><dd>{{ row.subject_id }}</dd></div>
                 <div v-if="row.from_status"><dt>原状态</dt><dd>{{ auditStatus(row.from_status, row.subject_type) }}</dd></div>
                 <div v-if="row.to_status"><dt>新状态</dt><dd>{{ auditStatus(row.to_status, row.subject_type) }}</dd></div>
-                <div v-if="row.previous_mentor_id"><dt>原导师 ID</dt><dd>{{ row.previous_mentor_id }}</dd></div>
-                <div v-if="row.mentor_id"><dt>导师 ID</dt><dd>{{ row.mentor_id }}</dd></div>
+                <div v-if="row.previous_mentor_id"><dt>原项目导师 ID</dt><dd>{{ row.previous_mentor_id }}</dd></div>
+                <div v-if="row.mentor_id"><dt>项目导师 ID</dt><dd>{{ row.mentor_id }}</dd></div>
               </dl>
             </details>
           </template>

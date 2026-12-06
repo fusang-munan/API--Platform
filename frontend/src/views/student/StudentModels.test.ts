@@ -252,7 +252,7 @@ describe('学生项目模型目录', () => {
     expect(dialog.get('[role="alert"]').text()).toContain('请先完成该项目的 Key 申请审批')
   })
 
-  it('可选择本项目内的本人导师身份，未加入的项目显示 Key 入项提示', async () => {
+  it('可选择本项目内的本人项目导师身份，未加入的项目显示 Key 入项提示', async () => {
     const ownMentor = { id: 'self', name: '双身份用户', is_self: true }
     const { requests } = server({
       [`GET ${directoryURL}`]: catalog([model({ allowed_projects: [] })]),
@@ -268,7 +268,7 @@ describe('学生项目模型目录', () => {
     expect(project.get('option[value="project-b"]').attributes('disabled')).toBeDefined()
     expect(project.get('option[value="project-b"]').text()).toContain('先完成该项目的 Key 审批')
     await project.setValue('project-a')
-    expect(mentor.get('option[value="self"]').text()).toContain('本人，导师身份')
+    expect(mentor.get('option[value="self"]').text()).toContain('本人，项目导师身份')
     expect(mentor.find('option[value="mentor-b"]').exists()).toBe(false)
     await mentor.setValue('self')
     await dialog.get('form').trigger('submit')
@@ -276,7 +276,7 @@ describe('学生项目模型目录', () => {
     expect(requests.find(call => call.route === `POST ${endpoint}/model-applications`)?.body).toEqual({
       school_model_id: 'school-uuid', project_id: 'project-a', mentor_id: 'self',
     })
-    expect(dialog.get('[role="status"]').text()).toContain('本人，导师身份')
+    expect(dialog.get('[role="status"]').text()).toContain('本人，项目导师身份')
   })
 
   it('关掉弹窗时取消候选请求，迟到的项目不会覆盖新弹窗', async () => {

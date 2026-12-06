@@ -10,7 +10,7 @@ import { studentProjectLabel } from '../../utils/studentModels'
 
 const pageSize = 20
 const statusLabels = {
-  pending_mentor: '待导师审核',
+  pending_mentor: '待项目导师审核',
   approved: '已批准',
   rejected: '未通过',
   withdrawn: '已撤回',
@@ -126,11 +126,11 @@ onBeforeUnmount(() => {
         <header>
           <div>
             <h3>{{ item.display_name || item.model_id }}</h3>
-            <p class="muted">{{ studentProjectLabel(item.project, organizations) }} · 导师 {{ item.mentor.name }}</p>
+            <p class="muted">{{ studentProjectLabel(item.project, organizations) }} · 项目导师 {{ item.mentor.name }}</p>
           </div>
           <span class="status-badge" :class="item.status">{{ statusLabels[item.status] }}</span>
         </header>
-        <p v-if="item.needs_reassignment" class="muted">需要重新指派审核导师。</p>
+        <p v-if="item.needs_reassignment" class="muted">需要重新指派审核项目导师。</p>
         <p v-if="item.approval_blocked_reason" class="muted">{{ blockedLabels[item.approval_blocked_reason] ?? '当前无法批准，请联系项目导师。' }}</p>
         <p v-if="item.reviewed_role === 'mentor' && item.student_id && item.reviewed_by === item.student_id" class="muted">本人以导师身份审批</p>
         <details>
