@@ -122,6 +122,62 @@ WHERE a.job_id=$1 AND a.model=$2`, first.id, models[0], models[1]).Scan(&request
 	}
 }
 
+func TestPersistentGatewayRejectionRetestsEachRouteOncePostgres(t *testing.T) {
+	models := make([]string, probeSweepLimit+1)
+	for i := range models {
+		models[i] = fmt.Sprintf("gateway-fixture-%02d", i+1)
+	}
+	ctx, db, s, provider := probeRetryWorkerPostgres(t, models)
+	t.Setenv("BEICHEN_PROBE_DAILY_LIMIT", "50")
+	var key uuid.UUID
+	if err := db.QueryRowContext(ctx, "SELECT credential_id FROM provider_model_catalog WHERE model_id=$1::citext", models[0]).
+		Scan(&key); err != nil {
+		t.Fatal(err)
+	}
+	execCatalogTestSQL(t, ctx, db, "UPDATE provider_credentials SET updated_at=clock_timestamp()-interval '1 hour' WHERE id=$1", key)
+	execCatalogTestSQL(t, ctx, db, "UPDATE provider_model_catalog SET last_seen_at=clock_timestamp() WHERE credential_id=$1", key)
+	execCatalogTestSQL(t, ctx, db, `
+INSERT INTO upstream_probes(provider_id,credential_id,model,protocol,status_code,error_code,duration_ms,checked_at,detail)
+SELECT $1,$2,model_id::text,'openai_compatible',401,'http_error',1,clock_timestamp()-interval '1 minute',
+  '{"failure_code":"credential_invalid","gateway_rejected":true}'::jsonb
+FROM provider_model_catalog WHERE provider_id=$1 AND credential_id=$2`, provider, key)
+	calls := make(map[string]int)
+	var mu sync.Mutex
+	s.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+		var payload struct{ Model string }
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		calls[payload.Model]++
+		mu.Unlock()
+		return scanResponse(http.StatusUnauthorized, `{"error":{"type":"fixture"}}`), nil
+	})
+	first := queueProbeRetryTestJob(t, ctx, s, provider)
+	s.runProbeJob(ctx, first)
+	run, err := readProbeRun(ctx, db, provider)
+	if err != nil || run.State != "queued" || run.ErrorCode == nil || *run.ErrorCode != "sweep_limit_reached" ||
+		run.Budget.Used != probeSweepLimit {
+		t.Fatalf("first batch did not stop at its dispatch limit: %+v, %v", run, err)
+	}
+	execCatalogTestSQL(t, ctx, db, "UPDATE beichen_probe_jobs SET next_attempt=clock_timestamp() WHERE provider_id=$1", provider)
+	next, err := s.claimProbeJob(ctx, false)
+	if err != nil || next.id == first.id || !next.force || !next.startedAt.Equal(first.startedAt) {
+		t.Fatalf("continuation should retain the sweep start: %+v, %v", next, err)
+	}
+	s.runProbeJob(ctx, next)
+	view, err := s.LatestProbes(ctx, provider)
+	if err != nil || view.Run.State != "completed" || view.Run.Budget.Used != len(models) {
+		t.Fatalf("sweep did not complete after one batch per route: %+v, %v", view.Run, err)
+	}
+	for _, model := range models {
+		if calls[model] != 1 {
+			t.Fatalf("%s dispatched %d times; persistent rejection must be retested once per route, calls=%v",
+				model, calls[model], calls)
+		}
+	}
+}
+
 func TestProbeRouteAvailabilityThreeShanghaiDaysPostgres(t *testing.T) {
 	const model, protocol = "fixture-three-day-route", "openai_compatible"
 	ctx, db, s, provider := probeRetryWorkerPostgres(t, []string{model})
@@ -418,5 +474,41 @@ WHERE provider_id=$1 AND credential_id=$2 AND model=$3 AND protocol='openai_comp
 WHERE credential_id=$1 AND model=$2 AND error_code='credential_unreadable'
 ORDER BY checked_at DESC LIMIT 1`, key, model).Scan(&dispatched); err != nil || dispatched.Valid {
 		t.Fatalf("local failure must not be recorded as an upstream dispatch: %+v %v", dispatched, err)
+	}
+}
+
+func TestLocalUnreadableKeySurvivesContinuationWithoutUpstreamWritePostgres(t *testing.T) {
+	const model = "fixture-local-continuation"
+	ctx, db, s, provider, key, _ := probeRouteFixturePostgres(t, model)
+	s.client.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
+		return scanResponse(http.StatusOK, `{"choices":[]}`), nil
+	})
+	s.runProbeJob(ctx, queueProbeRetryTestJob(t, ctx, s, provider))
+	var observedAt time.Time
+	if err := db.QueryRowContext(ctx, `SELECT checked_at FROM upstream_probes
+WHERE provider_id=$1 AND credential_id=$2 AND model=$3 AND protocol='openai_compatible'`,
+		provider, key, model).Scan(&observedAt); err != nil {
+		t.Fatal(err)
+	}
+	execCatalogTestSQL(t, ctx, db, "UPDATE provider_credentials SET credential_ciphertext='broken-ciphertext' WHERE id=$1", key)
+	localJob := queueProbeRetryTestJob(t, ctx, s, provider)
+	s.runProbeJob(ctx, localJob)
+	recovered, err := s.terminalProbeResults(ctx, probeJob{provider: provider, startedAt: localJob.startedAt, id: localJob.id})
+	if err != nil || len(recovered) != 0 {
+		t.Fatalf("continuation must not recover a local failure as an upstream result: %+v, %v", recovered, err)
+	}
+	view, err := s.LatestProbes(ctx, provider)
+	if err != nil || len(view.Results) != 1 || view.Results[0].StatusCode != http.StatusOK ||
+		!view.Results[0].CheckedAt.Equal(observedAt) || view.Results[0].ErrorCode != nil {
+		t.Fatalf("continuation wrote the local failure as an upstream probe: %+v, %v", view, err)
+	}
+	if len(view.Run.LocalFailures) != 1 || view.Run.LocalFailures[0].ErrorCode != "credential_unreadable" {
+		t.Fatalf("continuation lost the local failure diagnostic: %+v", view.Run.LocalFailures)
+	}
+	var invalid int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM upstream_probes
+WHERE provider_id=$1 AND credential_id=$2 AND model=$3
+  AND (status_code=0 OR error_code='credential_unreadable')`, provider, key, model).Scan(&invalid); err != nil || invalid != 0 {
+		t.Fatalf("upstream snapshot contains a local failure: count=%d err=%v", invalid, err)
 	}
 }

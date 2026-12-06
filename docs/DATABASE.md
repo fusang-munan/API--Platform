@@ -563,7 +563,7 @@ Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式�
 
 迁移 `0096_beichen_probe_route_health.sql` 给 `beichen_probe_usage` 增加可空的 `upstream_request_id`、`upstream_key_id`、`upstream_user_id` 和 `dispatched_at`。可信的单个规范响应 UUID 按北辰流水原样保存为 `client:<UUID>`。Key ID 取预留时与凭据版本相符的生效面板绑定，账号 ID 从该版本和 Key 的流水检查点读取。缺失或歧义时保留 NULL。`checked_at` 保留用于预算的预留时间，`dispatched_at` 在实际发出请求前写入，跨零点失败日按后者归属。
 
-0096 只执行加列和创建函数的短事务，不建索引。部署提交后，在维护窗口分别执行两条 `CREATE INDEX CONCURRENTLY IF NOT EXISTS`。线路观测索引按供应商、凭据、型号、协议、凭据版本、证据起点和派发时间筛选，请求索引按供应商、上游 Key 和请求标识关联流水。索引名与完整语句记录在迁移文件注释和本分支的探活返工报告里。索引缺失不影响功能，只影响历史增长后的查询耗时。
+0096 只执行加列和创建函数的短事务，不建索引。部署提交后，在维护窗口分别执行两条 `CREATE INDEX CONCURRENTLY IF NOT EXISTS`。线路观测索引按供应商、凭据、型号、协议、凭据版本、证据起点和派发时间筛选，请求索引按供应商、上游 Key 和请求标识关联流水。索引名与完整语句记录在迁移文件注释和本分支的探活返工报告里。索引缺失不影响功能，只影响历史增长后的查询耗时。并发建索引失败会留下 `pg_index.indisvalid=false` 的无效索引；先检查该字段，执行 `DROP INDEX CONCURRENTLY` 删除无效索引后重建，再确认 `indisvalid=true`。
 
 `beichen_probe_failed_three_days` 读取同一供应商、凭据、型号、协议、版本、证据起点和分组的尝试。按实际派发时间先排除通过日期及之前的记录，再查三个相邻的已结束失败日。本地等待、仅预留、取消、本地解密失败和证据不足的历史行均不参与。旧版带真实 HTTP 失败和 `retry_at` 的记录仍可参与。已满足三天的线路在下一次通过前维持降级，新版本或分组重新建立证据。判断“曾通过”时同时读最新快照与当前证据边界内的尝试成功行，兼容 0.30.4 在后续 404 中清空快照 `last_passed_at` 的历史。
 

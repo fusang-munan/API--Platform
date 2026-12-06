@@ -532,7 +532,7 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 
 `model_catalog[].school_model_id` 是校内模型在 `models.id` 中的 UUID，与用量报表的 `school_model_id` 相同。每个有已确认校内身份的目录行都返回该字段，客户端据此精确关联同名上游模型的校内用量。同一上游名有多个当前校内目标时分别成行，各行使用自己的 UUID 和关联线路。当前目标的状态是 `active` 或 `pending_configuration`。有当前目标时，同名的 `inactive` 校内模型退出该上游名的当前目录行。仅官网发现、尚无校内身份的目录行省略该字段。旧响应没有此字段时，客户端可按 `school_model` 匹配，无法唯一确认时显示待确认。
 
-教师概览 `model_catalog[].student_offers` 与学生端共用 `scope=school_reference`、`model_id`、`status`、可选 `reason_code`、`recommended_protocol` 和 `quotes[]`。当至少一条线路同时具备发布、当前 Key／分组目录、派发资格、仍有效的探活通过证据及普通档报价时，状态为 `stable`。时间在未来的观测退出稳定判定。健康线路只有特定输入档位或推理条件有价时可返回 `limited` 报价，通用状态为 `temporarily_unavailable`，除非另有稳定协议。每个协议优先选稳定线路，同档资格按绑定优先级和绑定 ID 排序。只有教师概览另有 `student_offer_routes[]`，列出实际绑定、凭据修订、分组、派发资格、探活、各线报价及原因。
+教师概览 `model_catalog[].student_offers` 与学生端共用 `scope=school_reference`、`model_id`、`status`、可选 `reason_code`、`recommended_protocol` 和 `quotes[]`。当至少一条线路同时具备发布、当前 Key／分组目录、派发资格、仍有效的探活通过证据及普通档报价时，状态为 `stable`。时间在未来的观测退出稳定判定。健康线路只有特定输入档位或推理条件有价时可返回 `limited` 报价，通用状态为 `temporarily_unavailable`，除非另有稳定协议。每个协议优先选稳定线路，同档资格按绑定优先级和绑定 ID 排序。只有教师概览另有 `student_offer_routes[]`，列出实际绑定、凭据修订、分组、派发资格、探活、各线报价及原因。宽限线路返回 `probe_grace=true` 和 `dispatch_eligible=true`，但 `stable=false`；它仍可被网关派发，不抢占最新探活通过线路的学生参考价。同协议有健康线路时，参考报价取健康线路；均为健康线路时按原绑定优先级。
 
 教师模型管理按 `school_model_id` 合并当前目录。「可使用」消费已发布型号的同一条 `student_offer_routes[]` 记录，要求 `stable=true`、`dispatch_eligible=true`、`probe_state=passed`、`reason_codes=[]` 和匹配同一 `route_ref` 及协议的普通档报价。缺少该证据的旧响应归「暂不可使用」。已作废及仅官网可见条目各有入口。页面初次读取使用概览、官网 Key 清单和模型用量三个 GET 接口，分组、搜索和详情展开处理已读取的数据。
 

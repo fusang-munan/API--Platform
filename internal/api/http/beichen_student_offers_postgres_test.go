@@ -175,10 +175,11 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 		return studentOffers, teacherRow.StudentOfferRoutes
 	}
 
-	_, routes := compare("stable", responses)
+	_, routes := compare("temporarily_unavailable")
 	if len(routes) != 3 || routes[0].Stable || routes[0].Quote != nil ||
-		!routes[1].Stable || routes[1].Quote == nil || !routes[1].DispatchEligible || len(routes[1].Reasons) != 0 {
-		t.Fatalf("a priced route with a prior pass should retain its own quote after one failure: %+v", routes)
+		routes[1].Stable || routes[1].Quote == nil || !routes[1].DispatchEligible ||
+		!slices.Contains(routes[1].Reasons, "probe_degraded") {
+		t.Fatalf("a passing unpriced line and a degraded priced line must stay separate: %+v", routes)
 	}
 	probe(second, keyB, responses, 200)
 	offers, routes := compare("stable", responses)

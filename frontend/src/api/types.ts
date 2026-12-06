@@ -59,6 +59,7 @@ export type BeichenStudentRouteDiagnostic = {
   route_ref?: string
   dispatch_eligible: boolean
   probe_state: 'passed' | 'failed' | 'unprobed' | 'stale'
+  probe_grace?: boolean
   probe_checked_at: string | null
   stable: boolean
   reason_codes: string[]

@@ -63,6 +63,7 @@ type bindingRouteEvidence struct {
 	CatalogBlocked bool            `json:"catalog_blocked"`
 	ProbeBlocked   bool            `json:"probe_blocked"`
 	Probe          *ProbeEvidence  `json:"probe"`
+	LatestProbe    *ProbeEvidence  `json:"-"`
 	FixedPrice     bool            `json:"fixed_price"`
 	PriceTerms     json.RawMessage `json:"price_terms"`
 

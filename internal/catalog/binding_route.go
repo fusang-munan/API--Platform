@@ -130,6 +130,7 @@ func (e *bindingRouteEvidence) UnmarshalJSON(raw []byte) error {
 	if err := json.Unmarshal(raw, (*bindingRouteEvidenceJSON)(e)); err != nil {
 		return err
 	}
+	e.LatestProbe = e.Probe
 	e.Probe = e.qualificationProbe()
 	return nil
 }

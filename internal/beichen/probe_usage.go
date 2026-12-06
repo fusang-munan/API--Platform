@@ -166,6 +166,7 @@ WHERE m.catalog_source IN `+catalog.BeichenKeyCatalogSourcesSQL+`
   AND COALESCE(a.dispatched_at,a.checked_at)>=a.evidence_since
   AND (r.checked_at IS NULL OR r.checked_at<COALESCE(a.dispatched_at,a.checked_at))
   AND jsonb_typeof(a.terminal_result->'error_code')='string'
+  AND NOT (a.dispatched_at IS NULL AND a.status_code IS NULL AND a.error_code='credential_unreadable')
 ORDER BY a.credential_id,a.model,a.protocol`, job.provider, job.startedAt)
 	if err != nil {
 		return nil, err
@@ -193,7 +194,7 @@ ORDER BY a.credential_id,a.model,a.protocol`, job.provider, job.startedAt)
 		}
 		result.errorCode, result.durationMS = verdict.ErrorCode, verdict.DurationMS
 		result.retryAt = retryAt.Time
-		result.observed = true
+		result.observed = result.errorCode != "credential_unreadable"
 		result.recovered = true
 		results = append(results, result)
 	}

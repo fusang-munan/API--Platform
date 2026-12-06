@@ -158,10 +158,16 @@ FROM provider_model_catalog WHERE provider_id=$1 AND credential_id=$2`, provider
 		}
 	}
 	requestManual()
-	if final := checkManual(); final.Run.State != "failed" || final.Run.ErrorCode == nil ||
+	final := checkManual()
+	if final.Run.State != "failed" || final.Run.ErrorCode == nil ||
 		*final.Run.ErrorCode != "budget_exhausted" || final.Run.NextAttempt == nil ||
 		!final.Run.Budget.Exhausted || final.Run.Budget.Used != 6 {
 		t.Fatalf("forced sweep exceeded daily limit: %+v", final.Run.Budget)
+	}
+	next := final.Run.NextAttempt.In(beijing)
+	if next.Hour() != 0 || next.Minute() != 0 || next.Second() != 0 || next.Nanosecond() != 0 ||
+		!next.After(time.Now().In(beijing)) || next.Sub(time.Now()) > 25*time.Hour {
+		t.Fatalf("budget continuation must be the next Beijing midnight: %s", next)
 	}
 	day := time.Now().In(beijing).Format(dayLayout)
 	totals, err := s.ProbeUsageForDay(ctx, provider, day)

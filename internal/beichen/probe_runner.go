@@ -405,7 +405,13 @@ JOIN LATERAL (`+catalog.BeichenKeyEvidenceSQL+` WHERE c.id=m.credential_id) e ON
 CROSS JOIN LATERAL (
   SELECT COALESCE(json_agg(r.protocol) FILTER (WHERE `+catalog.BeichenCurrentProbeSQL+`
     AND r.detail->>'retry_at' IS NULL
-    AND r.detail->'gateway_rejected' IS DISTINCT FROM 'true'::jsonb
+    AND (r.detail->'gateway_rejected' IS DISTINCT FROM 'true'::jsonb OR EXISTS (
+      SELECT 1 FROM beichen_probe_usage a
+      WHERE a.provider_id=r.provider_id AND a.credential_id=r.credential_id
+        AND a.model=r.model AND a.protocol=r.protocol AND a.job_id IS NOT NULL
+        AND COALESCE(a.dispatched_at,a.checked_at)>=$2::timestamptz
+        AND a.status_code IS NOT NULL AND a.terminal_result IS NOT NULL
+    ))
     AND (r.checked_at >= $2::timestamptz OR (NOT $3::boolean AND r.checked_at > statement_timestamp() -
       CASE WHEN r.status_code BETWEEN 200 AND 299 AND r.error_code IS NULL THEN interval '6 hours' ELSE interval '1 hour' END))), '[]') AS done,
     COALESCE(json_object_agg(r.protocol, r.checked_at), '{}') AS checks

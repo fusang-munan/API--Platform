@@ -16,6 +16,10 @@ ALTER TABLE beichen_probe_usage
 -- CREATE INDEX CONCURRENTLY IF NOT EXISTS beichen_probe_usage_upstream_request
 --   ON beichen_probe_usage (provider_id, upstream_key_id, upstream_request_id)
 --   WHERE upstream_key_id IS NOT NULL AND upstream_request_id IS NOT NULL;
+--
+-- A failed concurrent build leaves an invalid index. Check pg_index.indisvalid,
+-- DROP INDEX CONCURRENTLY the invalid index, then rerun the statement and
+-- confirm indisvalid=true.
 
 -- An eligible run of three dates stays in effect until a verified pass.
 -- Assign days by dispatch time and use only finished Shanghai dates.

@@ -303,6 +303,12 @@ func TestProbeRetryDeadlineSurvivesObservationWriteFailurePostgres(t *testing.T)
 	if !view.Results[0].CheckedAt.Equal(checkedAt) {
 		t.Fatalf("recovery should keep the original dispatch time: %+v", view.Results[0])
 	}
+	var detail struct {
+		Deferred bool `json:"deferred"`
+	}
+	if err := json.Unmarshal(view.Results[0].Detail, &detail); err != nil || detail.Deferred {
+		t.Fatalf("a dispatched recovery must not be marked as a local deferred check: %s, %v", view.Results[0].Detail, err)
+	}
 }
 
 func TestProbeMixedBatchPreservesSuccessfulObservationPostgres(t *testing.T) {

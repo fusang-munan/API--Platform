@@ -17,7 +17,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS beichen_probe_usage_upstream_request
   WHERE upstream_key_id IS NOT NULL AND upstream_request_id IS NOT NULL;
 ```
 
-维护人员应在迁移提交后的独立维护窗口先核对索引不存在，再分别执行两条语句。`CONCURRENTLY` 不能放在事务块内，任一索引失败可单独重试，不影响已提交的列和函数。索引未建时功能可用，历史量增长后查询会逐步变慢。
+维护人员应在迁移提交后的独立维护窗口先核对索引不存在，再分别执行两条语句。`CONCURRENTLY` 不能放在事务块内，任一索引失败可单独重试，不影响已提交的列和函数。索引未建时功能可用，历史量增长后查询会逐步变慢。并发建索引失败会留下无效索引，先检查 `pg_index.indisvalid`，执行 `DROP INDEX CONCURRENTLY` 删除无效索引后重建，再确认 `indisvalid=true`。
 
 回归 `TestProbeRouteHealthMigration0096MetadataOnlyPostgres` 在 2 万行隔离表上执行迁移，断言四列和函数存在、迁移耗时低于 3 秒、没有创建两条查询索引。实测迁移约 0.14 秒。
 
@@ -57,6 +57,13 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS beichen_probe_usage_upstream_request
 - `BeichenSchoolModels.vue` 删除“过去 7 天内曾探活通过”的旧提示和对应时间窗判断；宽限显示改由后端线路证据驱动。
 - 33 条续跑用例除总数外，逐个核对全部预期型号都存在、每个都真实派发过，少返回型号会失败。
 
+## 第二轮复审
+
+- **已复测网关拒绝不再重复派发。** 续批的完成条件改为“拒绝标记不存在，或本轮已经开始后存在带真实 HTTP 状态的探活尝试”。旧网关拒绝仍会进入手动复测，本轮已经完成复测的线路不会再次进入待处理集合；学生调用在任务期间产生的网关拒绝也不会被误当成探活复测。新增 33 个型号持续 401 的回归，断言两批共派发 33 次、每个型号一次、任务完成。
+- **本地解密失败不进入续跑上游写入。** 续跑终态查询排除 `dispatched_at IS NULL`、无 HTTP 状态且为 `credential_unreadable` 的本地行；本地失败继续从尝试表读取并保留在 `local_failures[]`。新增首次失败后的续跑恢复查询回归，断言快照仍为旧的真实 200、时间不变、本地诊断仍存在且没有新增 0/credential_unreadable 快照。
+- **宽限线路不抢占健康备线参考价。** 学生线路诊断增加 `probe_grace`；宽限线路保持 `dispatch_eligible=true` 供网关使用，但 `stable=false`、原因标为 `probe_degraded`。学生参考报价只取最新探活通过且稳定报价的线路；同协议多个健康线路继续按原优先级。数据面既有用例“首选 503、备线 200”现在断言首选为宽限、备线为稳定，学生报价取备线费率。
+- **断言恢复。** 写入故障补写用例重新断言 `deferred=false`；预算耗尽用例断言下次时间正好是下一个北京时间零点；迁移说明补齐并发索引失败后的 `indisvalid` 检查、`DROP INDEX CONCURRENTLY` 和重建确认。
+
 ## 隔离库复验
 
 使用新的本机 PostgreSQL 测试库、独立 schema 和模拟上游执行。重点命令：
@@ -71,6 +78,8 @@ go test ./internal/catalog ./internal/api/http ./internal/infrastructure/db -run
 前端在独立副本执行 `npm run typecheck` 和 `npm test -- BeichenSchoolModels TeacherProviders`，两个文件 122 项通过。完整结果见提交说明和 PR 更新。
 
 本轮复验结果：`go build ./...` 通过；探活定向集全部通过，约 47 秒；迁移 2 万行用例 0.14 秒通过；目录和 HTTP 定向集通过；前端类型检查通过，122 项测试通过；`git diff --check` 无错误。
+
+第二轮复审复验：33 个型号持续 401 时两批共派发 33 次，每个型号只复测一次，任务完成；本地失败续跑未写入上游快照且 `local_failures` 保留；数据面“首选 503、备线 200”用例确认首选 `probe_grace=true/stable=false`，学生报价取备线；探活定向集、目录、HTTP、数据面和迁移用例通过；前端类型检查及 122 项测试继续通过。
 
 ## 仍需线上确认
 
