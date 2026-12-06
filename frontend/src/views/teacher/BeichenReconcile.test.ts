@@ -250,7 +250,12 @@ describe('北辰区间对账', () => {
     expect(tokens.text()).toContain('汇总 Token 也不能直接相减')
     expect(tokens.findAll('[data-kpi]')).toHaveLength(2)
     expect(view.get('[aria-label="对账结论"]').text()).toContain('金额差额 +0.4')
-    expect(view.find('details[open]').exists()).toBe(false)
+    expect(view.findAll('details[open] > summary').map(node => node.text())).toEqual([
+      '金额与 Token 明细', '模型与渠道明细',
+    ])
+    expect(view.get('details.model-reconciliation tbody').text()).toContain('同名模型')
+    expect(view.get('[aria-label="尚未关联到已验证扣款的北辰流水"]').element.closest('details')?.hasAttribute('open')).toBe(false)
+    expect(button(view, '近期逐笔对账').attributes('aria-expanded')).toBe('false')
   })
 
   it('切换当天和本月时重新请求并显示北京时间区间', async () => {
@@ -789,11 +794,15 @@ describe('自动结算状态', () => {
     expect(summaries[0].text()).toContain(pending ? '校内待结算 3 笔' : '当前无校内待结算调用')
     expect(summaries[0].find('button').exists()).toBe(false)
     expect(view.get('.reconcile-header').findAll('button').map(node => node.text())).toEqual(['刷新对账'])
-    expect(view.find('details[open]').exists()).toBe(false)
+    expect(view.findAll('details[open] > summary').map(node => node.text())).toEqual(
+      pending ? ['金额与 Token 明细', '模型与渠道明细'] : ['金额与 Token 明细'],
+    )
+    expect(view.get('[aria-label="尚未关联到已验证扣款的北辰流水"]').element.closest('details')?.hasAttribute('open')).toBe(false)
+    expect(button(view, '近期逐笔对账').attributes('aria-expanded')).toBe('false')
     expect(view.find('details details').exists()).toBe(false)
     expect(view.get('[aria-label="对账结论"]').text()).toContain(pending ? '金额差额 +0.4' : '当前范围暂无对账记录')
     expect(view.text()).not.toMatch(/只读回放|查看下一批|确认扣款|立即处理缺终态|待核账请求/)
-    expect(view.findComponent(CompareBars).exists()).toBe(false)
+    expect(view.findComponent(CompareBars).exists()).toBe(Boolean(pending))
     expect(mocks.reconciliation).toHaveBeenCalledTimes(1)
   })
 

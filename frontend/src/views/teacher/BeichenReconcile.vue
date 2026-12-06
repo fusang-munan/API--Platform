@@ -47,7 +47,7 @@ const ranges: Array<{ value: BeichenUsageRange; label: string }> = [
   { value: 'day', label: '当天' }, { value: 'month', label: '本月' }, { value: 'all', label: '总计' },
 ]
 const metric = ref<'tokens' | 'money'>('tokens')
-const modelDetailsOpen = ref(false)
+const modelDetailsOpen = ref(true)
 const report = shallowRef<ReconcileView & Pick<ReconcilePage, 'start' | 'end' | 'comparable_only' | 'pending_settlement'>>()
 const strict = ref(false)
 const data = computed(() => strict.value ? report.value?.comparable_only : report.value)
@@ -492,7 +492,7 @@ onBeforeUnmount(() => { summaryRequest?.abort(); unmatchedRequest?.abort() })
     </details>
 
     <div v-if="report && coverage" class="beichen-stack reconcile-body">
-        <details v-if="data" class="reconcile-disclosure">
+        <details v-if="data" class="reconcile-disclosure" open>
           <summary>金额与 Token 明细</summary>
           <section class="reconcile-summary" aria-label="两侧 Token 与笔数">
             <div class="beichen-section-head">

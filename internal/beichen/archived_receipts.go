@@ -160,7 +160,7 @@ SELECT u.occurred_at,u.model,CASE WHEN student.id IS NOT NULL THEN c.user_name E
          THEN trim_scale(coalesce(c.beichen_base_credits,` + recordedDetailBaseSQL + `))::text END,
        CASE WHEN c.id IS NOT NULL THEN coalesce(c.beichen_school_multiplier,1)::text END,
        trim_scale(c.beichen_credit_exact)::text,trim_scale(debit.actual)::text,
-       trim_scale(c.beichen_credit_exact-debit.actual*100)::text,c.id IS NOT NULL,
+       NULL::text,false,
        u.row_id,u.upstream_user_id,u.upstream_key_id,''::text,''::text,'[]'::jsonb,NULL::text,NULL::text,false` + archivedMatchesSQL + `
  LEFT JOIN users student ON student.id=c.user_id AND student.role='student'
  CROSS JOIN LATERAL (SELECT ` + archivedDebitSQL + ` AS actual) debit` + archivedDaySQL + `

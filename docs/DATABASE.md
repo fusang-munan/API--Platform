@@ -627,7 +627,7 @@ Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式�
 
 迁移 `0097_beichen_probe_expenses.sql` 为 `beichen_probe_usage` 增加可空的 `receipt_response_id`、`receipt_upstream_user_id`、`receipt_upstream_key_id`、`receipt_sent_at`、`receipt_finished_at`。官网账号和 Key 同时保存，必须能从原渠道修订的有效绑定和已核实官网账号取得。旧尝试保留空凭证。单线路测试和通用模型诊断标为 `manual_diagnostic`，批量探活日限额沿用原口径。新增响应号及按渠道、型号、时间查找的索引。
 
-`beichen_probe_expenses` 使用归档行的 `(upstream_user_id,row_id)` 作主键和外键，`probe_id` 唯一并引用探活尝试。保存 `match_source=response_uuid`、`match_version=1`、确认时间与当时已知的实扣。后台锁住响应号后重查唯一性，再按约束幂等登记。探活响应登记、学生响应认领与回执结算共用响应号事务锁。存在学生调用、响应声明或正式回执的冲突时隔离该笔。已核实归属从 `beichen_probe_expenses_current` 读取归档的当前实扣，官网更正随读侧反映，首次确认值保留。归属后来出现冲突时从当前学校费用移出，保留关联以供审计。费用只接收合法余额实扣，缺少金额保留空，Token 缺项不阻止归属。
+`beichen_probe_expenses` 使用归档行的 `(upstream_user_id,row_id)` 作主键和外键，`probe_id` 唯一并引用探活尝试。保存 `match_source=response_uuid`、`match_version=1`、确认时间与当时已知的实扣。官网行号只在原官网账号内唯一。正式回执是否占用同一行，必须同时核对回执响应号对应的归档账号；只有校内渠道和行号、无法还原官网账号的回执不能挡住其他账号。学生响应号与探活响应号自身仍按全局唯一核对。后台锁住响应号后重查唯一性，再按约束幂等登记。探活响应登记、学生响应认领与回执结算共用响应号事务锁。存在同一身份下的学生调用、响应声明或正式回执冲突时隔离该笔。已核实归属从 `beichen_probe_expenses_current` 读取归档的当前实扣，官网更正随读侧反映，首次确认值保留。归属后来出现冲突时从当前学校费用移出，保留关联以供审计。费用只接收合法余额实扣，缺少金额保留空，Token 缺项不阻止归属。
 
 渠道账日按渠道和日期计数，`covered_dates` 汇总各应同步渠道都已同步的日历日，`eligible_dates` 进一步要求关账、证据新鲜和金额可比。北辰证据中明确上报的总 Token 为 0 时保留为已知值，分项缺失仍标为部分回报。归档表缺少逐笔时，官网日快照依然可以给出各自观察到的笔数和 Token。
 

@@ -36,7 +36,19 @@ const archiveEvidenceSQL = archivedMatchJoinsSQL + `
    ORDER BY (x.id=claim.first_call_id) DESC NULLS LAST,x.id LIMIT 1
  ) same_call ON true
  LEFT JOIN beichen_call_receipts id_receipt ON id_receipt.response_id=flow.response_id
- LEFT JOIN beichen_call_receipts row_receipt ON row_receipt.row_id=u.row_id
+ LEFT JOIN LATERAL (
+   SELECT receipt.*
+   FROM beichen_upstream_usage_rows receipt_row
+   JOIN beichen_call_receipts receipt
+     ON receipt.row_id=receipt_row.row_id
+    AND receipt.credential_id=receipt_row.credential_id
+    AND receipt.api_key_id=receipt_row.upstream_key_id
+    AND receipt.occurred_at=receipt_row.occurred_at
+    AND lower(receipt.model)=lower(receipt_row.model)
+    AND receipt_row.request_id='client:'||receipt.response_id::text
+   WHERE receipt_row.upstream_user_id=u.upstream_user_id AND receipt.row_id=u.row_id
+   ORDER BY receipt.row_id,receipt.response_id LIMIT 1
+ ) row_receipt ON true
  LEFT JOIN gateway_calls candidate_call ON candidate_call.id=COALESCE(same_call.id,id_receipt.call_id,claim.first_call_id)
  LEFT JOIN beichen_call_receipts call_receipt ON call_receipt.call_id=candidate_call.id
  LEFT JOIN beichen_pending_settlements task ON task.call_id=claimed_call.id

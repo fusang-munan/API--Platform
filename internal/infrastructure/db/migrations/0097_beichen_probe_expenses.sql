@@ -49,8 +49,18 @@ WHERE p.receipt_response_id IS NOT NULL
     WHERE other.receipt_response_id=p.receipt_response_id AND other.id<>p.id)
   AND NOT EXISTS (SELECT 1 FROM beichen_receipt_response_claims c WHERE c.response_id=p.receipt_response_id)
   AND NOT EXISTS (SELECT 1 FROM gateway_calls c WHERE c.beichen_receipt_response_id=p.receipt_response_id)
+  AND NOT EXISTS (SELECT 1 FROM beichen_call_receipts r WHERE r.response_id=p.receipt_response_id)
+  -- Row numbers are unique only inside one website account. A receipt from an
+  -- old account, or one without its original archive identity, cannot occupy
+  -- the rebound account's row.
   AND NOT EXISTS (SELECT 1 FROM beichen_call_receipts r
-    WHERE r.response_id=p.receipt_response_id OR (r.row_id=u.row_id AND r.credential_id=u.credential_id))
+    JOIN beichen_upstream_usage_rows receipt_row
+      ON receipt_row.row_id=r.row_id AND receipt_row.credential_id=r.credential_id
+      AND receipt_row.upstream_key_id=r.api_key_id AND receipt_row.occurred_at=r.occurred_at
+      AND lower(receipt_row.model)=lower(r.model)
+      AND receipt_row.request_id='client:'||r.response_id::text
+    WHERE r.row_id=u.row_id AND r.credential_id=u.credential_id
+      AND receipt_row.upstream_user_id=u.upstream_user_id)
   AND NOT EXISTS (SELECT 1 FROM beichen_upstream_usage_rows other
     WHERE other.provider_id=u.provider_id AND other.upstream_key_id=u.upstream_key_id
       AND other.request_id=u.request_id AND lower(other.model)=lower(u.model)
