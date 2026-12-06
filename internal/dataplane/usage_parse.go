@@ -45,6 +45,44 @@ func parseJSONResponseMetrics(adapter modelbinding.Adapter, body []byte) Respons
 	return metrics
 }
 
+// Retain fully decoded usage fields from an interrupted or capped body.
+// A partially read object never supplies terminal evidence.
+func parsePartialJSONResponseMetrics(adapter modelbinding.Adapter, body []byte) ResponseMetrics {
+	metrics := ResponseMetrics{}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	start, _ := decoder.Token()
+	switch {
+	case start == json.Delim('[') && adapter == modelbinding.AdapterGoogleGeminiV1beta:
+		for decoder.More() {
+			var frame map[string]json.RawMessage
+			if decoder.Decode(&frame) != nil {
+				break
+			}
+			metrics.applyPayload(adapter, frame)
+		}
+	case start == json.Delim('{'):
+		fields := make(map[string]json.RawMessage)
+		for decoder.More() {
+			token, err := decoder.Token()
+			key, ok := token.(string)
+			if err != nil || !ok {
+				break
+			}
+			var field json.RawMessage
+			if decoder.Decode(&field) != nil {
+				break
+			}
+			switch key {
+			case "id", "response_id", "responseId", "usage", "usageMetadata", "response", "message":
+				fields[key] = field
+			}
+		}
+		metrics.applyPayload(adapter, fields)
+	}
+	metrics.terminal = false
+	return metrics
+}
+
 func (metrics ResponseMetrics) finished(interrupted bool) usage.CallMetrics {
 	result := metrics.CallMetrics
 	switch {
@@ -55,6 +93,9 @@ func (metrics ResponseMetrics) finished(interrupted bool) usage.CallMetrics {
 		}
 	case result.HasUsage():
 		result.State = usage.UsageReported
+		if result.UsageReason != "" {
+			result.State = usage.UsagePartial
+		}
 	default:
 		result.State = usage.UsageMissing
 		if result.UsageReason == "" {
@@ -110,21 +151,29 @@ func (metrics *ResponseMetrics) applyPayload(adapter modelbinding.Adapter, paylo
 	if adapter == modelbinding.AdapterGoogleGeminiV1beta {
 		metrics.noteResponseID(payload["responseId"])
 		metrics.MergeProtocolUsage(adapter, payload["usageMetadata"])
-		if len(bytes.TrimSpace(payload["usageMetadata"])) != 0 && string(bytes.TrimSpace(payload["usageMetadata"])) != "null" {
+		if len(jsonObject(payload["usageMetadata"])) != 0 {
 			metrics.geminiUsage, metrics.geminiLag = true, false
 		}
 		metrics.noteGeminiPricingEvidence(payload)
 		metrics.terminal = metrics.geminiTerminalComplete()
 		return
 	}
-	metrics.noteResponseID(payload["id"])
 	var envelope string
 	switch adapter {
 	case modelbinding.AdapterOpenaiResponses, modelbinding.AdapterOpenaiRealtime:
 		envelope = "response"
-		metrics.noteResponseID(payload["response_id"])
+		if id := responsesEventID(payload); id != "" {
+			if len(id) <= 128 && !strings.ContainsRune(id, 0) {
+				metrics.UpstreamResponseID = id
+			}
+		} else if event := rawString(payload["type"]); event == "" || event == "response" || responsesTerminalEvent(event) {
+			metrics.noteResponseID(payload["id"])
+		}
 	case modelbinding.AdapterAnthropic:
 		envelope = "message"
+		metrics.noteResponseID(payload["id"])
+	default:
+		metrics.noteResponseID(payload["id"])
 	}
 	if envelope != "" {
 		if nested := jsonObject(payload[envelope]); nested != nil {
@@ -240,6 +289,10 @@ func applyReplyState(adapter modelbinding.Adapter, metrics *ResponseMetrics, pay
 				var number float64
 				if json.Unmarshal(candidate["index"], &number) == nil && number >= 0 && number <= 1_000_000 {
 					index = int(number)
+				}
+				if !metrics.geminiSeen[index] && len(metrics.geminiSeen) >= 128 {
+					metrics.UsageReason = "usage_observation_limit"
+					continue
 				}
 				metrics.geminiSeen[index] = true
 				if reason := rawString(candidate["finishReason"]); reason != "" && reason != "FINISH_REASON_UNSPECIFIED" {

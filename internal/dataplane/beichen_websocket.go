@@ -258,10 +258,13 @@ func (s *socketRelay) upstreamFrame(kind int, data []byte) error {
 		for _, call := range s.active {
 			call.progress = time.Now()
 		}
-		return writeSocketMessage(s.client, kind, data)
+		return s.writeDownstream(kind, data)
 	}
 	payload := jsonObject(data)
 	event, id := rawString(payload["type"]), responsesEventID(payload)
+	if s.replayedResponsesTerminal(event, id) {
+		return nil
+	}
 	if s.adapter == modelbinding.AdapterOpenaiRealtime {
 		switch event {
 		case "session.created", "session.updated":
@@ -285,8 +288,19 @@ func (s *socketRelay) upstreamFrame(kind int, data []byte) error {
 	if err := s.observeResponse(event, id, payload, data); err != nil {
 		return err
 	}
+	return s.writeDownstream(kind, data)
+}
+
+func (s *socketRelay) replayedResponsesTerminal(event, id string) bool {
+	_, seen := s.seen[id]
+	return s.adapter == modelbinding.AdapterOpenaiResponses && responsesTerminalEvent(event) && seen && s.active[id] == nil
+}
+
+type socketDownstreamError struct{ error }
+
+func (s *socketRelay) writeDownstream(kind int, data []byte) error {
 	if err := writeSocketMessage(s.client, kind, data); err != nil {
-		return err
+		return &socketDownstreamError{err}
 	}
 	return nil
 }
@@ -330,6 +344,8 @@ func (s *socketRelay) observeResponse(event, id string, payload map[string]json.
 	}
 	if terminal {
 		call.metrics.applyUsageSnapshot(s.adapter, payload)
+	} else if failed {
+		call.metrics.applyPayload(s.adapter, payload)
 	}
 	response := jsonObject(payload["response"])
 	status := rawString(response["status"])
@@ -345,7 +361,7 @@ func (s *socketRelay) observeResponse(event, id string, payload map[string]json.
 			break
 		}
 	}
-	if err := s.settle(call, completed || limited); err != nil {
+	if err := s.settle(call, completed || limited); err != nil && s.adapter != modelbinding.AdapterOpenaiResponses {
 		return &socketRelayError{code: "billing_unavailable", message: "Unable to finalize model usage."}
 	}
 	return nil
@@ -371,6 +387,16 @@ func (s *socketRelay) claimResponse(event, id, errorEventID string) (*socketCall
 	validID := id != "" && len(id) <= 128 && !strings.ContainsRune(id, 0) && len(s.seen) < 4096
 	if event == "response.created" && !validID {
 		return nil, errUntrackedSocketResponse()
+	}
+	if s.adapter == modelbinding.AdapterOpenaiResponses && event != "error" && !validID {
+		if id != "" || len(s.pending)+len(s.active) != 1 {
+			return nil, errUntrackedSocketResponse()
+		}
+		if len(s.pending) == 1 && !responsesTerminalEvent(event) {
+			// An ID-less delta cannot claim and remove a pending admission.
+			// Keep it available for the uniquely identifying terminal event.
+			return s.pending[0], nil
+		}
 	}
 	var call *socketCall
 	switch {
@@ -530,6 +556,7 @@ func (s *socketRelay) run() {
 			return
 		case frame := <-downstream:
 			if frame.err != nil {
+				s.observeResponsesTail(upstream)
 				relaySocketClose(s.upstream, frame.err)
 				return
 			}
@@ -554,15 +581,53 @@ func (s *socketRelay) run() {
 		case now := <-ping.C:
 			if s.generationStalled(now) {
 				err = &socketRelayError{code: "upstream_stream_interrupted", message: "The upstream generation stopped sending events."}
+				s.observeResponsesTail(upstream)
 			} else {
 				deadline := now.Add(socketWriteTimeout)
 				err = errors.Join(s.client.WriteControl(websocket.PingMessage, nil, deadline), s.upstream.WriteControl(websocket.PingMessage, nil, deadline))
 			}
 		}
 		if err != nil {
+			var downstreamErr *socketDownstreamError
+			if errors.As(err, &downstreamErr) {
+				s.observeResponsesTail(upstream)
+			}
 			s.closeOnError(err)
 			awaitSocketClose(ctx, downstream)
 			return
+		}
+	}
+}
+
+// Consume only upstream frames from existing Responses admissions after
+// the downstream stops. The relay remains the sole reader of the channel.
+func (s *socketRelay) observeResponsesTail(upstream <-chan socketFrame) {
+	if s.adapter != modelbinding.AdapterOpenaiResponses || len(s.pending)+len(s.active) == 0 || !s.permit() {
+		return
+	}
+	timer := time.NewTimer(usageTailGrace)
+	defer timer.Stop()
+	for remaining := maxUsageTailBytes; remaining > 0 && len(s.pending)+len(s.active) > 0; {
+		select {
+		case <-timer.C:
+			return
+		case <-s.ctx.Done():
+			return
+		case <-lifecycle.Forced(s.ctx):
+			return
+		case frame := <-upstream:
+			if frame.err != nil || len(frame.data) > remaining || !s.permit() {
+				return
+			}
+			remaining -= len(frame.data)
+			if frame.kind != websocket.TextMessage {
+				continue
+			}
+			payload := jsonObject(frame.data)
+			event, id := rawString(payload["type"]), responsesEventID(payload)
+			if !s.replayedResponsesTerminal(event, id) && s.observeResponse(event, id, payload, frame.data) != nil {
+				return
+			}
 		}
 	}
 }

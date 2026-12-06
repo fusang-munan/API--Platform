@@ -8,7 +8,7 @@ import (
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
 )
 
-const maxSSEEventBytes = 64 << 10
+const maxSSEEventBytes = 256 << 10
 
 // sseObserver keeps one line and one event. Overflow discards only the
 // current event from observation. The proxy forwards all original bytes.
@@ -28,6 +28,7 @@ type sseObserver struct {
 	longLine      bool
 	outputSeen    bool
 	terminal      bool
+	terminalUsage bool
 	incomplete    bool
 	failed        bool
 	retryable     bool
@@ -35,6 +36,35 @@ type sseObserver struct {
 
 func (s *sseObserver) billable() bool {
 	return s.outputSeen || s.terminal
+}
+
+func (s *sseObserver) wantsTrailingUsage() bool {
+	if !s.terminal || s.failed || s.terminalUsage {
+		return false
+	}
+	switch s.adapter {
+	case modelbinding.AdapterOpenaiResponses:
+		return true
+	case modelbinding.AdapterOpenaiCompatible, modelbinding.AdapterAnthropic:
+		return s.metrics.PromptTokens == nil || s.metrics.CompletionTokens == nil
+	}
+	return false
+}
+
+// At EOF some upstreams omit the last blank line. A complete data value can
+// still supply counters. A broken transport alone cannot certify the terminal.
+func (s *sseObserver) finish(cleanEOF bool) {
+	terminal := s.terminal
+	if len(s.line) != 0 {
+		s.endLine()
+	}
+	data := bytes.TrimSpace(s.data)
+	if s.overflow || bytes.Equal(data, []byte("[DONE]")) || json.Valid(data) {
+		s.endEvent()
+	}
+	if !cleanEOF {
+		s.terminal = terminal
+	}
 }
 
 func (s *sseObserver) observe(chunk []byte) {
@@ -62,12 +92,18 @@ func (s *sseObserver) appendLine(part []byte) {
 	if len(part) == 0 || s.longLine {
 		return
 	}
-	if s.line == nil {
-		s.line = make([]byte, 0, maxSSEEventBytes)
-	}
-	room := cap(s.line) - len(s.line)
-	s.line = append(s.line, part[:min(room, len(part))]...)
+	room := maxSSEEventBytes - len(s.line)
+	s.line = appendSSE(s.line, part[:min(room, len(part))])
 	s.longLine = len(part) > room
+}
+
+func appendSSE(dst, part []byte) []byte {
+	if size := len(dst) + len(part); size > cap(dst) {
+		grown := make([]byte, len(dst), min(maxSSEEventBytes, max(size, 2*cap(dst), 4<<10)))
+		copy(grown, dst)
+		dst = grown
+	}
+	return append(dst, part...)
 }
 
 func (s *sseObserver) endLine() {
@@ -88,42 +124,62 @@ func (s *sseObserver) endLine() {
 		return
 	}
 	if len(line) == 0 {
-		s.endEvent()
-		s.data = s.data[:0]
-		s.eventName = ""
-		s.overflow = false
+		s.dispatchEvent()
 		return
 	}
 	field, value, _ := bytes.Cut(line, []byte(":"))
 	value = bytes.TrimPrefix(value, []byte(" "))
 	switch {
 	case bytes.Equal(field, []byte("event")):
+		if s.hasCompleteData() {
+			s.dispatchEvent()
+		}
 		s.eventName = ""
 		switch string(value) {
-		case "error", "response.failed", "response.completed", "response.done", "response.incomplete", "message_stop",
+		case "error", "response.failed", "response.completed", "response.done", "response.incomplete", "message_stop", "message_delta",
 			"image_generation.completed", "image_edit.completed", "transcript.text.done",
 			"image_generation.partial_image", "image_edit.partial_image", "transcript.text.delta":
 			s.eventName = string(value)
 		}
 	case bytes.Equal(field, []byte("data")) && !s.overflow:
+		// A few compatible streams delimit complete JSON objects by a single
+		// newline. Keep standard multi-line data when the current JSON is open.
+		next := bytes.TrimSpace(value)
+		if (bytes.HasPrefix(next, []byte("{")) || bytes.Equal(next, []byte("[DONE]"))) && s.hasCompleteData() {
+			s.dispatchEvent()
+		}
 		if len(value)+len(s.data)+1 > maxSSEEventBytes {
 			s.overflow = true
 			return
 		}
-		if s.data == nil {
-			s.data = make([]byte, 0, maxSSEEventBytes)
-		}
-		s.data = append(s.data, value...)
-		s.data = append(s.data, '\n')
+		s.data = appendSSE(s.data, value)
+		s.data = appendSSE(s.data, []byte{'\n'})
 	}
 }
 
+func (s *sseObserver) hasCompleteData() bool {
+	data := bytes.TrimSpace(s.data)
+	return bytes.Equal(data, []byte("[DONE]")) || bytes.HasSuffix(data, []byte("}")) && json.Valid(data)
+}
+
+func (s *sseObserver) dispatchEvent() {
+	s.endEvent()
+	s.data = s.data[:0]
+	s.eventName = ""
+	s.overflow = false
+}
+
 func (s *sseObserver) endEvent() {
-	if s.beichen && s.terminal && s.adapter != modelbinding.AdapterGoogleGeminiV1beta {
+	if s.terminal && s.adapter != modelbinding.AdapterGoogleGeminiV1beta {
+		if s.wantsTrailingUsage() && !s.overflow {
+			s.captureTrailingUsage(bytes.TrimSpace(s.data))
+		}
 		return
 	}
 	if s.overflow {
-		s.metrics.UsageReason = "usage_observation_limit"
+		if s.metrics.UsageReason == "" {
+			s.metrics.UsageReason = "usage_observation_limit"
+		}
 		if s.beichen {
 			s.incomplete = true
 			s.review = beichenUnsupportedPrice
@@ -157,6 +213,16 @@ func (s *sseObserver) endEvent() {
 		eventType = s.eventName
 	}
 	eventError := jsonObject(payload["error"])
+	if s.adapter == modelbinding.AdapterOpenaiResponses {
+		if id := responsesEventID(payload); id != "" && s.metrics.UpstreamResponseID != "" && id != s.metrics.UpstreamResponseID {
+			s.metrics.UsageReason = "conflicting_response_id"
+			s.incomplete = true
+			if s.beichen && s.review == "" {
+				s.review = beichenIncompleteUsage
+			}
+			return
+		}
+	}
 	if s.eventName == "error" || s.eventName == "response.failed" || eventType == "error" || eventType == "response.failed" || eventError != nil {
 		// The frame that ends a stream can be the first one to disclose the
 		// actual model or an unsuitable tariff. Review it before marking the
@@ -168,8 +234,7 @@ func (s *sseObserver) endEvent() {
 			}
 			s.modelReported = s.modelReported || beichenModelReported(payload, s.expectedModel)
 		}
-		if !s.failed && s.adapter == modelbinding.AdapterOpenaiResponses &&
-			(s.eventName == "response.failed" || eventType == "response.failed") {
+		if !s.failed {
 			s.metrics.applyPayload(s.adapter, payload)
 		}
 		s.failed = true
@@ -198,10 +263,23 @@ func (s *sseObserver) endEvent() {
 		s.incomplete = s.incomplete || ((incompleteEvent || (status != "" && status != "completed")) &&
 			!limited)
 	}
+	if responsesDone {
+		var snapshot ResponseMetrics
+		snapshot.applyPayload(s.adapter, payload)
+		s.terminalUsage = snapshot.PromptTokens != nil && snapshot.CompletionTokens != nil
+	}
+	conflictingResponseID := s.metrics.UsageReason == "conflicting_response_id"
 	if s.beichen && (responsesDone || (s.adapter == modelbinding.AdapterOpenaiCompatible && jsonObject(payload["usage"]) != nil)) {
 		s.metrics.applyUsageSnapshot(s.adapter, payload)
 	} else {
+		if !s.beichen && s.metrics.UsageReason == "usage_observation_limit" && (jsonObject(payload["usage"]) != nil ||
+			jsonObject(jsonObject(payload["response"])["usage"]) != nil || jsonObject(payload["usageMetadata"]) != nil) {
+			s.metrics.UsageReason = ""
+		}
 		s.metrics.applyPayload(s.adapter, payload)
+	}
+	if conflictingResponseID {
+		s.metrics.UsageReason = "conflicting_response_id"
 	}
 	s.noteTerminal(eventType)
 	s.noteTerminal(s.eventName)
@@ -219,6 +297,60 @@ func (s *sseObserver) endEvent() {
 		s.terminal = s.terminal || strings.HasPrefix(rawString(promptFeedback["blockReason"]), "BLOCK_REASON_") &&
 			rawString(promptFeedback["blockReason"]) != "BLOCK_REASON_UNSPECIFIED"
 	}
+}
+
+func (s *sseObserver) captureTrailingUsage(data []byte) {
+	payload := jsonObject(data)
+	if payload == nil {
+		return
+	}
+	event := rawString(payload["type"])
+	if event == "" {
+		event = s.eventName
+	}
+	switch s.adapter {
+	case modelbinding.AdapterOpenaiCompatible:
+		choices := bytes.TrimSpace(payload["choices"])
+		if event == "error" || len(choices) != 0 && !bytes.Equal(choices, []byte("[]")) && !bytes.Equal(choices, []byte("null")) {
+			return
+		}
+	case modelbinding.AdapterOpenaiResponses:
+		if event != "" && event != "response.usage" && event != "response.completed" && event != "response.done" {
+			return
+		}
+	case modelbinding.AdapterAnthropic:
+		if event != "" && event != "message_delta" && event != "message_stop" {
+			return
+		}
+	}
+	if jsonObject(payload["error"]) != nil {
+		return
+	}
+	var snapshot ResponseMetrics
+	snapshot.applyPayload(s.adapter, payload)
+	if !snapshot.HasTokenUsage() || (snapshot.UpstreamResponseID != "" && s.metrics.UpstreamResponseID != "" &&
+		snapshot.UpstreamResponseID != s.metrics.UpstreamResponseID) {
+		return
+	}
+	if s.beichen {
+		if s.review == "" {
+			s.review = beichenPayloadReview(data, s.expectedModel, false)
+		}
+		s.modelReported = s.modelReported || beichenModelReported(payload, s.expectedModel)
+	}
+	// Post-terminal frames without their own terminal marker can fill the
+	// observed row, but are insufficient to authorize a new price decision.
+	status := rawString(jsonObject(payload["response"])["status"])
+	if s.adapter == modelbinding.AdapterOpenaiResponses && (event == "response.completed" || event == "response.done") &&
+		(status == "" || status == "completed") && snapshot.UpstreamResponseID != "" {
+		s.metrics.applyUsageSnapshot(s.adapter, payload)
+	} else {
+		s.metrics.applyPayload(s.adapter, payload)
+		if s.metrics.UsageReason == "" {
+			s.metrics.UsageReason = "usage_after_terminal"
+		}
+	}
+	s.terminalUsage = true
 }
 
 func (s *sseObserver) noteTerminal(eventType string) {

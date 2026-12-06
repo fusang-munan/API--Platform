@@ -42,6 +42,8 @@ Key 与模型分别申请。Key 申请填写组织、项目和名称。模型申
 
 网关即时转发流式输出，生成结束或断流后才释放额度预留和并发名额。Responses 每次生成、Realtime 显式发起和服务器语音检测发起的生成，以及视频 remix 都有独立调用记录。Realtime 空连接不创建预留，无关联的上游生成会在转发前被拒绝。视频新 ID 随创建记录保留，只有创建它的同一把校内 Key 可以查询、下载或继续 remix。网关只拨号到通过检查的公网地址，上游重定向会返回 502。详见 [API 文档](docs/API_DOCUMENTATION.md) 和 [故障排查](docs/TESTING_AND_TROUBLESHOOTING.md)。
 
+OpenAI Chat、Responses、Anthropic Messages、Gemini 的用量回写到原调用记录，沿用受理时的校内模型和派发时的线路。断流时用有限读预算捕获迟到末帧，缺失或有冲突的 Token 保留已有计数和原因。数据库暂时不可用时重试同一笔终态，原协议响应继续返回。 [用量采集与排查](docs/TESTING_AND_TROUBLESHOOTING.md#四种生成协议的用量记录)
+
 ## 登录与项目权限
 
 学生从注册页创建账号。受邀老师打开邮件中的 `/activate-teacher`，设置姓名和密码后登录。学校 HTTPS 提供同一激活页，学校教师端发出的邮件使用该 HTTPS 地址。

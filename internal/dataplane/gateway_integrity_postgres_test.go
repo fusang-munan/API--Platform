@@ -509,7 +509,9 @@ func TestGatewayIntegrityTerminalWriteReplayPostgres(t *testing.T) {
 		BEGIN RAISE EXCEPTION 'fixture temporarily rejects terminal accounting'; END $$;
 		CREATE TRIGGER fixture_reject_terminal BEFORE UPDATE OF billing_state ON gateway_calls
 			FOR EACH ROW WHEN (OLD.billing_state='pending' AND NEW.billing_state='charged')
-			EXECUTE FUNCTION fixture_reject_terminal();`); err != nil {
+			EXECUTE FUNCTION fixture_reject_terminal();
+		CREATE TRIGGER fixture_reject_queue BEFORE INSERT ON gateway_call_finalizations
+			FOR EACH ROW EXECUTE FUNCTION fixture_reject_terminal();`); err != nil {
 		t.Fatal(err)
 	}
 	f.gateway.client.Transport = beichenGatewayTestTransport(func(*http.Request) (*http.Response, error) {
@@ -517,21 +519,35 @@ func TestGatewayIntegrityTerminalWriteReplayPostgres(t *testing.T) {
 			Body: io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"fixture-replay\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n"))}, nil
 	})
 	const requestID = "fixture-terminal-replay"
-	r := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"fixture-public","stream":true}`)).WithContext(ctx)
-	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("Authorization", "Bearer "+studentKey)
-	r.Header.Set("X-Request-ID", requestID)
-	response := httptest.NewRecorder()
-	serveGatewayFixture(t, f.gateway, response, r, false)
-	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "fixture-replay") ||
-		strings.Contains(response.Body.String(), "billing_unavailable") {
-		t.Fatalf("queued terminal write changed the client stream: %d %s", response.Code, response.Body.String())
+	send := func(id string) {
+		t.Helper()
+		r := usageGatewayRequest(ctx, "/v1/responses", id, `{"model":"fixture-public","stream":true}`)
+		response := httptest.NewRecorder()
+		serveGatewayFixture(t, f.gateway, response, r, false)
+		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "fixture-replay") ||
+			strings.Contains(response.Body.String(), "billing_unavailable") {
+			t.Fatalf("terminal write failure changed the client stream: %d %s", response.Code, response.Body.String())
+		}
 	}
-	var queue int
-	if err := f.db.QueryRowContext(ctx, `SELECT count(*) FROM gateway_call_finalizations q JOIN gateway_calls c ON c.id=q.call_id
-		WHERE c.request_id=$1 AND c.billing_state='pending' AND q.terminal #>> '{Metrics,UpstreamResponseID}'='fixture-replay'`, requestID).Scan(&queue); err != nil || queue != 1 {
-		t.Fatalf("terminal evidence not queued: %d %v", queue, err)
+	send(requestID)
+	if _, err := f.db.ExecContext(ctx, `DROP TRIGGER fixture_reject_queue ON gateway_call_finalizations`); err != nil {
+		t.Fatal(err)
 	}
+	var saved string
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		err := f.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT q.terminal::text
+			FROM gateway_call_finalizations q JOIN gateway_calls c ON c.id=q.call_id
+			WHERE c.request_id=$1 AND c.billing_state='pending' AND q.terminal #>> '{Metrics,UpstreamResponseID}'='fixture-replay'),'')`, requestID).Scan(&saved)
+		if err != nil || time.Now().After(deadline) {
+			t.Fatalf("terminal evidence did not reach the persistent queue: %v", err)
+		}
+		if saved != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	const secondID = "fixture-terminal-replay-next"
+	send(secondID)
 	if _, err := f.db.ExecContext(ctx, `UPDATE gateway_calls SET lease_expires_at=now()-interval '1 hour' WHERE request_id=$1`, requestID); err != nil {
 		t.Fatal(err)
 	}
@@ -541,17 +557,35 @@ func TestGatewayIntegrityTerminalWriteReplayPostgres(t *testing.T) {
 	if _, err := f.db.ExecContext(ctx, `DROP TRIGGER fixture_reject_terminal ON gateway_calls`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.db.ExecContext(ctx, `UPDATE gateway_call_finalizations q
+		SET terminal='{"Metrics":{"PromptTokens":"invalid"}}'::jsonb FROM gateway_calls c WHERE c.id=q.call_id AND c.request_id=$1`, requestID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.gateway.usage.RunMaintenance(ctx, false); err == nil {
+		t.Fatal("malformed queue entry did not report its failure")
+	}
+	var isolated bool
+	err := f.db.QueryRowContext(ctx, `SELECT q.failed_attempts=1 AND q.last_error_code='invalid_terminal_payload' AND q.retry_at>now()
+		AND (SELECT billing_state='charged' AND prompt_tokens=10 FROM gateway_calls WHERE request_id=$2)
+		FROM gateway_call_finalizations q JOIN gateway_calls c ON c.id=q.call_id WHERE c.request_id=$1`, requestID, secondID).Scan(&isolated)
+	if err != nil || !isolated {
+		t.Fatalf("bad queue entry interrupted the next call or lost its reason: %t %v", isolated, err)
+	}
+	if _, err := f.db.ExecContext(ctx, `UPDATE gateway_call_finalizations q SET terminal=$2::jsonb,retry_at=now()
+		FROM gateway_calls c WHERE c.id=q.call_id AND c.request_id=$1`, requestID, saved); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
 		if err := f.gateway.usage.RunMaintenance(ctx, false); err != nil {
 			t.Fatal(err)
 		}
 	}
 	var applied bool
-	err := f.db.QueryRowContext(ctx, `SELECT c.billing_state='charged' AND c.outcome='succeeded' AND c.prompt_tokens=10
-		AND c.completion_tokens=2 AND m.charged_milli=1250 AND m.charged_count=1
-		AND NOT EXISTS (SELECT 1 FROM gateway_call_finalizations q WHERE q.call_id=c.id)
+	err = f.db.QueryRowContext(ctx, `SELECT count(*)=2 AND bool_and(c.billing_state='charged' AND c.outcome='succeeded' AND c.prompt_tokens=10
+		AND c.completion_tokens=2 AND m.charged_milli=2500 AND m.charged_count=2
+		AND NOT EXISTS (SELECT 1 FROM gateway_call_finalizations q WHERE q.call_id=c.id))
 		FROM gateway_calls c JOIN monthly_usage_cube m ON (c.api_key_id,c.model_id,c.month)=(m.api_key_id,m.model_id,m.month)
-		WHERE c.request_id=$1`, requestID).Scan(&applied)
+		WHERE c.request_id IN ($1,$2)`, requestID, secondID).Scan(&applied)
 	if err != nil || !applied {
 		t.Fatalf("terminal replay did not settle exactly once: %t %v", applied, err)
 	}

@@ -38,7 +38,7 @@ func terminalSetting(name string, fallback int) int {
 }
 
 // The legacy terminal policy leaves parser conflicts for further review.
-const terminalBlockedUsageSQL = `('invalid_usage_payload','invalid_token_count','conflicting_usage_fields','conflicting_cache_creation_counts','inconsistent_token_total','inconsistent_token_breakdown')`
+const terminalBlockedUsageSQL = `('invalid_usage_payload','invalid_token_count','conflicting_usage_fields','conflicting_cache_creation_counts','conflicting_response_id','inconsistent_token_total','inconsistent_token_breakdown')`
 
 // A failed booking is parked for just under one worker interval. The marker lives in the
 // existing JSONB evidence column so no migration is needed, and failed rows
@@ -62,7 +62,7 @@ const staleTerminalFilter = `beichen_state='pending_review' AND beichen_review_r
 
 func terminalEvidenceBlocked(reason string) bool {
 	switch reason {
-	case "invalid_usage_payload", "invalid_token_count", "conflicting_usage_fields", cacheWriteConflictReason,
+	case "invalid_usage_payload", "invalid_token_count", "conflicting_usage_fields", cacheWriteConflictReason, "conflicting_response_id",
 		"inconsistent_token_total", "inconsistent_token_breakdown":
 		return true
 	}

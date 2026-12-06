@@ -659,6 +659,11 @@ func rebuildKeyBucket(ctx context.Context, tx *sql.Tx, r Reservation) error {
 }
 
 func (s *Store) Finalize(ctx context.Context, r Reservation, success bool, outcome, category, message string, route CallRoute, metrics CallMetrics) error {
+	return s.finalize(ctx, r, CallFinalization{Success: success, Outcome: outcome, Category: category, Message: message, Route: route, Metrics: metrics}, nil)
+}
+
+func (s *Store) finalize(ctx context.Context, r Reservation, final CallFinalization, queuedTerminal []byte) error {
+	success, outcome, category, message, route, metrics := final.Success, final.Outcome, final.Category, final.Message, final.Route, final.Metrics
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -683,6 +688,17 @@ func (s *Store) Finalize(ctx context.Context, r Reservation, success bool, outco
 	}
 	if err != nil {
 		return err
+	}
+	if queuedTerminal != nil {
+		// The queue entry and usage commit together. A concurrent or repeated
+		// replay cannot apply the same terminal result a second time.
+		result, err := tx.ExecContext(ctx, `DELETE FROM gateway_call_finalizations WHERE call_id=$1 AND terminal=$2::jsonb`, r.CallID, string(queuedTerminal))
+		if err != nil {
+			return err
+		}
+		if removed, err := result.RowsAffected(); err != nil || removed == 0 {
+			return err
+		}
 	}
 	if category == "recovered_after_crash" && !expired {
 		return nil

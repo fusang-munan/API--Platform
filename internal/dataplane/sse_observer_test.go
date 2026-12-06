@@ -51,7 +51,7 @@ func TestSSEObserverSkipsOversizeAndParsesNextMultilineEvent(t *testing.T) {
 	observer.observe([]byte("\n\r"))
 	observer.observe([]byte("\ndata: {\"id\":\"chat_1\",\rdata: \"usage\":{\"prompt_tokens\":0}}\r\r"))
 	// An event with short lines can still exceed the aggregate event limit.
-	for range 100 {
+	for range maxSSEEventBytes/1024 + 1 {
 		observer.observe([]byte("data: " + strings.Repeat("a", 1024) + "\n"))
 	}
 	observer.observe([]byte("\ndata: [DO"))
@@ -61,6 +61,21 @@ func TestSSEObserverSkipsOversizeAndParsesNextMultilineEvent(t *testing.T) {
 	}
 	if !observer.terminal || observer.metrics.UpstreamResponseID != "chat_1" || !tokenIs(observer.metrics.PromptTokens, 0) {
 		t.Fatalf("usage after overflow was lost: %+v", observer.metrics)
+	}
+}
+
+func TestSSEObserverTrailingUsageKeepsResponseIdentity(t *testing.T) {
+	observer := sseObserver{adapter: modelbinding.AdapterOpenaiResponses}
+	observer.observe([]byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_one\"}}\n\n"))
+	observer.observe([]byte("data: {\"type\":\"response.usage\",\"response_id\":\"resp_other\",\"usage\":{\"input_tokens\":99}}\n\n"))
+	if observer.metrics.HasUsage() || !observer.wantsTrailingUsage() {
+		t.Fatal("usage from a different response was accepted")
+	}
+	observer.observe([]byte("data: {\"type\":\"response.usage\",\"response_id\":\"resp_one\",\"usage\":{\"input_tokens\":11}}"))
+	observer.finish(true)
+	result := observer.metrics.finished(false)
+	if !tokenIs(result.PromptTokens, 11) || result.State != usage.UsagePartial || result.UsageReason != "usage_after_terminal" {
+		t.Fatalf("same-response usage was lost: %+v", result)
 	}
 }
 

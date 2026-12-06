@@ -12,6 +12,9 @@ const geminiCacheWriteUnreported = "cache_write_not_in_usage_metadata"
 // observation has enough evidence to price only the input as a group.
 func (m CallMetrics) ClassifyBeichenUsage(protocol string) CallMetrics {
 	if m.State != UsageReported && !(m.State == UsageInterrupted && m.UsageReason == "response_interrupted") {
+		if m.State == UsagePartial || m.State == UsageInterrupted {
+			return m.classifyObservedInput(protocol)
+		}
 		return m
 	}
 	if !m.HasTokenUsage() && m.State == UsageReported {
@@ -20,7 +23,7 @@ func (m CallMetrics) ClassifyBeichenUsage(protocol string) CallMetrics {
 	}
 	if m.State == UsageReported && m.UsageReason != "" {
 		m.State = UsagePartial
-		return m
+		return m.classifyObservedInput(protocol)
 	}
 	if protocol == string(modelbinding.AdapterGoogleGeminiV1beta) {
 		if m.State == UsageReported {
@@ -37,17 +40,16 @@ func (m CallMetrics) ClassifyBeichenUsage(protocol string) CallMetrics {
 					m.State, m.UsageReason = UsagePartial, tokens.UnconfirmedReason
 				}
 			}
-		} else if m.PromptTokens != nil && m.CacheHitTokens != nil && *m.CacheHitTokens >= 0 && *m.CacheHitTokens <= *m.PromptTokens {
-			uncached := *m.PromptTokens - *m.CacheHitTokens
-			m.CacheMissTokens = &uncached
+		} else {
+			m = m.classifyObservedInput(protocol)
 		}
 		return m
 	}
 	tokens, reason := normalizeBeichenConditionalTokens(m, protocol)
 	if reason == "" {
 		m.CacheMissTokens, m.CacheHitTokens, m.CacheWriteTokens = tokens.Input, tokens.Read, tokens.Write
-	} else if protocol == "anthropic" && m.CacheMissTokens == nil && m.PromptTokens != nil && *m.PromptTokens >= 0 {
-		m.CacheMissTokens = m.PromptTokens
+	} else if reason == "missing_price_or_token_breakdown" {
+		m = m.classifyObservedInput(protocol)
 	}
 	if m.State == UsageReported && (reason != "" || tokens.Unsplit > 0) {
 		m.State = UsagePartial
@@ -56,6 +58,35 @@ func (m CallMetrics) ClassifyBeichenUsage(protocol string) CallMetrics {
 			m.UsageReason = reason
 		default:
 			m.UsageReason = "token_breakdown_unconfirmed"
+		}
+	}
+	return m
+}
+
+// A missing output or terminal frame does not erase an independently
+// provable input split. Keep the native missing fields and the reason.
+func (m CallMetrics) classifyObservedInput(protocol string) CallMetrics {
+	if terminalEvidenceBlocked(m.UsageReason) || m.PromptTokens == nil || *m.PromptTokens < 0 {
+		return m
+	}
+	prompt := *m.PromptTokens
+	switch protocol {
+	case "openai_compatible", "openai_responses", "openai_realtime":
+		if m.TotalTokens != nil && (*m.TotalTokens < prompt || m.CompletionTokens != nil && *m.TotalTokens-prompt != *m.CompletionTokens) {
+			return m
+		}
+		tokens := beichenBillableTokens{Input: m.CacheMissTokens, Read: m.CacheHitTokens, Write: m.CacheWriteTokens, TotalIn: prompt}
+		if splitBeichenInput(&tokens) == "" {
+			m.CacheMissTokens, m.CacheHitTokens, m.CacheWriteTokens = tokens.Input, tokens.Read, tokens.Write
+		}
+	case "anthropic":
+		if m.CacheMissTokens == nil {
+			m.CacheMissTokens = m.PromptTokens
+		}
+	case "google_gemini_v1beta":
+		if m.CacheMissTokens == nil && m.CacheHitTokens != nil && *m.CacheHitTokens >= 0 && *m.CacheHitTokens <= prompt {
+			uncached := prompt - *m.CacheHitTokens
+			m.CacheMissTokens = &uncached
 		}
 	}
 	return m
@@ -128,6 +159,11 @@ func normalizeBeichenConditionalTokens(m CallMetrics, protocol string) (beichenB
 	if t.Output > math.MaxInt64-t.TotalIn || (m.TotalTokens != nil && *m.TotalTokens != t.TotalIn+t.Output) {
 		return t, "inconsistent_token_total"
 	}
+	reason := splitBeichenInput(&t)
+	return t, reason
+}
+
+func splitBeichenInput(t *beichenBillableTokens) string {
 	remaining, unknown := t.TotalIn, 0
 	parts := []**int64{&t.Input, &t.Read, &t.Write}
 	for _, part := range parts {
@@ -135,13 +171,13 @@ func normalizeBeichenConditionalTokens(m CallMetrics, protocol string) (beichenB
 			unknown++
 			continue
 		}
-		if **part > remaining {
-			return t, "inconsistent_token_breakdown"
+		if **part < 0 || **part > remaining {
+			return "inconsistent_token_breakdown"
 		}
 		remaining -= **part
 	}
 	if unknown == 0 && remaining != 0 {
-		return t, "inconsistent_token_breakdown"
+		return "inconsistent_token_breakdown"
 	}
 	if unknown <= 1 || remaining == 0 {
 		for _, part := range parts {
@@ -152,7 +188,7 @@ func normalizeBeichenConditionalTokens(m CallMetrics, protocol string) (beichenB
 	} else {
 		t.Unsplit = remaining
 	}
-	return t, ""
+	return ""
 }
 
 func normalizeGeminiTokens(m CallMetrics) (beichenBillableTokens, string) {

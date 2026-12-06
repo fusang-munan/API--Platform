@@ -248,8 +248,14 @@ func TestBeichenHTTPDisconnectLedger(t *testing.T) {
 				if state != "charged" || !input.Valid || input.Int64 != 4415 || !output.Valid || output.Int64 != 2326 || !total.Valid || total.Int64 != 6741 {
 					t.Fatalf("state=%s input=%v output=%v total=%v", state, input, output, total)
 				}
-			} else if state != "pending_review" || (tc.name != "nonterminal" && (input.Valid || output.Valid || total.Valid)) {
-				t.Fatalf("state=%s input=%v output=%v total=%v", state, input, output, total)
+			} else {
+				observed := tc.name == "nonterminal" || tc.name == "broken-json" || tc.name == "over-limit"
+				if state != "pending_review" || input.Valid != observed || output.Valid != observed || total.Valid != observed {
+					t.Fatalf("state=%s input=%v output=%v total=%v", state, input, output, total)
+				}
+				if observed && (input.Int64 != 4415 || output.Int64 != 2326 || total.Int64 != 6741) {
+					t.Fatalf("partial response lost explicit usage: %v %v %v", input, output, total)
+				}
 			}
 			assertBeichenGatewayMonth(t, ctx, f.db, tc.name, fmt.Sprintf("%d.%04d", charged*3209/10000, charged*3209%10000), charged)
 		})

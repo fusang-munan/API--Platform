@@ -1089,9 +1089,28 @@ go test -p 1 ./internal/dataplane ./internal/usage ./internal/infrastructure/db 
 | --- | --- |
 | 供应商返回 3xx 或地址校验失败 | 检查绑定填写的供应商主机、DNS 解析和 `gateway_call_attempts.http_status`。网关拒绝上游重定向，解析到回环、内网、链路本地或多播地址的结果不会被拨号。 |
 | SSE 输出已出现，同学生下一笔返回 429 | 检查前笔的 `gateway_calls.billing_state` 与 `gateway_call_attempts.status`。出现首段输出时仍应为 `pending` 和 `connecting`，终帧或断流后才释放。客户端收到传输错误时，应对照 `usage_state` 和已保留的计数。 |
-| 正文中断或终态存储失败 | 正文读取在写出任何字节前失败时返回 502。已经开始传输时检查客户端读取错误。终态事务失败后，网关会重试写入 `gateway_call_finalizations`；成功时客户端流不受影响。只有该队列也写不进去才会出现 `retry_queued=false`。检查 `gateway_call_finalizations.retry_at` 与分钟维护回报，确认排队的调用重放后清除且只扣一次。 |
+| 正文中断或终态存储失败 | 正文读取在写出任何字节前失败时返回 502。已经开始传输时检查客户端读取错误。终态事务失败后，网关会重试写入 `gateway_call_finalizations`。终态和队列均写不进去时会出现 `retry_queued=false`，同时记录是否获得内存重试名额。检查 `retry_at`、`failed_attempts`、`last_error_code` 与分钟维护回报，确认排队的调用重放后清除且只扣一次。 |
 | WebSocket 打不开或生成一直在途 | 检查版本 13、Origin 和首帧时限。核对响应 ID、`lease_expires_at` 与对应尝试状态。上游明确返回 401、403 或 429 时应有失败尝试，且没有北辰待核占用。 |
 | remix 新 ID 查询 404 | 在 `gateway_calls` 或 `gateway_call_finalizations` 核对原 Key、项目、学生、模型、线路、凭据和成功创建结果，再复核当前项目模型授权。 |
 | 已归属视频 GET 在账本故障时返回 404 | 资源不存在、Key 不匹配和依赖故障必须分开。检查日志 SQL 错误；账本、binding 或模型授权资料读取失败应返回 `503 dependency_unavailable`，只有无行或授权不符才返回 404。 |
 | 空 Realtime 连接导致后续 HTTP 返回 429 | `gateway_calls` 不应有开连占位行，`gateway_call_attempts` 不应有连接尝试。检查会话是否发送了 `response.create`，以及 VAD 的 `response.created` 是否在准入成功后转发。关闭 VAD 时收到无关联 `response.*` 应由 `untracked_response` 关闭连接且不产生调用。 |
 | WebSocket 两端子协议不同 | Realtime 应在客户端 101 前返回 502 `subprotocol_mismatch`。Responses 在首帧前无法确定上游，网关只在客户端已选协议上向上游协商；上游未选中同一协议时在首帧转发前返回错误并以 1002 关闭。检查请求与上游的 `Sec-WebSocket-Protocol` 日志和主动拨号记录。 |
+
+### 四种生成协议的用量记录
+
+| 协议 | 用量来源与终态 | 用量丢失的出口 |
+| --- | --- | --- |
+| OpenAI Chat | JSON 的 `usage`。SSE 读取累计用量事件和 `[DONE]`，支持 EOF 时完整的末段。 | 客户端显式关闭 `include_usage`、兼容上游忽略请求选项，或者断开前未发用量。正常终态无计数时为 `usage_not_reported`。 |
+| OpenAI Responses | JSON 的 `usage`、SSE 和 WS 的 `response.usage` 或顶层 `usage`。终态快照优先，终态不全时保留能归属同一调用的已知值。 | 只收到准备帧、提前断流、终帧超限、终态缺计数或响应 ID 冲突。WS 的无 ID 中间帧只有在唯一在途时才可观察。重复末帧不会再入账。 |
+| Anthropic Messages | JSON 的 `usage`，或 SSE 中 `message_start` 的输入与 `message_delta` 的累计输出，结束于 `message_stop`。 | 中断时可能只收到输入或部分输出。缓存创建合计和 5 分钟、1 小时子项有矛盾时保留 `conflicting_cache_creation_counts`。 |
+| Gemini | JSON 对象、JSON 数组或 SSE 的 `usageMetadata`。候选结束后还可能另发用量，SSE 读到 EOF。 | 候选未全部结束、最后输出之后没有用量、元数据不可读。Gemini 原生用量没有独立缓存写入字段，该项可保留 `cache_write_not_in_usage_metadata`。 |
+
+受理前的拒绝没有派发用量。派发后连接失败、响应头超时和非 2xx 响应可能有未知用量，原尝试状态和原因仍可查。已写用量的新调用应同时有校内 `model_id` 和派发时的 `upstream_model_name`。上游漏报实际模型时，检查 `error_category` 或 `beichen_review_reason`，以及原派发快照。旧行继续按原有读侧规则处理。总量已知但四项拆不开时，查看 `usage_state` 和 `usage_reason`，例如 `token_breakdown_unconfirmed`。可由协议恒等式唯一确定的输入分项直接写入该笔。
+
+SSE 可观察开头 512 字节来识别误标格式，每行、每个事件最多观察 256 KiB。客户端断开或终态需要补读时，旁路预算为 500 毫秒和 256 KiB。已关闭的上游连接只保留收到的证据。普通 JSON 观察前 8 MiB，超限或截断时保留已读完的用量字段，正文按原协议处理。压缩响应可以正常透传，用量观察标为 `unsupported_usage_encoding`。已知终态的持久写入延后期间，可按 `call_id` 检查 `gateway_call_finalizations`。终态和队列都不可用时，每个网关进程最多保留 32 笔，最多 30 秒用于有限的内存重试。持续故障、名额耗尽和进程退出可能留下只有受理记录的调用。
+
+用隔离的本机 PostgreSQL 和模拟上游复查落库、末帧、断流、缺项和重放。两个参考实现分别展示了从流中提取终态计数、以及按每次调用去重入库的做法。 [sub2api 的 SSE 用量处理](https://github.com/Wei-Shaw/sub2api/blob/8cd45b9990521fbf343bc9eb0dfbd40b76b0ad81/backend/internal/service/openai_gateway_response_handling.go#L1275-L1303) · [Agent2API 的请求写入](https://github.com/aimod-cc/Agent2API/blob/9ffe62cff0f12247ea53e13822451bb4a63e53b3/desktop-tauri/src-tauri/server/src/server/request_stats/writer.rs#L53-L91)
+
+```powershell
+go test -p 1 ./internal/dataplane -run 'TestGatewayUsage|TestGatewayIntegrityTerminalWriteReplayPostgres|TestBeichenHTTPDisconnectLedger|TestSSEObserver' -count=1
+```

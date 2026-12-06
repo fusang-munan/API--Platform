@@ -455,7 +455,9 @@ Redis 不是业务权威数据源。客户端 SSE 断线重连后必须重新调
 
 Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式生成在客户端 `response.create` 转发前建行；VAD 或空闲生成在上游 `response.created` 到达时建行。没有可关联调用的上游生成事件会被关闭，不产生账本行。上游握手明确拒绝时，网关补记一次未派发的失败调用和尝试，用于保存 401、403 或 429 状态。
 
-迁移 0082 新增 `gateway_call_finalizations`。主键 `call_id` 外键关联 `gateway_calls.id`，父行删除时清理队列。终态事务多次失败后，网关将派发归属、用量和终态保存到 `terminal jsonb`。队列写入自身也有限次重试；写入成功即视为终态已持久受理，原终态事务失败不再转成客户端可见的计费错误，流和正常调用继续。只有终态事务和队列都不可用时才返回依赖错误并记录 `retry_queued=false`。分钟维护按 `retry_at` 重放，成功后删除队列项。重放与额度终态事务都按调用 ID 保证重复执行时只扣一次。失败项延后再试，过期租约回收跳过已排队调用。未派发的过期预留按失败释放，并按原 `turn_id`、`call_index` 更新轮次笔数、状态和 `finished_at`。轮次结束时间取关联调用的最新终态时间。北辰明确收到上游 401、403 或 429 的调用记为 `upstream_failed` 并释放预留。
+迁移 0082 新增 `gateway_call_finalizations`。主键 `call_id` 外键关联 `gateway_calls.id`，父行删除时清理队列。终态事务多次失败后，网关将派发归属、用量和终态保存到 `terminal jsonb`。队列写入也有限次重试。两种写入都失败时记录 `retry_queued=false`，进程可用空闲的内存重试名额继续尝试。OpenAI Chat、Responses、Anthropic Messages 和 Gemini 生成的上游响应保留原协议结果。
+
+迁移 `0098_gateway_usage_retries.sql` 增加 `failed_attempts bigint NOT NULL DEFAULT 0` 和可空的 `last_error_code text`。分钟维护按 `retry_at` 重放，在锁住原调用后按 `call_id` 和所读终态内容取得队列项。删除队列项、回写用量和额度终态在同一事务提交，重放失败时队列项随事务回滚而保留。失败项记录错误代码和累计失败次数，延后一分钟再试，同批其他调用继续。旧队列项可直接重放，现有调用记录无需回填。过期租约回收跳过已排队调用。未派发的过期预留按失败释放，并按原 `turn_id`、`call_index` 更新轮次笔数、状态和 `finished_at`。轮次结束时间取关联调用的最新终态时间。北辰明确收到上游 401、403 或 429 的调用记为 `upstream_failed` 并释放预留。
 
 迁移 0030 增加北辰同步状态、不可变的上游报价和倍率版本、校内手动价版本以及按凭据、模型和北京时间日期保存的北辰账单。试算按调用时刻选择对应的有效版本，日汇总按明示的缓存口径计算；数据缺失的比较项保持为空。同步任务的租约防止多实例重复拉取。
 
@@ -498,6 +500,8 @@ Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式�
 结束事务先锁学生行，再锁调用行，单独查询同学生其他待核行之和，得到剩余额度。默认预留和上界预留均截到剩余额度，额度用完只挂待核状态、预留 0。已知上界先向上取整并限制在 1 至 1000 整积分。`NEBULA_UNRESOLVED_EXPOSURE=0` 将准入回退到旧的每学生待核笔数限制（默认 20），同时停用分项试算。仅 `NEBULA_PENDING_AUTO_SETTLE=0` 时保留新金额准入和上界预留。两种切换均只作用于之后的处理。
 
 迁移 0049 为 `gateway_calls.usage_state` 增加 `partial`，用 `usage_reason` 保存网关无法确认完整用量的原因，用 `tool_prompt_tokens` 保存 Gemini 单列的工具提示计数。网关用量字段可空，明确上报的零单独保存。账务待核原因记录在 `beichen_review_reason`。区间与逐笔查询按已有原始分项读取历史数据，迁移无需重写历史调用或金额。
+
+一次生成只更新受理创建的一行 `gateway_calls`。校内模型由 `model_id` 记录，派发线路由 `binding_id`、`provider_credential_id` 和 `upstream_model_name` 记录。上游正文未给出模型或回报冲突时，已确认的计数仍可保存，北辰账务继续按既有证据要求判断。能用协议计数唯一算出的输入分项写入原列，仍不确定的分项保持为空并记录 `usage_reason`。断流、观察超限和不支持的正文编码可留下独立原因。
 
 完整且适用派发时费率的用量可以即时结算。待核调用匹配到可信回执后，跟随价以回执实扣乘 100 计算基础积分。可计算的派发时教师价继续适用。同一事务内应用学校系数，已保存 `student_cap_milli` 的历史调用按原上限入账。已结算且用量为 `partial` 的调用，只有保存了派发价格时点且原计费依据为 `confirmed_tokens_only` 或 `estimated_unique_amount` 时，才可能凭可信回执按原价补记正差。原始协议计数和回执计数分别保存在 `gateway_calls`、`beichen_call_receipts`。
 
