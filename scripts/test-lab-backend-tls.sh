@@ -31,7 +31,7 @@ trap cleanup EXIT
 # Compile with the runner's Go toolchain and use the real Dockerfile runtime stage.
 mkdir "$work/out"
 export CGO_ENABLED=0
-for entry in server migrate maintenance repair-call-turns providercatalog; do
+for entry in server migrate maintenance repair-call-turns providercatalog retire-test-accounts; do
     binary="$entry"
     if [[ "$entry" == providercatalog ]]; then
         binary=provider-catalog
@@ -164,6 +164,7 @@ export CI_NEBULA_FRONTEND_IMAGE="$project:frontend"
 # Inspect the fresh named volume with the actual image user before Go starts.
 "${compose[@]}" run --rm --no-deps --entrypoint sh backend -ec '
     test "$(id -u):$(id -g)" = 10001:10001
+    /app/nebula-retire-test-accounts --help >/dev/null 2>&1
     test -d "$LAB_MAINTENANCE_TLS_DIR"
     test -z "$(ls -A "$LAB_MAINTENANCE_TLS_DIR")"
 '

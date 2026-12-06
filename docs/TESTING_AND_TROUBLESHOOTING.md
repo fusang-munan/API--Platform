@@ -22,6 +22,8 @@
 
 PR 中的 `Lab backend TLS integration` 在独立 Linux 环境启动真实迁移和后端程序，使用临时 PostgreSQL、Redis 和证书卷。它检查第一次启动时的证书文件权限、重建后的证书一致性、明文业务 API 返回 426 以及匿名 HTTPS 请求返回 401。
 
+该测试也会在镜像内用运行用户执行 `nebula-retire-test-accounts --help`。若镜像构建报 `/out/nebula-retire-test-accounts` 缺失，核对 `scripts/test-lab-backend-tls.sh` 的预编译清单是否包含 `./cmd/retire-test-accounts`，再在独立 Linux Docker 环境运行 `bash scripts/test-lab-backend-tls.sh`。
+
 ## 入口安全与密钥轮换
 
 1. 业务 API 使用生产 Cloudflare Tunnel 的 `https://` 入口，旧 SDK 出现 426 时改用该 HTTPS 地址，WebSocket 使用 `wss://`。本机 Compose 的 `25555` 只绑定 `127.0.0.1`，禁止通过 FRP、frpc 或端口转发到公网。本机前端到后端使用 `compose.local.yaml` 的固定代理地址和回环 Host，`X-Forwarded-Proto: http` 只在该固定来源、回环 Host 和 local/development/test 下放行。其他容器来源和非回环 Host 继续返回 426。
