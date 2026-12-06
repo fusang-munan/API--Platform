@@ -189,7 +189,7 @@ npm run build
 ### 限额、调用日志与输入监控
 
 - 学生 `/student/usage`、导师项目用量、老师项目花费必须通过真实 HTTP JSON envelope 验证 snake_case 字段，禁止只构造前端对象。Go usage DTO 缺少 `json` tag 时，接口会返回 `ID/Quota/Models`，前端按 `id/quota/models` 读取后表现为空白或 `undefined.map`。
-- 模型广场使用 `raw_entry.student_offers` 展示学校参考积分价。老师修改已有倍率时要求 `multiplier_change_reason`，首次设置默认倍率时可省略原因。Key 审批和成员调额复核项目预算、教师上限及账务承诺。
+- 模型广场使用 `raw_entry.student_offers` 展示学校参考积分价。导师修改已有倍率时要求 `multiplier_change_reason`，首次设置默认倍率时可省略原因。Key 审批和成员调额复核项目预算、导师上限及账务承诺。
 - 老师模型向导只通过顶部节点导航：填写模型 ID 和名称后第二节点解锁，第一步不显示“下一步”。进入第二步必须立即显示一次“一键填充”询问；选择否后保留描述、类别、文本模态、128K/128K/4K 容量和 1.00x 倍率默认值。选择是时模型 ID 与上游模型名默认来自第一步；Probe 必须自动请求 `/v1/models`，将真实 description、tags、model type、endpoint types 和按优先级推断的容量写回第二步，成功后关闭子弹窗且不渲染响应 body。Binding 加号和编辑按钮必须打开 Portal 居中弹窗。
 - 导师批准的测试验证项目月 bucket 更新同时绑定 `project_id` 与当前上海月份。SQL 参数数量不一致时 pgx 拒绝执行并回滚。接口返回的 `request_id` 可用于定位该事务的错误。
 - 调用日志无数据时先区分真实空集和渲染失败：检查 `/mentor/call-logs` 的 `items`，再通过 fake upstream 发一笔测试调用，确认 `gateway_calls`、`monthly_usage_cube` 和适用协议的 `monitored_inputs` 同时更新。
@@ -375,7 +375,7 @@ go test ./internal/infrastructure/db ./internal/usage -run 'TestConcurrentMigrat
 1. 分别用学生、导师、老师账号登录，确认默认落点、侧栏权限、手机导航抽屉和退出登录。导师从「申请与密钥」点击「项目管理」后应保留工作台并显示项目列表或明确空状态。
 2. 学生选择组织后确认停用/无导师项目可见但禁选；切换组织确认会清空后续草稿。
 3. 学生在没有生效 Key 时从模型广场选择模型、项目和导师。切换项目后核对导师选择已清空，提交后进入「我的模型申请」查看待审状态。Key 申请填写组织、项目和名称。
-4. 负责导师分别批准无模型的 Key 申请和独立模型申请。对照项目授权、教师上限和导师分配，并验证带原因的驳回。教师在「学生申请与审计」核对改派与审核记录。
+4. 负责导师分别批准无模型的 Key 申请和独立模型申请。对照项目授权、导师上限和项目分配，并验证带原因的驳回。导师在「学生申请与审计」核对改派与审核记录。
 5. 学生观察 SSE 状态变化。状态刷新更新列表或已打开的审核详情。主动打开「查看密钥」后核对两种协议的路径和认证头。验证复制失败可手动复制，关闭、会话失效、收到重置通知后旧密钥退出视图。
 6. 直接使用旧客户端的两条 Key 模型写请求，验证 HTTP 410。用学生目录的 `allowed_projects[]` 核对已允许项目，再对照本人 Key 的模型列表。
 7. 老师验证导师候选搜索分页、组织/项目启停、凭据独立替换、模型 nullable 数值和 Binding 编辑。
@@ -424,11 +424,11 @@ npm --prefix frontend test -- StudentModels
 go test -p 1 ./internal/dataplane ./internal/infrastructure/db ./internal/usage -run 'Test(ProjectAccessReviewHTTP|StudentKeyApplicationWithoutModels|StudentKeyModelAuthorization|StudentProjectModelAccessMigration|ModelApplicationDualIdentityMigration|KeyGatewayAccess|KeyVideoResourceOwnership|GatewayQuota)Postgres' -count=1 -v
 ```
 
-测试覆盖同账号以学生身份选择本人提交模型申请、以导师身份转交和接手、审批、双方身份审计，以及本人领取的 Key 列出模型并调用模拟上游。还覆盖项目隔离、Key 自审限制、零上限及导师调额、基础角色为导师的双身份成员用量、同项目多 Key 继承、撤权和审计回滚。迁移测试核对历史审批和审计身份保留为空，以及同账号审批须使用指定导师身份的数据库约束。
+测试覆盖同账号以学生身份选择本人提交模型申请、以导师身份转交和接手、审批、双方身份审计，以及本人领取的 Key 列出模型并调用模拟上游。还覆盖项目隔离、Key 自审限制、零上限及导师调额、基础角色为导师的双身份成员用量、同项目多 Key 继承、撤权和审计回滚。迁移反例核对同账号审批缺少学生项目成员关系或缺少项目导师指派时均返回 `23514` 并保留待审状态。历史审批和审计身份保留为空，旧记录可读，同账号审批须使用指定导师身份。
 
 模型申请提示缺少成员资格时，核对申请学生和目标项目的 `project_members` 关系及学生档案状态。学生可先由独立导师审批 Key 入项。学生弹窗看不到本人时，核对是否请求了 `purpose=model`，以及该项目的 `active_project_mentors` 中是否包含本人。用导师身份打开自己的待审模型申请，当前审核人为其他导师时，先从「接手导师」选本人并填写改派原因。审批后在模型历史和权限审计核对「本人以导师身份审批」。改派列表缺失时，核对申请项目 ID 与项目导师指派，并使用「重新读取资料」刷新。
 
-在「额度与授权」的本人行点击「查看模型授权」。调额和直接授权由其他项目导师处理。没有其他项目导师时，联系学校导师从「项目管理」使用兜底权限。可在隔离测试库运行 `go test -p 1 ./internal/dataplane ./internal/infrastructure/db -run 'Test(ProjectAccessReviewHTTP|ModelApplicationDualIdentityMigration)Postgres' -count=1 -v` 核对范围、约束和身份，再运行 `npm --prefix frontend test -- projectAccessFlow StudentModels StudentKeys` 核对弹窗、历史和成员行。
+在「额度与授权」的本人行点击「查看模型授权」。调额和直接授权由其他项目导师处理。没有其他项目导师时，联系导师从「项目管理」使用兜底权限。可在隔离测试库运行 `go test -p 1 ./internal/dataplane ./internal/infrastructure/db -run 'Test(ProjectAccessReviewHTTP|ModelApplicationDualIdentityMigration)Postgres' -count=1 -v` 核对范围、约束和身份，再运行 `npm --prefix frontend test -- projectAccessFlow StudentModels StudentKeys TeacherProjectQuotaDialog` 核对弹窗、文案、历史和成员行。
 
 升级演练先停止测试实例的旧版授权写入，使用独立数据库运行 `cmd/migrate`。用教师 `legacy-model-grants` 对照每条旧关联的分类，检查数据库中的隔离对象及当前项目授权。重新执行迁移后核对行数和授权范围。若回填范围异常，暂停发布并复核原记录、成员关系和 `multiple_live_keys` 分类。恢复演练需保全新审批与撤权审计，并继续保持学生旧写入口关闭。
 
@@ -913,14 +913,14 @@ ORDER BY j.channel;
 | Binding 加号打开的表单仍出现在右下角 | Binding 仍使用旧 `.inline-editor` 页面面板，没有进入 Dialog Portal | 新增和编辑 Binding 统一使用 `AppDialog`，删除旧 inline editor 样式 | `cd frontend; npm run test -- src/views/teacher/TeacherModels.test.ts`；打开 Binding 后应存在主向导和居中的 Binding Dialog |
 | 学生 `0x` 模型显示 0 次而老师有记录 | 学生查询遗漏 `zero_cost_count` | 学生调用数使用 `charged_count + zero_cost_count`，0 credits 行仍返回 | `go test ./internal/usage`；对照学生个人用量与老师/导师免费模型汇总 |
 | 学生模型申请弹窗关闭后焦点丢失 | 外部按钮打开弹窗，关闭时没有指定返回位置 | 恢复到打开弹窗的按钮，按钮已移除时返回所在区域标题 | 用键盘打开申请、审核或连接弹窗，按 Escape 后检查焦点和弹窗状态 |
-| 导师看不到待审 Key | 导师不是目标项目的有效成员、本人是申请人、申请已由教师改派或已经处理 | 由教师确认项目指派或改派，再刷新待办 | 查 `active_project_mentors`、`review_mentor_id` 和 Key 当前状态 |
-| 导师/老师重复审批得到 409 | 条件更新阻止并发重复状态迁移 | 刷新详情，不要重复提交 | 检查审计时间线和当前状态，不要直接改数据库 |
+| 导师看不到待审 Key | 导师不是目标项目的有效成员、本人是申请人、申请已由导师改派或已经处理 | 由导师确认项目指派或改派，再刷新待办 | 查 `active_project_mentors`、`review_mentor_id` 和 Key 当前状态 |
+| 导师重复审批得到 409 | 条件更新阻止并发重复状态迁移 | 刷新详情，不要重复提交 | 检查审计时间线和当前状态，不要直接改数据库 |
 | 导师审批返回 `503 DEPENDENCY_UNAVAILABLE` | 项目、账月、成员或审计事务失败 | 检查 `request_id` 对应错误以及 `0093` 是否已迁移 | 在隔离库运行 `TestStudentKeyApplicationWithoutModelsPostgres` |
-| 提交申请返回 `409 PROJECT_HAS_NO_MENTOR` | 模型项目缺少可审核的导师，或 Key 入项缺少独立导师 | 由学校导师核对项目组织和导师指派，再重新提交 | 读取对应用途的学生项目 `can_apply` 及项目 `access-audits` |
+| 提交申请返回 `409 PROJECT_HAS_NO_MENTOR` | 模型项目缺少可审核的导师，或 Key 入项缺少独立导师 | 由导师核对项目组织和导师指派，再重新提交 | 读取对应用途的学生项目 `can_apply` 及项目 `access-audits` |
 | 学生模型写入口返回 `410 STUDENT_MODEL_WRITE_RETIRED` | 客户端仍发送旧 Key 模型写入请求 | 通过独立模型申请由项目导师审核 | 验证项目授权及额度前后相同 |
-| 老师驳回申请返回原因缺失 | 驳回请求没有填写非空审核意见；通过请求的审核意见可以省略 | 在驳回弹窗填写具体原因；通过时可以留空意见 | 期望错误码为 `REJECTION_REASON_REQUIRED`；通过请求空 body 应返回 `204` |
-| 老师审批导师项目申请提示导师关系异常 | 审批时发现导师未加入项目所属组织，或导师已经是项目成员；空 body 则可能是请求体解析错误 | `MENTOR_NOT_IN_ORGANIZATION`：在“组织管理”重新分配导师；`MENTOR_ALREADY_PROJECT_MEMBER`：无需重复审批并刷新列表 | 查看响应 `error.code`；核对 `organization_members`、`project_members` 和申请状态 |
-| 老师待办列表没有 ACTIVE Key | 教师待办列表只列待审 Key，已生效 Key 的日常管理仍由项目导师负责 | 由负责导师查看、停用或恢复 Key | 教师仍可按 Key ID 读取审核详情、模型申请和项目审计 |
+| 导师驳回申请返回原因缺失 | 驳回请求没有填写非空审核意见；通过请求的审核意见可以省略 | 在驳回弹窗填写具体原因；通过时可以留空意见 | 期望错误码为 `REJECTION_REASON_REQUIRED`；通过请求空 body 应返回 `204` |
+| 导师审批导师项目申请提示导师关系异常 | 审批时发现导师未加入项目所属组织，或导师已经是项目成员；空 body 则可能是请求体解析错误 | `MENTOR_NOT_IN_ORGANIZATION`：在“组织管理”重新分配导师；`MENTOR_ALREADY_PROJECT_MEMBER`：无需重复审批并刷新列表 | 查看响应 `error.code`；核对 `organization_members`、`project_members` 和申请状态 |
+| 导师待办列表没有 ACTIVE Key | 导师待办列表只列待审 Key，已生效 Key 的日常管理仍由项目导师负责 | 由负责导师查看、停用或恢复 Key | 导师仍可按 Key ID 读取审核详情、模型申请和项目审计 |
 | 批准申请后学生成员关系缺失 | 审批事务回滚或数据库约束失败 | 核对请求结果和事务错误，修复后重新批准 | 同时检查 Key、组织成员、项目成员和审计记录 |
 | 领取接口没有再次返回完整 Key | 领取是一次性状态迁移，连接详情有独立的本人权限校验 | 在本人 Key 详情打开「查看密钥」，或按页面提示确认重置 | 核对 `claimed_at`、prefix 及连接权限。排查记录只使用 prefix |
 | 领取时报 `KEY_ALREADY_CLAIMED` | Key 已是 ACTIVE 或并发请求已有一个成功 | 刷新列表后打开本人「查看密钥」 | 核对 `claimed_at`、prefix 和当前项目资格 |

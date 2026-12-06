@@ -148,7 +148,7 @@ function button(wrapper: Pick<VueWrapper, 'findAll'>, label: string) {
 }
 
 describe('B1 项目申请与授权', () => {
-  it('导师按项目账和教师上限审批 Key，模型授权使用单独接口和校内 ID', async () => {
+  it('导师按项目账和导师上限审批 Key，模型授权使用单独接口和校内 ID', async () => {
     const page = await render(MentorReviews)
     expect(page.get('.queue-row').findAll('button')).toHaveLength(1)
     expect(page.get('.queue-row').text()).not.toContain('900')
@@ -157,11 +157,11 @@ describe('B1 项目申请与授权', () => {
     let detail = page.get('[role="dialog"]')
     const summary = detail.get('.project-quota-summary')
     expect(summary.findAll('dt').map(node => node.text())).toEqual(['项目月预算', '已分配', '可再分配', '已扣', '在途预留', '待核承诺'])
-    expect(detail.text()).toContain('学校导师设定的上限 25')
+    expect(detail.text()).toContain('导师设定的上限 25')
     const input = detail.get<HTMLInputElement>('input[inputmode="decimal"]')
     expect(input.element.value).toBe('')
     await input.setValue('26')
-    expect(detail.text()).toContain('学校导师设定的上限为 25 积分')
+    expect(detail.text()).toContain('导师设定的上限为 25 积分')
     await detail.get('form.review-form').trigger('submit')
     await input.setValue('23')
     expect(detail.text()).toContain('增加的额度超过项目可再分配的 10 积分')
@@ -196,7 +196,7 @@ describe('B1 项目申请与授权', () => {
     const page = await render(MentorReviews)
     await button(page, '查看详情').trigger('click')
     await flushPromises()
-    expect(page.text()).toContain('学校导师设定的上限 0')
+    expect(page.text()).toContain('导师设定的上限 0')
     await page.get('[role="dialog"] input[inputmode="decimal"]').setValue('1')
     expect(button(page, '通过 Key 审批').attributes('disabled')).toBeDefined()
     await button(page, '关闭').trigger('click')

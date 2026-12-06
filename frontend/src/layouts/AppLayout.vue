@@ -35,7 +35,7 @@ const links = computed(() => {
     { to: '/teacher/models', label: '模型管理', count: 0 },
   ]
 })
-const workspace=computed(()=>{const role=auth.identity??auth.user?.role;return role==='teacher'?'老师':role==='mentor'?'导师':'学生'})
+const workspace=computed(()=>{const role=auth.identity??auth.user?.role;return role==='teacher'||role==='mentor'?'导师':'学生'})
 async function refreshCount() {
   if ((auth.identity ?? auth.user?.role) !== 'mentor') return
   try { pendingCount.value = (await mentorAPI.reviews()).length } catch { /* page surfaces request errors */ }

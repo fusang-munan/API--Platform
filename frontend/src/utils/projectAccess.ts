@@ -82,7 +82,7 @@ export function mentorQuotaIssue(value: string, balance: ProjectMonthlyBalance, 
   const target = parseQuota(value)
   if (target === null) return '请输入非负积分，最多三位小数。'
   const ceiling = member?.teacher_quota_ceiling
-  if (ceiling != null && greaterCredits(target, ceiling)) return `学校导师设定的上限为 ${formatCredits(ceiling)} 积分。`
+  if (ceiling != null && greaterCredits(target, ceiling)) return `导师设定的上限为 ${formatCredits(ceiling)} 积分。`
   if (greaterCredits(target, balance.quota)) return `项目月预算为 ${formatCredits(balance.quota)} 积分。`
   return projectAllocationIssue(target, member?.quota ?? '0', memberQuotaMinimum(member), balance.available)
 }

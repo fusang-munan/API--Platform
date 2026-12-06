@@ -358,7 +358,7 @@ func lockModelDecision(ctx context.Context, tx *sql.Tx, event projectAccessAudit
 		}
 		return requireProjectModelMentor(ctx, tx, event.projectID, event.actorID)
 	default:
-		return domain.NewError(domain.CodeForbidden, "需要项目导师或学校导师的审核权限")
+		return domain.NewError(domain.CodeForbidden, "需要项目导师或导师的审核权限")
 	}
 	return nil
 }

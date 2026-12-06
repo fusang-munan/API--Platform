@@ -37,7 +37,7 @@ func LockTeacher(ctx context.Context, tx *sql.Tx, actorID uuid.UUID) error {
 	err := tx.QueryRowContext(ctx, `SELECT id FROM users
 		WHERE id=$1 AND role='teacher' AND status='active' FOR SHARE`, actorID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return domain.NewError(domain.CodeForbidden, "需要有效的学校导师身份")
+		return domain.NewError(domain.CodeForbidden, "需要有效的导师身份")
 	}
 	return err
 }

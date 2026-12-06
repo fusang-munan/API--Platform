@@ -262,7 +262,7 @@ func bindMemberQuotaChange(c *gin.Context) (usage.MemberQuotaChange, bool) {
 		change.CheckTeacherCeiling = true
 		var expected *string
 		if json.Unmarshal(input.ExpectedTeacherCeiling, &expected) != nil {
-			err = domain.NewError(domain.CodeValidation, "教师额度上限须为积分字符串或 null")
+			err = domain.NewError(domain.CodeValidation, "导师额度上限须为积分字符串或 null")
 		} else if expected != nil {
 			value, parseErr := domain.ParseCredits(*expected)
 			change.ExpectedTeacherCeiling, err = &value, parseErr

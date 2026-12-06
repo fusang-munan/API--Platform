@@ -31,7 +31,7 @@ const identityMeta: Record<Role, { label: string; desc: string; icon: typeof Gra
     tone: 'mentor',
   },
   teacher: {
-    label: '老师',
+    label: '导师',
     desc: '组织与项目治理、供应商和模型管理',
     icon: Shield,
     tone: 'teacher',
@@ -82,7 +82,7 @@ function resetPicker() {
           <div class="identity-intro">
             <p class="eyebrow">IDENTITY</p>
             <h1>选择登录身份</h1>
-            <p class="muted">仅显示已开通的身份；导师身份需由老师在「学生管理」中授予。</p>
+            <p class="muted">仅显示已开通的身份；导师身份需由现有导师在「学生管理」中授予。</p>
           </div>
 
           <div class="identity-user">

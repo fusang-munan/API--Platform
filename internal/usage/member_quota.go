@@ -120,7 +120,7 @@ func (s *Store) updateMemberQuota(ctx context.Context, actorID, projectID, userI
 	var ceilingToCheck sql.NullInt64
 	if asTeacher {
 		if change.CheckTeacherCeiling && !quotaCeilingMatches(ceiling, change.ExpectedTeacherCeiling) {
-			conflict := domain.NewError(domain.CodeInvalidTransition, "学校导师设置的额度上限已变化，请核对最新值后重试")
+			conflict := domain.NewError(domain.CodeInvalidTransition, "导师设置的额度上限已变化，请核对最新值后重试")
 			var current any
 			if ceiling.Valid {
 				current = domain.FormatCredits(ceiling.Int64)
@@ -187,7 +187,7 @@ func quotaCeilingMatches(ceiling sql.NullInt64, expected *int64) bool {
 
 func checkTeacherQuotaCeiling(ceiling sql.NullInt64, quota int64) error {
 	if ceiling.Valid && quota > ceiling.Int64 {
-		appErr := domain.NewError(domain.CodeProjectQuotaAllocation, "成员额度超出学校导师设置的上限")
+		appErr := domain.NewError(domain.CodeProjectQuotaAllocation, "成员额度超出导师设置的上限")
 		appErr.Details = map[string]any{"teacher_quota_ceiling": domain.FormatCredits(ceiling.Int64)}
 		return appErr
 	}

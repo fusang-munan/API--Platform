@@ -301,9 +301,9 @@ onBeforeUnmount(() => { usageRequest += 1 })
                     已分配 {{ formatCredits(member.quota) }} · 已扣 {{ shiftDecimal(member.credits, 0) }} · 剩余 {{ shiftDecimal(member.available, 0) }}
                     <template v-if="member.pending_review">· 待核 {{ member.pending_review_calls }} 笔 · {{ pendingReviewReserveLabel(member.pending_review_credits) }}</template>
                   </p>
-                  <p v-if="currentUsage && member.is_student">学校导师设定的上限 {{ member.teacher_quota_ceiling == null ? '未设置' : formatCredits(member.teacher_quota_ceiling) }}</p>
+                  <p v-if="currentUsage && member.is_student">导师设定的上限 {{ member.teacher_quota_ceiling == null ? '未设置' : formatCredits(member.teacher_quota_ceiling) }}</p>
                   <p v-if="currentUsage && isSelf(member) && member.is_student">
-                    请由其他项目导师调额或变更授权。若没有其他项目导师，请联系学校导师在「项目管理」处理。
+                    请由其他项目导师调额或变更授权。若没有其他项目导师，请联系导师在「项目管理」处理。
                   </p>
                 </div>
               </header>
@@ -336,7 +336,7 @@ onBeforeUnmount(() => { usageRequest += 1 })
   >
     <form v-if="quotaMember && projectUsage" @submit.prevent="adjustQuota">
       <ProjectQuotaSummary :balance="projectUsage" />
-      <p class="muted">已分配 {{ formatCredits(quotaMember.quota) }} · 学校导师设定的上限 {{ quotaMember.teacher_quota_ceiling == null ? '未设置' : formatCredits(quotaMember.teacher_quota_ceiling) }}</p>
+      <p class="muted">已分配 {{ formatCredits(quotaMember.quota) }} · 导师设定的上限 {{ quotaMember.teacher_quota_ceiling == null ? '未设置' : formatCredits(quotaMember.teacher_quota_ceiling) }}</p>
       <label>新月额度（积分）
         <input v-model="quota" inputmode="decimal" :disabled="quotaSaving" :aria-invalid="Boolean(quotaValidation)" :aria-describedby="quotaValidation ? 'mentor-quota-validation' : undefined">
       </label>

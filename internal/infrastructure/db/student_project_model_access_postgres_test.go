@@ -123,6 +123,15 @@ func TestModelApplicationDualIdentityMigrationPostgres(t *testing.T) {
 	seed(`INSERT INTO projects(id,organization_id,name,created_at,updated_at) VALUES($1,$2,'Review history',now(),now())`, project, org)
 	seed(`INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
 		VALUES($1,'dual-model','Dual model','active',1000,now(),now())`, model)
+	seed(`INSERT INTO student_profiles(id,user_id,created_at,updated_at)
+		VALUES(gen_random_uuid(),$1,now(),now())`, student)
+	seed(`INSERT INTO mentor_profiles(id,user_id,created_at,updated_at)
+		VALUES(gen_random_uuid(),$1,now(),now())`, student)
+	seed(`INSERT INTO organization_members(id,organization_id,user_id,created_at)
+		VALUES(gen_random_uuid(),$1,$2,now())`, org, student)
+	seed(`INSERT INTO project_members(id,project_id,user_id,monthly_credit_quota_milli,created_at)
+		VALUES(gen_random_uuid(),$1,$2,0,now())`, project, student)
+	seed(`INSERT INTO project_mentor_assignments(project_id,user_id) VALUES($1,$2)`, project, student)
 	seed(`INSERT INTO student_model_applications(id,student_id,project_id,model_id,mentor_id,status,reviewed_by,reviewed_at,created_at,updated_at)
 		VALUES($1,$2,$3,$4,$5,'approved',$5,now(),now(),now())`, past, student, project, model, mentor)
 	seed(`INSERT INTO project_access_audits(project_id,student_id,subject_type,subject_id,action,actor_user_id)
@@ -134,7 +143,7 @@ func TestModelApplicationDualIdentityMigrationPostgres(t *testing.T) {
 		}
 	}
 	var preserved bool
-	err := db.QueryRowContext(ctx, `SELECT app.reviewed_by=$2 AND app.reviewed_role IS NULL AND audit.actor_role IS NULL
+	err := db.QueryRowContext(ctx, `SELECT app.reviewed_by=$2 AND app.status='approved' AND app.reviewed_role IS NULL AND audit.actor_role IS NULL
 		FROM student_model_applications app JOIN project_access_audits audit ON audit.subject_id=app.id
 		WHERE app.id=$1`, past, mentor).Scan(&preserved)
 	if err != nil || !preserved {
@@ -156,5 +165,24 @@ func TestModelApplicationDualIdentityMigrationPostgres(t *testing.T) {
 			t.Fatalf("self review without the assigned mentor role must fail: %v", err)
 		}
 	}
+	expectScopeFailure := func(label string) {
+		t.Helper()
+		_, err := db.ExecContext(ctx, decide, pending, student, "mentor")
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.ConstraintName != "student_model_dual_identity_scope" {
+			t.Fatalf("%s must fail the dual-identity project scope: %v", label, err)
+		}
+		var status string
+		if err := db.QueryRowContext(ctx, `SELECT status FROM student_model_applications WHERE id=$1`, pending).Scan(&status); err != nil || status != "pending_mentor" {
+			t.Fatalf("%s changed the pending application: status=%q err=%v", label, status, err)
+		}
+	}
+	seed(`DELETE FROM project_members WHERE project_id=$1 AND user_id=$2`, project, student)
+	expectScopeFailure("missing student project membership")
+	seed(`INSERT INTO project_members(id,project_id,user_id,monthly_credit_quota_milli,created_at)
+		VALUES(gen_random_uuid(),$1,$2,0,now())`, project, student)
+	seed(`DELETE FROM project_mentor_assignments WHERE project_id=$1 AND user_id=$2`, project, student)
+	expectScopeFailure("missing project mentor assignment")
+	seed(`INSERT INTO project_mentor_assignments(project_id,user_id) VALUES($1,$2)`, project, student)
 	seed(decide, pending, student, "mentor")
 }

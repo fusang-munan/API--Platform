@@ -20,9 +20,9 @@ const actions: Record<string, string> = {
   submission_blocked: '提交受阻', reassigned: '改派申请', submitted: '提交申请', approved: '模型申请通过',
   rejected: '模型申请驳回', withdrawn: '学生撤回申请', granted: '授予模型', revoked: '撤销模型授权',
   legacy_backfilled: '回填历史授权', mentor_approved: '导师通过 Key', mentor_rejected: '导师驳回 Key',
-  teacher_approved: '学校导师通过 Key', teacher_rejected: '学校导师驳回 Key',
+  teacher_approved: '导师通过 Key', teacher_rejected: '导师驳回 Key',
 }
-const actorRoles = { student: '学生', mentor: '项目导师', teacher: '学校导师' }
+const actorRoles = { student: '学生', mentor: '项目导师', teacher: '导师' }
 
 function actorIdentity(row: ProjectAccessAudit) {
   if (!row.actor_role) return ''

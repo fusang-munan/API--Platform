@@ -262,7 +262,7 @@ onBeforeUnmount(() => { request += 1 })
   <AppDialog
     :open="true"
     :title="`${project.name} · 学生额度`"
-    description="查看项目积分分配和成员用量，在本月设置教师上限。"
+    description="查看项目积分分配和成员用量，在本月设置导师上限。"
     size="xwide"
     @update:open="!$event && closeDialog()"
   >
@@ -342,7 +342,7 @@ onBeforeUnmount(() => { request += 1 })
                     <th role="columnheader" scope="col">已用</th>
                     <th role="columnheader" scope="col">在途与待核</th>
                     <th role="columnheader" scope="col">剩余</th>
-                    <th role="columnheader" scope="col">{{ quotaMonth === schoolMonth() ? '教师上限' : '调整' }}</th>
+                    <th role="columnheader" scope="col">{{ quotaMonth === schoolMonth() ? '导师上限' : '调整' }}</th>
                   </tr>
                 </thead>
                 <tbody role="rowgroup">
@@ -366,17 +366,17 @@ onBeforeUnmount(() => { request += 1 })
                       <small v-if="row.balance.label === '已超用'" class="quota-overused">已超用 {{ formatCredits(row.balance.amount) }}</small>
                     </td>
                     <td role="cell" class="quota-entry">
-                      <span class="quota-cell-label" aria-hidden="true">{{ quotaMonth === schoolMonth() ? '教师上限' : '调整' }}</span>
+                      <span class="quota-cell-label" aria-hidden="true">{{ quotaMonth === schoolMonth() ? '导师上限' : '调整' }}</span>
                       <template v-if="editable && row.member.is_student && row.mode !== 'unknown'">
                         <p class="muted quota-cap">当前 {{ row.member.teacher_quota_ceiling == null ? '未设置' : formatCredits(row.member.teacher_quota_ceiling) }}
-                          · {{ row.mode === 'cap' ? '导师负责分配' : '教师兜底分配' }}
+                          · {{ row.mode === 'cap' ? '导师负责分配' : '导师兜底分配' }}
                         </p>
                         <form class="quota-row-form" @submit.prevent="saveQuotas([row])">
                           <div class="quota-row-actions">
                             <input
                               :value="row.value"
                               inputmode="decimal"
-                              :aria-label="`${row.member.user_name}本月教师上限`"
+                              :aria-label="`${row.member.user_name}本月导师上限`"
                               :aria-invalid="Boolean(row.validation)"
                               :aria-describedby="row.validation || row.draft?.error ? `${fieldId}-${row.member.user_id}-feedback` : undefined"
                               :disabled="busy"
