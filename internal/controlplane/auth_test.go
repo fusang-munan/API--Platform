@@ -43,7 +43,7 @@ func TestBootstrapTestAccountsCreatesMissingUser(t *testing.T) {
 	}
 }
 
-func TestBootstrapTestAccountsLeavesMatchingExistingUserUnchanged(t *testing.T) {
+func TestBootstrapTestAccountsNeverReactivatesRetiredUser(t *testing.T) {
 	service, mock, closeDatabase := newBootstrapTestService(t)
 	defer closeDatabase()
 
@@ -51,7 +51,7 @@ func TestBootstrapTestAccountsLeavesMatchingExistingUserUnchanged(t *testing.T) 
 		WithArgs("mentor.one@example.com").
 		WillReturnRows(sqlmock.NewRows(user.Columns).AddRow(
 			uuid.Must(uuid.NewV7()), time.Now(), time.Now(), "Existing Mentor", "mentor.one@example.com",
-			"existing-password-hash", int64(7), user.RoleMentor, user.StatusActive,
+			"existing-password-hash", int64(7), user.RoleStudent, user.StatusDisabled,
 		))
 
 	err := service.BootstrapTestAccounts(context.Background(), []BootstrapAccount{{

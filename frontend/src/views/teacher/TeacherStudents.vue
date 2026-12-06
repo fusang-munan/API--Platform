@@ -145,7 +145,7 @@ onMounted(load)
                 <td class="time-cell">{{ mentorGrantedAt(student) }}</td>
                 <td class="actions-cell">
                   <LoadingButton
-                    v-if="!student.has_mentor_profile || student.mentor_profile_status !== 'active'"
+                    v-if="student.status === 'active' && (!student.has_mentor_profile || student.mentor_profile_status !== 'active')"
                     class="button primary"
                     :pending="pending === student.id"
                     pending-label="处理中…"
@@ -154,7 +154,7 @@ onMounted(load)
                     设为导师
                   </LoadingButton>
                   <LoadingButton
-                    v-else
+                    v-else-if="student.status === 'active'"
                     class="button ghost"
                     :pending="pending === student.id"
                     pending-label="处理中…"

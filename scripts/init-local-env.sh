@@ -20,7 +20,7 @@ db_pass="$(openssl rand -hex 16)"
 
 umask 077
 cat > "$env_file" <<EOF
-APP_ENV=development
+APP_ENV=local
 HTTP_ADDRESS=:8080
 PUBLIC_APP_URL=http://127.0.0.1:25555
 DATABASE_URL=postgres://nebula:${db_pass}@localhost:5432/nebula?sslmode=disable
@@ -37,6 +37,7 @@ BOOTSTRAP_TEACHER_NAME="Platform Teacher"
 BOOTSTRAP_TEACHER_EMAIL=teacher@megaflow
 BOOTSTRAP_TEACHER_PASSWORD=teacher123456
 
+# Local-only fixtures used by the integration scripts.
 TEST_STUDENT_1_NAME="Test Student"
 TEST_STUDENT_1_EMAIL=student@megaflow
 TEST_STUDENT_1_PASSWORD=student123456
@@ -44,6 +45,9 @@ TEST_STUDENT_1_PASSWORD=student123456
 TEST_MENTOR_1_NAME="Test Mentor"
 TEST_MENTOR_1_EMAIL=mentor@megaflow
 TEST_MENTOR_1_PASSWORD=mentor123456
+
+# Explicitly enable the fixtures above only for this isolated database.
+ALLOW_TEST_ACCOUNT_BOOTSTRAP=0
 
 SMTP_MODE=log
 EXPOSE_VERIFICATION_CODE_IN_RESPONSE=true

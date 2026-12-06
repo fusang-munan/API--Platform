@@ -22,6 +22,8 @@ assert data == ("Authorization: Bearer " + os.environ["FIXTURE_DOPPLER_TOKEN"] +
 assert "DOPPLER_TOKEN" not in os.environ
 assert "fixture-doppler-token" not in " ".join(sys.argv)
 assert "--output" not in sys.argv
+requested = next(arg for arg in sys.argv if arg.startswith("secrets="))
+assert "TEST_STUDENT_" not in requested and "TEST_MENTOR_" not in requested
 case = os.environ["DOPPLER_FIXTURE_CASE"]
 if case == "curl error":
     raise SystemExit(22)
@@ -41,6 +43,7 @@ values = {
     "CONTROL_MAX_REQUEST_BYTES": "1048576",
     "GATEWAY_REQUEST_BODY_TIMEOUT_SECONDS": "120",
     "HTTP_TRUSTED_PROXY_CIDRS": "172.31.10.2/32",
+    "TEST_MENTOR_1_EMAIL": "old-mentor@example.test",
 }
 if case == "missing field":
     values.pop("DEPLOY_SSH_USER")
@@ -64,6 +67,8 @@ print("deployment fixture reached")
 PRODUCTION_COMMAND = r'''
 import os
 assert "DOPPLER_TOKEN" not in os.environ
+assert "TEST_STUDENT_1_EMAIL" not in os.environ and "TEST_MENTOR_1_EMAIL" not in os.environ
+assert "ALLOW_TEST_ACCOUNT_BOOTSTRAP" not in os.environ
 assert os.environ["DATABASE_RUNTIME_URL"].startswith("postgres://nebula_runtime:")
 assert os.environ["HTTP_TRUSTED_PROXY_CIDRS"] == "172.31.10.2/32"
 assert os.environ["CONTROL_MAX_REQUEST_BYTES"] == "1048576"
@@ -107,6 +112,8 @@ class DopplerCredentialTests(unittest.TestCase):
             "DOPPLER_FIXTURE_CASE": case,
             "DOPPLER_TOKEN": TOKEN + ("\ninvalid" if case == "header newline" else ""),
             "DEPLOY_SSH_PASSWORD": "stale-fixture",
+            "TEST_STUDENT_1_EMAIL": "inherited-student@example.test",
+            "ALLOW_TEST_ACCOUNT_BOOTSTRAP": "1",
         })
         bash = Path(os.environ["ProgramFiles"]) / "Git" / "usr" / "bin" / "bash.exe" if os.name == "nt" else shutil.which("bash")
         return subprocess.run([str(bash), "--noprofile", "--norc", "-x", str(script), *target],

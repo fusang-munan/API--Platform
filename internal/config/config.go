@@ -109,7 +109,14 @@ func LoadProviderCatalogWorker() (ProviderCatalogWorkerConfig, error) {
 
 func Load() (Config, error) {
 	var cfg Config
-	cfg.AppEnv = value("APP_ENV", "development")
+	legacyEnv := strings.ToLower(value("ENV", ""))
+	cfg.AppEnv = strings.ToLower(value("APP_ENV", legacyEnv))
+	switch {
+	case productionEnv(cfg.AppEnv) || productionEnv(legacyEnv):
+		cfg.AppEnv = "production"
+	case cfg.AppEnv == "":
+		cfg.AppEnv = "development"
+	}
 	cfg.HTTPAddress = value("HTTP_ADDRESS", ":8080")
 	cfg.PublicAppURL = value("PUBLIC_APP_URL", "http://localhost:5173")
 
@@ -152,30 +159,8 @@ func Load() (Config, error) {
 	if strings.HasPrefix(cfg.BootstrapTeacherPassword, "replace_with") {
 		return Config{}, fmt.Errorf("BOOTSTRAP_TEACHER_PASSWORD must be replaced")
 	}
-	bootstrapEmails := make(map[string]string, 6)
-	for _, role := range []string{"STUDENT", "MENTOR"} {
-		for index := 1; index <= 3; index++ {
-			prefix := fmt.Sprintf("TEST_%s_%d", role, index)
-			name := strings.TrimSpace(os.Getenv(prefix + "_NAME"))
-			email := normalizeEmail(os.Getenv(prefix + "_EMAIL"))
-			password := os.Getenv(prefix + "_PASSWORD")
-			if !anyNonEmpty(name, email, password) {
-				continue
-			}
-			if !allNonEmpty(name, email, password) {
-				return Config{}, fmt.Errorf("%s name, email and password must be configured together", prefix)
-			}
-			if strings.HasPrefix(password, "replace_with") {
-				return Config{}, fmt.Errorf("%s_PASSWORD must be replaced", prefix)
-			}
-			if existingPrefix, exists := bootstrapEmails[email]; exists {
-				return Config{}, fmt.Errorf("%s_EMAIL duplicates %s_EMAIL", prefix, existingPrefix)
-			}
-			bootstrapEmails[email] = prefix
-			cfg.BootstrapTestAccounts = append(cfg.BootstrapTestAccounts, BootstrapAccount{
-				Role: strings.ToLower(role), Name: name, Email: email, Password: password,
-			})
-		}
+	if err := cfg.loadBootstrapTestAccounts(); err != nil {
+		return Config{}, err
 	}
 
 	cfg.SMTPMode = strings.ToLower(value("SMTP_MODE", "smtp"))
@@ -257,6 +242,49 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("numeric limits must be positive")
 	}
 	return cfg, nil
+}
+
+func productionEnv(env string) bool {
+	return env == "production" || env == "prd"
+}
+
+func (c *Config) loadBootstrapTestAccounts() error {
+	optIn := value("ALLOW_TEST_ACCOUNT_BOOTSTRAP", "") == "1"
+	allowed := c.AppEnv != "production" && optIn
+	ignored := optIn && !allowed
+	emails := make(map[string]string, 6)
+	for _, role := range []string{"STUDENT", "MENTOR"} {
+		for index := 1; index <= 3; index++ {
+			prefix := fmt.Sprintf("TEST_%s_%d", role, index)
+			name := strings.TrimSpace(os.Getenv(prefix + "_NAME"))
+			email := normalizeEmail(os.Getenv(prefix + "_EMAIL"))
+			password := os.Getenv(prefix + "_PASSWORD")
+			if !anyNonEmpty(name, email, password) {
+				continue
+			}
+			if !allowed {
+				ignored = true
+				continue
+			}
+			if !allNonEmpty(name, email, password) {
+				return fmt.Errorf("%s name, email and password must be configured together", prefix)
+			}
+			if strings.HasPrefix(password, "replace_with") {
+				return fmt.Errorf("%s_PASSWORD must be replaced", prefix)
+			}
+			if existingPrefix, exists := emails[email]; exists {
+				return fmt.Errorf("%s_EMAIL duplicates %s_EMAIL", prefix, existingPrefix)
+			}
+			emails[email] = prefix
+			c.BootstrapTestAccounts = append(c.BootstrapTestAccounts, BootstrapAccount{
+				Role: strings.ToLower(role), Name: name, Email: email, Password: password,
+			})
+		}
+	}
+	if ignored {
+		c.warnSecurity(errors.New("test account bootstrap configuration ignored in this environment"))
+	}
+	return nil
 }
 
 func (c Config) CookieSecure() bool {

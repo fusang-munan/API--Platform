@@ -67,12 +67,20 @@ func studentAccountView(row *ent.User) StudentAccountView {
 }
 
 func (s *Service) GrantMentorProfile(ctx context.Context, teacherID, studentUserID uuid.UUID) (StudentAccountView, error) {
-	account, err := s.db.User.Query().
+	tx, err := s.db.Tx(ctx)
+	if err != nil {
+		return StudentAccountView{}, domain.WrapError(domain.CodeDependencyUnavailable, "start mentor profile transaction", err)
+	}
+	defer tx.Rollback()
+	// Retirement locks the same account before it disables the profiles.
+	_, err = tx.User.Query().
 		Where(
 			user.IDEQ(studentUserID),
 			user.RoleNEQ(user.RoleTeacher),
+			user.StatusEQ(user.StatusActive),
 			user.HasStudentProfileWith(studentprofile.StatusEQ(studentprofile.StatusActive)),
 		).
+		ForShare().
 		Only(ctx)
 	if ent.IsNotFound(err) {
 		return StudentAccountView{}, domain.NewError(domain.CodeNotFound, "student not found")
@@ -81,9 +89,9 @@ func (s *Service) GrantMentorProfile(ctx context.Context, teacherID, studentUser
 		return StudentAccountView{}, domain.WrapError(domain.CodeDependencyUnavailable, "query student", err)
 	}
 	now := s.now().UTC()
-	existing, err := s.db.MentorProfile.Query().Where(mentorprofile.UserIDEQ(studentUserID)).Only(ctx)
+	existing, err := tx.MentorProfile.Query().Where(mentorprofile.UserIDEQ(studentUserID)).Only(ctx)
 	if ent.IsNotFound(err) {
-		if _, err := s.db.MentorProfile.Create().
+		if _, err := tx.MentorProfile.Create().
 			SetUserID(studentUserID).
 			SetStatus(mentorprofile.StatusActive).
 			SetGrantedBy(teacherID).
@@ -99,14 +107,16 @@ func (s *Service) GrantMentorProfile(ctx context.Context, teacherID, studentUser
 			return StudentAccountView{}, domain.WrapError(domain.CodeDependencyUnavailable, "update mentor profile", err)
 		}
 	}
-	_ = account
-	row, err := s.db.User.Query().
+	row, err := tx.User.Query().
 		Where(user.IDEQ(studentUserID)).
 		WithStudentProfile().
 		WithMentorProfile().
 		Only(ctx)
 	if err != nil {
 		return StudentAccountView{}, domain.WrapError(domain.CodeDependencyUnavailable, "reload student", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return StudentAccountView{}, domain.WrapError(domain.CodeDependencyUnavailable, "commit mentor profile grant", err)
 	}
 	return studentAccountView(row), nil
 }

@@ -212,6 +212,7 @@ func (s *Service) readModelApplications(ctx context.Context, actorID uuid.UUID, 
 		EXISTS(SELECT 1 FROM active_project_mentors am WHERE am.project_id=p.id
 			AND (am.user_id<>a.student_id OR (`+studentEligibleSQL+`))),
 		`+studentEligibleSQL+`,
+		student.status='active',
 		m.status='active' AND COALESCE(m.credit_multiplier_milli,0)>0
 		FROM student_model_applications a JOIN projects p ON p.id=a.project_id
 		JOIN organizations o ON o.id=p.organization_id JOIN models m ON m.id=a.model_id
@@ -219,6 +220,7 @@ func (s *Service) readModelApplications(ctx context.Context, actorID uuid.UUID, 
 		LEFT JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=a.student_id
 		LEFT JOIN student_profiles sp ON sp.user_id=a.student_id AND sp.status='active'
 		WHERE ($3::uuid IS NULL OR a.id=$3) AND ($4::uuid IS NULL OR a.id<$4)
+		  AND ($3::uuid IS NOT NULL OR a.status<>'pending_mentor' OR student.status='active')
 		  AND CASE $2 WHEN 'student' THEN a.student_id=$1
 		    WHEN 'teacher' THEN true
 		    WHEN 'mentor' THEN p.status='active' AND o.status='active'
@@ -232,18 +234,19 @@ func (s *Service) readModelApplications(ctx context.Context, actorID uuid.UUID, 
 	items := []ModelApplicationView{}
 	for rows.Next() {
 		var item ModelApplicationView
-		var projectActive, mentorActive, mentorAvailable, studentEligible, modelPublished bool
+		var projectActive, mentorActive, mentorAvailable, studentEligible, studentActive, modelPublished bool
 		err := rows.Scan(&item.ID, &item.StudentID, &item.StudentName, &item.Project.ID, &item.Project.Name,
 			&item.Project.OrganizationID, &item.Mentor.ID, &item.Mentor.Name, &item.SchoolModelID, &item.ModelID,
 			&item.DisplayName, &item.Status, &item.RequestNote, &item.DecisionNote, &item.ReviewedBy, &item.ReviewedRole, &item.ReviewedAt,
-			&item.CreatedAt, &item.UpdatedAt, &projectActive, &mentorActive, &mentorAvailable, &studentEligible, &modelPublished)
+			&item.CreatedAt, &item.UpdatedAt, &projectActive, &mentorActive, &mentorAvailable, &studentEligible,
+			&studentActive, &modelPublished)
 		if err != nil {
 			return nil, err
 		}
 		item.Type = "model"
 		item.Mentor.IsSelf = role == "student" && item.Mentor.ID == actorID
 		item.AllowedActions = []string{}
-		if item.Status == "pending_mentor" {
+		if item.Status == "pending_mentor" && studentActive {
 			item.NeedsReassignment = !projectActive || !mentorActive
 			switch {
 			case !projectActive:
@@ -407,6 +410,9 @@ func lockModelReassignment(ctx context.Context, tx *sql.Tx, event projectAccessA
 	switch event.actorRole {
 	case "teacher":
 		if err := access.LockTeacher(ctx, tx, event.actorID); err != nil {
+			return err
+		}
+		if err := access.LockActiveStudent(ctx, tx, event.studentID); err != nil {
 			return err
 		}
 		if mentorID == event.studentID {

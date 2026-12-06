@@ -322,6 +322,12 @@ Matrix 候选目录以 `model_id citext UNIQUE` 保存合并后的描述、owner
 
 `occurred_at,id`、用户和邮箱分别有查询索引。认证审计只追加，不提供删除接口。
 
+### 4.14 `test_account_retirement_audits`
+
+0102 建立维护审计表和数据库函数。主键是 `(user_id, auth_version_after)`，`user_id` 限制删除并继续指向原账号。每次实际停用记录 `retired_at`、数据库操作者 `retired_by`、来源 `explicit` 或 `0101`，以及旧用户、学生档案、导师档案状态。缺少的档案状态为空。`forced` 表示操作明确接受项目暂时失去最后一位有效导师，`forced_orphan_projects` 保存这些项目的 UUID。恢复时填入 `restored_at` 和 `restored_by`。
+
+`retire_test_account(target_id, source, force_retirement)` 在事务内依次锁账号、两个身份档案和受影响项目，返回 `changed_auth_version` 与加锁后得出的 `affected_projects`，停用存在的档案并递增账号会话版本。档案枚举的停用值为 `disabled`。若启用项目在停用后将没有其他有效导师，默认抛出异常并回滚。`force_retirement` 为真时才允许继续，并把项目集合写入审计。维护命令的报告直接使用函数返回的项目集合，避免并发停用遗漏。已完成停用或导师档案已非 `active` 时返回零行，调用方按 `changed: false` 处理。纯学生档案没有导师档案，仍按学生停用流程处理。恢复函数复核用户版本和此次写入的档案，恢复旧状态并继续递增会话版本，已签发的会话保持失效。成员、指派、申请、Key、授权、额度和调用的关系仍使用原用户 ID。可选 0101 只有显式执行才调用停用函数，且传入默认安全条件。
+
 ## 5. 关系图
 
 ```mermaid

@@ -49,7 +49,8 @@ const subject = computed(() => detail.value ?? props.row)
 const studentId = computed(() => applicantId(subject.value))
 const isSelf = computed(() => Boolean(props.actorId && props.actorId === studentId.value))
 const isSelfKey = computed(() => isSelf.value && subject.value.type === 'key')
-const mayAct = computed(() => Boolean(props.actorId && studentId.value && !isSelfKey.value))
+const mayAct = computed(() => Boolean(props.actorId && studentId.value && !isSelfKey.value
+  && (subject.value.type !== 'key' || subject.value.applicant?.status !== 'disabled')))
 const member = computed(() => usage.value?.members.find(item => item.user_id === studentId.value))
 const currentMentor = computed(() => subject.value.type === 'model' ? subject.value.mentor : subject.value.review_mentor)
 const eligibleMentors = computed(() => mentors.value.filter(item => item?.id && item.id !== currentMentor.value?.id))
@@ -134,7 +135,6 @@ async function loadDetail() {
           contextIssue.value = '暂未取得该项目的项目导师名单，请重新读取。'
           return
         }
-        selectedMentor.value = eligibleMentors.value[0]?.id ?? ''
       } else if (result.type === 'key' && (permits('approve') || managedKey.value)) {
         const month = schoolMonth()
         const balance = await (props.role === 'mentor' ? mentorAPI.usage(result.project.id, month) : teacherAPI.projectUsage(result.project.id, month))

@@ -138,14 +138,16 @@ func run() error {
 	); err != nil {
 		return err
 	}
-	bootstrapTestAccounts := make([]controlplane.BootstrapAccount, 0, len(cfg.BootstrapTestAccounts))
-	for _, account := range cfg.BootstrapTestAccounts {
-		bootstrapTestAccounts = append(bootstrapTestAccounts, controlplane.BootstrapAccount{
-			Role: account.Role, Name: account.Name, Email: account.Email, Password: account.Password,
-		})
-	}
-	if err := controlService.BootstrapTestAccounts(startupContext, bootstrapTestAccounts); err != nil {
-		return err
+	if len(cfg.BootstrapTestAccounts) > 0 {
+		accounts := make([]controlplane.BootstrapAccount, 0, len(cfg.BootstrapTestAccounts))
+		for _, account := range cfg.BootstrapTestAccounts {
+			accounts = append(accounts, controlplane.BootstrapAccount{
+				Role: account.Role, Name: account.Name, Email: account.Email, Password: account.Password,
+			})
+		}
+		if err := controlService.BootstrapTestAccounts(startupContext, accounts); err != nil {
+			return err
+		}
 	}
 	// Optional provisioning cannot consume the core bootstrap deadline.
 	provisionContext, cancelProvision := context.WithTimeout(signalContext, 30*time.Second)
