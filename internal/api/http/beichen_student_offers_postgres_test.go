@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -13,7 +15,109 @@ import (
 	"github.com/starprince1234/Nebula-api/internal/beichen"
 	"github.com/starprince1234/Nebula-api/internal/catalog"
 	"github.com/starprince1234/Nebula-api/internal/controlplane"
+	"github.com/starprince1234/Nebula-api/internal/domain"
 )
+
+func TestStudentModelApplicationRequiresAvailableModelPostgres(t *testing.T) {
+	f := newUsageHTTPFixture(t)
+	teacher, teacherToken := f.account(t, "teacher")
+	student, studentToken := f.account(t, "student")
+	org, project, model := uuid.New(), uuid.New(), uuid.New()
+	f.exec(t, `INSERT INTO organizations(id,name,created_at,updated_at) VALUES($1,'Fixture',now(),now())`, org)
+	f.exec(t, `INSERT INTO projects(id,organization_id,name,created_at,updated_at)
+		VALUES($1,$2,'Fixture',now(),now())`, project, org)
+	mentor, _ := assignFixtureTurnMentor(t, f, org, project)
+	const name, adapter = "fixture-application-price", "openai_responses"
+	f.exec(t, `INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
+		VALUES($1,$2::text,$2::text,'active',1000,now(),now())`, model, name)
+	secret, err := f.manager.EncryptCredential("fixture-model-application")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedRoute := func(label, baseURL string) (uuid.UUID, uuid.UUID) {
+		t.Helper()
+		provider, key := uuid.New(), uuid.New()
+		f.exec(t, `INSERT INTO providers(id,name,base_url,created_at,updated_at)
+			VALUES($1,$2,$3,now(),now())`, provider, label, baseURL)
+		f.exec(t, `INSERT INTO provider_credentials(id,provider_id,label,credential_ciphertext,created_at,updated_at)
+			VALUES($1,$2,'Fixture',$3,now()-interval '1 minute',now()-interval '1 minute')`, key, provider, secret)
+		f.exec(t, `INSERT INTO provider_model_catalog(id,provider_id,credential_id,model_id,catalog_source,last_seen_at,synced_at,created_at,updated_at)
+			VALUES(gen_random_uuid(),$1,$2,$3,'key',now(),now(),now(),now())`, provider, key, name)
+		f.exec(t, `INSERT INTO model_bindings(id,model_id,provider_id,credential_id,upstream_model_name,adapter,created_at,updated_at)
+			VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,now(),now())`, model, provider, key, name, adapter)
+		f.exec(t, `INSERT INTO upstream_probes(provider_id,credential_id,model,protocol,status_code,duration_ms,checked_at,last_passed_at)
+			VALUES($1,$2,$3,$4,200,1,now(),now())`, provider, key, name, adapter)
+		return provider, key
+	}
+	price := func(key uuid.UUID) {
+		t.Helper()
+		f.exec(t, `INSERT INTO beichen_price_versions(credential_id,model,track,basis,source,actor_id,input_rate,output_rate)
+			VALUES($1,$2,'school','manual','teacher',$3,1000000,2000000)`, key, name, teacher)
+	}
+	provider, key := seedRoute("Primary fixture", "https://api.beichenapi.com")
+	const directory = "/api/v1/student/model-catalog"
+	const applications = "/api/v1/student/model-applications"
+	body := fmt.Sprintf(`{"project_id":%q,"mentor_id":%q,"school_model_id":%q}`, project, mentor, model)
+	submit := func() *httptest.ResponseRecorder {
+		return writeProviderRoutingHTTP(f, studentToken, http.MethodPost, applications, body)
+	}
+	reject := func(reason string) {
+		t.Helper()
+		page := readUsageHTTPData[controlplane.StudentCatalogPage](t, f.get(directory, studentToken))
+		if page.Total != 0 {
+			t.Fatalf("unavailable model appeared in the directory: %+v", page)
+		}
+		response := submit()
+		var envelope struct {
+			Error struct {
+				Code    string            `json:"code"`
+				Details map[string]string `json:"details"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil || response.Code != http.StatusConflict ||
+			envelope.Error.Code != domain.CodeModelNotReady || envelope.Error.Details["reason_code"] != reason {
+			t.Fatalf("want HTTP 409 MODEL_NOT_READY/%s, got %d: %s (%v)", reason, response.Code, response.Body, err)
+		}
+		var requests, audits int
+		err := f.db.QueryRowContext(f.ctx, `SELECT
+			(SELECT count(*) FROM student_model_applications WHERE student_id=$1 AND model_id=$2),
+			(SELECT count(*) FROM project_access_audits WHERE student_id=$1 AND model_id=$2)`, student, model).
+			Scan(&requests, &audits)
+		if err != nil || requests != 0 || audits != 0 {
+			t.Fatalf("unavailable submission changed data: requests=%d audits=%d (%v)", requests, audits, err)
+		}
+	}
+	reject("quote_unavailable")
+	candidates := readUsageHTTPData[controlplane.ModelCatalogPage](t, f.get(
+		"/api/v1/teacher/provider-catalog-candidates?provider_id="+provider.String()+"&q="+name, teacherToken))
+	if len(candidates.Items) != 1 || candidates.Items[0].ModelID != name {
+		t.Fatalf("unpriced Key scan should stay queryable: %+v", candidates)
+	}
+	price(key)
+	f.exec(t, `UPDATE provider_model_catalog SET catalog_source='website' WHERE credential_id=$1`, key)
+	reject("route_unavailable")
+	f.exec(t, `UPDATE provider_model_catalog SET catalog_source='key' WHERE credential_id=$1`, key)
+	f.exec(t, `UPDATE provider_credentials SET status='inactive' WHERE id=$1`, key)
+	reject("route_unavailable")
+	f.exec(t, `UPDATE provider_credentials SET status='active' WHERE id=$1`, key)
+	f.exec(t, `UPDATE upstream_probes SET status_code=404,error_code='http_error' WHERE credential_id=$1`, key)
+	reject("route_unavailable")
+
+	_, backup := seedRoute("Backup fixture", "https://api.beichenapi.com/v1")
+	price(backup)
+	page := readUsageHTTPData[controlplane.StudentCatalogPage](t, f.get(directory, studentToken))
+	if page.Total != 1 || len(page.Items) != 1 || page.Items[0].RawEntry["addable"] != true {
+		t.Fatalf("healthy backup should restore the directory entry: %+v", page)
+	}
+	response := submit()
+	var result struct {
+		Data controlplane.ModelApplicationView `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || response.Code != http.StatusCreated ||
+		result.Data.Status != "pending_mentor" || result.Data.SchoolModelID != model || result.Data.Mentor.ID != mentor {
+		t.Fatalf("healthy backup should allow submission, got %d: %s (%v)", response.Code, response.Body, err)
+	}
+}
 
 func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 	f := newUsageHTTPFixture(t)

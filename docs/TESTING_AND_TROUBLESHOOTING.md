@@ -802,6 +802,8 @@ go test -p 1 -count=1 ./internal/usage ./internal/beichen ./internal/api/http -r
 
 型号从默认列表消失时，先切「暂不可使用」或打开「诊断信息 → 型号线路与报价诊断」。在教师 `student_offer_routes[]` 的同一条绑定核对 Key 覆盖、分组和修订、派发资格、探活时间及缺价原因。仅官网型号可在「官网目录与差异」核对。短时探活异常时确认是否有独立合格的备用 Key。运行 `go test ./internal/controlplane -run 'Test(ModelListingUsesPublishedKeyCoverageAndCurrentPrice|TeacherModelListHidesPendingAndUnroutedModelsPostgres)' -count=1 -v` 验证。切换备用线路时，用假的上游请求比对实际派发、`gateway_calls.beichen_dispatch_quote` 及账本实扣。倍率用于复核对应的费率换算，结算使用派发快照及实际用量。
 
+直接提交模型申请返回 `409 MODEL_NOT_READY` 时，先根据 `error.details.reason_code` 核对线路或报价，再刷新模型广场。将 `NEBULA_TEST_POSTGRES` 指向 `127.0.0.1:55432` 上一次性的 `nebula_test` 库，运行 `go test ./internal/api/http -run '^TestStudentModelApplicationRequiresAvailableModelPostgres$' -count=1 -v`。用例直接调用申请接口，依次验证缺价、仅官网目录、停用 Key、不可派发线路及合格备用 Key。拒绝时核对申请和提交审计行数，确认教师仍可查询未报价的扫描结果。
+
 运行 `go test ./internal/api/http -run 'TestStudentCatalog(Batch|Bounds)HTTPPostgres' -count=1 -v`。测试记录 PostgreSQL 实际执行的 SQL，比较 1 个匹配和 23 个匹配的第二页，检查排序、候选总数、绑定优先级、协议和探活证据。搜索被拒绝时，检查 `q` 的 128 字符上限、`page` 的 1 至 10000 范围、`page_size` 的 1 至 50 范围及 URL 编码。
 
 「已允许」项目对不上时，读取无搜索词的第一页 `directory.models[].allowed_projects` 和 `directory.unavailable_grants[]`，按项目 ID 核对授权，按组织 ID 到组织列表查显示名称。响应缺项目字段时先刷新并排查版本。项目候选不全时可在模型申请弹窗重读项目，核对 `can_apply`、`has_mentor` 与 `mentors[]`。白名单按本人 Key 的 `access_active` 和模型的 `addable` 核对。模型价读取出现单项错误时，可从后台日志按 `model_id` 核对隔离后的读失败，再重读默认列表确认其他型号仍可见。

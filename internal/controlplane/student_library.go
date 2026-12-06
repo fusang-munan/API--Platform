@@ -58,6 +58,19 @@ func modelListingIncludes(item ModelView) bool {
 	return item.Addable != nil && *item.Addable
 }
 
+func setModelListingState(item *ModelView, channels []catalog.StudentChannelCatalog, catalogReadOK bool) {
+	availability := *item.ModelAvailability
+	availability.SetStudentState(item.ModelID, entmodel.Status(item.Status), channels)
+	item.setAvailability(availability)
+	addable := modelListingAvailable(*item) && (catalogReadOK || item.StudentOffers != nil)
+	item.Addable = &addable
+}
+
+func modelNeedsOrdinaryPriceFallback(item ModelView) bool {
+	return !modelListingIncludes(item) && modelViewEnabledForStudents(item) &&
+		*item.CreditMultiplier != "0.00" && item.ModelAvailability.Addable()
+}
+
 func modelMatchesStudentQuery(row *ent.Model, query string) bool {
 	if query == "" {
 		return true
@@ -171,12 +184,8 @@ func (s *Service) applyModelListingStates(ctx context.Context, retryUnavailableQ
 		for i := range group {
 			item := &group[i]
 			if item.ModelAvailability != nil {
-				availability := *item.ModelAvailability
-				availability.SetStudentState(item.ModelID, entmodel.Status(item.Status), channels[item.ModelID])
-				item.setAvailability(availability)
-				addable := modelListingAvailable(*item) && (err == nil || item.StudentOffers != nil)
-				item.Addable = &addable
-				if !addable && modelViewEnabledForStudents(*item) && *item.CreditMultiplier != "0.00" && availability.Addable() {
+				setModelListingState(item, channels[item.ModelID], err == nil)
+				if modelNeedsOrdinaryPriceFallback(*item) {
 					fallback[item.SchoolModelID] = append(fallback[item.SchoolModelID], item)
 				}
 			}
@@ -195,9 +204,8 @@ func (s *Service) applyModelListingStates(ctx context.Context, retryUnavailableQ
 			for id, protocols := range s.loadModelListingProtocols(ctx, batch) {
 				for _, item := range fallback[id] {
 					availability := catalog.SummarizeModelAvailability(item.ModelID, entmodel.Status(item.Status), protocols)
-					availability.SetStudentState(item.ModelID, entmodel.Status(item.Status), channels[item.ModelID])
 					item.setAvailability(availability)
-					*item.Addable = modelListingAvailable(*item) && (err == nil || item.StudentOffers != nil)
+					setModelListingState(item, channels[item.ModelID], err == nil)
 				}
 				if modelListingIncludes(*fallback[id][0]) {
 					delete(fallback, id)
@@ -205,27 +213,29 @@ func (s *Service) applyModelListingStates(ctx context.Context, retryUnavailableQ
 			}
 		}
 	}
-	s.setOrdinaryPriceFallback(ctx, fallback)
-	return nil
+	return s.setOrdinaryPriceFallback(ctx, s.db, fallback, true)
 }
 
 // An ordinary supplier can still provide its known per-call price when
 // Beichen lacks a current quote. Only advertise protocols that cannot dispatch
 // to Beichen, so a request at that price cannot encounter a token-priced route.
-func (s *Service) setOrdinaryPriceFallback(ctx context.Context, candidates map[uuid.UUID][]*ModelView) {
+func (s *Service) setOrdinaryPriceFallback(ctx context.Context, client *ent.Client, candidates map[uuid.UUID][]*ModelView, isolateFailures bool) error {
 	if len(candidates) == 0 {
-		return
+		return nil
 	}
 	ids := make([]uuid.UUID, 0, len(candidates))
 	for id := range candidates {
 		ids = append(ids, id)
 	}
 	for batch := range slices.Chunk(ids, modelListingProtocolBatch) {
-		bindings, err := s.db.ModelBinding.Query().Where(
+		bindings, err := client.ModelBinding.Query().Where(
 			modelbinding.ModelIDIn(batch...), modelbinding.StatusEQ(modelbinding.StatusActive),
 			modelbinding.HasProviderWith(provider.StatusEQ(provider.StatusActive)),
 		).WithProvider().All(ctx)
 		if err != nil {
+			if !isolateFailures {
+				return err
+			}
 			slog.Warn("ordinary model fallback bindings unavailable")
 			continue
 		}
@@ -243,11 +253,14 @@ func (s *Service) setOrdinaryPriceFallback(ctx context.Context, candidates map[u
 				ordinaryIDs = append(ordinaryIDs, id)
 			}
 		}
-		routes, err := catalog.LoadModelRoutes(ctx, s.db, ordinaryIDs, s.security)
+		routes, err := catalog.LoadModelRoutes(ctx, client, ordinaryIDs, s.security)
 		if err != nil {
+			if !isolateFailures {
+				return err
+			}
 			routes = make(map[uuid.UUID]catalog.ModelRoute)
 			for _, id := range ordinaryIDs {
-				one, err := catalog.LoadModelRoutes(ctx, s.db, []uuid.UUID{id}, s.security)
+				one, err := catalog.LoadModelRoutes(ctx, client, []uuid.UUID{id}, s.security)
 				if err != nil {
 					continue
 				}
@@ -281,6 +294,7 @@ func (s *Service) setOrdinaryPriceFallback(ctx context.Context, candidates map[u
 			}
 		}
 	}
+	return nil
 }
 
 func (s *Service) loadModelListingProtocols(ctx context.Context, ids []uuid.UUID) map[uuid.UUID][]catalog.ProtocolCapability {

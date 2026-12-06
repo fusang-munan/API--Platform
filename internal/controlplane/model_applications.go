@@ -8,7 +8,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/access"
+	"github.com/starprince1234/Nebula-api/internal/catalog"
 	"github.com/starprince1234/Nebula-api/internal/domain"
+	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
 )
 
 type ReviewMentor struct {
@@ -104,6 +106,9 @@ func (s *Service) SubmitModelApplication(ctx context.Context, studentID uuid.UUI
 	if granted {
 		return ModelApplicationView{}, domain.NewError(domain.CodeInvalidTransition, "项目中已有该模型授权")
 	}
+	if err := s.checkModelApplicationAvailability(ctx, tx, input.SchoolModelID); err != nil {
+		return ModelApplicationView{}, err
+	}
 	id, now := uuid.Must(uuid.NewV7()), s.now().UTC()
 	err = tx.QueryRowContext(ctx, `INSERT INTO student_model_applications
 		(id,student_id,project_id,model_id,mentor_id,status,request_note,created_at,updated_at)
@@ -124,6 +129,45 @@ func (s *Service) SubmitModelApplication(ctx context.Context, studentID uuid.UUI
 		return ModelApplicationView{}, err
 	}
 	return s.ModelApplication(ctx, studentID, id, "student")
+}
+
+func (s *Service) checkModelApplicationAvailability(ctx context.Context, tx *sql.Tx, id uuid.UUID) error {
+	// The caller holds the publication lock. Use its connection to read the
+	// current route, Key and pricing evidence before inserting the application.
+	client := ent.ClientForSQLTx(tx)
+	row, err := client.Model.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	protocols, err := catalog.LoadPublishedProtocolsWithStudentOffers(ctx, client, []uuid.UUID{id}, s.security)
+	if err != nil {
+		return err
+	}
+	view := modelView(row)
+	view.setAvailability(catalog.SummarizeModelAvailability(row.ModelID, row.Status, protocols[id]))
+	// The binding query already checks coverage for the exact Key. The
+	// additional catalog evidence on listing reads supplies explanations.
+	setModelListingState(&view, nil, true)
+	if modelNeedsOrdinaryPriceFallback(view) {
+		if err := s.setOrdinaryPriceFallback(ctx, client, map[uuid.UUID][]*ModelView{id: {&view}}, false); err != nil {
+			return err
+		}
+	}
+	if modelListingIncludes(view) {
+		return nil
+	}
+	reason := "route_unavailable"
+	message := "该模型当前没有本校 Key 覆盖且可派发的线路"
+	offers := view.StudentOffers
+	if view.AvailabilityState == "price_missing" || (offers != nil &&
+		(view.ModelAvailability.Addable() || offers.Reason == "price_missing" || offers.Reason == "limited_price")) {
+		reason = "quote_unavailable"
+		message = "该模型当前没有可核实的普通档报价"
+	}
+	return &domain.Error{
+		Code: domain.CodeModelNotReady, Message: message + "，请刷新模型广场后重试",
+		Details: map[string]string{"reason_code": reason},
+	}
 }
 
 func (s *Service) ModelApplication(ctx context.Context, actorID, id uuid.UUID, role string) (ModelApplicationView, error) {

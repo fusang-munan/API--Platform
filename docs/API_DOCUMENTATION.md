@@ -347,6 +347,8 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 
 返回 `201` 和申请对象。对象包括 `id`、`type=model`、学生、`project`、`mentor`、`school_model_id`、公开 `model_id`、`status`、意见、审核人和时间、`needs_reassignment` 及 `allowed_actions[]`。待审申请的 `approval_blocked_reason` 可为 `PROJECT_INACTIVE`、`STUDENT_PROJECT_ACCESS_INACTIVE` 或 `MODEL_NOT_READY`。状态是 `pending_mentor`、`approved`、`rejected` 或 `withdrawn`。学生在未领取 Key 时也可以申请。只有有效成员才能获批，学生可先通过独立的 Key 审批获得成员资格。相同待审申请或已有授权返回 `409 INVALID_STATE_TRANSITION`。项目外导师返回 404。双角色自审、自授返回 403。未启用的校内模型返回 `409 MODEL_NOT_READY`。学生、导师、教师的模型申请列表及教师 Key 待办列表可传 `limit`（默认 50，最多 100）和 `before`（上一页最后一项的 `id`），按 ID 降序读取。
 
+提交时，服务端按模型广场的规则复核当前线路。北辰使用同一条本校启用 Key 覆盖的可派发线路和有效普通档参考价。当前资格不足时返回 `409 MODEL_NOT_READY`，`error.details.reason_code` 为 `route_unavailable`（缺少覆盖或可派发线路）或 `quote_unavailable`（普通档报价待核实）。证据读取失败时返回 `503 DEPENDENCY_UNAVAILABLE`。教师仍可在北辰目录诊断和供应商候选目录核对扫描结果。
+
 旧学生添加和移除两条 POST 对已认证学生返回 `410 STUDENT_MODEL_WRITE_RETIRED`，调用不会产生授权、额度或派发变化。收藏模型继续使用 `/student/models`。本人 Key 的 `models[]` 是当前有效授权，`access_active` 表示 Key 与项目资格有效。模型列表里的 `callable_protocols` 表示可尝试，`available_protocols` 表示有当前成功探活。控制台把 `addable=false` 的型号从白名单和接入说明中隐藏。北辰接入协议来自稳定报价，普通线路使用 `addable_protocols`。旧响应缺少 `addable` 时，白名单兼容读取原有报价和协议字段。目录报价位于 `raw_entry.student_offers`，申请按钮还依赖返回的校内模型 UUID 和对应报价。
 
 官方控制台把密钥审核与手工连接分成两个入口。审核只读取 `/student/api-keys/{id}/review`，本人主动查看时才请求连接详情，并按 `connection.can_view_key` 与 `connection.can_regenerate` 显示动作。OpenAI Chat 使用 `/v1/chat/completions` 和 Bearer 认证。Anthropic 使用 `/v1/messages`、`x-api-key` 或 Bearer 认证，请求版本为 `2023-06-01`。两者的 `model` 均填写公开 `model_id`，请求头携带密钥。
