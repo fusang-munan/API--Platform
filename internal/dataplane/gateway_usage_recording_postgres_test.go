@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -62,12 +63,20 @@ func TestGatewayUsagePersistsFourProtocolsPostgres(t *testing.T) {
 				"data: " + `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2,"total_tokens":12}}` + "\n\n" +
 				"event: message_stop\ndata: {}",
 			5, 2, 12, 3, 2, 5, "reported", ""},
+		{"anthropic-start-zero", "anthropic", "/v1/messages", messages, "text/event-stream",
+			"data: " + `{"type":"message_start","message":{"id":"msg_zero","model":"fixture-g3","usage":{"input_tokens":5,"output_tokens":0}}}` + "\n\n" +
+				"data: " + `{"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"}}` + "\n\n" +
+				"data: " + `{"type":"message_stop"}`,
+			5, -1, -1, -1, -1, 5, "partial", "terminal_usage_incomplete"},
 		{"gemini-json-array", "google_gemini_v1beta", "/v1beta/models/fixture-public:streamGenerateContent", gemini, "application/json",
 			`[{"modelVersion":"fixture-g3","candidates":[{"finishReason":"STOP"}]},{"usageMetadata":` + geminiUsage + "}]",
 			10, 2, 12, 1, -1, 9, "partial", "cache_write_not_in_usage_metadata"},
 		{"gemini-sse", "google_gemini_v1beta", "/v1beta/models/fixture-public:streamGenerateContent?alt=sse", gemini, "text/event-stream",
 			"data: " + `{"modelVersion":"fixture-g3","candidates":[{"finishReason":"STOP"}]}` + "\n\n" + "data: " + `{"usageMetadata":` + geminiUsage + "}",
 			10, 2, 12, 1, -1, 9, "partial", "cache_write_not_in_usage_metadata"},
+		{"gemini-cache-read-missing", "google_gemini_v1beta", "/v1beta/models/fixture-public:streamGenerateContent?alt=sse", gemini, "text/event-stream",
+			"data: " + `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}`,
+			10, 2, 12, -1, -1, -1, "partial", "cache_read_not_in_usage_metadata"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			if _, err := f.db.ExecContext(ctx, `UPDATE model_bindings SET adapter=$2 WHERE id=$1`, f.binding, row.adapter); err != nil {
@@ -144,6 +153,77 @@ func TestGatewayUsageSSETailAfterDownstreamWriteFailurePostgres(t *testing.T) {
 				t.Fatalf("after disconnect: output=%v uncached=%v state=%q reason=%q: %v", output, uncached, state, reason, err)
 			}
 		})
+	}
+}
+
+func TestGatewayUsageDeclaredJSONSSETailHasHardDeadlinePostgres(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	f := newBeichenGatewayFixture(t, ctx)
+	seedIntegrityBeichenPrice(t, ctx, f)
+	f.gateway.disconnectGrace = 15 * time.Second
+	const prelude = "data: {\"type\":\"response.output_text.delta\",\"response_id\":\"resp_plain\",\"delta\":\"hi\",\"usage\":{\"input_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":1,\"cache_write_tokens\":0}}}\n\n"
+	const terminal = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_plain\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12}}}\n\n"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, prelude)
+		w.(http.Flusher).Flush()
+		time.Sleep(1500 * time.Millisecond)
+		_, _ = io.WriteString(w, terminal)
+		w.(http.Flusher).Flush()
+	}))
+	defer upstream.Close()
+	address, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.gateway.client.Transport = beichenGatewayTestTransport(func(r *http.Request) (*http.Response, error) {
+		request := r.Clone(r.Context())
+		request.URL.Scheme, request.URL.Host, request.Host = address.Scheme, address.Host, address.Host
+		return upstream.Client().Transport.RoundTrip(request)
+	})
+	front := httptest.NewServer(f.gateway)
+	defer front.Close()
+	clientCtx, disconnect := context.WithCancel(ctx)
+	defer disconnect()
+	request, err := http.NewRequestWithContext(clientCtx, http.MethodPost, front.URL+"/v1/responses",
+		strings.NewReader(`{"model":"fixture-public","stream":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer "+studentKey)
+	request.Header.Set("X-Request-ID", "usage-declared-json")
+	response, err := front.Client().Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	got := make([]byte, len(prelude))
+	if _, err := io.ReadFull(response.Body, got); err != nil || string(got) != prelude {
+		t.Fatalf("prelude was not forwarded: %q %v", got, err)
+	}
+	start := time.Now()
+	disconnect()
+	deadline := time.Now().Add(time.Second)
+	for {
+		var complete, interrupted bool
+		var output sql.NullInt64
+		err := f.db.QueryRowContext(ctx, `SELECT usage_state='interrupted',completion_tokens,
+			COALESCE(usage_reason,'') IN ('response_interrupted','usage_observation_timeout')
+			FROM gateway_calls WHERE request_id='usage-declared-json'`).Scan(&interrupted, &output, &complete)
+		if err == nil && interrupted && !output.Valid && complete {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("declared JSON stream recorded after the hard deadline: interrupted=%t output=%v complete=%t err=%v", interrupted, output, complete, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("tail observation exceeded its hard deadline: %s", elapsed)
+	} else {
+		t.Logf("declared JSON SSE tail stopped after %s", elapsed)
 	}
 }
 

@@ -13,25 +13,26 @@ const maxSSEEventBytes = 256 << 10
 // sseObserver keeps one line and one event. Overflow discards only the
 // current event from observation. The proxy forwards all original bytes.
 type sseObserver struct {
-	adapter       modelbinding.Adapter
-	beichen       bool
-	expectedModel string
-	modelReported bool
-	review        string
-	metrics       ResponseMetrics
-	line          []byte
-	data          []byte
-	eventName     string
-	skipLF        bool
-	started       bool
-	overflow      bool
-	longLine      bool
-	outputSeen    bool
-	terminal      bool
-	terminalUsage bool
-	incomplete    bool
-	failed        bool
-	retryable     bool
+	adapter        modelbinding.Adapter
+	beichen        bool
+	expectedModel  string
+	modelReported  bool
+	review         string
+	metrics        ResponseMetrics
+	line           []byte
+	data           []byte
+	eventName      string
+	skipLF         bool
+	started        bool
+	overflow       bool
+	longLine       bool
+	outputSeen     bool
+	terminal       bool
+	terminalUsage  bool
+	anthropicFinal bool
+	incomplete     bool
+	failed         bool
+	retryable      bool
 }
 
 func (s *sseObserver) billable() bool {
@@ -46,6 +47,9 @@ func (s *sseObserver) wantsTrailingUsage() bool {
 	case modelbinding.AdapterOpenaiResponses:
 		return true
 	case modelbinding.AdapterOpenaiCompatible, modelbinding.AdapterAnthropic:
+		if s.adapter == modelbinding.AdapterAnthropic {
+			return !s.anthropicFinal
+		}
 		return s.metrics.PromptTokens == nil || s.metrics.CompletionTokens == nil
 	}
 	return false
@@ -64,6 +68,9 @@ func (s *sseObserver) finish(cleanEOF bool) {
 	}
 	if !cleanEOF {
 		s.terminal = terminal
+	}
+	if s.adapter == modelbinding.AdapterAnthropic && s.terminal && !s.anthropicFinal && s.metrics.UsageReason == "" {
+		s.metrics.UsageReason = "terminal_usage_incomplete"
 	}
 }
 
@@ -131,9 +138,6 @@ func (s *sseObserver) endLine() {
 	value = bytes.TrimPrefix(value, []byte(" "))
 	switch {
 	case bytes.Equal(field, []byte("event")):
-		if s.hasCompleteData() {
-			s.dispatchEvent()
-		}
 		s.eventName = ""
 		switch string(value) {
 		case "error", "response.failed", "response.completed", "response.done", "response.incomplete", "message_stop", "message_delta",
@@ -213,6 +217,12 @@ func (s *sseObserver) endEvent() {
 		eventType = s.eventName
 	}
 	eventError := jsonObject(payload["error"])
+	anthropicStart := s.adapter == modelbinding.AdapterAnthropic &&
+		(eventType == "message_start" || s.eventName == "message_start")
+	if s.adapter == modelbinding.AdapterAnthropic && !anthropicStart &&
+		anthropicOutputUsage(payload, eventType, s.eventName) {
+		s.anthropicFinal = true
+	}
 	if s.adapter == modelbinding.AdapterOpenaiResponses {
 		if id := responsesEventID(payload); id != "" && s.metrics.UpstreamResponseID != "" && id != s.metrics.UpstreamResponseID {
 			s.metrics.UsageReason = "conflicting_response_id"
@@ -281,6 +291,11 @@ func (s *sseObserver) endEvent() {
 	if conflictingResponseID {
 		s.metrics.UsageReason = "conflicting_response_id"
 	}
+	if anthropicStart && !s.anthropicFinal {
+		// message_start can advertise a provisional output count (including
+		// zero). Only message_delta or a usage-bearing terminal makes it final.
+		s.metrics.CompletionTokens, s.metrics.TotalTokens = nil, nil
+	}
 	s.noteTerminal(eventType)
 	s.noteTerminal(s.eventName)
 	s.outputSeen = s.outputSeen || sseHasOutput(s.adapter, eventType, payload)
@@ -297,6 +312,29 @@ func (s *sseObserver) endEvent() {
 		s.terminal = s.terminal || strings.HasPrefix(rawString(promptFeedback["blockReason"]), "BLOCK_REASON_") &&
 			rawString(promptFeedback["blockReason"]) != "BLOCK_REASON_UNSPECIFIED"
 	}
+}
+
+func anthropicOutputUsage(payload map[string]json.RawMessage, events ...string) bool {
+	final := false
+	for _, event := range events {
+		switch event {
+		case "message_delta", "message_stop":
+			final = true
+		}
+	}
+	if !final {
+		return false
+	}
+	for _, usage := range []map[string]json.RawMessage{
+		jsonObject(payload["usage"]),
+		jsonObject(jsonObject(payload["message"])["usage"]),
+	} {
+		if raw, present := usage["output_tokens"]; present && len(bytes.TrimSpace(raw)) != 0 &&
+			!bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *sseObserver) captureTrailingUsage(data []byte) {
@@ -341,16 +379,21 @@ func (s *sseObserver) captureTrailingUsage(data []byte) {
 	// Post-terminal frames without their own terminal marker can fill the
 	// observed row, but are insufficient to authorize a new price decision.
 	status := rawString(jsonObject(payload["response"])["status"])
-	if s.adapter == modelbinding.AdapterOpenaiResponses && (event == "response.completed" || event == "response.done") &&
-		(status == "" || status == "completed") && snapshot.UpstreamResponseID != "" {
+	completeResponse := snapshot.PromptTokens != nil && snapshot.CompletionTokens != nil &&
+		(event == "response.usage" || event == "response.completed" || event == "response.done") &&
+		(event == "response.usage" || status == "" || status == "completed") && snapshot.UpstreamResponseID != ""
+	if s.adapter == modelbinding.AdapterOpenaiResponses && completeResponse {
 		s.metrics.applyUsageSnapshot(s.adapter, payload)
+		s.terminalUsage = true
 	} else {
 		s.metrics.applyPayload(s.adapter, payload)
 		if s.metrics.UsageReason == "" {
 			s.metrics.UsageReason = "usage_after_terminal"
 		}
 	}
-	s.terminalUsage = true
+	if s.adapter != modelbinding.AdapterOpenaiResponses {
+		s.terminalUsage = true
+	}
 }
 
 func (s *sseObserver) noteTerminal(eventType string) {

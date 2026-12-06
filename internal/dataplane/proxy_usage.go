@@ -300,11 +300,12 @@ func (g *Gateway) proxyHTTP(w http.ResponseWriter, original *http.Request, repla
 				}
 			}
 			grace := time.Duration(0)
-			if generatedUsage(candidate.Binding.Adapter, original.URL.Path) {
+			generation := generatedUsage(candidate.Binding.Adapter, original.URL.Path)
+			if generation {
 				grace = usageTailGrace
 			}
-			if north && beichenNonStreamingRequest(original, replay) {
-				grace = max(grace, g.disconnectGrace)
+			if north && !generation && beichenNonStreamingRequest(original, replay) {
+				grace = g.disconnectGrace
 			}
 			if grace > 0 {
 				if ctx.Err() != nil {

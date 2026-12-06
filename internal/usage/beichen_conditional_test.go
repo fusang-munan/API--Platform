@@ -270,10 +270,11 @@ func TestBeichenGeminiConfirmedUsage(t *testing.T) {
 	zeroOutputTotal := prompt + thought + tool
 	m.TotalTokens = &zeroOutputTotal
 	got = m.ClassifyBeichenUsage(protocol)
-	if got.CacheHitTokens == nil || *got.CacheHitTokens != 0 || got.CompletionTokens == nil ||
-		*got.CompletionTokens != 0 || !got.CanPriceBeichenUsage(protocol) {
-		t.Fatalf("an omitted zero counter blocked Gemini pricing: %+v", got)
+	if got.CacheHitTokens != nil || got.CacheMissTokens != nil || got.State != UsagePartial ||
+		got.UsageReason != "cache_read_not_in_usage_metadata" || got.CanPriceBeichenUsage(protocol) {
+		t.Fatalf("an omitted cache counter became a confirmed zero: %+v", got)
 	}
+	m.CacheHitTokens, m.CompletionTokens = &cached, nil
 	m.TotalTokens = &total
 	got = m.ClassifyBeichenUsage(protocol)
 	if got.UsageReason != "inconsistent_token_total" || got.CanPriceBeichenUsage(protocol) {

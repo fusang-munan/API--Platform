@@ -78,31 +78,60 @@ func observeAsSSE(response *http.Response, sniff bool) bool {
 	return declared
 }
 
-// The caller remains the sole reader. Closing the body on timeout wakes an
-// outstanding read without a goroutine or buffer dedicated to reading it.
+type usageTailChunk struct {
+	data []byte
+	err  error
+}
+
+// Read into bounded chunks on one goroutine so the caller can enforce a hard
+// deadline even when the transport does not wake a blocked read on Close.
 func observeSSETail(ctx context.Context, body io.ReadCloser, observer *sseObserver, buffer []byte) error {
-	deadline, cancel := context.WithTimeout(context.WithoutCancel(ctx), usageTailGrace)
-	defer cancel()
-	stop := context.AfterFunc(deadline, func() { _ = body.Close() })
-	defer stop()
+	if len(buffer) == 0 {
+		return errUsageTailLimit
+	}
+	done := make(chan struct{})
+	chunks := make(chan usageTailChunk, 1)
+	go func() {
+		defer close(chunks)
+		for remaining := maxUsageTailBytes; remaining > 0; {
+			part := make([]byte, min(len(buffer), 32<<10, remaining))
+			n, err := body.Read(part)
+			select {
+			case chunks <- usageTailChunk{data: part[:n], err: err}:
+			case <-done:
+				return
+			}
+			remaining -= n
+			if err != nil {
+				return
+			}
+		}
+	}()
+	defer close(done)
+	timer := time.NewTimer(usageTailGrace)
+	defer timer.Stop()
 	for remaining := maxUsageTailBytes; remaining > 0; {
 		select {
 		case <-lifecycle.Forced(ctx):
 			return context.Canceled
-		default:
-		}
-		n, err := body.Read(buffer[:min(remaining, len(buffer))])
-		observer.observe(buffer[:n])
-		remaining -= n
-		if observer.failed || observer.terminal && observer.adapter != modelbinding.AdapterGoogleGeminiV1beta && !observer.wantsTrailingUsage() {
-			return err
-		}
-		if deadline.Err() != nil {
+		case <-timer.C:
+			go body.Close()
 			return errUsageTailTimeout
-		}
-		if err != nil {
-			return err
+		case chunk, open := <-chunks:
+			if !open {
+				return io.EOF
+			}
+			observed := min(len(chunk.data), remaining)
+			observer.observe(chunk.data[:observed])
+			remaining -= len(chunk.data)
+			if observer.failed || observer.terminal && observer.adapter != modelbinding.AdapterGoogleGeminiV1beta && !observer.wantsTrailingUsage() {
+				return chunk.err
+			}
+			if chunk.err != nil {
+				return chunk.err
+			}
 		}
 	}
+	go body.Close()
 	return errUsageTailLimit
 }

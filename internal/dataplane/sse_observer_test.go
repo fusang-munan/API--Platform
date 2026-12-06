@@ -79,6 +79,41 @@ func TestSSEObserverTrailingUsageKeepsResponseIdentity(t *testing.T) {
 	}
 }
 
+func TestSSEObserverAnthropicStartOutputIsProvisional(t *testing.T) {
+	observer := sseObserver{adapter: modelbinding.AdapterAnthropic}
+	observer.observe([]byte("data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_zero\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0,\"cache_read_input_tokens\":2}}}\n\n" +
+		"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n" +
+		"data: {\"type\":\"message_stop\"}\n\n"))
+	observer.finish(true)
+	metrics := observer.metrics.finished(false)
+	if metrics.CompletionTokens != nil || metrics.State != usage.UsagePartial || metrics.UsageReason != "terminal_usage_incomplete" {
+		t.Fatalf("provisional output became final: %+v", metrics)
+	}
+}
+
+func TestSSEObserverResponsesTrailingUsageWaitsForCompleteSnapshot(t *testing.T) {
+	observer := sseObserver{adapter: modelbinding.AdapterOpenaiResponses}
+	observer.observe([]byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_tail\"}}\n\n"))
+	observer.observe([]byte("data: {\"type\":\"response.usage\",\"response_id\":\"resp_tail\",\"usage\":{\"input_tokens\":5}}\n\n"))
+	if !observer.wantsTrailingUsage() {
+		t.Fatal("input-only supplemental usage closed the observation")
+	}
+	observer.observe([]byte("data: {\"type\":\"response.usage\",\"response_id\":\"resp_tail\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}\n\n"))
+	metrics := observer.metrics.finished(false)
+	if !tokenIs(metrics.PromptTokens, 5) || !tokenIs(metrics.CompletionTokens, 2) || metrics.State != usage.UsageReported {
+		t.Fatalf("complete supplemental snapshot was skipped: %+v", metrics)
+	}
+}
+
+func TestSSEObserverResponsesEventAfterDataUsesSameEvent(t *testing.T) {
+	observer := sseObserver{adapter: modelbinding.AdapterOpenaiResponses}
+	observer.observe([]byte("data: {\"response\":{\"id\":\"resp_order\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\nevent: response.completed\n\n"))
+	metrics := observer.metrics.finished(false)
+	if !observer.terminal || !tokenIs(metrics.PromptTokens, 5) || !tokenIs(metrics.CompletionTokens, 2) {
+		t.Fatalf("event field after data was not applied: %+v", metrics)
+	}
+}
+
 func TestSSEObserverKeepsTerminalNameWhenPayloadExceedsLimit(t *testing.T) {
 	body := []byte("event: response.completed\ndata: {\"response\":{\"output\":\"" +
 		strings.Repeat("x", maxSSEEventBytes) + "\"}}\n\n")

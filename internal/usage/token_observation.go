@@ -198,10 +198,11 @@ func normalizeGeminiTokens(m CallMetrics) (beichenBillableTokens, string) {
 	}
 	// Gemini's native counters are proto3 scalars. A zero count can be
 	// omitted. Cache creation has no native counter and stays unknown.
-	zero := int64(0)
 	t.Read, t.Write = m.CacheHitTokens, m.CacheWriteTokens
 	if t.Read == nil {
-		t.Read = &zero
+		// Gemini omits default scalar values. Without cachedContentTokenCount
+		// the cached and uncached portions of promptTokenCount are unknown.
+		return t, "cache_read_not_in_usage_metadata"
 	}
 	prompt := *m.PromptTokens
 	if *t.Read > prompt {
