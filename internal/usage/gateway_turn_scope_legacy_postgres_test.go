@@ -2,9 +2,62 @@ package usage
 
 import (
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
+
+func TestMentorCallTurnsFiltersAndPagesByDisplayedHistoryTimePostgres(t *testing.T) {
+	f := newAccountingFixture(t)
+	start := time.Now().Add(-6 * time.Hour)
+	oldHistory, newestCurrent, olderCurrent := uuid.New(), uuid.New(), uuid.New()
+	for _, row := range []struct {
+		id                          uuid.UUID
+		prompt                      string
+		turnStarted, displayStarted string
+	}{
+		{oldHistory, "old history rebuilt today", "now()", "now()-interval '400 days'"},
+		{newestCurrent, "current history one hour ago", "now()-interval '1 day'", "now()-interval '1 hour'"},
+		{olderCurrent, "current history two hours ago", "now()-interval '2 days'", "now()-interval '2 hours'"},
+	} {
+		ledgerTestExec(t, f.ctx, f.db, `INSERT INTO gateway_call_turns
+			(id,project_id,user_id,api_key_id,model_id,project_name,user_name,api_key_name,model_name,
+			 root_prompt,root_prompt_bytes,call_count,credit_milli,total_tokens,outcome,started_at,created_at,updated_at)
+			VALUES($1,$2,$3,$4,$5,'Accounting Project','Accounting Student','Accounting Key','Accounting test',
+			 $6,octet_length($6),1,1000,10,'succeeded',`+row.turnStarted+`,now(),now())`,
+			row.id, f.project, f.student, f.key, f.model, row.prompt)
+		ledgerTestExec(t, f.ctx, f.db, `INSERT INTO gateway_call_turn_legacy_views
+			(turn_id,root_prompt,root_prompt_bytes,call_count,credit_milli,prompt_tokens,completion_tokens,total_tokens,outcome,started_at)
+			VALUES($1,$2,octet_length($2),1,1000,3,7,10,'succeeded',`+row.displayStarted+`)`, row.id, row.prompt)
+	}
+
+	page, err := f.store.MentorCallTurns(f.ctx, f.mentor, LogFilter{ProjectID: &f.project, Start: &start, Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 || page.Items[0].ID != newestCurrent.String() || page.Items[0].StartedAt.Before(start) || page.NextCursor == nil {
+		t.Fatalf("today filter must exclude the rebuilt old row and show the newest displayed history first: %+v", page)
+	}
+	cursor, err := DecodeCursor(*page.NextCursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := f.store.MentorCallTurns(f.ctx, f.mentor, LogFilter{ProjectID: &f.project, Start: &start, Limit: 1, Cursor: cursor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(next.Items) != 1 || next.Items[0].ID != olderCurrent.String() {
+		t.Fatalf("cursor must continue by displayed history time without omitting the next row: %+v", next)
+	}
+	end := time.Now().Add(-90 * time.Minute)
+	byEnd, err := f.store.MentorCallTurns(f.ctx, f.mentor, LogFilter{ProjectID: &f.project, Start: &start, End: &end, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(byEnd.Items) != 1 || byEnd.Items[0].ID != olderCurrent.String() {
+		t.Fatalf("end boundary must use the displayed history time: %+v", byEnd)
+	}
+}
 
 func TestGatewayTurnScopeLegacyCompatibilityPostgres(t *testing.T) {
 	f := newAccountingFixture(t)

@@ -208,6 +208,26 @@ npm run build
 - 排查命令或观察点：`go test ./...`、`go vet ./...`、`cd frontend; npm run typecheck`；查看 `gateway_calls`、`gateway_call_attempts` 的脱敏状态和 `monthly_usage_cube` 聚合。
 - 不得记录的敏感信息：完整 API Key、供应商凭据、数据库 DSN、refresh token、JWT、提示词原文和上游原始响应 body。
 
+#### 导师调用审查页面
+
+- 症状与根因：页面曾重复显示标题，长提示词撑高表格，成功结果回退成英文和通用图标。筛选编辑值与已查询条件共用时，自动刷新可能提前应用草稿，加载更多也可能将新条件与旧游标混用；较早返回的请求还可能覆盖新结果，列表成功刷新又会抹掉筛选校验错误。响应缺少 `items`、项目返回非数组或成员/Key/模型结构异常时，旧实现会静默显示空数据。
+- 处理与排查：公共页头保留标题；提示词默认截断并可展开、复制，结果按状态显示中文、颜色和图标。新查询仅在响应结构校验通过后切换已应用条件和列表；异常时保留旧记录、旧游标，避免加载更多混用条件。30 秒刷新和加载更多沿用已应用条件，忽略过期响应。成功返回空 `items` 才显示「暂无调用任务」，读取失败时不显示空状态。筛选校验、筛选项、列表和详情错误分别保存；只有对应来源成功才清除该来源错误。响应结构不符合预期时显示错误并保留已有记录，个别异常行或筛选项跳过时显示数量。重置会重新读取项目选项。结果不符合预期时，先检查是否点击「查询」、请求使用的筛选和游标、响应 `items` 结构，以及是否有较早请求晚于新请求返回。
+- 时间与兼容：今天从本地零点到次日零点，近 7 天包含今天及前 6 个自然日；结束时间不包含在范围内。导师轮次列表的时间筛选、排序和游标统一使用页面展示的轮次时间；历史快照不得被重建后的当前时间误纳入「今天」。项目筛选逐级收窄，部分项目加载失败或旧记录字段缺失时仍应显示其他可用数据并提示。列表保留原有提示词字段；记录缺少全文时，展开或复制会读取详情并遵循原有授权与审计。
+- 测试范围：带参数进入、级联选项、查询和刷新异常保留旧数据、首次异常不显示空状态、重置重读选项、结构异常回退、错误来源隔离、历史记录时间筛选与游标、分页和 30 秒刷新使用已应用条件、请求竞态、跨年日期、展开复制及重置。宽窄屏、键盘操作和读屏效果需在独立测试环境另行验收，不记录提示词原文。
+
+```powershell
+cd frontend
+npm run typecheck
+npm run test -- src/views/mentor/MentorCallReview.test.ts
+```
+
+设置隔离的本机 `NEBULA_TEST_POSTGRES` 后，在仓库根目录核对历史时间口径和轮次权限：
+
+```powershell
+go test ./internal/usage -run 'TestMentorCallTurnsFiltersAndPagesByDisplayedHistoryTimePostgres|TestGatewayTurnScopeLegacyCompatibilityPostgres' -count=1 -v
+go test ./internal/api/http -run TestMentorTurnScopeAndPromptAuditHTTPPostgres -count=1 -v
+```
+
 #### 导师轮次归属与提示词审计
 
 将 `NEBULA_TEST_POSTGRES` 指向独占的本机 PostgreSQL 测试库后，在仓库根目录运行以下命令。网关用例使用假上游，导师用例在临时 schema 中先写入旧版串组、保留期清理和单行异常数据，再执行 0088、0089 和 0090。
