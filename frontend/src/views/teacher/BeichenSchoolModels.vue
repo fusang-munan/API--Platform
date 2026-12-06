@@ -2,14 +2,15 @@
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { teacherAPI } from '../../api/teacher'
 import { APIError, apiErrorMessage } from '../../api/client'
+import { schoolReferencePrice, schoolReferenceRates } from '../../api/modelAvailability'
 import type { BeichenActivationBlockerCode, BeichenActivationDiagnostics, BeichenHealthDimension, BeichenModelUsage, BeichenProbeRun, BeichenUsageRange, BindingAdapter } from '../../api/types'
-import type { BeichenCatalogKey, BeichenPreferredRoute, BeichenPriceConditions, BeichenRebindPlan, BeichenRebindRoute, BeichenStudentQuote, BeichenStudentRouteDiagnostic, BeichenWebsiteKeyInventory, BeichenWebsiteLocation } from '../../api/types'
+import type { BeichenCatalogKey, BeichenPreferredRoute, BeichenPriceConditions, BeichenRebindPlan, BeichenRebindRoute, BeichenStudentQuote, BeichenStudentRouteDiagnostic, BeichenWebsiteKeyInventory, BeichenWebsiteLocation, Model } from '../../api/types'
 import { useVisibilityPolling } from '../../composables/useVisibilityPolling'
 import { useToast } from '../../composables/useToast'
 import {
   baseSchoolRates, formatObservedAt, formatPriceConditions, indexWebsiteKeyGroups, keyGroupIssue, keyGroupRate, lastKnownKeyGroup,
   lastKnownKeyGroupLabel, matchingSchoolBinding, mergeSchoolCatalogEntries, missingPriceDetailLabels, priceBelongsToWebsiteKeyGroup, priceDetailRows, schoolCatalog,
-  priceConditionsCoverBase, schoolPriceMultiplier, schoolPriceRoutes, schoolTokenPriceAt, schoolUsageCredits, schoolUsageModelLookup,
+  priceConditionsCoverBase, schoolConditionalPrice, schoolPriceMultiplier, schoolPriceRoutes, schoolTokenPriceAt, schoolUsageCredits, schoolUsageModelLookup,
   schoolUsageTokens, teacherCatalogReference, teacherCatalogUsageKey,
   studentPriceAmount, studentPriceLabels, studentQuoteBaseBand, teacherStudentQuotes, usageDispatchedCalls, usagePendingReviewCalls,
   verifiedWebsiteKeyBilling, websiteKeyEffectiveRate, type SchoolCatalogRow, type SchoolQuote,
@@ -136,10 +137,13 @@ const convertibleUnits = new Set(['每百万 Token 的积分', '积分/次', '�
 const groups = [{ id: 'available', label: '可使用' }, { id: 'unavailable', label: '暂不可使用' }] as const
 function adapterLabel(value: string) { return bindingAdapterMeta(value as BindingAdapter).label }
 const selectedGroup = ref<ModelGroup>()
+const availableModels = ref<Model[]>()
 const groupControls = ref<HTMLElement>()
 const keyDetails = ref<HTMLDetailsElement>()
 const catalogDetails = ref<HTMLDetailsElement>()
 const maintenanceDetails = ref<HTMLDetailsElement>()
+const modelDiagnosticDetails = ref<HTMLDetailsElement>()
+const modelDiagnosticKey = ref('')
 const dialogOpeners: Partial<Record<ModelDialog, HTMLElement>> = {}
 const priceRow = ref<SchoolCatalogRow>()
 const conditionsModel = ref<string>()
@@ -159,7 +163,7 @@ const offerReasonLabels: Record<string, string> = {
   catalog_or_credential_unavailable: '目录或 Key 待核实',
   catalog_unverified: '渠道目录待复核',
   probe_unprobed: '等待首次探活',
-  probe_stale: '探活结果已过期',
+  probe_stale: '探活时间待核对',
   probe_degraded: '探活异常，线路短时降级',
   probe_failed: '探活结果待确认',
   limited_price: '仅特定档位有价',
@@ -451,6 +455,7 @@ function boundGroupIssue(route: TeacherBoundRoute, keys: BeichenCatalogKey[]) {
 const probeLabels = {
   passed: '探活通过', unprobed: '待探活', confirmed: '探活确认失败',
   temporary: '探活短时异常', billing: '渠道计费待核对', unconfirmed: '探活待确认',
+  grace: '可用 · 最近一次失败，宽限中',
 } as const
 
 function probeFailureState(probe: TeacherBoundRoute['probe']): Exclude<keyof typeof probeLabels, 'passed' | 'unprobed'> {
@@ -462,6 +467,36 @@ function probeFailureState(probe: TeacherBoundRoute['probe']): Exclude<keyof typ
   return 'unconfirmed'
 }
 
+function probeObservedFailure(probe: TeacherBoundRoute['probe']) {
+  const status = probe?.status_code ?? 0
+  return Boolean(probe?.error_code) || status < 200 || status >= 300
+}
+
+function probeFailureReason(probe: TeacherBoundRoute['probe']) {
+  const status = probe?.status_code ?? 0
+  if (status === 402 || probe?.error_code === 'payment_required') return '渠道计费待核对（HTTP 402）'
+  if (status === 401) return '上游认证失败（HTTP 401）'
+  if (status === 403) return '上游拒绝或分组无权限（HTTP 403）'
+  if (status === 404) return '上游未提供该端点（HTTP 404）'
+  if (status === 408) return '上游请求超时（HTTP 408）'
+  if (status === 429) return '上游暂时限流（HTTP 429）'
+  if (status >= 500 && status < 600) return `上游服务暂时不可用（HTTP ${status}）`
+  if (probe?.error_code === 'timeout') return '上游请求超时'
+  if (probe?.error_code === 'network_error') return '网络请求失败'
+  return status ? `最近一次探活未通过（HTTP ${status}）` : '最近一次探活未通过'
+}
+
+function probeGraceActive(route: TeacherBoundRoute) {
+  return route.probe_state === 'passed' && Boolean(route.probe) && probeObservedFailure(route.probe) &&
+    Boolean(route.probe?.last_passed_at)
+}
+
+function boundRouteProbeLabel(route: TeacherBoundRoute) {
+  if (route.probe_state === 'failed') return probeLabels[probeFailureState(route.probe)]
+  if (route.probe_state === 'passed') return route.probe_grace || probeGraceActive(route) ? probeLabels.grace : probeLabels.passed
+  return probeLabels.unprobed
+}
+
 function remainingRouteAvailability(routes: TeacherBoundRoute[], previousRecommendation?: string | null) {
   const passed = routes.filter(route => route.probe_state === 'passed')
   const unprobed = routes.filter(route => route.probe_state === 'unprobed')
@@ -469,21 +504,16 @@ function remainingRouteAvailability(routes: TeacherBoundRoute[], previousRecomme
   const recommended = candidates.find(route => route.protocol === previousRecommendation) ??
     candidates.sort((left, right) => left.priority - right.priority || left.protocol.localeCompare(right.protocol))[0]
   const temporary = routes.filter(route => route.probe_state === 'failed' && probeFailureState(route.probe) === 'temporary')
-  const recentPass = temporary.some(route => {
-    if (!route.probe?.last_passed_at) return false
-    const age = Date.now() - Date.parse(route.probe.last_passed_at)
-    return age >= 0 && age <= 7 * 24 * 60 * 60 * 1000
-  })
+  const grace = passed.some(route => route.probe_grace || probeGraceActive(route))
   const evidence = { recommendedProtocol: recommended?.protocol }
   if (passed.length) return { ...evidence, probeState: 'passed' as const, availability: 'available',
-    availabilityReason: '', actionHint: '可使用推荐协议接入。' }
+    availabilityReason: grace ? '已验证通过，最近一次真实失败仍在三日宽限内。' : '', actionHint: '可使用推荐协议接入。' }
   if (!routes.length) return { ...evidence, probeState: 'unprobed' as const, availability: 'unverified',
     availabilityReason: '绑定 Key 的分组已变化，请刷新模型并复核目录。', actionHint: '请用当前 Key 重扫目录并探活。' }
   if (unprobed.length) return { ...evidence, probeState: 'unprobed' as const, availability: 'unverified',
     availabilityReason: '已有绑定线路，当前还没有通过探活的协议。', actionHint: '发起探活以确认已发布协议。' }
-  return { ...evidence, probeState: 'failed' as const, availability: recentPass ? 'degraded' : 'maintenance',
-    availabilityReason: recentPass ? '最近一次探活短时异常，过去 7 天内曾探活通过。仍可尝试调用，可能请求失败。'
-      : temporary.length ? '最近一次探活短时异常，线路可用性待确认。'
+  return { ...evidence, probeState: 'failed' as const, availability: 'maintenance',
+    availabilityReason: temporary.length ? '最近一次探活短时异常，线路可用性待确认。'
         : routes.some(route => probeFailureState(route.probe) === 'billing') ? '渠道计费待核对（HTTP 402）。'
           : '当前线路最近一次探活未通过。', actionHint: '请核对剩余线路并重新探活。' }
 }
@@ -540,6 +570,46 @@ function currentOfferRoute(route: BeichenStudentRouteDiagnostic, bindings: Teach
   // The concurrently read inventory can already reflect a change that the overview has yet to see.
   return { ...route, stable: false, dispatch_eligible: false, probe_state: 'unprobed',
     reason_codes: [website.enabled === false ? 'group_blocked' : 'catalog_unverified'] }
+}
+
+const mainListing = computed(() => availableModels.value && new Map(availableModels.value
+  .filter(model => model.addable === true && model.student_offers)
+  .map(model => [(model.school_model_id || model.model_id).toLowerCase(), model])))
+
+function actualUpstreamPrice(record: TeacherPriceModel | undefined, route: TeacherBoundRoute | undefined,
+  band?: BeichenStudentQuote['bands'][number]) {
+  if (!record || !route?.binding_ready || !route.price_covered || record.price_covered === false ||
+    record.price_status === 'derived' || record.price_source === 'derived_from_usage') return
+  const terms = record.price_conditions_exact
+  const conditional = terms && (terms.intervals?.length || Object.keys(terms.reasoning_effort_multipliers ?? {}).length ||
+    terms.cache_write_1h_price != null || terms.cache_write_12h_price != null || !record.upstream_rates)
+  if (conditional || route.price_state === 'conditional') {
+    if (!terms || record.quote_effective_multiplier == null) return
+    const price = schoolConditionalPrice(terms, record.quote_effective_multiplier, null, record.price_observed_at, record.price_conditions)
+    const minimum = band?.min_input_tokens ?? 0
+    const chosen = price && Number.isSafeInteger(minimum) ? schoolTokenPriceAt(price, BigInt(minimum)) : null
+    if (!chosen?.rows.every(row => row.key !== 'input' && row.key !== 'output' || row.settlement != null)) return
+    return { rows: chosen.rows.map(row => ({ label: row.label, amount: shiftDecimal(row.settlement, -2) })),
+      at: price?.observedAt, band: chosen.label }
+  }
+  const rates = record.upstream_rates
+  if (record.price_status !== 'confirmed' || rates?.input == null || rates.output == null) return
+  const fixedAmount = (value: string | number | null | undefined) =>
+    typeof value === 'string' && /^\d+(\.\d+)?$/.test(value) || typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+      ? shiftDecimal(value, -6) : '—'
+  const input = fixedAmount(rates.input)
+  const output = fixedAmount(rates.output)
+  if (input === '—' || output === '—') return
+  return {
+    at: record.price_observed_at,
+    band: '',
+    rows: [
+      { label: '输入', amount: input }, { label: '输出', amount: output },
+      { label: '缓存写入（5 分钟）', amount: fixedAmount(rates.cache_write) },
+      { label: '缓存写入（1 小时）', amount: '—' },
+      { label: '缓存命中', amount: fixedAmount(rates.cache_read) },
+    ],
+  }
 }
 
 const catalog = computed(() => {
@@ -666,10 +736,37 @@ const catalog = computed(() => {
     const listedKeys = catalogKeys.filter(key => key.state === 'listed' && !key.stale)
     const published = entry.published ?? (row.status === 'active' || activation === 'active' || boundRoutes.some(route => route.published))
     const offerRoutes = entry.student_offer_routes?.map(route => currentOfferRoute(route, boundRoutes))
-    const referenceOffers = published && !retired && !websiteOnly ? teacherStudentQuotes(entry, offerRoutes ?? []) : []
-    const stableProtocols = referenceOffers.filter(({ route }) => route.stable).map(({ quote }) => protocolLabel(quote.protocol))
-    const referenceQuote = referenceOffers[0]?.quote
-    const referenceBand = referenceQuote && (studentQuoteBaseBand(referenceQuote) ?? referenceQuote.bands[0])
+    const diagnosticOffers = published && !retired && !websiteOnly ? teacherStudentQuotes(entry, offerRoutes ?? []) : []
+    const listedModel = mainListing.value?.get(catalogKey) ?? mainListing.value?.get(row.school.toLowerCase())
+    const canonicalOffers = listedModel?.student_offers
+    const canonicalPrice = listedModel && schoolReferencePrice(listedModel.model_id, canonicalOffers)
+    const canonicalRoute = canonicalPrice?.quote && offerRoutes?.find(route =>
+      route.route_ref === canonicalPrice.quote.route_ref && route.protocol === canonicalPrice.quote.protocol)
+    const currentDiagnostic = diagnosticOffers.find(({ route, quote }) =>
+      route.stable && route.dispatch_eligible && route.reason_codes.length === 0 &&
+      quote.price_status === 'quoted')
+    // Browser evidence can be newer than the overview and default-list reads.
+    // A canonical quote remains usable only when its own route still passes.
+    const canonicalEvidenceCurrent = canonicalRoute
+      ? canonicalRoute.stable && canonicalRoute.dispatch_eligible && canonicalRoute.reason_codes.length === 0
+      : offerRoutes === undefined ? !changedGroup : false
+    const canonical = canonicalPrice && canonicalEvidenceCurrent ? canonicalPrice : undefined
+    // Old list responses may omit addable. Their route diagnostics still
+    // allow a conservative fallback while independently checking Key changes.
+    const legacyPrice = !mainListing.value && diagnosticOffers[0]?.route.stable ? diagnosticOffers[0] : undefined
+    const changedCanonical = listedModel && canonicalPrice && !canonical ? currentDiagnostic : undefined
+    const referencePrice = canonical ?? changedCanonical ?? legacyPrice ??
+      (!mainListing.value ? diagnosticOffers[0] : undefined)
+    const referenceQuote = referencePrice?.quote
+    const referenceBand = canonical?.band ?? (referenceQuote && (studentQuoteBaseBand(referenceQuote) ?? referenceQuote.bands[0]))
+    const referenceRates = referenceQuote && referenceBand && schoolReferenceRates(referenceQuote, referenceBand)
+    const available = Boolean(canonical || changedCanonical || legacyPrice)
+    const quoteRoute = offerRoutes?.find(route => route.route_ref === referenceQuote?.route_ref && route.dispatch_eligible)
+    const quoteBindings = quoteRoute ? boundRoutes.filter(route => route.credential_id === quoteRoute.credential_id &&
+      route.protocol === quoteRoute.protocol && route.group_id === quoteRoute.group_id && route.published) : []
+    const upstreamBinding = referenceQuote ? (quoteBindings.length === 1 ? quoteBindings[0] : undefined) : priceEvidence
+    const upstreamRecord = upstreamBinding && observedPrices.get(upstreamBinding.credential_id + ':' + upstreamBinding.upstream_model.toLowerCase())
+    const upstreamPrice = actualUpstreamPrice(upstreamRecord, upstreamBinding, referenceBand)
     const credentialId = priceRoute?.credential_id ??
       (!published ? (listedKeys.find(key => confirmedWebsiteKey(key.credential_id)?.group_id != null) ?? listedKeys[0])?.credential_id : undefined)
     const priceKey = catalogKeys.find(key => key.credential_id === credentialId &&
@@ -725,7 +822,9 @@ const catalog = computed(() => {
     else if (probeFailures.includes('billing')) failedProbeState = 'billing'
     else if (probeFailures.length && probeFailures.every(state => state === 'confirmed')) failedProbeState = 'confirmed'
     const probeDisplay = probeState === 'failed'
-      ? (availability === 'degraded' ? 'temporary' : failedProbeState ?? 'unconfirmed') : probeState
+      ? (availability === 'degraded' ? 'temporary' : failedProbeState ?? 'unconfirmed')
+      : probeState === 'passed' && boundRoutes.some(route => route.probe_grace || probeGraceActive(route)) ? 'grace' : probeState
+    const probeGraceRoute = boundRoutes.find(route => route.probe_grace || probeGraceActive(route))
     const probeTimes = boundRoutes.flatMap(route => route.probe ? [route.probe.checked_at] : [])
     if (!changedGroup && entry.last_probe_at) probeTimes.push(entry.last_probe_at)
     const lastProbeAt = probeTimes.sort((left, right) => Date.parse(right) - Date.parse(left))[0]
@@ -750,8 +849,9 @@ const catalog = computed(() => {
       (routeState !== 'maintenance' || !primaryGroupDenial))
     return {
       ...row, retired, active, published, activation, canDisable: row.canDisable,
-      modelGroup: stableProtocols.length ? 'available' as const : 'unavailable' as const,
-      offerRoutes, referenceOffers, referenceQuote, referenceBand, stableProtocols, offerReason: entry.student_offers?.reason_code,
+      modelGroup: available ? 'available' as const : 'unavailable' as const,
+      offerRoutes, referenceOffers: diagnosticOffers, referenceQuote, referenceBand, referenceRates, upstreamPrice,
+      quoteRoute, offerReason: entry.student_offers?.reason_code,
       enableSelector: entry.school_model_id?.trim() || row.model,
       boundRoutes, boundKeyCount: entry.bound_key_count ?? boundIds.size, keyCoverage, catalogPending,
       historicalChannels: entry.historical_channels ?? [],
@@ -763,7 +863,7 @@ const catalog = computed(() => {
       catalogKeys, groupMismatch, deniedGroups, missingGroup, groupRateMismatch, partialGroupCheck, routeGroupIssues,
       upstreams: [...new Set((entry.upstreamEntries ?? [entry]).map(item => item.model))],
       protocolLabels: [...new Set(protocolNames)].map(protocolLabel),
-      probeDisplay, failedProbeState, lastProbeAt,
+      probeDisplay, failedProbeState, probeGraceRoute, lastProbeAt,
       recommendedProtocol: priceUnavailable ? undefined : remaining ? remaining.recommendedProtocol : entry.route_availability?.recommended_protocol,
       availability, unavailable, priceUnavailable,
       routeState,
@@ -781,6 +881,7 @@ const conditionsRow = computed(() => {
   return key ? catalog.value.find(row => (row.catalogKey ?? row.model).trim().toLowerCase() === key) : undefined
 })
 const currentModels = computed(() => catalog.value.filter(row => !row.retired && !row.websiteOnly))
+const modelDiagnosticRow = computed(() => currentModels.value.find(row => (row.catalogKey ?? row.model) === modelDiagnosticKey.value))
 const listedModels = computed(() => currentModels.value.filter(row => row.listed))
 const keyDiscoveredCount = computed(() => new Set(listedModels.value.flatMap(row => {
   const current = row.catalogKeys.filter(key => key.state === 'listed' && !key.stale)
@@ -1047,15 +1148,17 @@ async function load(refreshedInventory?: BeichenWebsiteKeyInventory) {
   loading.value = true
   overviewReadError.value = ''
   try {
-    const [result, keyInventory] = await Promise.allSettled([
+    const [result, keyInventory, modelList] = await Promise.allSettled([
       teacherAPI.beichenOverview(providerId, schoolDay()),
       refreshedInventory ?? teacherAPI.beichenWebsiteKeys?.(providerId),
+      teacherAPI.models?.(),
     ])
     if (disposed || request !== overviewRequest) return
     applyWebsiteKeys(keyInventory)
+    const modelRows = modelList.status === 'fulfilled' ? modelList.value : undefined
+    availableModels.value = modelRows && (modelRows.length === 0 || modelRows.some(row => row.addable !== undefined)) ? modelRows : undefined
     if (result.status === 'rejected') throw result.reason
     overview.value = result.value
-    selectedGroup.value ??= groupCounts.value.available || !groupCounts.value.unavailable ? 'available' : 'unavailable'
     if (priceRow.value && catalogById.value.get((priceRow.value.catalogKey ?? priceRow.value.model).toLowerCase())?.retired) priceRow.value = undefined
     if (conditionsModel.value) {
       const key = conditionsModel.value.trim().toLowerCase()
@@ -1065,7 +1168,23 @@ async function load(refreshedInventory?: BeichenWebsiteKeyInventory) {
   } catch (e) {
     if (!disposed && request === overviewRequest) {
       overview.value = undefined
-      if (e instanceof APIError && [401, 403].includes(e.status)) websiteKeyInventory.value = undefined
+      if (e instanceof APIError && [401, 403].includes(e.status)) {
+        websiteKeyInventory.value = undefined
+        availableModels.value = undefined
+      } else {
+        const fallback = (availableModels.value ?? []).filter(model => {
+          // An explicit unknown quote owner must never fall back to the
+          // primary supplier, or a backup price could move to the wrong page.
+          if (model.quote_provider_id === 'unknown') return false
+          return (model.quote_provider_id || model.provider_id) === providerId && model.addable && model.student_offers
+        })
+        if (fallback.length) {
+          overview.value = { datasets: [], comparison: [], models: [], model_catalog: fallback.map(model => ({
+            model: model.model_id, school_model: model.model_id, school_model_id: model.school_model_id,
+            school_status: model.status, published: true, catalog_state: 'key_listed', student_offers: model.student_offers,
+          })) }
+        }
+      }
       overviewReadError.value = apiErrorMessage(e, '读取北辰模型失败，请重新读取')
     }
   } finally {
@@ -1172,6 +1291,16 @@ function modelGroupReason(row: CatalogRow) {
   if (row.routeState === 'maintenance') return '线路维护中'
   if (row.priceMissing) return missingPriceLabel(row)
   return offerReasonLabels.route_unavailable
+}
+
+function openModelDiagnostics(row: CatalogRow) {
+  modelDiagnosticKey.value = row.catalogKey ?? row.model
+  const details = modelDiagnosticDetails.value
+  if (!details) return
+  const parent = details.closest('details.model-diagnostics')
+  if (parent instanceof HTMLDetailsElement) parent.open = true
+  details.open = true
+  void nextTick(() => details.querySelector('summary')?.focus())
 }
 
 function keyCoverageLabel(key: BeichenCatalogKey) {
@@ -1709,6 +1838,12 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
               <div>
                 <p class="beichen-note">检查已发布线路的协议，会消耗上游用量。</p>
                 <p v-if="probeRunLabel" class="beichen-note" role="status" data-testid="probe-run-status">{{ probeRunLabel }}</p>
+                <ul v-if="probeRun.local_failures?.length" class="beichen-note" data-testid="probe-local-failures">
+                  <li v-for="failure in probeRun.local_failures" :key="failure.credential_id + failure.model + failure.protocol">
+                    {{ credentialLabel(failure.credential_id) }} · {{ failure.model }} · {{ protocolLabel(failure.protocol) }}
+                    · Key 无法读取（本地，未派发） · {{ syncTime(failure.detected_at) }}（北京时间）
+                  </li>
+                </ul>
                 <p v-if="probeBudget" class="beichen-note" data-testid="probe-budget" role="status">
                   今日已探线路协议 {{ probeBudget.used }}/{{ probeBudget.limit }} 条 · 剩余 {{ probeBudget.remaining }} 条<template v-if="probeBudget.exhausted"> · 已达上限，今日已探线路仍可重探</template>
                 </p>
@@ -1819,6 +1954,138 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
             </details>
           </section>
         </details>
+        <details v-if="currentModels.length" ref="modelDiagnosticDetails" class="diagnostic-detail">
+          <summary>型号线路与报价诊断</summary>
+          <label>选择型号
+            <select v-model="modelDiagnosticKey">
+              <option value="">请选择型号</option>
+              <option v-for="model in currentModels" :key="model.catalogKey ?? model.model" :value="model.catalogKey ?? model.model">{{ model.school }}</option>
+            </select>
+          </label>
+          <template v-for="row in modelDiagnosticRow ? [modelDiagnosticRow] : []" :key="row.catalogKey ?? row.model">
+            <section class="beichen-stack" :data-diagnostic-model="row.catalogKey ?? row.model">
+                  <h4>线路与目录</h4>
+                  <div class="model-state-summary">
+                    <span>Key 覆盖 {{ row.boundKeyCount ? row.keyCoverage + '/' + row.boundKeyCount : '—' }}</span> ·
+                    <span>已发布线路 {{ row.readyCount }}</span>
+                    <span v-if="row.catalogPending" class="status-pill pending">目录待复核</span>
+                  </div>
+                  <div v-if="!row.offerRoutes" class="model-capability" data-testid="model-capability">
+                    <dl class="model-statuses">
+                      <div>
+                        <dt>发布</dt>
+                        <dd><strong :class="{ 'published-state': row.published }" data-testid="model-publication">{{ publicationLabel(row) }}</strong></dd>
+                      </div>
+                      <div v-if="rowAvailability(row) === 'unavailable' && ['maintenance', 'degraded'].includes(row.routeState ?? '')">
+                        <dt>线路</dt>
+                        <dd><span class="status-pill danger" data-testid="model-maintenance">维护中</span></dd>
+                      </div>
+                      <div>
+                        <dt>{{ rowAvailability(row) === 'unavailable' ? '调用' : '线路' }}</dt>
+                        <dd><span class="status-pill" :class="availabilityTone(row)" data-testid="model-availability">{{ availabilityLabel(row) }}</span></dd>
+                      </div>
+                      <div v-if="row.priceMissing">
+                        <dt>报价</dt>
+                        <dd><span class="status-pill pending" data-testid="price-missing">{{ missingPriceLabel(row) }}</span></dd>
+                      </div>
+                    </dl>
+                    <div class="model-capability-notes">
+                      <span v-if="row.groupMismatch && !row.partialGroupCheck" class="status-pill pending" data-testid="group-mismatch"
+                        :title="row.missingGroup ? 'Key 分组不存在' : undefined">分组不匹配</span>
+                      <span v-for="denied in row.partialGroupCheck ? [] : row.deniedGroups" :key="denied" class="status-pill danger" data-testid="group-denied">{{ denied }}</span>
+                      <span v-if="row.groupRateMismatch && !row.partialGroupCheck" class="status-pill pending">分组计费规则待核对</span>
+                      <span v-if="!row.websiteOnly && row.protocolMissing" class="status-pill pending" data-testid="protocol-missing">缺协议</span>
+                      <span v-if="row.bindingIssue && !row.primaryGroupDenial && !row.partialGroupCheck" class="status-pill danger" data-testid="binding-invalid">绑定待核对</span>
+                      <span v-if="!row.websiteOnly" class="chip recommend" data-testid="recommended-protocol">{{ row.recommendedProtocol
+                        ? '推荐 ' + protocolLabel(row.recommendedProtocol)
+                        : '推荐协议待核实' }}</span>
+                    </div>
+                  </div>
+                  <small v-if="row.source" class="row-note" data-testid="catalog-source">来源 {{ sourceLabels[row.source] }}</small>
+                  <ul v-if="row.offerRoutes?.length" aria-label="稳定可用性证据">
+                    <li v-for="route in row.offerRoutes" :key="route.binding_id">
+                      {{ protocolLabel(route.protocol) }} · {{ credentialLabel(route.credential_id) }} · 优先级 {{ route.priority }}
+                      <template v-if="route.group_id != null"> · 分组 {{ route.group_id }}</template>
+                      · {{ route.stable ? '稳定' : route.reason_codes.map(code => offerReasonLabels[code] ?? '状态待核实').join('、') || '待核实' }}
+                      <template v-if="route.probe_checked_at"> · 上次探活 {{ syncTime(route.probe_checked_at) }}（北京时间）</template>
+                    </li>
+                  </ul>
+                  <ul v-if="row.boundRoutes.length" aria-label="实际绑定线路">
+                    <li v-for="(route, routeIndex) in row.boundRoutes" :key="routeIndex">
+                      {{ route.school_model }} · {{ route.upstream_model }} · {{ route.credential_label || 'Key 待核实' }} · {{ protocolLabel(route.protocol) }} · 优先级 {{ route.priority }}
+                      <template v-if="route.group_id != null"> · 分组 {{ route.group_id }}</template>
+                      · {{ route.group_status === 'not_allowed' ? '分组无权限' : route.group_status === 'not_found' ? 'Key 分组不存在'
+                        : route.catalog_state === 'key_listed' ? '目录有' : route.catalog_state === 'catalog_stale' || route.catalog_state === 'catalog_unverified' ? '目录待复核' : '目录未列出' }}
+                      <template v-if="row.routeGroupIssues.get(route) && !['not_allowed', 'not_found'].includes(route.group_status ?? '')">
+                        · {{ row.routeGroupIssues.get(route) }}
+                      </template>
+                      · {{ boundPriceLabel(route) }} · {{ route.price_covered ? '报价已覆盖' : '报价未覆盖' }}
+                      · {{ route.binding_ready ? '已发布' : route.published ? '线路待核对' : '未发布' }}
+                      · {{ boundRouteProbeLabel(route) }}
+                      <small v-if="(route.probe_grace || probeGraceActive(route)) && route.probe" class="row-note" data-testid="route-probe-grace">
+                        最近一次失败 {{ syncTime(route.probe.checked_at) }}（北京时间） · {{ probeFailureReason(route.probe) }}
+                      </small>
+                      <small v-if="route.student_price" class="row-note" :data-status="route.student_price.status">
+                        学生价 {{ studentPriceLabels[route.student_price.status] }} · {{ route.student_price.reason }}
+                      </small>
+                    </li>
+                  </ul>
+                  <ul>
+                    <li v-for="(location, sourceIndex) in row.locations" :key="sourceIndex">
+                      {{ websiteLocationLabel(location) }} · {{ syncTime(location.observed_at) }}
+                    </li>
+                    <li v-for="(key, index) in row.catalogKeys" :key="key.credential_id + ':' + (key.upstream_model ?? index)"
+                      :data-testid="key.state !== 'listed' ? 'key-catalog-gap' : undefined">{{ keyCoverageLabel(key) }}</li>
+                  </ul>
+                  <template v-if="!row.offerRoutes">
+                    <small v-if="!row.websiteOnly && row.availabilityReason" class="row-note" data-testid="availability-reason">{{ row.availabilityReason }}</small>
+                    <small v-if="!row.websiteOnly && row.actionHint" class="row-note" data-testid="action-hint">下一步：{{ row.actionHint }}</small>
+                    <small v-if="row.bindingIssue && !row.partialGroupCheck && (!row.primaryGroupDenial || !row.deniedGroups.length)" class="row-note binding-issue">{{ row.bindingIssue.message }}</small>
+                    <small v-if="row.published && row.authBlockerMessage" class="row-note binding-issue">{{ row.authBlockerMessage }}</small>
+                    <small v-if="row.protocolLabels.length" class="row-note">{{ row.protocolLabels.join(' · ') }}</small>
+                  </template>
+                  <div v-if="!row.websiteOnly && (row.probeDisplay || row.lastProbeAt)" class="model-probe">
+                    <span v-if="row.probeDisplay" class="status-pill"
+                      :class="row.probeDisplay === 'passed' || row.probeDisplay === 'grace' ? 'active' : row.probeDisplay === 'confirmed' ? 'danger' : 'pending'">{{ probeLabels[row.probeDisplay] }}</span>
+                    <small v-if="row.lastProbeAt">上次探活 {{ syncTime(row.lastProbeAt) }}（北京时间）</small>
+                    <small v-if="row.probeGraceRoute?.probe" data-testid="probe-grace-note">
+                      最近一次失败 {{ syncTime(row.probeGraceRoute.probe.checked_at) }}（北京时间） · {{ probeFailureReason(row.probeGraceRoute.probe) }}
+                    </small>
+                  </div>
+                  <h4>渠道定价记录</h4>
+                  <div class="model-price-content">
+                    <span v-if="row.mode !== 'follow'" class="status-pill manual model-price-mode">
+                      {{ row.mode === 'manual' ? '手动价生效' : '部分 Key 使用手动价' }} · 官网报价供参考
+                    </span>
+                    <small v-if="row.currentPriceRoute" class="row-note" data-testid="selected-route-price">
+                      首选线路 {{ row.currentPriceRoute.credential_label }} · {{ protocolLabel(row.currentPriceRoute.protocol) }} · {{ boundPriceLabel(row.currentPriceRoute) }}
+                    </small>
+                    <small v-if="row.backupPriceRoute" class="row-note" data-testid="backup-route-price">
+                      备用报价 {{ row.backupPriceRoute.credential_label }} · {{ protocolLabel(row.backupPriceRoute.protocol) }} · {{ boundPriceLabel(row.backupPriceRoute) }}
+                    </small>
+                    <BeichenGroupPrices v-if="row.groupPrices.current" class="current-group-prices"
+                      :row="row.groupPrices.current" :title="row.groupPrices.currentTitle"
+                      :note="row.groupPrices.baseNote"
+                      :derived-note="[row.groupPrices.derivedNote, row.groupPrices.catalogNote].filter(Boolean).join('；')">
+                      <template #actions>
+                        <small v-if="row.groupPrices.observedAt && row.groupPrices.observedLabel" class="group-price-note">
+                          采集时间 <time :datetime="row.groupPrices.observedAt">{{ row.groupPrices.observedLabel }}（北京时间）</time>
+                        </small>
+                      </template>
+                    </BeichenGroupPrices>
+                    <small v-else-if="row.groupPrices.activePrices.input != null || row.groupPrices.activePrices.output != null" class="row-note">
+                      学生实价（积分 / 1M） · 输入 {{ formatPriceAmount(row.groupPrices.activePrices.input) }} · 输出 {{ formatPriceAmount(row.groupPrices.activePrices.output) }}
+                    </small>
+                    <small v-else class="row-note" data-testid="student-price-status" :data-status="row.groupPrices.studentStatus.status">
+                      {{ studentPriceLabels[row.groupPrices.studentStatus.status] }} · {{ row.groupPrices.studentStatus.reason }}
+                    </small>
+                    <small v-if="row.groupPrices.tierNote" class="row-note" data-testid="price-tier-note">{{ row.groupPrices.tierNote }}</small>
+                    <p v-if="row.groupPrices.unmatched"
+                      class="group-missing-note" data-testid="current-group-missing">当前 Key 分组未匹配</p>
+                  </div>
+            </section>
+          </template>
+        </details>
         <details v-if="overview" class="diagnostic-detail">
           <summary>技术资料</summary>
           <div class="beichen-stack technical-details">
@@ -1913,148 +2180,44 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
               <strong class="status-pill" :class="row.modelGroup === 'available' ? 'active' : 'pending'" data-testid="model-group">
                 {{ row.modelGroup === 'available' ? '可使用' : '暂不可使用' }}
               </strong>
-              <small v-if="row.stableProtocols.length > 1" class="row-note">{{ row.stableProtocols.join(' · ') }}</small>
-              <small v-else-if="row.modelGroup === 'unavailable'" class="row-note" data-testid="model-group-reason">{{ modelGroupReason(row) }}</small>
+              <small v-if="row.modelGroup === 'unavailable'" class="row-note" data-testid="model-group-reason">{{ modelGroupReason(row) }}</small>
             </td>
             <td data-label="价格" class="model-price">
-              <div v-if="row.referenceQuote && row.referenceBand" class="student-reference" data-testid="student-reference">
+              <div v-if="row.referenceQuote && row.referenceBand && row.referenceRates" class="student-reference" data-testid="student-reference">
                 <span>{{ row.referenceQuote.price_status === 'limited' ? '特定档位学生价' : '学生价' }} · 积分 / 百万 Token</span>
-                <strong>输入 {{ formatPriceDetail(row.referenceBand.rates.input) }} · 输出 {{ formatPriceDetail(row.referenceBand.rates.output) }}</strong>
+                <strong>输入 {{ row.referenceRates.input }} · 输出 {{ row.referenceRates.output }} · 缓存命中 {{ row.referenceRates.cacheHit }}</strong>
                 <small class="row-note">
-                  {{ protocolLabel(row.referenceQuote.protocol) }} · {{ credentialLabel(row.referenceOffers[0].route.credential_id) }}
+                  {{ protocolLabel(row.referenceQuote.protocol) }}
+                  <template v-if="row.quoteRoute"> · {{ credentialLabel(row.quoteRoute.credential_id) }}</template>
                   <template v-if="row.referenceQuote.source === 'manual'"> · 手动价</template>
-                  <template v-if="row.referenceQuote.price_status === 'limited'"> · {{ studentBandLabel(row.referenceBand) }}</template>
+                  <template v-if="row.referenceBand.max_input_tokens != null || row.referenceQuote.price_status === 'limited'"> · {{ studentBandLabel(row.referenceBand) }}</template>
                 </small>
+                <small v-if="row.referenceRates.cacheHitFollowsUpstream" class="row-note">使用缓存读取时整笔按跟随价计费。</small>
               </div>
-              <small v-else class="row-note">暂无参考学生价</small>
+              <div class="model-actions">
+                <button v-if="row.listed" type="button" class="button ghost" :disabled="busy" :aria-label="'定价 ' + row.model"
+                  @click="rememberOpener('price', $event); priceRow = row">{{ row.mode !== 'follow' ? '调整价格' : '手动定价' }}</button>
+                <button v-if="!row.active && !row.websiteOnly && (!row.published || row.activation === 'ready')" type="button" class="button secondary" :disabled="busy || Boolean(canEnableReason(row))"
+                  :aria-describedby="canEnableReason(row) ? reasonId + '-' + index : undefined" :aria-label="'启用 ' + row.model"
+                  @click="changeStatus(row, true)">{{ updating === (row.catalogKey ?? row.model) ? '启用中…' : '启用' }}</button>
+                <button v-else-if="row.canDisable" type="button" class="button ghost" :disabled="busy"
+                  :aria-label="'禁用 ' + row.model" @click="changeStatus(row, false)">禁用</button>
+                <small v-if="!row.active && !row.published && canEnableReason(row)" :id="reasonId + '-' + index" class="row-note enable-reason">{{ canEnableReason(row) }}</small>
+              </div>
+              <button v-if="row.referenceOffers.length || row.detailQuotes.length || row.detailWebsite" type="button" class="price-link"
+                @click="rememberOpener('tiers', $event); conditionsModel = row.catalogKey ?? row.model">查看档位</button>
               <details class="catalog-evidence model-row-details">
-                <summary :aria-label="'查看 ' + row.school + ' 详情'">型号详情</summary>
-                <div class="model-actions">
-                  <button v-if="row.listed" type="button" class="button ghost" :disabled="busy" :aria-label="'定价 ' + row.model"
-                    @click="rememberOpener('price', $event); priceRow = row">{{ row.mode !== 'follow' ? '调整价格' : '手动定价' }}</button>
-                  <button v-if="!row.active && !row.websiteOnly && (!row.published || row.activation === 'ready')" type="button" class="button secondary" :disabled="busy || Boolean(canEnableReason(row))"
-                    :aria-describedby="canEnableReason(row) ? reasonId + '-' + index : undefined" :aria-label="'启用 ' + row.model"
-                    @click="changeStatus(row, true)">{{ updating === (row.catalogKey ?? row.model) ? '启用中…' : '启用' }}</button>
-                  <button v-else-if="row.canDisable" type="button" class="button ghost" :disabled="busy"
-                    :aria-label="'禁用 ' + row.model" @click="changeStatus(row, false)">禁用</button>
-                  <small v-if="!row.active && !row.published && canEnableReason(row)" :id="reasonId + '-' + index" class="row-note enable-reason">{{ canEnableReason(row) }}</small>
-                </div>
-                <button v-if="row.referenceOffers.length || row.detailQuotes.length || row.detailWebsite" type="button" class="price-link"
-                  @click="rememberOpener('tiers', $event); conditionsModel = row.catalogKey ?? row.model">查看档位</button>
-                <h4>线路与目录</h4>
-                <div class="model-state-summary">
-                  <span>Key 覆盖 {{ row.boundKeyCount ? row.keyCoverage + '/' + row.boundKeyCount : '—' }}</span> ·
-                  <span>已发布线路 {{ row.readyCount }}</span>
-                  <span v-if="row.catalogPending" class="status-pill pending">目录待复核</span>
-                </div>
-                <div v-if="!row.offerRoutes" class="model-capability" data-testid="model-capability">
+                <summary :aria-label="'查看 ' + row.school + ' 上游实际价格'">上游实际价格</summary>
+                <template v-if="row.upstreamPrice">
+                  <p class="row-note">元 / 百万 Token<template v-if="row.upstreamPrice.band"> · {{ row.upstreamPrice.band }}</template></p>
                   <dl class="model-statuses">
-                    <div>
-                      <dt>发布</dt>
-                      <dd><strong :class="{ 'published-state': row.published }" data-testid="model-publication">{{ publicationLabel(row) }}</strong></dd>
-                    </div>
-                    <div v-if="rowAvailability(row) === 'unavailable' && ['maintenance', 'degraded'].includes(row.routeState ?? '')">
-                      <dt>线路</dt>
-                      <dd><span class="status-pill danger" data-testid="model-maintenance">维护中</span></dd>
-                    </div>
-                    <div>
-                      <dt>{{ rowAvailability(row) === 'unavailable' ? '调用' : '线路' }}</dt>
-                      <dd><span class="status-pill" :class="availabilityTone(row)" data-testid="model-availability">{{ availabilityLabel(row) }}</span></dd>
-                    </div>
-                    <div v-if="row.priceMissing">
-                      <dt>报价</dt>
-                      <dd><span class="status-pill pending" data-testid="price-missing">{{ missingPriceLabel(row) }}</span></dd>
-                    </div>
+                    <div v-for="price in row.upstreamPrice.rows" :key="price.label"><dt>{{ price.label }}</dt><dd>{{ price.amount }}</dd></div>
                   </dl>
-                  <div class="model-capability-notes">
-                    <span v-if="row.groupMismatch && !row.partialGroupCheck" class="status-pill pending" data-testid="group-mismatch"
-                      :title="row.missingGroup ? 'Key 分组不存在' : undefined">分组不匹配</span>
-                    <span v-for="denied in row.partialGroupCheck ? [] : row.deniedGroups" :key="denied" class="status-pill danger" data-testid="group-denied">{{ denied }}</span>
-                    <span v-if="row.groupRateMismatch && !row.partialGroupCheck" class="status-pill pending">分组计费规则待核对</span>
-                    <span v-if="!row.websiteOnly && row.protocolMissing" class="status-pill pending" data-testid="protocol-missing">缺协议</span>
-                    <span v-if="row.bindingIssue && !row.primaryGroupDenial && !row.partialGroupCheck" class="status-pill danger" data-testid="binding-invalid">绑定待核对</span>
-                    <span v-if="!row.websiteOnly" class="chip recommend" data-testid="recommended-protocol">{{ row.recommendedProtocol
-                      ? '推荐 ' + protocolLabel(row.recommendedProtocol)
-                      : '推荐协议待核实' }}</span>
-                  </div>
-                </div>
-                <small v-if="row.source" class="row-note" data-testid="catalog-source">来源 {{ sourceLabels[row.source] }}</small>
-                <ul v-if="row.offerRoutes?.length" aria-label="稳定可用性证据">
-                  <li v-for="route in row.offerRoutes" :key="route.binding_id">
-                    {{ protocolLabel(route.protocol) }} · {{ credentialLabel(route.credential_id) }} · 优先级 {{ route.priority }}
-                    <template v-if="route.group_id != null"> · 分组 {{ route.group_id }}</template>
-                    · {{ route.stable ? '稳定' : route.reason_codes.map(code => offerReasonLabels[code] ?? '状态待核实').join('、') || '待核实' }}
-                    <template v-if="route.probe_checked_at"> · 上次探活 {{ syncTime(route.probe_checked_at) }}（北京时间）</template>
-                  </li>
-                </ul>
-                <ul v-if="row.boundRoutes.length" aria-label="实际绑定线路">
-                  <li v-for="(route, routeIndex) in row.boundRoutes" :key="routeIndex">
-                    {{ route.school_model }} · {{ route.upstream_model }} · {{ route.credential_label || 'Key 待核实' }} · {{ protocolLabel(route.protocol) }} · 优先级 {{ route.priority }}
-                    <template v-if="route.group_id != null"> · 分组 {{ route.group_id }}</template>
-                    · {{ route.group_status === 'not_allowed' ? '分组无权限' : route.group_status === 'not_found' ? 'Key 分组不存在'
-                      : route.catalog_state === 'key_listed' ? '目录有' : route.catalog_state === 'catalog_stale' || route.catalog_state === 'catalog_unverified' ? '目录待复核' : '目录未列出' }}
-                    <template v-if="row.routeGroupIssues.get(route) && !['not_allowed', 'not_found'].includes(route.group_status ?? '')">
-                      · {{ row.routeGroupIssues.get(route) }}
-                    </template>
-                    · {{ boundPriceLabel(route) }} · {{ route.price_covered ? '报价已覆盖' : '报价未覆盖' }}
-                    · {{ route.binding_ready ? '已发布' : route.published ? '线路待核对' : '未发布' }}
-                    · {{ probeLabels[route.probe_state === 'failed' ? probeFailureState(route.probe) : route.probe_state === 'passed' ? 'passed' : 'unprobed'] }}
-                    <small v-if="route.student_price" class="row-note" :data-status="route.student_price.status">
-                      学生价 {{ studentPriceLabels[route.student_price.status] }} · {{ route.student_price.reason }}
-                    </small>
-                  </li>
-                </ul>
-                <ul>
-                  <li v-for="(location, sourceIndex) in row.locations" :key="sourceIndex">
-                    {{ websiteLocationLabel(location) }} · {{ syncTime(location.observed_at) }}
-                  </li>
-                  <li v-for="(key, index) in row.catalogKeys" :key="key.credential_id + ':' + (key.upstream_model ?? index)"
-                    :data-testid="key.state !== 'listed' ? 'key-catalog-gap' : undefined">{{ keyCoverageLabel(key) }}</li>
-                </ul>
-                <template v-if="!row.offerRoutes">
-                  <small v-if="!row.websiteOnly && row.availabilityReason" class="row-note" data-testid="availability-reason">{{ row.availabilityReason }}</small>
-                  <small v-if="!row.websiteOnly && row.actionHint" class="row-note" data-testid="action-hint">下一步：{{ row.actionHint }}</small>
-                  <small v-if="row.bindingIssue && !row.partialGroupCheck && (!row.primaryGroupDenial || !row.deniedGroups.length)" class="row-note binding-issue">{{ row.bindingIssue.message }}</small>
-                  <small v-if="row.published && row.authBlockerMessage" class="row-note binding-issue">{{ row.authBlockerMessage }}</small>
-                  <small v-if="row.protocolLabels.length" class="row-note">{{ row.protocolLabels.join(' · ') }}</small>
+                  <small v-if="row.upstreamPrice.at" class="row-note">采价 {{ syncTime(row.upstreamPrice.at) }}（北京时间）</small>
                 </template>
-                <div v-if="!row.websiteOnly && (row.probeDisplay || row.lastProbeAt)" class="model-probe">
-                  <span v-if="row.probeDisplay" class="status-pill"
-                    :class="row.probeDisplay === 'passed' ? 'active' : row.probeDisplay === 'confirmed' ? 'danger' : 'pending'">{{ probeLabels[row.probeDisplay] }}</span>
-                  <small v-if="row.lastProbeAt">上次探活 {{ syncTime(row.lastProbeAt) }}（北京时间）</small>
-                </div>
-                <h4>渠道定价记录</h4>
-                <div class="model-price-content">
-                  <span v-if="row.mode !== 'follow'" class="status-pill manual model-price-mode">
-                    {{ row.mode === 'manual' ? '手动价生效' : '部分 Key 使用手动价' }} · 官网报价供参考
-                  </span>
-                  <small v-if="row.currentPriceRoute" class="row-note" data-testid="selected-route-price">
-                    首选线路 {{ row.currentPriceRoute.credential_label }} · {{ protocolLabel(row.currentPriceRoute.protocol) }} · {{ boundPriceLabel(row.currentPriceRoute) }}
-                  </small>
-                  <small v-if="row.backupPriceRoute" class="row-note" data-testid="backup-route-price">
-                    备用报价 {{ row.backupPriceRoute.credential_label }} · {{ protocolLabel(row.backupPriceRoute.protocol) }} · {{ boundPriceLabel(row.backupPriceRoute) }}
-                  </small>
-                  <BeichenGroupPrices v-if="row.groupPrices.current" class="current-group-prices"
-                    :row="row.groupPrices.current" :title="row.groupPrices.currentTitle"
-                    :note="row.groupPrices.baseNote"
-                    :derived-note="[row.groupPrices.derivedNote, row.groupPrices.catalogNote].filter(Boolean).join('；')">
-                    <template #actions>
-                      <small v-if="row.groupPrices.observedAt && row.groupPrices.observedLabel" class="group-price-note">
-                        采集时间 <time :datetime="row.groupPrices.observedAt">{{ row.groupPrices.observedLabel }}（北京时间）</time>
-                      </small>
-                    </template>
-                  </BeichenGroupPrices>
-                  <small v-else-if="row.groupPrices.activePrices.input != null || row.groupPrices.activePrices.output != null" class="row-note">
-                    学生实价（积分 / 1M） · 输入 {{ formatPriceAmount(row.groupPrices.activePrices.input) }} · 输出 {{ formatPriceAmount(row.groupPrices.activePrices.output) }}
-                  </small>
-                  <small v-else class="row-note" data-testid="student-price-status" :data-status="row.groupPrices.studentStatus.status">
-                    {{ studentPriceLabels[row.groupPrices.studentStatus.status] }} · {{ row.groupPrices.studentStatus.reason }}
-                  </small>
-                  <small v-if="row.groupPrices.tierNote" class="row-note" data-testid="price-tier-note">{{ row.groupPrices.tierNote }}</small>
-                  <p v-if="row.groupPrices.unmatched"
-                    class="group-missing-note" data-testid="current-group-missing">当前 Key 分组未匹配</p>
-                </div>
+                <p v-else class="row-note">实际价格待核对<template v-if="row.modelGroup === 'unavailable'"> · {{ modelGroupReason(row) }}</template></p>
               </details>
+              <button type="button" class="price-link" @click="openModelDiagnostics(row)">型号诊断</button>
             </td>
             <td data-label="本月用量" class="model-usage">
               <button type="button" class="usage-link" :aria-label="'查看 ' + row.model + ' 用量'"

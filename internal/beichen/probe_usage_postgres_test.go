@@ -282,15 +282,15 @@ func TestProbeRetryDeadlineSurvivesObservationWriteFailurePostgres(t *testing.T)
 	s.runProbeJob(ctx, job)
 	var status int
 	var code string
-	var retryAt time.Time
-	if err := db.QueryRowContext(ctx, `SELECT status_code,error_code,retry_at FROM beichen_probe_usage WHERE job_id=$1`, job.id).
-		Scan(&status, &code, &retryAt); err != nil || status != http.StatusBadGateway || code != "upstream_error" ||
+	var retryAt, checkedAt time.Time
+	if err := db.QueryRowContext(ctx, `SELECT status_code,error_code,retry_at,COALESCE(dispatched_at,checked_at) FROM beichen_probe_usage WHERE job_id=$1`, job.id).
+		Scan(&status, &code, &retryAt, &checkedAt); err != nil || status != http.StatusBadGateway || code != "upstream_error" ||
 		retryAt.Before(started.Add(14*time.Minute+59*time.Second)) || retryAt.After(time.Now().Add(15*time.Minute)) {
 		t.Fatalf("attempt or retry deadline was lost after failing to write the observation: %d %q %s %v", status, code, retryAt, err)
 	}
 	view, err := s.LatestProbes(ctx, provider)
 	if err != nil || len(view.Results) != 0 || view.Run.State != "failed" ||
-		view.Run.NextAttempt == nil || !view.Run.NextAttempt.Equal(retryAt) || calls.Load() != 1 {
+		view.Run.NextAttempt == nil || !view.Run.NextAttempt.Before(retryAt) || calls.Load() != 1 {
 		t.Fatalf("the failed observation should leave a scheduled retry: %+v, %v, calls=%d", view, err, calls.Load())
 	}
 	execCatalogTestSQL(t, ctx, db, `ALTER TABLE upstream_probes DROP CONSTRAINT fixture_failed_write`)
@@ -298,13 +298,16 @@ func TestProbeRetryDeadlineSurvivesObservationWriteFailurePostgres(t *testing.T)
 	view, err = s.LatestProbes(ctx, provider)
 	if err != nil || calls.Load() != 1 || len(view.Results) != 1 || view.Results[0].StatusCode != status ||
 		view.Run.NextAttempt == nil || !view.Run.NextAttempt.Equal(retryAt) || view.Run.Budget.Used != 1 {
-		t.Fatalf("manual refresh should reconstruct the wait without another dispatch: %+v, %v, calls=%d", view, err, calls.Load())
+		t.Fatalf("manual refresh must recover the real observation without another dispatch: %+v, %v, calls=%d", view, err, calls.Load())
+	}
+	if !view.Results[0].CheckedAt.Equal(checkedAt) {
+		t.Fatalf("recovery should keep the original dispatch time: %+v", view.Results[0])
 	}
 	var detail struct {
 		Deferred bool `json:"deferred"`
 	}
-	if err := json.Unmarshal(view.Results[0].Detail, &detail); err != nil || !detail.Deferred {
-		t.Fatalf("the reconstructed observation should be marked deferred: %s, %v", view.Results[0].Detail, err)
+	if err := json.Unmarshal(view.Results[0].Detail, &detail); err != nil || detail.Deferred {
+		t.Fatalf("a dispatched recovery must not be marked as a local deferred check: %s, %v", view.Results[0].Detail, err)
 	}
 }
 
@@ -334,14 +337,14 @@ func TestProbeMixedBatchPreservesSuccessfulObservationPostgres(t *testing.T) {
 	job := queueProbeRetryTestJob(t, ctx, s, provider)
 	s.runProbeJob(ctx, job)
 	view, err := s.LatestProbes(ctx, provider)
-	if err != nil || view.Run.State != "failed" || view.Run.NextAttempt == nil || !view.Run.NextAttempt.Equal(deadline) ||
+	if err != nil || view.Run.State != "failed" || view.Run.NextAttempt == nil || !view.Run.NextAttempt.Before(deadline) ||
 		view.Run.Budget.Used != 2 || len(view.Results) != 1 || view.Results[0].Model != passed ||
 		view.Results[0].StatusCode != http.StatusOK {
 		t.Fatalf("the successful route should be committed while the failed observation waits: %+v, %v", view, err)
 	}
 	passedAt := view.Results[0].CheckedAt
 	if _, err := s.claimProbeJob(ctx, false); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("worker resumed before the upstream deadline: %v", err)
+		t.Fatalf("worker resumed before the scheduled recovery: %v", err)
 	}
 	execCatalogTestSQL(t, ctx, db, `ALTER TABLE upstream_probes DROP CONSTRAINT fixture_failed_write`)
 	execCatalogTestSQL(t, ctx, db, `UPDATE beichen_probe_usage SET retry_at=clock_timestamp()-interval '1 second'
@@ -391,12 +394,12 @@ func TestProbeObservationWriteFailureWithoutCooldownResumesPostgres(t *testing.T
 	if err != nil || view.Run.State != "failed" || view.Run.ErrorCode == nil || *view.Run.ErrorCode != "incomplete" ||
 		view.Run.NextAttempt == nil || view.Run.NextAttempt.Before(beforeRun.Add(probePollInterval-time.Millisecond)) ||
 		view.Run.NextAttempt.After(afterRun.Add(probePollInterval+time.Millisecond)) ||
-		view.Run.Budget.Used != probeParallelism || len(view.Results) != probeParallelism-1 || calls[pending] != 0 {
+		view.Run.Budget.Used != len(models) || len(view.Results) != len(models)-1 || calls[pending] != 1 {
 		t.Fatalf("a failed write without Retry-After should schedule a short retry and keep the other results: %+v, %v, calls=%v",
 			view, err, calls)
 	}
 	var attemptedAt time.Time
-	if err := db.QueryRowContext(ctx, `SELECT checked_at FROM beichen_probe_usage WHERE job_id=$1 AND model=$2`,
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE(dispatched_at,checked_at) FROM beichen_probe_usage WHERE job_id=$1 AND model=$2`,
 		job.id, failed).Scan(&attemptedAt); err != nil {
 		t.Fatal(err)
 	}
@@ -587,13 +590,13 @@ VALUES($1,1,$2,clock_timestamp()-interval '1 hour')`, key, group)
 		}
 		return allowed
 	}
-	verifyRecovery := func(wantUsed int, wantAllowed bool) {
+	verifyRecovery := func(wantUsed int) {
 		t.Helper()
 		execCatalogTestSQL(t, ctx, db, `ALTER TABLE upstream_probes ADD CONSTRAINT fixture_failed_write CHECK (model<>'a-group-denied') NOT VALID`)
 		job := queueProbeRetryTestJob(t, ctx, s, provider)
 		s.runProbeJob(ctx, job)
 		view, err := s.LatestProbes(ctx, provider)
-		if err != nil || view.Run.State != "failed" || view.Run.Budget.Used != wantUsed || readAllowed() == wantAllowed {
+		if err != nil || view.Run.State != "failed" || view.Run.Budget.Used != wantUsed || !readAllowed() {
 			t.Fatalf("the failed write should defer the group verdict: %+v, %v", view, err)
 		}
 		execCatalogTestSQL(t, ctx, db, `ALTER TABLE upstream_probes DROP CONSTRAINT fixture_failed_write`)
@@ -606,11 +609,11 @@ WHERE provider_id=$1`, provider)
 		s.runProbeJob(ctx, resumed)
 		view, err = s.LatestProbes(ctx, provider)
 		if err != nil || view.Run.State != "completed" || view.Run.Budget.Used != wantUsed ||
-			len(view.Results) != 2 || readAllowed() != wantAllowed {
-			t.Fatalf("the restored result should change group readiness without dispatch: %+v, %v", view, err)
+			len(view.Results) != 2 || !readAllowed() {
+			t.Fatalf("a restored route denial must leave its Key group ready: %+v, %v", view, err)
 		}
 	}
-	verifyRecovery(2, false)
+	verifyRecovery(2)
 	var marked bool
 	if err := db.QueryRowContext(ctx, `
 SELECT (last_error::jsonb->>'group_id')::bigint=$2 AND last_error::jsonb->'probe_routes' ? $3
@@ -619,7 +622,7 @@ FROM maintenance_state WHERE name=$1`, "beichen_group_denial/"+key.String(), gro
 		t.Fatalf("group denial should include the original group and route: %t, %v", marked, err)
 	}
 	isDenied = false
-	verifyRecovery(4, true)
+	verifyRecovery(4)
 }
 
 func TestProbeResumesWithNewSlotsAfterCooldownPostgres(t *testing.T) {
@@ -629,7 +632,7 @@ func TestProbeResumesWithNewSlotsAfterCooldownPostgres(t *testing.T) {
 		dailyLimit string
 		waitCode   string
 	}{
-		{"exact_limit_with_daily_pause", 0, "32", "retry_after"},
+		{"exact_limit_with_daily_pause", 0, "32", "budget_exhausted"},
 		{"additional_targets_after_limit", 1, "50", "sweep_limit_reached"},
 		{"rollover_needs_another_batch", probeSweepLimit, "100", "sweep_limit_reached"},
 	} {
@@ -672,10 +675,14 @@ func TestProbeResumesWithNewSlotsAfterCooldownPostgres(t *testing.T) {
 			job := queueProbeRetryTestJob(t, ctx, s, provider)
 			s.runProbeJob(ctx, job)
 			run := readRun()
-			if run.State != "failed" || run.ErrorCode == nil || *run.ErrorCode != tc.waitCode ||
-				run.NextAttempt == nil || !run.NextAttempt.Equal(deadline) || run.Budget.Used != probeSweepLimit ||
+			wantState := "queued"
+			if tc.waitCode == "budget_exhausted" {
+				wantState = "failed"
+			}
+			if run.State != wantState || run.ErrorCode == nil || *run.ErrorCode != tc.waitCode ||
+				run.NextAttempt == nil || (wantState == "queued" && !run.NextAttempt.Before(deadline)) || run.Budget.Used != probeSweepLimit ||
 				len(calls) != probeSweepLimit || calls[delayed] != 1 {
-				t.Fatalf("the 32nd dispatch should keep the scheduled deadline: %+v, calls=%v", run, calls)
+				t.Fatalf("the 32nd dispatch should queue unvisited routes or wait for the daily budget: %+v, calls=%v", run, calls)
 			}
 			if _, err := s.claimProbeJob(ctx, false); !errors.Is(err, sql.ErrNoRows) {
 				t.Fatalf("worker resumed before the deadline: %v", err)
@@ -709,7 +716,7 @@ WHERE provider_id=$1`, provider)
 				s.runProbeJob(ctx, resumed)
 			case probeSweepLimit:
 				run = readRun()
-				if run.State != "failed" || run.ErrorCode == nil || *run.ErrorCode != "sweep_limit_reached" ||
+				if run.State != "queued" || run.ErrorCode == nil || *run.ErrorCode != "sweep_limit_reached" ||
 					run.NextAttempt == nil || run.Budget.Used != 2*probeSweepLimit {
 					t.Fatalf("a continuation reaching its own limit should keep the remaining target queued: %+v", run)
 				}

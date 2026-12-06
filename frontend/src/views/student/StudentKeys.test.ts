@@ -155,11 +155,14 @@ describe('密钥申请与手工连接', () => {
   })
 
   it('只读白名单默认折叠，保留三步并排除当前用不了的模型', async () => {
-    server({ [`GET ${keysPath}`]: [key(), key({ id: 'paused', status: 'inactive', access_active: false })] })
+    const current = { ...messagesModel, available_protocols: [], addable: true, addable_protocols: ['anthropic'] }
+    const hidden = { ...availableModel, model_id: 'no-key-coverage', addable: false }
+    server({ [`GET ${keysPath}`]: [key({ models: [availableModel, current, responsesModel, unavailableModel, noPriceModel, hidden] }),
+      key({ id: 'paused', status: 'inactive', access_active: false })] })
     const { page } = await render()
     const card = page.findAll('.key-card')[0]
     expect(card.text()).toContain('已提交')
-    expect(card.text()).toContain('导师审核')
+    expect(card.text()).toContain('项目导师审核')
     expect(card.text()).toContain('领取生效')
     const list = card.get('details')
     expect(list.attributes('open')).toBeUndefined()
@@ -168,6 +171,7 @@ describe('密钥申请与手工连接', () => {
     expect(list.find('button').exists()).toBe(false)
     expect(page.findAll('.key-card')[1].get('summary').text()).toBe('模型白名单（0）')
     expect(card.text()).not.toMatch(/探活|历史授权|quote-unavailable|人民币|用量读取/)
+    expect(card.text()).not.toContain('no-key-coverage')
   })
 
   it('审核只走 review，主动查看才读取连接详情和两个协议的公开模型 ID', async () => {
@@ -179,7 +183,7 @@ describe('密钥申请与手工连接', () => {
     const { page, button } = await render()
     await page.get('button[aria-label="审核状态 研究用密钥"]').trigger('click')
     await flushPromises()
-    expect(page.get('[role="dialog"]').text()).toContain('审核导师 王老师')
+    expect(page.get('[role="dialog"]').text()).toContain('审核项目导师 王老师')
     expect(page.get('[role="dialog"]').text()).toContain('项目本月已扣 0 积分')
     expect(page.get('[role="dialog"]').text()).not.toMatch(/STRAY_REVIEW_VALUE|手工连接/)
     expect(requests.some(request => request.path === `${keysPath}/key-1`)).toBe(false)
@@ -198,7 +202,7 @@ describe('密钥申请与手工连接', () => {
     expect(messages.text()).toContain('x-api-key')
     expect(messages.text()).toContain('anthropic-version: 2023-06-01')
     expect(messages.text()).toContain('messages-public-id')
-    expect(dialog.text()).not.toMatch(/安装|一键|导入|审核导师/)
+    expect(dialog.text()).not.toMatch(/安装|一键|导入|审核项目导师/)
     expect(dialog.findAll('a').length).toBe(0)
     expect(requests.some(row => row.path.includes(keyMaterial))).toBe(false)
     await page.get('[aria-label="关闭"]').trigger('click')
@@ -347,7 +351,10 @@ describe('独立模型申请记录', () => {
 
   it('显示服务端状态和审核意见，按允许动作撤回，模型页不查询密钥', async () => {
     const submitted = application({ needs_reassignment: true, approval_blocked_reason: 'STUDENT_PROJECT_ACCESS_INACTIVE' })
-    const approved = application({ id: 'application-2', status: 'approved', display_name: '已批模型', decision_note: '同意使用', allowed_actions: [] })
+    const approved = application({
+      id: 'application-2', status: 'approved', display_name: '已批模型', decision_note: '同意使用', allowed_actions: [],
+      student_id: 'dual-user', reviewed_by: 'dual-user', reviewed_role: 'mentor',
+    })
     const { requests, responses } = server({
       [`GET ${applicationsPath}?limit=21`]: [submitted, approved],
       [`POST ${applicationsPath}/application-1/withdraw`]: () => {
@@ -359,9 +366,10 @@ describe('独立模型申请记录', () => {
     })
     const { page, button } = await render('/student/api-keys?tab=models')
     expect(page.text()).toContain('我的模型申请')
-    expect(page.text()).toContain('待导师审核')
+    expect(page.text()).toContain('待项目导师审核')
     expect(page.text()).toContain('已批准')
-    expect(page.text()).toContain('需要重新指派审核导师')
+    expect(page.text()).toContain('本人以项目导师身份审批')
+    expect(page.text()).toContain('需要重新指派审核项目导师')
     expect(page.text()).toContain('批准前需要有效的项目成员资格')
     expect(page.text()).toContain('同意使用')
     expect(page.findAll('details').every(details => details.attributes('open') === undefined)).toBe(true)

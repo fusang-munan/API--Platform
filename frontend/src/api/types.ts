@@ -59,6 +59,7 @@ export type BeichenStudentRouteDiagnostic = {
   route_ref?: string
   dispatch_eligible: boolean
   probe_state: 'passed' | 'failed' | 'unprobed' | 'stale'
+  probe_grace?: boolean
   probe_checked_at: string | null
   stable: boolean
   reason_codes: string[]
@@ -76,8 +77,8 @@ export type ModelProtocolInfo = {
   availability?: 'available' | 'degraded' | 'maintenance' | 'unverified' | 'unavailable' | 'not_published' | string
   availability_reason?: string
 }
-export type Model = { model_id: string; display_name: string; description?: string | null; category: ModelCategory; capabilities: ModelCapability[]; input_modalities: string[]; output_modalities: string[]; context_window?: number | null; max_input_tokens?: number | null; max_output_tokens?: number | null; is_common: boolean; status: ModelStatus; route_ready: boolean; credit_multiplier: string | null; binding_revisions?: BindingRevisions; upstream_metadata?: Record<string, unknown>; provider_id?: string; provider_name?: string; primary_adapter?: BindingAdapter | null; anthropic_ready?: boolean; responses_ready?: boolean; credential_id?: string; credential_label?: string; student_offers?: BeichenStudentOffers } & ModelProtocolInfo
-export type StudentModelPlaza = { common_models: Model[]; library_models: Model[] }
+export type Model = { model_id: string; school_model_id?: string; display_name: string; description?: string | null; category: ModelCategory; capabilities: ModelCapability[]; input_modalities: string[]; output_modalities: string[]; context_window?: number | null; max_input_tokens?: number | null; max_output_tokens?: number | null; is_common: boolean; status: ModelStatus; route_ready: boolean; addable?: boolean; addable_protocols?: string[]; credit_multiplier: string | null; binding_revisions?: BindingRevisions; upstream_metadata?: Record<string, unknown>; provider_id?: string; quote_provider_id?: string; provider_name?: string; primary_adapter?: BindingAdapter | null; anthropic_ready?: boolean; responses_ready?: boolean; credential_id?: string; credential_label?: string; student_offers?: BeichenStudentOffers } & ModelProtocolInfo
+export type StudentModelPlaza = { common_models: Model[]; library_models: Model[]; unavailable_grants?: Model[] }
 export type BeichenReceiptSpend = {
   beichen_base_credits?: string | null
   beichen_base_source?: string | null
@@ -166,7 +167,7 @@ export type Provider = { id: string; name: string; base_url: string; credential_
 export type Binding = { id: string; model_id: string; provider_id: string; credential_id?: string | null; credential_label?: string; upstream_model_name: string; adapter: BindingAdapter; priority: number; status: ResourceStatus; created_at: string; updated_at: string }
 export type Progress = { current: ProgressCurrent; completed_steps: ProgressStep[] }
 export type Audit = { action: AuditAction; actor_role: Role; comment?: string | null; created_at: string }
-export type ApiKey = { id: string; name: string; status: ApiKeyStatus; route_ready: boolean; access_active?: boolean; progress: Progress; applicant?: User; organization: Organization; project: Project; models: Model[]; audits?: Audit[]; key_prefix?: string | null; api_key?: string | null; claimed_at?: string | null; requested_monthly_credits?: string; mentor_monthly_credits?: string | null; monthly_credits?: string | null; member_monthly_credits?: string | null; member_used_credits?: string | null; member_pending_credits?: string | null; available_effective?: string | null; created_at: string; updated_at: string }
+export type ApiKey = { id: string; name: string; status: ApiKeyStatus; route_ready: boolean; access_active?: boolean; progress: Progress; applicant?: User; organization: Organization; project: Project; models: Model[]; unavailable_models?: Model[]; audits?: Audit[]; key_prefix?: string | null; api_key?: string | null; claimed_at?: string | null; requested_monthly_credits?: string; mentor_monthly_credits?: string | null; monthly_credits?: string | null; member_monthly_credits?: string | null; member_used_credits?: string | null; member_pending_credits?: string | null; available_effective?: string | null; created_at: string; updated_at: string }
 export type ReviewAction = 'approve' | 'reject' | 'reassign'
 export type ReviewMentor = { id: string; name: string }
 export type KeyReview = Omit<ApiKey, 'api_key'> & {
@@ -178,8 +179,10 @@ export type ModelReview = {
   school_model_id: string; model_id: string; display_name: string
   status: 'pending_mentor' | 'approved' | 'rejected' | 'withdrawn'
   request_note: string | null; decision_note: string | null; reviewed_by: string | null; reviewed_at: string | null
+  reviewed_role?: 'mentor' | 'teacher'
   created_at: string; updated_at: string; needs_reassignment: boolean; approval_blocked_reason?: string
   allowed_actions: ReviewAction[]
+  reassignment_mentors?: ReviewMentor[]
 }
 export type ProjectModelGrant = {
   id: string; school_model_id: string; model_id: string; display_name: string
@@ -187,6 +190,7 @@ export type ProjectModelGrant = {
 }
 export type ProjectAccessAudit = {
   id: string; student_id: string; actor_user_id: string | null; school_model_id: string | null
+  actor_role?: Role
   subject_type: string; subject_id: string | null; action: string; from_status: string | null; to_status: string | null
   previous_mentor_id: string | null; mentor_id: string | null; reason: string | null; created_at: string
 }
@@ -493,6 +497,13 @@ export type BeichenProbeRun = {
   finished_at: string | null
   error_code: string | null
   next_attempt?: string | null
+  local_failures?: Array<{
+    credential_id: string
+    model: string
+    protocol: string
+    error_code: string
+    detected_at: string
+  }>
 }
 export type BeichenAccountStatus = 'active' | 'pending' | 'expired' | 'error' | 'none'
 export type BeichenWebsiteKey = {
@@ -861,6 +872,7 @@ export type BeichenProtocolCapability = {
   protocol: string
   binding_ready: boolean
   probe_state: 'passed' | 'unprobed' | 'failed' | string
+  probe_grace?: boolean
   probe?: { checked_at: string; last_passed_at?: string; status_code: number; error_code?: string } | null
 }
 export type BeichenModelCapability = {

@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -126,6 +125,8 @@ const BeichenKeyEvidenceSQL = `SELECT c.id AS credential_id, c.updated_at AS rev
    WHERE state.name='` + beichenGroupDenialKey + `'||c.id::text
      AND CASE WHEN starts_with(state.name,'` + beichenGroupDenialKey + `') THEN
        evidence.data->>'code'='GROUP_NOT_ALLOWED'
+       AND (evidence.data->'catalog_denied'='true'::jsonb OR
+         (evidence.data->>'catalog_denied' IS NULL AND NOT (evidence.data ? 'probe_routes')))
        AND CASE WHEN pg_input_is_valid(denial.revision,'timestamptz')
          THEN denial.revision::timestamptz END=c.updated_at
        AND (denial.group_id IS NULL OR pg_input_is_valid(denial.group_id,'bigint'))
@@ -134,16 +135,20 @@ const BeichenKeyEvidenceSQL = `SELECT c.id AS credential_id, c.updated_at AS rev
  LEFT JOIN beichen_panel_access access ON access.credential_id=c.id AND access.updated_at=c.updated_at
  LEFT JOIN beichen_website_catalogs w ON w.credential_id=c.id AND w.credential_revision=c.updated_at
  LEFT JOIN LATERAL (
-   SELECT (b->>'key_id')::bigint AS key_id,(b->>'group_id')::bigint AS group_id,
-     (b->>'checked_at')::timestamptz AS checked_at,(b->>'changed_at')::timestamptz AS changed_at
+   SELECT CASE WHEN pg_input_is_valid(b->>'key_id','bigint') THEN (b->>'key_id')::bigint END AS key_id,
+     CASE WHEN pg_input_is_valid(b->>'group_id','bigint') THEN (b->>'group_id')::bigint END AS group_id,
+     CASE WHEN pg_input_is_valid(b->>'checked_at','timestamptz') THEN (b->>'checked_at')::timestamptz END AS checked_at,
+     CASE WHEN pg_input_is_valid(b->>'changed_at','timestamptz') THEN (b->>'changed_at')::timestamptz END AS changed_at
    FROM jsonb_extract_path(billing.website_group_observation,'confirmed_key_binding') b
-   WHERE (b->>'credential_revision')::timestamptz=c.updated_at
+   WHERE CASE WHEN pg_input_is_valid(b->>'credential_revision','timestamptz') THEN (b->>'credential_revision')::timestamptz END=c.updated_at
  ) identity ON true
  LEFT JOIN LATERAL (
-   SELECT (o->>'website_key_id')::bigint AS key_id,(o->>'id')::bigint AS group_id,
-     (o->>'checked_at')::timestamptz AS checked_at,o->>'group_status' AS state
+   SELECT CASE WHEN pg_input_is_valid(o->>'website_key_id','bigint') THEN (o->>'website_key_id')::bigint END AS key_id,
+     CASE WHEN pg_input_is_valid(o->>'id','bigint') THEN (o->>'id')::bigint END AS group_id,
+     CASE WHEN pg_input_is_valid(o->>'checked_at','timestamptz') THEN (o->>'checked_at')::timestamptz END AS checked_at,
+     o->>'group_status' AS state
    FROM (SELECT billing.website_group_observation AS o) data
-   WHERE (o->>'credential_revision')::timestamptz=c.updated_at
+   WHERE CASE WHEN pg_input_is_valid(o->>'credential_revision','timestamptz') THEN (o->>'credential_revision')::timestamptz END=c.updated_at
  ) observed ON true
  LEFT JOIN LATERAL (
    SELECT i.upstream_key_id,i.group_id,i.enabled,s.last_seen
@@ -220,8 +225,27 @@ const beichenProbeAttemptSQL = `
 const BeichenCurrentProbeSQL = `(r.checked_at>=e.evidence_since AND (e.evidence_since=e.revision OR
  COALESCE((` + beichenProbeAttemptSQL + `r.checked_at ORDER BY a.checked_at DESC LIMIT 1),r.checked_at)>=e.evidence_since))`
 
-const beichenCurrentLastPassSQL = `(r.last_passed_at>=e.evidence_since AND (e.evidence_since=e.revision OR
+const beichenCurrentLastPassSQL = `(r.last_passed_at BETWEEN e.evidence_since AND statement_timestamp() AND (e.evidence_since=e.revision OR
  COALESCE((` + beichenProbeAttemptSQL + `r.last_passed_at ORDER BY a.checked_at DESC LIMIT 1),r.last_passed_at)>=e.evidence_since))`
+
+// A definitive failure in older releases could clear last_passed_at from the
+// latest snapshot. The terminal success in the attempt ledger remains the
+// durable evidence for the same Key revision and group boundary.
+const beichenAttemptLastPassSQL = `(
+ SELECT max(COALESCE(a.dispatched_at,a.checked_at))
+ FROM beichen_probe_usage a
+ WHERE a.provider_id=r.provider_id AND a.credential_id=r.credential_id
+   AND a.model=r.model AND a.protocol=r.protocol
+   AND a.credential_revision=e.revision AND a.evidence_since=e.evidence_since
+   AND a.group_id IS NOT DISTINCT FROM e.group_id AND a.job_id IS NOT NULL
+   AND COALESCE(a.dispatched_at,a.checked_at)>=e.evidence_since
+   AND a.status_code BETWEEN 200 AND 299
+   AND ((a.terminal_result IS NOT NULL AND COALESCE(a.terminal_result->>'error_code','')='')
+     OR (a.terminal_result IS NULL AND a.error_code IS NULL))
+)`
+
+const BeichenVerifiedLastPassSQL = `COALESCE(CASE WHEN ` + beichenCurrentLastPassSQL +
+	` THEN r.last_passed_at END,` + beichenAttemptLastPassSQL + `)`
 
 const beichenPanelQuoteIdentitySQL = `(COALESCE(snap.credential_ciphertext_sha256=sha256(c.credential_ciphertext),snap.credential_revision=c.updated_at)
  AND (e.group_id IS NULL OR snap.group_id=e.group_id)
@@ -361,8 +385,9 @@ CROSS JOIN LATERAL beichen_price_at(c.id,k.model_id::text,statement_timestamp())
 LEFT JOIN beichen_price_versions version ON version.id=price.upstream_version
 CROSS JOIN LATERAL (
  SELECT COALESCE(jsonb_object_agg(r.protocol,jsonb_build_object('checked_at',r.checked_at,
-   'last_passed_at',CASE WHEN ` + beichenCurrentLastPassSQL + ` THEN r.last_passed_at END,
-   'status_code',r.status_code,'error_code',r.error_code) ORDER BY r.checked_at,r.model DESC),'{}'::jsonb) AS observations
+   'last_passed_at',` + BeichenVerifiedLastPassSQL + `,
+   'status_code',r.status_code,'error_code',COALESCE(r.detail->>'failure_code',r.error_code),
+   'probe_blocked',` + BeichenProbeBlocksRouteSQL + `) ORDER BY r.checked_at,r.model DESC),'{}'::jsonb) AS observations
  FROM upstream_probes r
  WHERE ` + BeichenCurrentCatalogProbeSQL + `
   AND ` + BeichenKeyListsModelSQL + ` AND ` + BeichenGroupAllowsRouteSQL + `
@@ -551,13 +576,15 @@ func (row *capabilityRow) addGap(view *BeichenCapabilities, category, code, mess
 
 func (row *capabilityRow) evaluate(view *BeichenCapabilities) error {
 	entry := ProviderEntry{ID: row.Model}
-	var probes map[string]*ProbeEvidence
+	if json.Unmarshal(row.entryRaw, &entry.Raw) != nil {
+		entry.Raw = nil
+	}
+	var probes map[string]beichenCapabilityProbe
 	for _, pair := range []struct {
 		raw []byte
 		dst any
 	}{
-		{row.entryRaw, &entry.Raw}, {row.declaredJSON, &entry.SupportedProtocols},
-		{row.bindingsJSON, &row.Bindings}, {row.probesJSON, &probes},
+		{row.declaredJSON, &entry.SupportedProtocols}, {row.bindingsJSON, &row.Bindings}, {row.probesJSON, &probes},
 	} {
 		if err := json.Unmarshal(pair.raw, pair.dst); err != nil {
 			return err
@@ -590,7 +617,7 @@ func (row *capabilityRow) evaluate(view *BeichenCapabilities) error {
 	published := make([]string, 0, len(row.Bindings))
 	for i := range row.Bindings {
 		b := &row.Bindings[i]
-		b.ProtocolCapability = protocolCapability(b.Protocol, row.Model, routeCurrent && b.Published, probes[b.Protocol])
+		b.ProtocolCapability = probes[b.Protocol].capability(b.Protocol, row.Model, routeCurrent && b.Published)
 		if b.Published {
 			published = append(published, b.Protocol)
 		}
@@ -628,7 +655,7 @@ func (row *capabilityRow) evaluate(view *BeichenCapabilities) error {
 		slices.Sort(protocols)
 		for _, protocol := range slices.Compact(protocols) {
 			ready := row.BindingState == "ready" && slices.Contains(published, protocol)
-			option := protocolCapability(protocol, row.Model, ready, probes[protocol])
+			option := probes[protocol].capability(protocol, row.Model, ready)
 			row.ProtocolDetails = append(row.ProtocolDetails, option)
 			if ready {
 				bound = append(bound, option)
@@ -705,19 +732,10 @@ func (row *capabilityRow) evaluate(view *BeichenCapabilities) error {
 func (row *capabilityRow) reportProbeGaps(view *BeichenCapabilities, registered ProtocolSummary) {
 	var failed []string
 	for _, protocol := range row.ProtocolDetails {
-		if protocol.ProbeState == probeFailed {
-			reason := protocol.Probe.ErrorCode
-			switch reason {
-			case "credential_unreadable":
-				reason = "Key 无法解密"
-			case "timeout":
-				reason = "请求超时"
-			case "network_error":
-				reason = "网络请求失败"
-			case "invalid_response":
-				reason = "上游返回格式与协议不符"
-			default:
-				reason = fmt.Sprintf("HTTP %d", protocol.Probe.StatusCode)
+		if protocol.Probe != nil && !probeEvidencePassed(*protocol.Probe) {
+			_, reason := availabilityProbeFailure(*protocol.Probe)
+			if protocol.Probe.ErrorCode == "GROUP_NOT_ALLOWED" {
+				reason = "本线路被上游分组拒绝"
 			}
 			failed = append(failed, EndpointForProtocol(protocol.Protocol).Label+"（"+reason+"）")
 		}
@@ -736,6 +754,28 @@ func (row *capabilityRow) reportProbeGaps(view *BeichenCapabilities, registered 
 		}
 	}
 	row.addGap(view, "probe", "probe_failed", message, action)
+}
+
+type beichenCapabilityProbe struct {
+	*ProbeEvidence
+	Blocked bool `json:"probe_blocked"`
+}
+
+func (p beichenCapabilityProbe) capability(protocol, model string, ready bool) ProtocolCapability {
+	option := protocolCapability(protocol, model, ready, p.ProbeEvidence)
+	switch {
+	case p.Blocked && p.ProbeEvidence != nil && p.LastPassedAt != nil:
+		option.blockState = "probe_failed"
+		_, option.blockReason = availabilityProbeFailure(*p.ProbeEvidence)
+	case !p.Blocked && beichenPriorPass(p.ProbeEvidence):
+		option.ProbeState = probePassed
+		option.ProbeGrace = true
+	}
+	return option
+}
+
+func probeEvidencePassed(p ProbeEvidence) bool {
+	return p.ErrorCode == "" && p.StatusCode >= 200 && p.StatusCode < 300
 }
 
 func (row *capabilityRow) reportPriceGaps(view *BeichenCapabilities, routeCurrent bool) {

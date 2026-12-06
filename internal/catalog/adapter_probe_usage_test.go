@@ -5,7 +5,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
+
+	"github.com/google/uuid"
 )
 
 func TestTokenProbeUsageAndIdentification(t *testing.T) {
@@ -44,5 +47,29 @@ func TestTokenProbeUsageAndIdentification(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBeichenProbeReceiptHeader(t *testing.T) {
+	id := uuid.MustParse("10000000-0000-4000-ab00-000000000023")
+	const origin = "https://api.beichenapi.com"
+	for _, tc := range []struct {
+		target string
+		header http.Header
+		want   uuid.UUID
+	}{
+		{origin, http.Header{"X-Client-Request-Id": {id.String()}}, id},
+		{origin, http.Header{"X-Client-Request-Id": {id.String()}, "x-client-request-id": {id.String()}}, uuid.Nil},
+		{origin, http.Header{"X-Client-Request-Id": {"10000000-0000-4000-AB00-000000000023"}}, uuid.Nil},
+		{"https://api.beichenapi.com.example.test", http.Header{"X-Client-Request-Id": {id.String()}}, uuid.Nil},
+		{"http://api.beichenapi.com", http.Header{"X-Client-Request-Id": {id.String()}}, uuid.Nil},
+	} {
+		target, err := url.Parse(tc.target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := BeichenProbeResponseID(target, tc.header); got != tc.want {
+			t.Errorf("response for %s = %s, want %s", tc.target, got, tc.want)
+		}
 	}
 }

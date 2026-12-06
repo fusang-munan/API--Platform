@@ -26,17 +26,21 @@ type ArchivedUsage struct {
 // Both the daily totals and individual receipts must use the same proof of a
 // match and the same definition of a balance debit.
 const archivedDebitSQL = `CASE WHEN u.billing_type=0 AND u.subscription_id IS NULL
-  AND coalesce(u.currency,'USD')='USD' THEN u.actual_cost END`
+  AND coalesce(u.currency,'USD')='USD' AND u.actual_cost>=0 AND u.actual_cost<1000000000000
+  AND scale(trim_scale(u.actual_cost))<=64 THEN u.actual_cost END`
 
-const archivedMatchesSQL = `
- FROM beichen_upstream_usage_rows u
+const archivedMatchesSQL = ` FROM beichen_upstream_usage_rows u` + archivedMatchJoinsSQL
+
+const archivedMatchJoinsSQL = `
+ CROSS JOIN LATERAL (SELECT CASE
+   WHEN u.request_id ~ '^client:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+   THEN NULLIF(substr(u.request_id,8)::uuid,'00000000-0000-0000-0000-000000000000'::uuid) END AS response_id) flow
  LEFT JOIN beichen_call_receipts r ON r.row_id=u.row_id AND r.credential_id=u.credential_id
    AND r.api_key_id=u.upstream_key_id AND u.request_id='client:'||r.response_id::text
    AND lower(r.model)=lower(u.model) AND r.occurred_at=u.occurred_at
- LEFT JOIN beichen_receipt_response_claims claim ON claim.conflicted_at IS NULL AND claim.response_id=CASE
-   WHEN u.request_id ~ '^client:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-   THEN substr(u.request_id,8)::uuid END
+ LEFT JOIN beichen_receipt_response_claims claim ON claim.response_id=flow.response_id
  LEFT JOIN gateway_calls claimed_call ON claimed_call.id=claim.first_call_id
+   AND claim.conflicted_at IS NULL
    AND claimed_call.beichen_dispatch_kind='beichen'
    AND claimed_call.beichen_dispatch_credential_id=u.credential_id
    AND COALESCE(claimed_call.provider_id,(SELECT pc.provider_id FROM provider_credentials pc WHERE pc.id=u.credential_id))=u.provider_id
@@ -64,7 +68,7 @@ func readArchivedUsage(ctx context.Context, tx *sql.Tx, provider uuid.UUID, star
 WITH observed AS (
  SELECT u.model,u.credential_id,`+archivedDebitSQL+` AS cost,
    c.id AS call_id,CASE WHEN c.pricing_detail->>'amount_source' IS DISTINCT FROM 'insufficient_evidence_closed'
-     THEN coalesce(c.beichen_base_credits,c.beichen_credit_exact) END AS base,
+     THEN coalesce(c.beichen_base_credits,`+recordedDetailBaseSQL+`,c.beichen_credit_exact) END AS base,
    c.beichen_credit_exact AS charged`+archivedMatchesSQL+archivedDaySQL+`
 )
 SELECT model,credential_id,count(*),count(*) FILTER (WHERE call_id IS NULL),count(*)-count(cost),

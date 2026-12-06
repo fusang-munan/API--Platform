@@ -153,7 +153,7 @@ WHERE b.provider_id=$1 AND b.credential_id=$2 AND b.priority=17
 	}
 }
 
-func TestTeacherModelReadKeepsPendingModelUnpublishedPostgres(t *testing.T) {
+func TestTeacherModelListHidesPendingAndUnroutedModelsPostgres(t *testing.T) {
 	ctx, service := newCatalogMaterializationService(t)
 	manager, err := security.NewManager(nil, nil, []byte("fixture"), make([]byte, 32), time.Minute)
 	if err != nil {
@@ -177,28 +177,37 @@ VALUES($1,'Fixture','https://ordinary.test',now(),now())`, provider)
 VALUES($1,$2,'Fixture',$3,now(),now())`, key, provider, ciphertext)
 	exec(`INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
 VALUES(gen_random_uuid(),'pending-routed','Routed','pending_configuration',1000,now(),now()),
-      (gen_random_uuid(),'pending-standalone','Standalone','pending_configuration',1000,now(),now())`)
+      (gen_random_uuid(),'pending-standalone','Standalone','pending_configuration',1000,now(),now()),
+      (gen_random_uuid(),'published-routed','Ready','active',1000,now(),now()),
+      (gen_random_uuid(),'published-unrouted','No Key','active',1000,now(),now()),
+      (gen_random_uuid(),'inactive-zero','Historical zero','inactive',0,now(),now())`)
 	store := catalog.ProviderCatalogSyncer{DB: service.sqlDB}
 	if _, err := store.UpsertCredentialEntries(ctx, provider, key, []catalog.ProviderEntry{{
 		ID: "pending-routed", SupportedProtocols: []string{"openai_responses"},
+	}, {
+		ID: "upstream-ready", SupportedProtocols: []string{"openai_responses"},
 	}}, time.Now(), nil); err != nil {
 		t.Fatal(err)
 	}
 	exec(`INSERT INTO model_bindings(id,model_id,provider_id,credential_id,upstream_model_name,adapter,status,created_at,updated_at)
 SELECT gen_random_uuid(),id,$1,$2,model_id::text,'openai_responses','active',now(),now()
 FROM models WHERE model_id='pending-routed'`, provider, key)
+	exec(`INSERT INTO model_bindings(id,model_id,provider_id,credential_id,upstream_model_name,adapter,status,created_at,updated_at)
+SELECT gen_random_uuid(),id,$1,$2,'upstream-ready','openai_responses','active',now(),now()
+FROM models WHERE model_id='published-routed'`, provider, key)
 	for range 2 {
 		lines, err := service.TeacherModels(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		status := map[string]ModelView{}
-		for _, line := range lines {
-			status[line.ModelID] = line
+		if len(lines) != 1 || lines[0].ModelID != "published-routed" || lines[0].CredentialID != key.String() ||
+			!modelListingIncludes(lines[0]) {
+			t.Fatalf("default list must contain only the ready school model under its public ID: %+v", lines)
 		}
-		if status["pending-routed"].Status != "pending_configuration" || !status["pending-routed"].RouteReady ||
-			status["pending-standalone"].Status != "pending_configuration" {
-			t.Fatalf("read should preserve both pending models and the healthy route: %+v", status)
+	}
+	for _, name := range []string{"pending-routed", "pending-standalone", "published-unrouted", "inactive-zero"} {
+		if row, _, err := service.TeacherModel(ctx, name, nil); err != nil || row.ModelID != name {
+			t.Fatalf("hidden model %s must remain readable: %+v (%v)", name, row, err)
 		}
 	}
 	var activated int

@@ -56,8 +56,9 @@ type ProjectView struct {
 }
 
 type StudentModelPlazaView struct {
-	CommonModels  []ModelView `json:"common_models"`
-	LibraryModels []ModelView `json:"library_models"`
+	CommonModels      []ModelView `json:"common_models"`
+	LibraryModels     []ModelView `json:"library_models"`
+	UnavailableGrants []ModelView `json:"unavailable_grants,omitempty"`
 }
 
 type ModelView struct {
@@ -82,6 +83,7 @@ type ModelView struct {
 	BindingRevisions   map[string]string `json:"binding_revisions,omitempty"`
 	UpstreamMetadata   map[string]any    `json:"upstream_metadata"`
 	ProviderID         string            `json:"provider_id,omitempty"`
+	QuoteProviderID    string            `json:"quote_provider_id,omitempty"`
 	ProviderName       string            `json:"provider_name,omitempty"`
 	PrimaryAdapter     string            `json:"primary_adapter,omitempty"`
 	SupportedProtocols []string          `json:"supported_protocols,omitempty"`
@@ -137,6 +139,7 @@ type APIKeyView struct {
 	Organization            OrganizationView   `json:"organization"`
 	Project                 ProjectView        `json:"project"`
 	Models                  []ModelView        `json:"models"`
+	UnavailableModels       []ModelView        `json:"unavailable_models,omitempty"`
 	RouteReady              bool               `json:"route_ready"`
 	AccessActive            *bool              `json:"access_active,omitempty"`
 	Audits                  []AuditView        `json:"audits,omitempty"`

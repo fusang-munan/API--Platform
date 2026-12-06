@@ -312,6 +312,9 @@ WHERE u.provider_id=excluded.provider_id AND u.upstream_key_id=excluded.upstream
 		if n != int64(len(items)) {
 			return false, errors.New("北辰历史流水归属冲突")
 		}
+		if err := backfillReceiptAccounts(ctx, tx); err != nil {
+			return false, err
+		}
 	}
 	if err := recordPageRows(ctx, tx, j.credential, pageStageArchive, j.page, data); err != nil {
 		return false, err
@@ -338,4 +341,33 @@ WHERE credential_id=$1 AND upstream_key_id=$6 AND revision=$7`,
 		return false, err
 	}
 	return true, tx.Commit()
+}
+
+type receiptAccountExecer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+// A receipt sweep may reach the website page before this archive worker. The
+// receipt then has no account yet, while the row number alone is not globally
+// unique. Only a unique archive identity is persisted. Multiple candidates
+// remain unbound and carry an explicit review marker.
+func backfillReceiptAccounts(ctx context.Context, db receiptAccountExecer) error {
+	_, err := db.ExecContext(ctx, `
+WITH candidates AS (
+  SELECT receipt.row_id,receipt.credential_id,min(archive.upstream_user_id) AS account,
+    count(*) AS matches
+  FROM beichen_call_receipts receipt
+  JOIN beichen_upstream_usage_rows archive ON archive.row_id=receipt.row_id
+    AND archive.credential_id=receipt.credential_id AND archive.upstream_key_id=receipt.api_key_id
+    AND archive.occurred_at=receipt.occurred_at AND lower(archive.model)=lower(receipt.model)
+    AND archive.request_id='client:'||receipt.response_id::text
+  WHERE receipt.upstream_user_id IS NULL
+  GROUP BY receipt.row_id,receipt.credential_id
+)
+UPDATE beichen_call_receipts receipt
+SET upstream_user_id=CASE WHEN candidate.matches=1 THEN candidate.account END,
+  upstream_user_ambiguous=candidate.matches>1
+FROM candidates candidate
+WHERE receipt.row_id=candidate.row_id AND receipt.credential_id=candidate.credential_id`)
+	return err
 }

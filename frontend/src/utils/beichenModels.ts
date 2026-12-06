@@ -515,7 +515,8 @@ export function teacherStudentQuotes(entry: TeacherCatalogModel, routes: Beichen
     if (quote.price_status === 'limited' && quote.bands.length &&
       route.reason_codes.length === 1 && route.reason_codes[0] === 'limited_price') return [{ route, quote }]
     return []
-  }).sort((left, right) => Number(right.route.stable) - Number(left.route.stable) ||
+  }).sort((left, right) => Number(left.route.probe_grace) - Number(right.route.probe_grace) ||
+    Number(right.route.stable) - Number(left.route.stable) ||
     (protocolOrder.get(left.route.protocol) ?? protocolOrder.size) - (protocolOrder.get(right.route.protocol) ?? protocolOrder.size) ||
     left.route.priority - right.route.priority || left.route.binding_id.localeCompare(right.route.binding_id))
   const firstByProtocol = new Map<BeichenStudentQuote['protocol'], typeof quotes[number]>()

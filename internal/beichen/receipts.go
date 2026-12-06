@@ -214,6 +214,14 @@ func (s *Service) RunReceipts(ctx context.Context, ledger *usage.Store) {
 		if err != nil && ctx.Err() == nil {
 			slog.Warn("北辰逐笔核账扫描未完成")
 		}
+		if ctx.Err() == nil && lifecycle.Draining(ctx).Err() == nil {
+			expenses, cancel := context.WithTimeout(ctx, receiptKeyTimeout)
+			err := s.reconcileProbeExpenses(expenses)
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				slog.Warn("北辰学校探活费用匹配未完成")
+			}
+		}
 		// Delay after each sweep so a slow sweep cannot cause a burst.
 		if !waitReceiptInterval(ctx, receiptInterval) {
 			return

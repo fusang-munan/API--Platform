@@ -659,6 +659,11 @@ func rebuildKeyBucket(ctx context.Context, tx *sql.Tx, r Reservation) error {
 }
 
 func (s *Store) Finalize(ctx context.Context, r Reservation, success bool, outcome, category, message string, route CallRoute, metrics CallMetrics) error {
+	return s.finalize(ctx, r, CallFinalization{Success: success, Outcome: outcome, Category: category, Message: message, Route: route, Metrics: metrics}, nil)
+}
+
+func (s *Store) finalize(ctx context.Context, r Reservation, final CallFinalization, queuedTerminal []byte) error {
+	success, outcome, category, message, route, metrics := final.Success, final.Outcome, final.Category, final.Message, final.Route, final.Metrics
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -683,6 +688,17 @@ func (s *Store) Finalize(ctx context.Context, r Reservation, success bool, outco
 	}
 	if err != nil {
 		return err
+	}
+	if queuedTerminal != nil {
+		// The queue entry and usage commit together. A concurrent or repeated
+		// replay cannot apply the same terminal result a second time.
+		result, err := tx.ExecContext(ctx, `DELETE FROM gateway_call_finalizations WHERE call_id=$1 AND terminal=$2::jsonb`, r.CallID, string(queuedTerminal))
+		if err != nil {
+			return err
+		}
+		if removed, err := result.RowsAffected(); err != nil || removed == 0 {
+			return err
+		}
 	}
 	if category == "recovered_after_crash" && !expired {
 		return nil
@@ -971,12 +987,14 @@ func (s *Store) ProjectUsage(ctx context.Context, projectID uuid.UUID, month tim
 		       trim_scale(GREATEST(0,LEAST($5::numeric,(m.quota-m.charged-m.inflight-m.review)*0.001)))::text,
 		       trim_scale((m.charged*0.001))::text,trim_scale((m.inflight+m.review)*0.001)::text,
 		       trim_scale(m.inflight*0.001)::text,trim_scale(m.review*0.001)::text,m.review_calls,m.review_tokens::text,
-		       CASE WHEN m.is_member AND u.role='student' AND u.status='active' AND sp.status='active' THEN 'active'
-		            WHEN m.is_member AND u.role='student' THEN 'disabled' ELSE 'historical' END,
+		       CASE WHEN m.is_member AND u.role IN ('student','mentor') AND u.status='active' AND sp.status='active' THEN 'active'
+		            WHEN m.is_member AND (u.role='student' OR (u.role='mentor' AND sp.user_id IS NOT NULL))
+		            THEN 'disabled' ELSE 'historical' END,
 		       CASE WHEN $3 AND m.is_member THEN pm.teacher_quota_ceiling_milli END
 		FROM members m JOIN users u ON u.id=m.user_id LEFT JOIN student_profiles sp ON sp.user_id=u.id
 		LEFT JOIN project_members pm ON pm.project_id=$1 AND pm.user_id=m.user_id
-		WHERE u.role='student' OR m.quota>0 OR m.charged>0 OR m.inflight>0 OR m.review_calls>0
+		WHERE u.role='student' OR (u.role='mentor' AND sp.user_id IS NOT NULL)
+		   OR m.quota>0 OR m.charged>0 OR m.inflight>0 OR m.review_calls>0
 		   OR EXISTS(SELECT 1 FROM monthly_usage_cube c WHERE c.project_id=$1 AND c.month=$2 AND c.user_id=u.id)
 		ORDER BY u.name,u.id`, projectID, month, current, MonthEnd(month), v.Spendable)
 	if err != nil {

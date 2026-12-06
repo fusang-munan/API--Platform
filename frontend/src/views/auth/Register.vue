@@ -101,7 +101,7 @@ async function submit() {
     <section class="auth-card panel">
       <RouterLink to="/login">← 返回登录</RouterLink>
       <h1>注册学生账号</h1>
-      <p class="muted">导师身份需由老师授予，注册后仅创建学生身份。验证码会发到您填写的邮箱（只需平台配置一个发信账号即可）。</p>
+      <p class="muted">项目导师身份需由导师在「学生管理」中授予，注册后仅创建学生身份。验证码会发到您填写的邮箱（只需平台配置一个发信账号即可）。</p>
       <p v-if="demoCodeHint" class="muted">{{ demoCodeHint }}</p>
       <form @submit.prevent="submit">
         <fieldset :disabled="submitting">

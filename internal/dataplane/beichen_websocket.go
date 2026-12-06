@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -258,10 +260,13 @@ func (s *socketRelay) upstreamFrame(kind int, data []byte) error {
 		for _, call := range s.active {
 			call.progress = time.Now()
 		}
-		return writeSocketMessage(s.client, kind, data)
+		return s.writeDownstream(kind, data)
 	}
 	payload := jsonObject(data)
 	event, id := rawString(payload["type"]), responsesEventID(payload)
+	if s.replayedResponsesTerminal(event, id) {
+		return nil
+	}
 	if s.adapter == modelbinding.AdapterOpenaiRealtime {
 		switch event {
 		case "session.created", "session.updated":
@@ -285,8 +290,19 @@ func (s *socketRelay) upstreamFrame(kind int, data []byte) error {
 	if err := s.observeResponse(event, id, payload, data); err != nil {
 		return err
 	}
+	return s.writeDownstream(kind, data)
+}
+
+func (s *socketRelay) replayedResponsesTerminal(event, id string) bool {
+	_, seen := s.seen[id]
+	return s.adapter == modelbinding.AdapterOpenaiResponses && responsesTerminalEvent(event) && seen && s.active[id] == nil
+}
+
+type socketDownstreamError struct{ error }
+
+func (s *socketRelay) writeDownstream(kind int, data []byte) error {
 	if err := writeSocketMessage(s.client, kind, data); err != nil {
-		return err
+		return &socketDownstreamError{err}
 	}
 	return nil
 }
@@ -330,6 +346,8 @@ func (s *socketRelay) observeResponse(event, id string, payload map[string]json.
 	}
 	if terminal {
 		call.metrics.applyUsageSnapshot(s.adapter, payload)
+	} else if failed {
+		call.metrics.applyPayload(s.adapter, payload)
 	}
 	response := jsonObject(payload["response"])
 	status := rawString(response["status"])
@@ -345,7 +363,7 @@ func (s *socketRelay) observeResponse(event, id string, payload map[string]json.
 			break
 		}
 	}
-	if err := s.settle(call, completed || limited); err != nil {
+	if err := s.settle(call, completed || limited); err != nil && s.adapter != modelbinding.AdapterOpenaiResponses {
 		return &socketRelayError{code: "billing_unavailable", message: "Unable to finalize model usage."}
 	}
 	return nil
@@ -371,6 +389,16 @@ func (s *socketRelay) claimResponse(event, id, errorEventID string) (*socketCall
 	validID := id != "" && len(id) <= 128 && !strings.ContainsRune(id, 0) && len(s.seen) < 4096
 	if event == "response.created" && !validID {
 		return nil, errUntrackedSocketResponse()
+	}
+	if s.adapter == modelbinding.AdapterOpenaiResponses && event != "error" && !validID {
+		if id != "" || len(s.pending)+len(s.active) != 1 {
+			return nil, errUntrackedSocketResponse()
+		}
+		if len(s.pending) == 1 && !responsesTerminalEvent(event) {
+			// An ID-less delta cannot claim and remove a pending admission.
+			// Keep it available for the uniquely identifying terminal event.
+			return s.pending[0], nil
+		}
 	}
 	var call *socketCall
 	switch {
@@ -517,8 +545,9 @@ func (s *socketRelay) run() {
 	}()
 	configureSocket(s.client, s.g.config.MaxRequestBytes)
 	configureSocket(s.upstream, s.g.config.MaxRequestBytes)
-	downstream := readSocketFrames(ctx, s.client)
-	upstream := readSocketFrames(ctx, s.upstream)
+	upstreamBudget := newSocketReadBudget()
+	downstream := readSocketFrames(ctx, s.client, s.g.config.MaxRequestBytes, nil)
+	upstream := readSocketFrames(ctx, s.upstream, s.g.config.MaxRequestBytes, upstreamBudget)
 	lease := time.NewTicker(s.g.leaseInterval)
 	defer lease.Stop()
 	ping := time.NewTicker(socketPingInterval)
@@ -530,6 +559,7 @@ func (s *socketRelay) run() {
 			return
 		case frame := <-downstream:
 			if frame.err != nil {
+				s.observeResponsesTail(upstream, upstreamBudget)
 				relaySocketClose(s.upstream, frame.err)
 				return
 			}
@@ -554,15 +584,54 @@ func (s *socketRelay) run() {
 		case now := <-ping.C:
 			if s.generationStalled(now) {
 				err = &socketRelayError{code: "upstream_stream_interrupted", message: "The upstream generation stopped sending events."}
+				s.observeResponsesTail(upstream, upstreamBudget)
 			} else {
 				deadline := now.Add(socketWriteTimeout)
 				err = errors.Join(s.client.WriteControl(websocket.PingMessage, nil, deadline), s.upstream.WriteControl(websocket.PingMessage, nil, deadline))
 			}
 		}
 		if err != nil {
+			var downstreamErr *socketDownstreamError
+			if errors.As(err, &downstreamErr) {
+				s.observeResponsesTail(upstream, upstreamBudget)
+			}
 			s.closeOnError(err)
 			awaitSocketClose(ctx, downstream)
 			return
+		}
+	}
+}
+
+// Consume only upstream frames from existing Responses admissions after
+// the downstream stops. The relay remains the sole reader of the channel.
+func (s *socketRelay) observeResponsesTail(upstream <-chan socketFrame, budget *socketReadBudget) {
+	if s.adapter != modelbinding.AdapterOpenaiResponses || len(s.pending)+len(s.active) == 0 || !s.permit() {
+		return
+	}
+	budget.begin(maxUsageTailBytes)
+	timer := time.NewTimer(usageTailGrace)
+	defer timer.Stop()
+	for remaining := maxUsageTailBytes; remaining > 0 && len(s.pending)+len(s.active) > 0; {
+		select {
+		case <-timer.C:
+			return
+		case <-s.ctx.Done():
+			return
+		case <-lifecycle.Forced(s.ctx):
+			return
+		case frame := <-upstream:
+			if frame.err != nil || len(frame.data) > remaining || !s.permit() {
+				return
+			}
+			remaining -= len(frame.data)
+			if frame.kind != websocket.TextMessage {
+				continue
+			}
+			payload := jsonObject(frame.data)
+			event, id := rawString(payload["type"]), responsesEventID(payload)
+			if !s.replayedResponsesTerminal(event, id) && s.observeResponse(event, id, payload, frame.data) != nil {
+				return
+			}
 		}
 	}
 }
@@ -598,11 +667,15 @@ func configureSocket(conn *websocket.Conn, maximum int64) {
 	conn.SetPongHandler(func(string) error { return extend() })
 }
 
-func readSocketFrames(ctx context.Context, conn *websocket.Conn) <-chan socketFrame {
+func readSocketFrames(ctx context.Context, conn *websocket.Conn, maximum int64, budget *socketReadBudget) <-chan socketFrame {
 	frames := make(chan socketFrame, 1)
 	go func() {
 		for {
-			kind, data, err := conn.ReadMessage()
+			kind, reader, err := conn.NextReader()
+			var data []byte
+			if err == nil {
+				data, err = readSocketPayload(reader, maximum, budget)
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -614,6 +687,87 @@ func readSocketFrames(ctx context.Context, conn *websocket.Conn) <-chan socketFr
 		}
 	}()
 	return frames
+}
+
+var errSocketReadBudget = errors.New("upstream WebSocket tail exceeded the usage observation limit")
+
+type socketReadBudget struct {
+	remaining atomic.Int64
+}
+
+func newSocketReadBudget() *socketReadBudget {
+	budget := &socketReadBudget{}
+	budget.remaining.Store(-1)
+	return budget
+}
+
+func (budget *socketReadBudget) begin(limit int64) {
+	budget.remaining.Store(limit)
+}
+
+func (budget *socketReadBudget) room(maximum int64, used int) int64 {
+	room := maximum - int64(used)
+	if budget == nil {
+		return room
+	}
+	if remaining := budget.remaining.Load(); remaining >= 0 {
+		room = min(room, remaining)
+	}
+	return room
+}
+
+func (budget *socketReadBudget) charge(n int) bool {
+	if budget == nil {
+		return true
+	}
+	for {
+		remaining := budget.remaining.Load()
+		if remaining < 0 {
+			return true
+		}
+		if int64(n) > remaining {
+			budget.remaining.Store(0)
+			return false
+		}
+		if budget.remaining.CompareAndSwap(remaining, remaining-int64(n)) {
+			return true
+		}
+	}
+}
+
+func readSocketPayload(reader io.Reader, maximum int64, budget *socketReadBudget) ([]byte, error) {
+	var data []byte
+	buffer := make([]byte, 4<<10)
+	for {
+		room := budget.room(maximum, len(data))
+		if room <= 0 {
+			var probe [1]byte
+			n, err := reader.Read(probe[:])
+			if n == 0 && errors.Is(err, io.EOF) {
+				return data, nil
+			}
+			if n > 0 {
+				return data, errSocketReadBudget
+			}
+			if err != nil && !errors.Is(err, io.EOF) {
+				return data, err
+			}
+			return data, errSocketReadBudget
+		}
+		n, err := reader.Read(buffer[:min(len(buffer), int(room))])
+		if n > 0 {
+			data = append(data, buffer[:n]...)
+			if !budget.charge(n) {
+				return data, errSocketReadBudget
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return data, nil
+		}
+		if err != nil {
+			return data, err
+		}
+	}
 }
 
 func writeSocketMessage(conn *websocket.Conn, kind int, data []byte) error {

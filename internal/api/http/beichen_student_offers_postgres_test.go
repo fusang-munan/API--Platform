@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -12,12 +14,118 @@ import (
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/beichen"
 	"github.com/starprince1234/Nebula-api/internal/catalog"
+	"github.com/starprince1234/Nebula-api/internal/controlplane"
+	"github.com/starprince1234/Nebula-api/internal/domain"
 )
+
+func TestStudentModelApplicationRequiresAvailableModelPostgres(t *testing.T) {
+	f := newUsageHTTPFixture(t)
+	teacher, teacherToken := f.account(t, "teacher")
+	student, studentToken := f.account(t, "student")
+	org, project, model := uuid.New(), uuid.New(), uuid.New()
+	f.exec(t, `INSERT INTO organizations(id,name,created_at,updated_at) VALUES($1,'Fixture',now(),now())`, org)
+	f.exec(t, `INSERT INTO projects(id,organization_id,name,created_at,updated_at)
+		VALUES($1,$2,'Fixture',now(),now())`, project, org)
+	f.exec(t, `INSERT INTO project_members(id,project_id,user_id,created_at)
+		VALUES(gen_random_uuid(),$1,$2,now())`, project, student)
+	mentor, _ := assignFixtureTurnMentor(t, f, org, project)
+	const name, adapter = "fixture-application-price", "openai_responses"
+	f.exec(t, `INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
+		VALUES($1,$2::text,$2::text,'active',1000,now(),now())`, model, name)
+	secret, err := f.manager.EncryptCredential("fixture-model-application")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedRoute := func(label, baseURL string) (uuid.UUID, uuid.UUID) {
+		t.Helper()
+		provider, key := uuid.New(), uuid.New()
+		f.exec(t, `INSERT INTO providers(id,name,base_url,created_at,updated_at)
+			VALUES($1,$2,$3,now(),now())`, provider, label, baseURL)
+		f.exec(t, `INSERT INTO provider_credentials(id,provider_id,label,credential_ciphertext,created_at,updated_at)
+			VALUES($1,$2,'Fixture',$3,now()-interval '1 minute',now()-interval '1 minute')`, key, provider, secret)
+		f.exec(t, `INSERT INTO provider_model_catalog(id,provider_id,credential_id,model_id,catalog_source,last_seen_at,synced_at,created_at,updated_at)
+			VALUES(gen_random_uuid(),$1,$2,$3,'key',now(),now(),now(),now())`, provider, key, name)
+		f.exec(t, `INSERT INTO model_bindings(id,model_id,provider_id,credential_id,upstream_model_name,adapter,created_at,updated_at)
+			VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,now(),now())`, model, provider, key, name, adapter)
+		f.exec(t, `INSERT INTO upstream_probes(provider_id,credential_id,model,protocol,status_code,duration_ms,checked_at,last_passed_at)
+			VALUES($1,$2,$3,$4,200,1,now(),now())`, provider, key, name, adapter)
+		return provider, key
+	}
+	price := func(key uuid.UUID) {
+		t.Helper()
+		f.exec(t, `INSERT INTO beichen_price_versions(credential_id,model,track,basis,source,actor_id,input_rate,output_rate)
+			VALUES($1,$2,'school','manual','teacher',$3,1000000,2000000)`, key, name, teacher)
+	}
+	provider, key := seedRoute("Primary fixture", "https://api.beichenapi.com")
+	const directory = "/api/v1/student/model-catalog"
+	const applications = "/api/v1/student/model-applications"
+	body := fmt.Sprintf(`{"project_id":%q,"mentor_id":%q,"school_model_id":%q}`, project, mentor, model)
+	submit := func() *httptest.ResponseRecorder {
+		return writeProviderRoutingHTTP(f, studentToken, http.MethodPost, applications, body)
+	}
+	reject := func(reason string) {
+		t.Helper()
+		page := readUsageHTTPData[controlplane.StudentCatalogPage](t, f.get(directory, studentToken))
+		if page.Total != 0 {
+			t.Fatalf("unavailable model appeared in the directory: %+v", page)
+		}
+		response := submit()
+		var envelope struct {
+			Error struct {
+				Code    string            `json:"code"`
+				Details map[string]string `json:"details"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil || response.Code != http.StatusConflict ||
+			envelope.Error.Code != domain.CodeModelNotReady || envelope.Error.Details["reason_code"] != reason {
+			t.Fatalf("want HTTP 409 MODEL_NOT_READY/%s, got %d: %s (%v)", reason, response.Code, response.Body, err)
+		}
+		var requests, audits int
+		err := f.db.QueryRowContext(f.ctx, `SELECT
+			(SELECT count(*) FROM student_model_applications WHERE student_id=$1 AND model_id=$2),
+			(SELECT count(*) FROM project_access_audits WHERE student_id=$1 AND model_id=$2)`, student, model).
+			Scan(&requests, &audits)
+		if err != nil || requests != 0 || audits != 0 {
+			t.Fatalf("unavailable submission changed data: requests=%d audits=%d (%v)", requests, audits, err)
+		}
+	}
+	reject("quote_unavailable")
+	candidates := readUsageHTTPData[controlplane.ModelCatalogPage](t, f.get(
+		"/api/v1/teacher/provider-catalog-candidates?provider_id="+provider.String()+"&q="+name, teacherToken))
+	if len(candidates.Items) != 1 || candidates.Items[0].ModelID != name {
+		t.Fatalf("unpriced Key scan should stay queryable: %+v", candidates)
+	}
+	price(key)
+	f.exec(t, `UPDATE provider_model_catalog SET catalog_source='website' WHERE credential_id=$1`, key)
+	reject("route_unavailable")
+	f.exec(t, `UPDATE provider_model_catalog SET catalog_source='key' WHERE credential_id=$1`, key)
+	f.exec(t, `UPDATE provider_credentials SET status='inactive' WHERE id=$1`, key)
+	reject("route_unavailable")
+	f.exec(t, `UPDATE provider_credentials SET status='active' WHERE id=$1`, key)
+	// A route with a verified prior pass can remain eligible during the grace period.
+	f.exec(t, `UPDATE upstream_probes SET status_code=404,error_code='http_error',last_passed_at=NULL WHERE credential_id=$1`, key)
+	reject("route_unavailable")
+
+	_, backup := seedRoute("Backup fixture", "https://api.beichenapi.com/v1")
+	price(backup)
+	page := readUsageHTTPData[controlplane.StudentCatalogPage](t, f.get(directory, studentToken))
+	if page.Total != 1 || len(page.Items) != 1 || page.Items[0].RawEntry["addable"] != true {
+		t.Fatalf("healthy backup should restore the directory entry: %+v", page)
+	}
+	response := submit()
+	var result struct {
+		Data controlplane.ModelApplicationView `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || response.Code != http.StatusCreated ||
+		result.Data.Status != "pending_mentor" || result.Data.SchoolModelID != model || result.Data.Mentor.ID != mentor {
+		t.Fatalf("healthy backup should allow submission, got %d: %s (%v)", response.Code, response.Body, err)
+	}
+}
 
 func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 	f := newUsageHTTPFixture(t)
 	teacher, teacherToken := f.account(t, "teacher")
-	_, studentToken := f.account(t, "student")
+	student, studentToken := f.account(t, "student")
 	const name = "fixture-shared-price"
 	const responses, anthropic = "openai_responses", "anthropic"
 	first, second := uuid.New(), uuid.New()
@@ -28,6 +136,16 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 		($2,'Backup key','https://api.beichenapi.com/v1',now(),now())`, first, second)
 	f.exec(t, `INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,is_common,created_at,updated_at)
 		VALUES ($1,$2::text,$2::text,'active',1000,true,now(),now())`, model, name)
+	org, project, studentKey := uuid.New(), uuid.New(), uuid.New()
+	f.exec(t, `INSERT INTO organizations(id,name,created_at,updated_at) VALUES ($1,'Fixture',now(),now())`, org)
+	f.exec(t, `INSERT INTO projects(id,organization_id,name,created_at,updated_at)
+		VALUES ($1,$2,'Fixture',now(),now())`, project, org)
+	f.exec(t, `INSERT INTO project_members(id,project_id,user_id,created_at)
+		VALUES (gen_random_uuid(),$1,$2,now())`, project, student)
+	f.exec(t, `INSERT INTO api_keys(id,project_id,owner_user_id,name,status,key_hash,key_prefix,claimed_at,created_at,updated_at)
+		VALUES ($1,$2,$3,'Fixture','active',digest($1::uuid::text,'sha256'),'fixture',now(),now(),now())`, studentKey, project, student)
+	f.exec(t, `INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at)
+		VALUES(gen_random_uuid(),$1,$2,$3,now())`, student, project, model)
 	seedCredential := func(provider, key uuid.UUID, secret string) {
 		t.Helper()
 		ciphertext, err := f.manager.EncryptCredential(secret)
@@ -75,7 +193,8 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 	type catalogPage struct {
 		Items     []catalogItem `json:"items"`
 		Directory *struct {
-			Models []catalogItem `json:"models"`
+			Models            []catalogItem `json:"models"`
+			UnavailableGrants []catalogItem `json:"unavailable_grants"`
 		} `json:"directory"`
 	}
 	compare := func(wantStatus string, wantProtocols ...string) (catalog.StudentOffers, []catalog.StudentRouteDiagnostic) {
@@ -83,21 +202,36 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 		f.trace.take()
 		student := readUsageHTTPData[struct {
 			CommonModels []struct {
-				ModelID string          `json:"model_id"`
-				Offers  json.RawMessage `json:"student_offers"`
+				ModelID         string                   `json:"model_id"`
+				Offers          json.RawMessage          `json:"student_offers"`
+				AllowedProjects []struct{ ID uuid.UUID } `json:"allowed_projects"`
 			} `json:"common_models"`
+			UnavailableGrants []struct {
+				ModelID         string                   `json:"model_id"`
+				Offers          json.RawMessage          `json:"student_offers"`
+				AllowedProjects []struct{ ID uuid.UUID } `json:"allowed_projects"`
+			} `json:"unavailable_grants"`
 		}](t, f.get(studentPath, studentToken))
 		browse := readUsageHTTPData[catalogPage](t, f.get(catalogPath, studentToken))
 		search := readUsageHTTPData[catalogPage](t, f.get(catalogPath+"&q="+name, studentToken))
 		view := readUsageHTTPData[beichen.Overview](t, f.get(teacherPath, teacherToken))
+		listed := readUsageHTTPData[[]controlplane.ModelView](t, f.get("/api/v1/teacher/models", teacherToken))
+		keys := readUsageHTTPData[[]controlplane.APIKeyView](t, f.get("/api/v1/student/api-keys", studentToken))
 		for _, query := range f.trace.take() {
 			lower := strings.ToLower(query)
 			if strings.Contains(lower, "insert into") || strings.Contains(lower, "update ") || strings.Contains(lower, "delete from") {
 				t.Fatalf("quote GET executed a mutation: %s", query)
 			}
 		}
-		if len(student.CommonModels) != 1 || student.CommonModels[0].ModelID != name {
-			t.Fatalf("fixture model missing from student response: %+v", student)
+		isAvailable := wantStatus == "stable"
+		if isAvailable && (len(student.CommonModels) != 1 || student.CommonModels[0].ModelID != name ||
+			len(student.CommonModels[0].AllowedProjects) != 1 || student.CommonModels[0].AllowedProjects[0].ID != project) {
+			t.Fatalf("available fixture model missing from student response: %+v", student)
+		}
+		if !isAvailable && (len(student.CommonModels) != 0 || len(student.UnavailableGrants) != 1 ||
+			student.UnavailableGrants[0].ModelID != name || len(student.UnavailableGrants[0].AllowedProjects) != 1 ||
+			student.UnavailableGrants[0].AllowedProjects[0].ID != project) {
+			t.Fatalf("unavailable grant must be returned separately: %+v", student)
 		}
 		privateFields := []string{keyA.String(), keyB.String(), keyC.String(), keyD.String(),
 			"credential_id", "credential_revision", "binding_id", "group_id", "dispatch_eligible", "probe_checked_at",
@@ -108,12 +242,6 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 					t.Fatalf("student offer contains a private field or value %q: %s", private, raw)
 				}
 			}
-		}
-		raw := student.CommonModels[0].Offers
-		checkPublic(raw)
-		var studentOffers catalog.StudentOffers
-		if err := json.Unmarshal(raw, &studentOffers); err != nil {
-			t.Fatalf("student offer missing or invalid: %v, %s", err, raw)
 		}
 		var teacherRow *beichen.CatalogModel
 		for i := range view.ModelCatalog {
@@ -126,6 +254,17 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 			t.Fatalf("teacher has no row for the published model: %+v", view.ModelCatalog)
 		}
 		teacherOffers := teacherRow.StudentOffers
+		raw := json.RawMessage(nil)
+		if isAvailable {
+			raw = student.CommonModels[0].Offers
+		} else {
+			raw = student.UnavailableGrants[0].Offers
+		}
+		checkPublic(raw)
+		var studentOffers catalog.StudentOffers
+		if err := json.Unmarshal(raw, &studentOffers); err != nil {
+			t.Fatalf("student offer missing or invalid: %v, %s", err, raw)
+		}
 		if studentOffers.Status != wantStatus || len(studentOffers.Quotes) != len(wantProtocols) ||
 			studentOffers.Scope != "school_reference" || studentOffers.ModelID != name {
 			t.Fatalf("unexpected student offers: %+v", studentOffers)
@@ -148,6 +287,23 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 		}
 		if browse.Directory == nil || search.Directory != nil {
 			t.Fatalf("unexpected full directory coverage: browse=%+v search=%+v", browse, search)
+		}
+		if len(keys) != 1 || (isAvailable && (len(keys[0].Models) != 1 || len(keys[0].UnavailableModels) != 0)) ||
+			(!isAvailable && (len(keys[0].Models) != 0 || len(keys[0].UnavailableModels) != 1 ||
+				keys[0].UnavailableModels[0].Addable == nil || *keys[0].UnavailableModels[0].Addable)) {
+			t.Fatalf("Key must split current and unavailable authorized models: %+v", keys)
+		}
+		if !isAvailable {
+			if len(listed) != 0 || len(browse.Items) != 0 || len(browse.Directory.Models) != 0 || len(search.Items) != 0 ||
+				len(browse.Directory.UnavailableGrants) != 1 || string(browse.Directory.UnavailableGrants[0].Raw["addable"]) != "false" {
+				t.Fatalf("unpriced model must be hidden with its existing grant readable: teacher=%+v browse=%+v search=%+v", listed, browse, search)
+			}
+			return studentOffers, teacherRow.StudentOfferRoutes
+		}
+		if len(listed) != 1 || listed[0].SchoolModelID != model || listed[0].Addable == nil || !*listed[0].Addable ||
+			listed[0].StudentOffers == nil || listed[0].StudentOffers.Quotes[0].Version != unchanged.Quotes[0].Version ||
+			listed[0].QuoteProviderID == "" {
+			t.Fatalf("teacher list diverged from student pricing: %+v", listed)
 		}
 		for _, items := range [][]catalogItem{browse.Items, browse.Directory.Models, search.Items} {
 			if len(items) != 1 || items[0].ModelID != name {
@@ -181,8 +337,16 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 		!slices.Contains(routes[1].Reasons, "probe_degraded") {
 		t.Fatalf("a passing unpriced line and a degraded priced line must stay separate: %+v", routes)
 	}
+	f.exec(t, `UPDATE provider_model_catalog SET catalog_source='website' WHERE credential_id=$1`, keyB)
+	probe(second, keyB, responses, 200)
+	compare("temporarily_unavailable")
+	f.exec(t, `UPDATE provider_model_catalog SET catalog_source='key' WHERE credential_id=$1`, keyB)
 	probe(second, keyB, responses, 200)
 	offers, routes := compare("stable", responses)
+	listed := readUsageHTTPData[[]controlplane.ModelView](t, f.get("/api/v1/teacher/models", teacherToken))
+	if len(listed) != 1 || listed[0].QuoteProviderID != second.String() {
+		t.Fatalf("qualified backup quote must identify its actual provider: %+v", listed)
+	}
 	zero := offers.Quotes[0]
 	if zero.Source != "manual" || zero.RouteRef != routes[1].RouteRef ||
 		zero.Bands[0].Rates.Input == nil || *zero.Bands[0].Rates.Input != "0" ||
@@ -219,19 +383,19 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 	if afterGroup.RouteRef == beforeGroup.RouteRef || afterGroup.Version == beforeGroup.Version {
 		t.Fatal("the same Key inherited the previous group's offer identity")
 	}
-	f.exec(t, `UPDATE upstream_probes SET checked_at=now()-interval '6 hours'
+	f.exec(t, `UPDATE upstream_probes SET checked_at=now()-interval '6 hours',last_passed_at=now()-interval '6 hours'
 		WHERE credential_id=$1 AND protocol='anthropic'`, keyC)
-	offers, routes = compare("stable", responses)
+	offers, routes = compare("stable", responses, anthropic)
 	if !slices.ContainsFunc(routes, func(route catalog.StudentRouteDiagnostic) bool {
-		return route.Protocol == anthropic && route.DispatchEligible && route.ProbeState == "stale" && !route.Stable
+		return route.Protocol == anthropic && route.DispatchEligible && route.ProbeState == "passed" && route.Stable
 	}) {
-		t.Fatalf("old passing probes must remain diagnostic only: %+v", routes)
+		t.Fatalf("elapsed time without observed failures must preserve a verified offer: %+v", routes)
 	}
 	manual(keyD, 3_000_001)
 	probe(second, keyD, responses, 200)
 	f.exec(t, `UPDATE model_bindings SET credential_id=$2,updated_at=clock_timestamp()
 		WHERE model_id=$1 AND provider_id=$3`, model, keyD, second)
-	offers, _ = compare("stable", responses)
+	offers, _ = compare("stable", responses, anthropic)
 	rebound := offers.Quotes[0]
 	if rebound.Version == afterGroup.Version || rebound.RouteRef == afterGroup.RouteRef ||
 		rebound.Bands[0].Rates.Input == nil || *rebound.Bands[0].Rates.Input != "3.000001" {
@@ -239,5 +403,17 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 	}
 	if response := f.get(teacherPath, studentToken); response.Code != http.StatusForbidden {
 		t.Fatalf("student retrieved teacher route diagnostics: HTTP %d", response.Code)
+	}
+	f.exec(t, `UPDATE provider_credentials SET status='inactive' WHERE id=ANY($1::uuid[])`, []uuid.UUID{keyA, keyB, keyC, keyD})
+	plaza := readUsageHTTPData[struct {
+		CommonModels      []controlplane.ModelView `json:"common_models"`
+		LibraryModels     []controlplane.ModelView `json:"library_models"`
+		UnavailableGrants []controlplane.ModelView `json:"unavailable_grants"`
+	}](t, f.get(studentPath, studentToken))
+	if len(plaza.CommonModels) != 0 || len(plaza.LibraryModels) != 0 || len(plaza.UnavailableGrants) != 1 ||
+		plaza.UnavailableGrants[0].ModelID != name || plaza.UnavailableGrants[0].AllowedProjects == nil ||
+		len(*plaza.UnavailableGrants[0].AllowedProjects) != 1 ||
+		(*plaza.UnavailableGrants[0].AllowedProjects)[0].ID != project {
+		t.Fatalf("stopped suppliers erased an active grant: %+v", plaza)
 	}
 }

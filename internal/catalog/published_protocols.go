@@ -16,7 +16,7 @@ import (
 )
 
 const probeEvidenceSQL = `jsonb_build_object('checked_at',r.checked_at,
- 'last_passed_at',CASE WHEN ` + beichenCurrentLastPassSQL + ` THEN r.last_passed_at END,
+ 'last_passed_at',` + BeichenVerifiedLastPassSQL + `,
  'status_code',r.status_code,'error_code',r.error_code)`
 
 const publishedBeichenProviderSQL = `lower(btrim(p.base_url)) IN
@@ -63,6 +63,7 @@ type bindingRouteEvidence struct {
 	CatalogBlocked bool            `json:"catalog_blocked"`
 	ProbeBlocked   bool            `json:"probe_blocked"`
 	Probe          *ProbeEvidence  `json:"probe"`
+	LatestProbe    *ProbeEvidence  `json:"-"`
 	FixedPrice     bool            `json:"fixed_price"`
 	PriceTerms     json.RawMessage `json:"price_terms"`
 
@@ -73,6 +74,8 @@ type bindingRouteEvidence struct {
 type ModelRoute struct {
 	ModelID      uuid.UUID
 	CredentialID uuid.UUID
+	ProviderID   uuid.UUID
+	RouteRef     string
 	PriceModel   string
 	credential   string
 	option       ProtocolCapability
@@ -95,6 +98,7 @@ func (e bindingRouteEvidence) access(modelID uuid.UUID, adapter, credential stri
 	option := protocolCapability(adapter, e.UpstreamModel, credential != "", e.Probe)
 	option.catalogPending = e.CatalogPending
 	option.websiteOnly = e.WebsiteOnly
+	option.beichen = e.Beichen
 	option.credentialID = e.CredentialID
 	switch {
 	case e.GroupBlocked:
@@ -119,13 +123,18 @@ func (e bindingRouteEvidence) access(modelID uuid.UUID, adapter, credential stri
 	if e.Beichen {
 		priceModel = e.UpstreamModel
 	}
-	return ModelRoute{modelID, e.CredentialID, priceModel, credential, option}
+	return ModelRoute{ModelID: modelID, CredentialID: e.CredentialID, PriceModel: priceModel,
+		credential: credential, option: option}
 }
 
 // LoadModelRoutes reads the same evidence for the student catalog, grant
 // transaction, teacher guard and actual gateway dispatch.
 func LoadModelRoutes(ctx context.Context, client *ent.Client, modelIDs []uuid.UUID, manager *security.Manager) (map[uuid.UUID]ModelRoute, error) {
 	return loadModelRoutes(ctx, client, modelIDs, manager, false)
+}
+
+func LoadModelRoutesWithStudentOffers(ctx context.Context, client *ent.Client, modelIDs []uuid.UUID, manager *security.Manager) (map[uuid.UUID]ModelRoute, error) {
+	return loadModelRoutes(ctx, client, modelIDs, manager, true)
 }
 
 func loadModelRoutes(ctx context.Context, client *ent.Client, modelIDs []uuid.UUID, manager *security.Manager, includeStudentPrice bool) (map[uuid.UUID]ModelRoute, error) {
@@ -136,12 +145,13 @@ func loadModelRoutes(ctx context.Context, client *ent.Client, modelIDs []uuid.UU
 	var rows []struct {
 		BindingID     uuid.UUID `sql:"id"`
 		ModelID       uuid.UUID `sql:"model_id"`
+		ProviderID    uuid.UUID `sql:"provider_id"`
 		Adapter       string
 		Priority      int
 		UpdatedAt     time.Time `sql:"updated_at"`
 		RouteEvidence []byte    `sql:"route_evidence"`
 	}
-	fields := []string{modelbinding.FieldID, modelbinding.FieldModelID, modelbinding.FieldAdapter}
+	fields := []string{modelbinding.FieldID, modelbinding.FieldModelID, modelbinding.FieldProviderID, modelbinding.FieldAdapter}
 	if includeStudentPrice {
 		fields = append(fields, modelbinding.FieldPriority, modelbinding.FieldUpdatedAt)
 	}
@@ -173,9 +183,13 @@ func loadModelRoutes(ctx context.Context, client *ent.Client, modelIDs []uuid.UU
 			return nil, err
 		}
 		qualified := route.access(row.ModelID, row.Adapter, route.readCredential(credentials, manager))
+		qualified.ProviderID = row.ProviderID
 		if route.StudentPrice != nil {
 			route.Ciphertext = nil
 			qualified.option.studentOffer = &studentOfferRoute{route, row.BindingID, row.Priority, row.UpdatedAt}
+			qualified.option.providerID = row.ProviderID
+			offer := route.studentOffer(qualified.option, row.BindingID, row.Priority, row.UpdatedAt)
+			qualified.RouteRef = offer.RouteRef
 		}
 		result[row.BindingID] = qualified
 	}

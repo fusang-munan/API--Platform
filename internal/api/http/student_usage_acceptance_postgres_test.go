@@ -376,6 +376,7 @@ func TestStudentCatalogBatchHTTPPostgres(t *testing.T) {
 	unverified := directory.Directory.Models[0]
 	if unverified.WithGrant != "unverified" || unverified.WithoutGrant != "addable" || !unverified.Addable ||
 		unverified.RawEntry["availability_reason"] == "" || unverified.RawEntry["addable"] != true ||
+		unverified.RawEntry["credits_per_call"] != "1.00" ||
 		!reflect.DeepEqual(unverified.RawEntry["callable_protocols"], []any{"anthropic"}) {
 		t.Fatalf("unverified model is missing its explanation: %+v", unverified)
 	}

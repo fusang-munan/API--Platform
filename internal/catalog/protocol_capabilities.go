@@ -29,9 +29,12 @@ type ProtocolCapability struct {
 	Protocol                string         `json:"protocol"`
 	BindingReady            bool           `json:"binding_ready"`
 	ProbeState              string         `json:"probe_state"`
+	ProbeGrace              bool           `json:"probe_grace,omitempty"`
 	Probe                   *ProbeEvidence `json:"probe,omitempty"`
 	upstream                string
 	credentialID            uuid.UUID
+	providerID              uuid.UUID
+	beichen                 bool
 	catalogPending          bool
 	websiteOnly             bool
 	blockState, blockReason string

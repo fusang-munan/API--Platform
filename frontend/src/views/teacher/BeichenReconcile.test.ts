@@ -250,7 +250,12 @@ describe('北辰区间对账', () => {
     expect(tokens.text()).toContain('汇总 Token 也不能直接相减')
     expect(tokens.findAll('[data-kpi]')).toHaveLength(2)
     expect(view.get('[aria-label="对账结论"]').text()).toContain('金额差额 +0.4')
-    expect(view.find('details[open]').exists()).toBe(false)
+    expect(view.findAll('details[open] > summary').map(node => node.text())).toEqual([
+      '金额与 Token 明细', '模型与渠道明细',
+    ])
+    expect(view.get('details.model-reconciliation tbody').text()).toContain('同名模型')
+    expect(view.get('[aria-label="尚未关联到已验证扣款的北辰流水"]').element.closest('details')?.hasAttribute('open')).toBe(false)
+    expect(button(view, '近期逐笔对账').attributes('aria-expanded')).toBe('false')
   })
 
   it('切换当天和本月时重新请求并显示北京时间区间', async () => {
@@ -786,14 +791,18 @@ describe('自动结算状态', () => {
     const summaries = view.findAll('[aria-label="自动结算状态"]')
     expect(summaries).toHaveLength(1)
     expect(summaries[0].attributes('role')).toBe('status')
-    expect(summaries[0].text()).toContain(pending ? '待处理 3 笔' : '当前无待处理调用')
+    expect(summaries[0].text()).toContain(pending ? '校内待结算 3 笔' : '当前无校内待结算调用')
     expect(summaries[0].find('button').exists()).toBe(false)
     expect(view.get('.reconcile-header').findAll('button').map(node => node.text())).toEqual(['刷新对账'])
-    expect(view.find('details[open]').exists()).toBe(false)
+    expect(view.findAll('details[open] > summary').map(node => node.text())).toEqual(
+      pending ? ['金额与 Token 明细', '模型与渠道明细'] : ['金额与 Token 明细'],
+    )
+    expect(view.get('[aria-label="尚未关联到已验证扣款的北辰流水"]').element.closest('details')?.hasAttribute('open')).toBe(false)
+    expect(button(view, '近期逐笔对账').attributes('aria-expanded')).toBe('false')
     expect(view.find('details details').exists()).toBe(false)
     expect(view.get('[aria-label="对账结论"]').text()).toContain(pending ? '金额差额 +0.4' : '当前范围暂无对账记录')
     expect(view.text()).not.toMatch(/只读回放|查看下一批|确认扣款|立即处理缺终态|待核账请求/)
-    expect(view.findComponent(CompareBars).exists()).toBe(false)
+    expect(view.findComponent(CompareBars).exists()).toBe(Boolean(pending))
     expect(mocks.reconciliation).toHaveBeenCalledTimes(1)
   })
 
@@ -818,7 +827,7 @@ describe('自动结算状态', () => {
     await flushPromises()
     const recovered = view.get('[aria-label="自动结算状态"]')
     expect(recovered.attributes('role')).toBe('status')
-    expect(recovered.text()).toContain('当前无待处理调用')
+    expect(recovered.text()).toContain('当前无校内待结算调用')
     expect(recovered.text()).not.toMatch(/重试|到期未结/)
   })
 
@@ -833,4 +842,39 @@ describe('自动结算状态', () => {
     expect(status.attributes('role')).toBe('alert')
     expect(status.text()).toContain(message)
   })
+})
+
+it('类别筛选走服务端，归档总数、学校探活费用和状态读取故障可独立呈现', async () => {
+  const row = { ...unmatchedRow(1), category: 'conflict', reason_codes: ['duplicate_archive_rows'], actual_cost: '0' }
+  const initial = {
+    ...response(), unmatched_total: 1534, unmatched_upstream: [row],
+    unmatched_category_counts: { conflict: 1, missing_evidence: 1533 },
+    pending_settlement: workerStatus('paused'),
+    school_probe_expenses: { rows: 2, known_actual_cost: '0.019', unknown_cost_rows: 1 },
+  }
+  const filtered = {
+    ...initial, unmatched_category: 'conflict', unmatched_filtered_total: 1,
+    pending_settlement: { ...workerStatus(), state: 'unavailable' },
+  }
+  mocks.reconciliation.mockResolvedValueOnce(initial)
+  const fetchFilter = vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: filtered })))
+  vi.stubGlobal('fetch', fetchFilter)
+  const view = mountView()
+  await flushPromises()
+
+  expect(view.get('[aria-label="自动结算状态"]').text()).toContain('当前无校内待结算调用')
+  expect(view.get('[aria-label="北辰流水待对账"]').text()).toContain('1,534 笔')
+  expect(view.get('[aria-label="学校探活费用"]').text()).toContain('已知实扣 0.019 余额单位')
+  expect(view.get('[aria-label="学校探活费用"]').text()).toContain('实扣未知 1 笔')
+  const unmatched = view.get('[aria-label="尚未关联到已验证扣款的北辰流水"]')
+  expect(unmatched.get('option[value="conflict"]').text()).toContain('冲突（1 笔）')
+  await unmatched.get('select').setValue('conflict')
+  await flushPromises()
+  expect(fetchFilter.mock.calls[0][0]).toContain('unmatched_category=conflict')
+  expect(unmatched.get('caption').text()).toContain('已归档未关联 1 笔')
+  expect(unmatched.get('tbody').text()).toContain('时间窗内存在多条同号流水')
+  expect(unmatched.get('tbody').text()).toContain('0 余额单位')
+  expect(view.get('[aria-label="自动结算状态"]').text()).toContain('自动收口状态暂不可读')
+  expect(view.get('[aria-label="自动结算状态"]').text()).not.toContain('当前无校内待结算调用')
+  expect(view.get('[aria-label="北辰流水待对账"]').text()).toContain('1,534 笔')
 })

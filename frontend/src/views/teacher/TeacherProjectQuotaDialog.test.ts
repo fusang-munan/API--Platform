@@ -125,11 +125,11 @@ describe('学生额度弹窗', () => {
       .toEqual(['项目月额度', '已分配', '可再分配', '本月已消耗', '在途与待核'])
     const table = scroll.get('.quota-layout > .quota-members > table.quota-table')
     expect(table.findAll('thead th[scope="col"]').map(cell => cell.text()))
-      .toEqual(['成员', '已分配', '已用', '在途与待核', '剩余', '教师上限'])
+      .toEqual(['成员', '已分配', '已用', '在途与待核', '剩余', '导师上限'])
     const row = memberRow(wrapper)
     expect(row.get('th[scope="row"]').text()).toContain('学生甲')
     expect(row.findAll('.quota-cell-label').map(label => label.text()))
-      .toEqual(['已分配', '已用', '在途与待核', '剩余', '教师上限'])
+      .toEqual(['已分配', '已用', '在途与待核', '剩余', '导师上限'])
     expect(row.get('.quota-entry > .quota-row-form').find('input[inputmode="decimal"]').exists()).toBe(true)
     expect(wrapper.get('.quota-dialog > .quota-footer').find('.quota-save-batch').exists()).toBe(false)
     expect(scroll.find('.quota-footer').exists()).toBe(false)
@@ -235,7 +235,7 @@ describe('学生额度弹窗', () => {
     expect(row.find('.quota-top-up').exists()).toBe(false)
   })
 
-  it('有有效导师时提升教师上限而保留实际分配，即使项目当前没有可再分配额度', async () => {
+  it('有有效导师时提升导师上限而保留实际分配，即使项目当前没有可再分配额度', async () => {
     snapshot.available = '0'
     snapshot.members[0].teacher_quota_ceiling = '100.000'
     vi.mocked(teacherAPI.updateMemberQuota).mockImplementationOnce(async (_projectID, id, body) => {
@@ -253,7 +253,7 @@ describe('学生额度弹窗', () => {
     expect(row.text()).toContain('当前 200')
   })
 
-  it('降低上限会显式预览收紧，同时把旧教师上限写入并发校验', async () => {
+  it('降低上限会显式预览收紧，同时把旧导师上限写入并发校验', async () => {
     snapshot.members[0].teacher_quota_ceiling = '160'
     const row = memberRow(await render({ project: mentoredProject }))
     await row.get('input').setValue('90')

@@ -11,6 +11,7 @@ type ProjectAccessAuditView struct {
 	ID               uuid.UUID     `json:"id"`
 	StudentID        uuid.UUID     `json:"student_id"`
 	ActorID          uuid.NullUUID `json:"actor_user_id"`
+	ActorRole        *string       `json:"actor_role,omitempty"`
 	SchoolModelID    uuid.NullUUID `json:"school_model_id"`
 	SubjectType      string        `json:"subject_type"`
 	SubjectID        uuid.NullUUID `json:"subject_id"`
@@ -25,7 +26,7 @@ type ProjectAccessAuditView struct {
 
 func (s *Service) ProjectAccessAudits(ctx context.Context, projectID, before uuid.UUID, limit int) (_ []ProjectAccessAuditView, err error) {
 	defer func() { err = accessOperationError(err) }()
-	rows, err := s.sqlDB.QueryContext(ctx, `SELECT id,student_id,actor_user_id,model_id,
+	rows, err := s.sqlDB.QueryContext(ctx, `SELECT id,student_id,actor_user_id,actor_role,model_id,
 		subject_type,subject_id,action,from_status,to_status,previous_mentor_id,mentor_id,reason,created_at
 		FROM project_access_audits WHERE project_id=$1 AND ($2::uuid IS NULL OR id<$2)
 		ORDER BY id DESC LIMIT $3`, projectID, optionalID(before), limit)
@@ -36,7 +37,7 @@ func (s *Service) ProjectAccessAudits(ctx context.Context, projectID, before uui
 	result := []ProjectAccessAuditView{}
 	for rows.Next() {
 		var row ProjectAccessAuditView
-		if err := rows.Scan(&row.ID, &row.StudentID, &row.ActorID, &row.SchoolModelID, &row.SubjectType, &row.SubjectID,
+		if err := rows.Scan(&row.ID, &row.StudentID, &row.ActorID, &row.ActorRole, &row.SchoolModelID, &row.SubjectType, &row.SubjectID,
 			&row.Action, &row.From, &row.To, &row.PreviousMentorID, &row.MentorID, &row.Reason, &row.CreatedAt); err != nil {
 			return nil, err
 		}

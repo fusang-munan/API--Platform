@@ -328,10 +328,15 @@ func TestOrdinaryCatalogResetKeepsModelHistoryHTTPPostgres(t *testing.T) {
 	expectModelHTTP(t, writeProviderRoutingHTTP(f, gatewayKey, http.MethodPost, "/v1/responses", `{"model":"historical-model","input":"fixture"}`),
 		http.StatusServiceUnavailable, "model_unavailable")
 	models := readUsageHTTPData[[]controlplane.ModelView](t, f.get(teacherModelsPath, token))
-	if !slices.ContainsFunc(models, func(row controlplane.ModelView) bool {
-		return row.ModelID == "historical-model" && row.Status == "inactive"
+	if slices.ContainsFunc(models, func(row controlplane.ModelView) bool {
+		return row.ModelID == "historical-model"
 	}) {
-		t.Fatalf("teacher model list lost the retired configuration: %+v", models)
+		t.Fatalf("default teacher list included the retired model: %+v", models)
+	}
+	detail := readUsageHTTPData[teacherModelHTTPDetail](t, f.get(teacherModelsPath+"/detail?model_id=historical-model", token))
+	if detail.Model.SchoolModelID != model || detail.Model.Status != "inactive" ||
+		detail.Model.CreditMultiplier == nil || *detail.Model.CreditMultiplier != "1.25" {
+		t.Fatalf("retired configuration must remain readable by model ID: %+v", detail.Model)
 	}
 	teacherUsage := readUsageHTTPData[usage.ProjectUsage](t, f.get("/api/v1/teacher/projects/"+project.String()+"/usage", token))
 	studentUsage := readUsageHTTPData[usage.StudentUsage](t, f.get("/api/v1/student/usage", studentToken))

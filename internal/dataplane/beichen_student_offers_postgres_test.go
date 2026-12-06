@@ -53,7 +53,7 @@ func TestBeichenStudentOfferFollowsGatewayFailoverPostgres(t *testing.T) {
 	exec(`UPDATE upstream_probes SET status_code=503,error_code='http_error',checked_at=clock_timestamp() WHERE credential_id=$1`, f.credential)
 	offers, routes = readB2GatewayOffers(t, ctx, f)
 	if offers.Status != "stable" || len(offers.Quotes) != 1 ||
-		!routes[0].DispatchEligible || routes[0].Stable || !routes[1].Stable ||
+		!routes[0].DispatchEligible || !routes[0].ProbeGrace || routes[0].Stable || routes[1].ProbeGrace || !routes[1].Stable ||
 		offers.Quotes[0].RouteRef != routes[1].RouteRef || routes[1].CredentialID != backup.credential {
 		t.Fatalf("expected the independent healthy Responses backup: %+v routes=%+v", offers, routes)
 	}

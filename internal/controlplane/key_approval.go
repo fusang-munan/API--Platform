@@ -22,7 +22,7 @@ func (s *Service) ReviewKey(ctx context.Context, actorID, keyID uuid.UUID, appro
 		return err
 	}
 	if asTeacher && comment == "" {
-		return domain.NewError(domain.CodeValidation, "请填写教师兜底原因")
+		return domain.NewError(domain.CodeValidation, "请填写导师兜底原因")
 	}
 	ownerID, err := s.usage.ReviewKey(ctx, actorID, keyID, quota, comment, approve, asTeacher)
 	if err != nil {

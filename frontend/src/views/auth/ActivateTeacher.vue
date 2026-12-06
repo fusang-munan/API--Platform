@@ -39,7 +39,7 @@ async function submit() {
     if (auth.isAuthenticated) {
       await router.replace({ path: '/activate-teacher' })
     } else {
-      toast.success('教师账号已激活，请登录')
+      toast.success('导师账号已激活，请登录')
       await router.replace('/login')
     }
   } catch (cause) {
@@ -54,8 +54,8 @@ async function submit() {
   <AuthShell>
     <section class="auth-card panel">
       <RouterLink :to="auth.isAuthenticated ? '/' : '/login'">{{ auth.isAuthenticated ? '返回工作区' : '返回登录' }}</RouterLink>
-      <h1>激活教师账号</h1>
-      <p v-if="activated" role="status">教师账号已激活。退出当前账号后即可登录新账号。</p>
+      <h1>激活导师账号</h1>
+      <p v-if="activated" role="status">导师账号已激活。退出当前账号后即可登录新账号。</p>
       <p v-else-if="!token" role="alert">邀请链接不完整，请从邮件中重新打开。</p>
       <form v-else @submit.prevent="submit">
         <fieldset :disabled="pending">

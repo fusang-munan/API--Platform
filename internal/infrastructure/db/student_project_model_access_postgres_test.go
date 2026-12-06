@@ -105,3 +105,119 @@ func TestStudentProjectModelAccessMigrationPostgres(t *testing.T) {
 		t.Fatalf("legacy storage was writable: %v", err)
 	}
 }
+
+func TestModelApplicationDualIdentityMigrationPostgres(t *testing.T) {
+	ctx, db := openMigrationTestDB(t)
+	applyChecksummedMigrationTestBaseline(t, ctx, db, "0100_")
+	student, mentor, org, project, model, stepModel, past := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	seed := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed(`INSERT INTO users(id,name,email,password_hash,role,created_at,updated_at) VALUES
+		($1,'Student','dual-student@example.test','fixture','student',now(),now()),
+		($2,'Mentor','dual-mentor@example.test','fixture','student',now(),now())`, student, mentor)
+	seed(`INSERT INTO organizations(id,name,created_at,updated_at) VALUES($1,'Dual identity',now(),now())`, org)
+	seed(`INSERT INTO projects(id,organization_id,name,created_at,updated_at) VALUES($1,$2,'Review history',now(),now())`, project, org)
+	seed(`INSERT INTO models(id,model_id,display_name,status,credit_multiplier_milli,created_at,updated_at)
+		VALUES($1,'dual-model','Dual model','active',1000,now(),now()),
+		($2,'dual-step-model','Dual step model','active',1000,now(),now())`, model, stepModel)
+	seed(`INSERT INTO student_profiles(id,user_id,created_at,updated_at)
+		VALUES(gen_random_uuid(),$1,now(),now())`, student)
+	seed(`INSERT INTO mentor_profiles(id,user_id,created_at,updated_at)
+		VALUES(gen_random_uuid(),$1,now(),now())`, student)
+	seed(`INSERT INTO organization_members(id,organization_id,user_id,created_at)
+		VALUES(gen_random_uuid(),$1,$2,now())`, org, student)
+	seed(`INSERT INTO project_members(id,project_id,user_id,monthly_credit_quota_milli,created_at)
+		VALUES(gen_random_uuid(),$1,$2,0,now())`, project, student)
+	seed(`INSERT INTO project_mentor_assignments(project_id,user_id) VALUES($1,$2)`, project, student)
+	seed(`INSERT INTO student_model_applications(id,student_id,project_id,model_id,mentor_id,status,reviewed_by,reviewed_at,created_at,updated_at)
+		VALUES($1,$2,$3,$4,$5,'approved',$5,now(),now(),now())`, past, student, project, model, mentor)
+	seed(`INSERT INTO project_access_audits(project_id,student_id,subject_type,subject_id,action,actor_user_id)
+		VALUES($1,$2,'model_application',$3,'approved',$4)`, project, student, past, mentor)
+
+	for range 2 {
+		if err := Migrate(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var preserved bool
+	err := db.QueryRowContext(ctx, `SELECT app.reviewed_by=$2 AND app.status='approved' AND app.reviewed_role IS NULL AND audit.actor_role IS NULL
+		FROM student_model_applications app JOIN project_access_audits audit ON audit.subject_id=app.id
+		WHERE app.id=$1`, past, mentor).Scan(&preserved)
+	if err != nil || !preserved {
+		t.Fatalf("history lost original reviewer or gained an inferred role: %v (%v)", preserved, err)
+	}
+
+	pending := uuid.New()
+	seed(`INSERT INTO student_model_applications(id,student_id,project_id,model_id,mentor_id,status,created_at,updated_at)
+		VALUES($1,$2,$3,$4,$2,'pending_mentor',now(),now())`, pending, student, project, model)
+	const decide = `UPDATE student_model_applications SET status='approved',mentor_id=$2,reviewed_by=student_id,
+		reviewed_at=now(),reviewed_role=$3 WHERE id=$1`
+	for _, invalid := range []struct {
+		assignee uuid.UUID
+		role     any
+	}{{student, nil}, {student, "teacher"}, {mentor, "mentor"}} {
+		_, err := db.ExecContext(ctx, decide, pending, invalid.assignee, invalid.role)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.ConstraintName != "student_model_same_account_review" {
+			t.Fatalf("self review without the assigned mentor role must fail: %v", err)
+		}
+	}
+	expectScopeFailure := func(label string) {
+		t.Helper()
+		_, err := db.ExecContext(ctx, decide, pending, student, "mentor")
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.ConstraintName != "student_model_dual_identity_scope" {
+			t.Fatalf("%s must fail the dual-identity project scope: %v", label, err)
+		}
+		var status string
+		if err := db.QueryRowContext(ctx, `SELECT status FROM student_model_applications WHERE id=$1`, pending).Scan(&status); err != nil || status != "pending_mentor" {
+			t.Fatalf("%s changed the pending application: status=%q err=%v", label, status, err)
+		}
+	}
+	seed(`DELETE FROM project_members WHERE project_id=$1 AND user_id=$2`, project, student)
+	expectScopeFailure("missing student project membership")
+	seed(`INSERT INTO project_members(id,project_id,user_id,monthly_credit_quota_milli,created_at)
+		VALUES(gen_random_uuid(),$1,$2,0,now())`, project, student)
+	seed(`DELETE FROM project_mentor_assignments WHERE project_id=$1 AND user_id=$2`, project, student)
+	expectScopeFailure("missing project mentor assignment")
+	seed(`INSERT INTO project_mentor_assignments(project_id,user_id) VALUES($1,$2)`, project, student)
+	seed(decide, pending, student, "mentor")
+
+	stepped := uuid.New()
+	seed(`INSERT INTO student_model_applications(id,student_id,project_id,model_id,mentor_id,status,created_at,updated_at)
+		VALUES($1,$2,$3,$4,$2,'pending_mentor',now(),now())`, stepped, student, project, stepModel)
+	// Persist the reviewer identity first, then remove each qualification and
+	// attempt the terminal transition separately.
+	seed(`UPDATE student_model_applications
+		SET reviewed_by=student_id,reviewed_role='mentor' WHERE id=$1`, stepped)
+	const approveStep = `UPDATE student_model_applications
+		SET status='approved',reviewed_at=now() WHERE id=$1`
+	expectStepFailure := func(label string) {
+		t.Helper()
+		_, err := db.ExecContext(ctx, approveStep, stepped)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23514" || pgErr.ConstraintName != "student_model_dual_identity_scope" {
+			t.Fatalf("%s must fail the dual-identity terminal check: %v", label, err)
+		}
+		var status string
+		if err := db.QueryRowContext(ctx, `SELECT status FROM student_model_applications WHERE id=$1`, stepped).Scan(&status); err != nil || status != "pending_mentor" {
+			t.Fatalf("%s changed the pending application: status=%q err=%v", label, status, err)
+		}
+	}
+	seed(`DELETE FROM project_members WHERE project_id=$1 AND user_id=$2`, project, student)
+	expectStepFailure("stepwise update without student project membership")
+	seed(`INSERT INTO project_members(id,project_id,user_id,monthly_credit_quota_milli,created_at)
+		VALUES(gen_random_uuid(),$1,$2,0,now())`, project, student)
+	seed(`DELETE FROM project_mentor_assignments WHERE project_id=$1 AND user_id=$2`, project, student)
+	expectStepFailure("stepwise update without project mentor assignment")
+	seed(`INSERT INTO project_mentor_assignments(project_id,user_id) VALUES($1,$2)`, project, student)
+	seed(approveStep, stepped)
+	var steppedStatus string
+	if err := db.QueryRowContext(ctx, `SELECT status FROM student_model_applications WHERE id=$1`, stepped).Scan(&steppedStatus); err != nil || steppedStatus != "approved" {
+		t.Fatalf("restored qualifications did not allow the terminal approval: status=%q err=%v", steppedStatus, err)
+	}
+}
