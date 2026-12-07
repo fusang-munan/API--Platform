@@ -46,6 +46,8 @@ func accountRateRoundFailure(err error) error {
 	at := catalog.BeichenRetryAt(err)
 	code := int(status)
 	switch {
+	case code == http.StatusUnauthorized || code == http.StatusForbidden:
+		return err
 	case code == http.StatusPaymentRequired:
 		return accountRateRoundDeadline(err, fmt.Sprintf("官网账户倍率表读取失败：budget_exhausted（HTTP %d）", code), at)
 	case code == http.StatusTooManyRequests:
@@ -107,7 +109,7 @@ func (s *Service) fetchVerifiedKeyAccountRate(ctx context.Context, credential uu
 		return billingInfo{}, time.Time{}, accountRateUnverified("官网分组身份或默认倍率无法核对")
 	}
 	info, err := s.fetchKeyBillingInfo(ctx, key, identity.GroupID)
-	if errors.Is(err, errKeyGroupNotAllowed) {
+	if errors.Is(err, errKeyGroupNotAllowed) || keyBillingAuthFailure(err) {
 		return billingInfo{}, time.Time{}, err
 	}
 	if err != nil {

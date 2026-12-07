@@ -137,14 +137,14 @@ ORDER BY c.label, c.id`, provider)
 			return nil, err
 		}
 		switch {
-		case scanned:
-			key.State = "missing"
 		case failed:
 			key.State, key.Stale = "failed", true
+		case scanned:
+			key.State = "missing"
 		default:
 			key.State, key.Stale = "pending", previouslyScanned
 		}
-		key.complete = key.complete && scanned
+		key.complete = key.complete && scanned && !failed
 		if key.legacyAt != nil {
 			at := key.legacyAt.UTC()
 			key.legacyAt = &at

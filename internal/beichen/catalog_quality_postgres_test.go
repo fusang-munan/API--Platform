@@ -287,8 +287,13 @@ VALUES($1,'New-Name','school','manual','teacher',$2,1000000,2000000)`, first, ac
 	}
 	exec("UPDATE beichen_datasets SET last_error='fixture' WHERE credential_id=$1 AND kind='catalog'", second)
 	if plan, err := service.Rebind(ctx, provider, actor, true, ""); err != nil || len(plan.Changes) != 0 ||
+		len(plan.EvidenceVersions) != 2 {
+		t.Fatalf("临时失败时仍可使用同一 Key 上次成功的重绑证据：%+v (%v)", plan, err)
+	}
+	exec("UPDATE beichen_datasets SET last_success=clock_timestamp()-interval '72 hours' WHERE credential_id=$1 AND kind='catalog'", second)
+	if plan, err := service.Rebind(ctx, provider, actor, true, ""); err != nil || len(plan.Changes) != 0 ||
 		len(plan.EvidenceVersions) != 1 || plan.EvidenceVersions[0].CredentialID != first {
-		t.Fatalf("失败的 Key 应单独退出预览，仍核对正常 Key：%+v (%v)", plan, err)
+		t.Fatalf("宽限到期的 Key 应单独退出预览，仍核对正常 Key：%+v (%v)", plan, err)
 	}
 }
 

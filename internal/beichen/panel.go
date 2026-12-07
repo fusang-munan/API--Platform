@@ -84,6 +84,18 @@ var errPanelEmpty = errors.New("北辰渠道页没有当前 Key 的有效模型�
 var errPanelGroupUnverified = errors.New("无法核实北辰 Key 当前所属分组")
 var errPanelGroupNotFound = errors.New("北辰可用渠道未列出当前 Key 分组")
 var errPanelRulesConflict = errors.New("北辰面板与 Key 账单的分组倍率或高峰规则不一致")
+var errBillingCredentialUnreadable = errors.New("北辰凭据解密失败")
+
+func definitiveBillingFailure(err error) bool {
+	return panelAuthFailed(err) || keyBillingAuthFailure(err) ||
+		errors.Is(err, errKeyGroupNotAllowed) || errors.Is(err, errKeyGroupMissing) ||
+		errors.Is(err, errKeyMatch) || errors.Is(err, errPanelGroupUnverified) ||
+		errors.Is(err, errPanelGroupNotFound) || errors.Is(err, errPanelRulesConflict) ||
+		errors.Is(err, errAccountRateConflict) || errors.Is(err, errBillingCredentialUnreadable) ||
+		errors.Is(err, errWebsitePriceDisabled) || errors.Is(err, errPanelAccountMissing) ||
+		errors.Is(err, errEnvironmentPanelToken) || errors.Is(err, errPanelTokenExpired) ||
+		errors.Is(err, errLocalReauthenticate) || errors.Is(err, errWebSignIn)
+}
 
 func (s *Service) fetchChannelQuote(ctx context.Context, access priceAccess, key string, info billingInfo, entries []catalog.ProviderEntry) panelQuote {
 	group := billingPanelGroup(info)
@@ -634,16 +646,14 @@ func saveBillingObservation(ctx context.Context, tx *sql.Tx, credentialID uuid.U
 	if group != 0 {
 		info.GroupID = &group
 	}
-	if group == 0 && quote.err == nil {
+	if group == 0 && quote.err == nil && billingErr == nil {
 		var managed bool
 		err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM beichen_panel_snapshots WHERE credential_id = $1)`, credentialID).Scan(&managed)
 		if err != nil {
 			return err
 		}
 		if !managed {
-			if billingErr == nil {
-				return saveBilling(ctx, tx, credentialID, info)
-			}
+			return saveBilling(ctx, tx, credentialID, info)
 		}
 		quote.err = errors.New("北辰面板分组映射已移除")
 	}
@@ -651,22 +661,29 @@ func saveBillingObservation(ctx context.Context, tx *sql.Tx, credentialID uuid.U
 	if err != nil {
 		return err
 	}
+	quoteInvalid := definitiveBillingFailure(quote.err) ||
+		((quote.verifiedKeyModels || quote.websiteModels != nil) && errors.Is(quote.err, errPanelEmpty))
 	if billingErr != nil {
-		quote.err = billingErr
 		if err := markMultiplierStale(ctx, tx, credentialID, effectiveAt); err != nil {
 			return err
 		}
-	} else if err := saveMultiplier(ctx, tx, credentialID, info, effectiveAt); err != nil {
+		if definitiveBillingFailure(billingErr) || quoteInvalid {
+			if err := invalidateChangedPanelQuote(ctx, tx, credentialID, revision, effectiveAt, 0, false); err != nil {
+				return err
+			}
+		}
+		// Keep the latest snapshot for a temporary read failure. Its identity,
+		// effective boundary and grace deadline are checked when selecting it.
+		return recordDatasetError(ctx, tx, credentialID, "prices", billingErr.Error())
+	}
+	if err := saveMultiplier(ctx, tx, credentialID, info, effectiveAt); err != nil {
 		return err
 	}
 	if quote.err == nil && (effectiveAt.Before(info.ObservedAt) || !quote.expiresAt.After(effectiveAt)) {
 		quote.err = errors.New("北辰报价已过期或同步期间跨越高峰边界")
 	}
 	if quote.err != nil {
-		// A failed read retains the last quote only while this round can still
-		// verify its group and the complete multiplier rule.
-		if billingErr != nil || errors.Is(quote.err, errPanelGroupNotFound) || errors.Is(quote.err, errPanelRulesConflict) ||
-			((quote.verifiedKeyModels || quote.websiteModels != nil) && errors.Is(quote.err, errPanelEmpty)) {
+		if quoteInvalid {
 			group = 0
 		}
 		if err := invalidateChangedPanelQuote(ctx, tx, credentialID, revision, effectiveAt, group, true); err != nil {
@@ -726,7 +743,7 @@ FROM (
   SELECT group_id, expires_at, multiplier_version FROM beichen_panel_snapshots
   WHERE credential_id = $1 ORDER BY effective_at DESC LIMIT 1
 ) previous
-WHERE previous.expires_at > $2
+WHERE previous.expires_at IS NOT NULL
   AND ($4::bigint = 0 OR previous.group_id <> $4 OR ($5::boolean AND previous.multiplier_version <>
     (SELECT id FROM beichen_multiplier_versions WHERE credential_id = $1 AND effective_at <= $2
      ORDER BY effective_at DESC, id DESC LIMIT 1)))

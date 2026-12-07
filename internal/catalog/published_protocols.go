@@ -32,7 +32,8 @@ const publishedProtocolRouteSQL = `(
   'catalog_pending',COALESCE(NOT (` + BeichenGroupAllowsRouteSQL + `) OR
      NOT (` + BeichenKeyListsModelSQL + `),false),
   'website_only',e.credential_id IS NOT NULL AND k.catalog_source='website',
-  'catalog_blocked',COALESCE((k.catalog_source<>'website' AND k.last_seen_at<e.evidence_since) OR e.group_status='pending',false),
+  'catalog_blocked',COALESCE((k.catalog_source<>'website' AND k.last_seen_at<e.evidence_since) OR e.group_status='pending',false)
+     OR ` + beichenKeyOmittedModelSQL + `,
   'probe_blocked',COALESCE(` + BeichenProbeBlocksRouteSQL + `,false),
   'probe',CASE WHEN r.protocol IS NOT NULL THEN ` + probeEvidenceSQL + ` END,
   'fixed_price',COALESCE(` + BeichenFixedPriceSQL + `,false),'price_terms',` + BeichenRoutePriceTermsSQL + `%[5]s)

@@ -260,6 +260,8 @@ beichen_multiplier_version,beichen_state FROM gateway_calls WHERE id=$1`, call.C
 	if current.PeakRate == nil || *current.PeakRate != "0.8" {
 		t.Fatal("a peak rule change with the same effective multiplier must be saved")
 	}
+	exec(`UPDATE beichen_panel_snapshots SET expires_at=effective_at+interval '1 microsecond'
+WHERE credential_id=$1 AND multiplier_version=$2`, key, multiplierVersion(3))
 	websiteStatus = http.StatusServiceUnavailable
 	for range 3 {
 		if err := service.SyncCredential(ctx, provider, key); err == nil {
@@ -276,14 +278,34 @@ beichen_multiplier_version,beichen_state FROM gateway_calls WHERE id=$1`, call.C
 		stale.LastError == nil || stale.FailureCount != 3 || !stale.Alert {
 		t.Fatalf("stale should retain the last success and alert at three failures: %+v", stale)
 	}
-	multiplierVersion(3)
+	graceVersion := multiplierVersion(3)
+	graceCall, graceRoute := dispatch()
+	var dispatchGraceAt time.Time
+	if err := db.QueryRowContext(ctx, `SELECT (beichen_dispatch_quote->>'price_last_success_at')::timestamptz
+FROM gateway_calls WHERE id=$1 AND beichen_dispatch_quote->'price_grace'='true'::jsonb`, graceCall.CallID).
+		Scan(&dispatchGraceAt); err != nil || !dispatchGraceAt.Equal(*stale.LastSuccess) {
+		t.Fatalf("dispatch did not record the last successful quote: %v (%v)", dispatchGraceAt, err)
+	}
+	websiteStatus = http.StatusForbidden
+	if err := service.SyncCredential(ctx, provider, key); err == nil {
+		t.Fatal("explicit billing refusal must be reported")
+	}
+	var invalidated bool
+	if err := db.QueryRowContext(ctx, `SELECT expires_at IS NULL FROM beichen_panel_snapshots
+WHERE credential_id=$1 ORDER BY effective_at DESC LIMIT 1`, key).Scan(&invalidated); err != nil || !invalidated {
+		t.Fatalf("explicit refusal must invalidate even an expired snapshot: %t (%v)", invalidated, err)
+	}
+	websiteStatus = http.StatusServiceUnavailable
+	if err := service.SyncCredential(ctx, provider, key); err == nil {
+		t.Fatal("failed read must be reported after refusal")
+	}
 	unpriced, unpricedRoute := dispatch()
 	finalize(unpriced, unpricedRoute)
 	var state string
 	var debit sql.NullString
 	if err := db.QueryRowContext(ctx, `SELECT beichen_state,student_credits::text FROM gateway_calls WHERE id=$1`, unpriced.CallID).
 		Scan(&state, &debit); err != nil || state != "pending_review" || debit.Valid {
-		t.Fatalf("stale price used for a new call: %s %+v (%v)", state, debit, err)
+		t.Fatalf("a transient error restored the invalidated quote: %s %+v (%v)", state, debit, err)
 	}
 	websiteStatus = http.StatusOK
 	if err := service.SyncCredential(ctx, provider, key); err != nil {
@@ -296,6 +318,8 @@ beichen_multiplier_version,beichen_state FROM gateway_calls WHERE id=$1`, call.C
 	recoveredVersion := multiplierVersion(4)
 	recoveredCall, recoveredRoute := dispatch()
 	finalize(recoveredCall, recoveredRoute)
+	finalize(graceCall, graceRoute)
+	checkCharge(graceCall, graceVersion, "1.2", "1.32")
 	checkCharge(recoveredCall, recoveredVersion, "1.2", "1.32")
 	checkCharge(oldCall, oldVersion, "0.15", "0.165")
 	checkCharge(newCall, newVersion, "1.2", "1.32")
@@ -304,7 +328,13 @@ beichen_multiplier_version,beichen_state FROM gateway_calls WHERE id=$1`, call.C
 		Scan(&state); err != nil || state != "pending_review" {
 		t.Fatalf("recovery should not backdate pricing into the stale interval: %s (%v)", state, err)
 	}
-	t.Log("stale preserves 0.6 and last_success, alerts at 3 failures, and leaves new costs pending until billing recovers")
+	var settledGraceAt time.Time
+	if err := db.QueryRowContext(ctx, `SELECT (pricing_detail->>'price_last_success_at')::timestamptz
+FROM gateway_calls WHERE id=$1 AND pricing_detail->'price_grace'='true'::jsonb`, graceCall.CallID).
+		Scan(&settledGraceAt); err != nil || !settledGraceAt.Equal(dispatchGraceAt) {
+		t.Fatalf("grace settlement did not preserve evidence: %v (%v)", settledGraceAt, err)
+	}
+	t.Log("temporary failure retained the quote, explicit refusal invalidated it, and the captured quote settled at its original rate")
 
 	ratesStatus = http.StatusServiceUnavailable
 	beforeOutage := keyBillingReads

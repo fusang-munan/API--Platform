@@ -548,7 +548,7 @@ go test ./internal/dataplane ./internal/usage -run 'TestBeichenGemini' -count=1
 
 #### 教师概览与对账排查
 
-教师页若显示「目录待复核」，从「型号详情」核对实际绑定线路的 Key、分组、目录和探活。目录超过 30 分钟、最近扫描失败或早于已知的换组轮次时，原证据不计入覆盖。同步所选渠道后，报价和探活分别随各自证据恢复。官网清单待刷新取决于清单时效及校内已启用 Key 是否有匹配，官网仍启用的未匹配 Key 单列。
+教师页若显示「目录待复核」，从「型号详情」核对实际绑定线路的 Key、分组、目录和探活。正常目录超过 30 分钟需重新读取。最近扫描失败时，按同一 Key、同一分组及 72 小时宽限判断覆盖。早于换组的证据立即失效。同步所选渠道后，报价和探活分别随各自证据恢复。官网清单待刷新取决于清单时效及校内已启用 Key 是否有匹配，官网仍启用的未匹配 Key 单列。
 
 学生 Key 页、教师模型页和教师供应商概览同时读取失败时，记录页面请求编号并在后端日志中按编号定位。`SQLSTATE 22P02` 且原因为 `invalid input syntax for type json` 时，检查部署是否已应用 `0094_beichen_try_json.sql`。旧查询直接将共享的 `maintenance_state.last_error` 转成 JSON，PostgreSQL 可能在按名称筛选前解析待核结算的 `item_retry` 等状态文本。0094 提供安全解析，原有任务状态可照常保留。可在部署日志核对 0094，再重新打开三个页面。底层原因按请求编号在服务日志中查询。
 
@@ -643,7 +643,7 @@ Group 16 的渠道目录缺少正式价时，查看模型页是否标记「反�
 
 三路部署配置使用 `scripts/seal-beichen.ps1 -SkipGemini` 加密。如果提示缺少渠道，核对 CC1、GM1 和 G3 是否都已填入且 Key 各自唯一。运行 `go test ./internal/infrastructure/schoolseal ./cmd/seal-beichen -count=1` 核对三路密文往返、旧四路密文读取及证书校验。
 
-- 若 Key 的型号总数比上一份目录减少至少一半，检查 `catalog.last_error` 中的确认进度。第三次连续返回同一完整型号集合时接受这次变化。不同集合重新从第一次计数，读取失败会清除计数并保留上次目录。HTTP 429 和单次请求超时按剩余时限最多重试一次。超过 2 秒的 `Retry-After` 留待下一轮处理。
+- Key 完整清单成功返回且某型号缺席时，检查该型号是否已退出当前覆盖。缺席进度按型号保存在 `maintenance_state` 的 `beichen_catalog_shrink/<credential_id>`，同一 Key 修订下三次完整扫描都缺席后停用目录行。部分清单和读取失败保留已有次数，重新发现该型号时清除它的缺席进度。HTTP 429 和单次请求超时按剩余时限最多重试一次。超过 2 秒的 `Retry-After` 留待下一轮处理。
 - 同一页 Key 型号清单或同一官网分组数组里出现重复型号时，本轮证据视为有歧义：每个 Key 和全局状态都保持待核对，`beichen-crawl --compare-models` 以非零退出并给出 `complete=false`。不要把它当作重复项忽略，正常跨页分页和大小写不敏感匹配仍按原规则处理。
 - 若官网目录缺少平台或分组，检查 `website_directory.last_run.failures` 及 `website_directory.groups` 中的采集时间和 `retained`。缺席或缩水的平台各需要三个连续一致的完整型号及分组观察。报价错误仍记录在本轮失败项中，清单完整时可以累计确认。平台确认下线后从快照移除，其他待核验平台继续沿用。整页没有可读型号时保留快照并记录读取失败。`beichen-crawl --match-db` 可查询对照结果，确认轮数由持久化抓取推进。
 - 如果官网 Key 清单未更新，先用 `last_seen` 找最近一次完整成功，再查 `failed_page` 与 `last_error`。多页清单完整复读一次，两次结果一致才更新。如果翻页时一删一增导致结果不同，页面保留旧清单并提示待核验，等上游清单稳定后可再点「刷新官网 Key」。`match_issues` 用于区分遮罩或归属证据不足、同强度候选、多个校内渠道认领同一官网 Key。
@@ -739,7 +739,7 @@ go test -p 1 ./internal/beichen -run 'Test(Review|BeichenPanelAccount|CapturedWe
 
 首接时报绑定冲突时，检查该校内模型、北辰供应商和协议是否已有 `inactive` 绑定。运行 `go test -p 1 ./internal/beichen -run '^TestEnableModelRestoresInactiveProtocolSlotsPostgres$' -count=1`，核对两个协议均可用新 Key 恢复，并沿用原绑定 ID 和优先级。
 
-缺价时同时核对发布状态、`price_blocker` 和可用性。已发布且没有可用报价的型号显示 `unavailable`，未发布缺价显示 `not_published`。Claude 报价刷新失败时，检查当前 Key、分组和倍率版本，以及从成功观测起算的 20 分钟有效窗口。运行 `go test -p 1 ./internal/beichen -run '^TestOverview(StudentPriceDiagnostics|ClaudeQuoteRenewal)Postgres$' -count=1`，复查宽限、过期和学生价。基础单价每百万 Token 1 元时，乘渠道倍率 0.5 和学校系数 1.10 后为每百万 Token 55 积分。
+缺价时同时核对发布状态、`price_blocker` 和可用性。已发布且没有可用报价的型号显示 `unavailable`，未发布缺价显示 `not_published`。Claude 报价刷新失败时，先检查当前 Key、分组、倍率版本以及常规报价的 20 分钟有效期，再核对 `price_grace` 和上次成功时间。运行 `go test -p 1 ./internal/beichen -run '^TestOverview(StudentPriceDiagnostics|ClaudeQuoteRenewal)Postgres$' -count=1`，复查常规续期、过期和学生价。基础单价每百万 Token 1 元时，乘渠道倍率 0.5 和学校系数 1.10 后为每百万 Token 55 积分。
 
 发布状态和就绪绑定分开判断。已发布型号即使 `ready_count=0`，只要报价状态为 `missing` 或 `derived` 且没有手动价、可计算条件价或有价备用，也应显示 `availability=unavailable`，同时 `published=true`、`blockers[].code=price_missing`。手动价、条件价或有价备用均不应被判为不可用；未发布缺价仍为 `not_published`。运行 `go test -p 1 ./internal/beichen -run '^TestOverview(StudentPriceDiagnostics|ClaudeQuoteRenewal)Postgres$' -count=1` 复查概况，运行 `go test -p 1 ./internal/dataplane -run '^TestBeichenCapabilitiesAndGatewayPostgres$' -count=1` 复查能力接口。
 
@@ -918,6 +918,18 @@ go test -p 1 -count=1 ./internal/usage ./internal/beichen ./internal/api/http -r
 核对师生报价时，在本机隔离库运行 `go test -p 1 ./internal/catalog ./internal/api/http ./internal/dataplane -run '^TestBeichenStudent(Offer|Price)|^TestBeichenTeacherEnablesDiscoveredModelForStudent$' -count=1 -v`。从教师概览和学生列表、Key 或目录获取 `student_offers`，逐项对照协议、`route_ref`、`quote_version` 与档位。目录首次浏览和带查询的分页响应都验证同样报价。学生看不到教师的逐线路诊断字段。
 
 型号从默认列表消失时，先切「暂不可使用」或打开「诊断信息 → 型号线路与报价诊断」。在教师 `student_offer_routes[]` 的同一条绑定核对 Key 覆盖、分组和修订、派发资格、探活时间及缺价原因。仅官网型号可在「官网目录与差异」核对。短时探活异常时确认是否有独立合格的备用 Key。运行 `go test ./internal/controlplane -run 'Test(ModelListingUsesPublishedKeyCoverageAndCurrentPrice|TeacherModelListHidesPendingAndUnroutedModelsPostgres)' -count=1 -v` 验证。切换备用线路时，用假的上游请求比对实际派发、`gateway_calls.beichen_dispatch_quote` 及账本实扣。倍率用于复核对应的费率换算，结算使用派发快照及实际用量。
+
+#### 北辰目录和报价刷新失败
+
+同一渠道的型号在一次扫描或采价失败后批量消失时，先在教师概览的 `datasets` 核对该 Key 的 `catalog` 和 `billing` 上次成功时间与错误，再在 `bound_routes[]` 或 `student_offer_routes[]` 核对 `catalog_grace`、`price_grace` 及各自 `*_last_success_at`。旧版本会因为一个刷新错误收回整把 Key 的目录或报价资格。宽限中的线路仍需满足普通档报价和稳定探活要求。目录完整恢复后，未在清单中的型号会退出当前覆盖。报价宽限到上次成功、原快照生效各满 72 小时的最早时间截止，遇高峰切换还会提前结束。
+
+出现 401/403、`GROUP_NOT_ALLOWED` 或官网停用时，先恢复对应 Key 权限再重扫。换 Key、换组或倍率冲突时，核对新身份与新价并重新同步。有明确失效记录的旧报价需要重新核实。宽限调用的积分有疑问时，用请求编号核对 `beichen_dispatch_quote` 保存的费率、倍率和 `price_last_success_at`，再读 `pricing_detail.price_grace` 确认这笔扣分使用了该报价。
+
+将 `NEBULA_TEST_POSTGRES` 设为隔离的本机库，执行下列回归。用例覆盖目录故障 1、24、71 与 72 小时、成功扫描缺席、认证拒绝及停用、报价过期后继续使用、换 Key／分组／倍率、高峰截止、成功刷新和实际扣分。上游采价使用模拟响应。
+
+```powershell
+go test ./internal/api/http ./internal/beichen -run 'TestBeichen(CatalogRefreshGraceHTTP|PriceRefreshGraceHTTP|BillingGroupRefresh)Postgres$' -count=1 -v
+```
 
 直接提交模型申请返回 `409 MODEL_NOT_READY` 时，先根据 `error.details.reason_code` 核对线路或报价，再刷新模型广场。将 `NEBULA_TEST_POSTGRES` 指向 `127.0.0.1:55432` 上一次性的 `nebula_test` 库，运行 `go test ./internal/api/http -run '^TestStudentModelApplicationRequiresAvailableModelPostgres$' -count=1 -v`。用例先建立有效学生项目成员资格，再直接调用申请接口，依次验证缺价、仅官网目录、停用 Key、从未验证通过的 404 线路及合格备用 Key。拒绝时核对申请和提交审计行数，确认教师仍可查询未报价的扫描结果。
 

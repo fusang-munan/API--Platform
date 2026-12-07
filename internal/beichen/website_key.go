@@ -58,13 +58,15 @@ func (directory websiteKeyCatalog) catalogQuote() panelQuote {
 	return quote
 }
 
+var errWebsitePriceDisabled = errors.New("该渠道的北辰网页读取已停用")
+
 // The account's Key list is the only source of the Key and group identity.
 // A name, a configured group hint or a public usage response cannot prove it.
 func readWebsiteKey[T any](ctx context.Context, s *Service, access priceAccess, key string,
 	read func(string, listedKey) (T, error)) (T, error) {
 	var zero T
 	if access.disabled {
-		return zero, errors.New("该渠道的北辰网页读取已停用")
+		return zero, errWebsitePriceDisabled
 	}
 	verified := func(token string) (T, error) {
 		return readIdentifiedWebsiteKey(ctx, s, access, key, token, read)

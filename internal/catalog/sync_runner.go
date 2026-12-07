@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/beichensql"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/provider"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/providercredential"
@@ -18,8 +19,8 @@ const (
 	BeichenScanLeaseSeconds = 90
 	BeichenScanTimeout      = 25 * time.Second
 	BeichenShrinkRounds     = 3
-	beichenGroupDenialKey   = "beichen_group_denial/"
-	beichenCatalogAuthKey   = "beichen_catalog_auth/"
+	beichenGroupDenialKey   = beichensql.GroupDenialKey
+	beichenCatalogAuthKey   = beichensql.CatalogAuthKey
 )
 
 type ProviderSyncRunner struct {
@@ -456,7 +457,7 @@ func sameBeichenGroup(a, b *int64) bool {
 
 func confirmBeichenCatalogRemovals(ctx context.Context, tx *sql.Tx, provider, credential uuid.UUID,
 	revision, at time.Time, snapshot BeichenModelSnapshot) error {
-	stateName := "beichen_catalog_shrink/" + credential.String()
+	stateName := beichensql.CatalogShrinkKey + credential.String()
 	var saved sql.NullString
 	err := tx.QueryRowContext(ctx, "SELECT last_error FROM maintenance_state WHERE name=$1", stateName).Scan(&saved)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {

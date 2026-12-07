@@ -98,7 +98,7 @@ func newUsageHTTPFixture(t *testing.T, seedBeforeMigration ...func(*usageHTTPFix
 	client := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.Postgres, db)))
 	gateway := dataplane.NewGateway(client, usage.NewStore(db), manager, dataplane.Config{})
 	server := NewServer(controlplane.NewService(client, db, nil, manager, nil, controlplane.Config{}),
-		manager, nil, gateway, HealthDependencies{}, Config{})
+		manager, nil, gateway, HealthDependencies{Database: db}, Config{})
 	fixture := &usageHTTPFixture{ctx: ctx, db: db, trace: trace, manager: manager, gateway: gateway, handler: server.Handler()}
 	paths, err := testutil.LegacySchemaMigrationPaths("../../infrastructure/db/migrations/*.sql")
 	if err != nil || len(paths) == 0 {
