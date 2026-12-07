@@ -35,8 +35,23 @@ def stable_route():
 
 def overview():
     route = stable_route()
+    ready = {"state": "available", "message": "已核实"}
+    primary = {
+        **KEY, "catalog_last_success": TIME,
+        "health": {
+            "available_dimensions": 3, "credential": ready, "pricing": ready, "catalog": ready,
+            "probe": {"state": "unavailable", "message": "1/2 个模型至少有一个协议通过"},
+        },
+    }
+    syncing = {
+        "credential_id": "syncing", "label": "待同步渠道", "status": "active",
+        "health": {
+            "available_dimensions": 3, "credential": ready, "pricing": ready, "probe": ready,
+            "catalog": {"state": "pending", "message": "等待同步当前 Key 的模型目录"},
+        },
+    }
     return {
-        "credentials": [KEY], "comparison": [], "models": [], "datasets": [],
+        "credentials": [primary, syncing], "comparison": [], "models": [], "datasets": [],
         "website_directory": {"state": "fresh", "last_success": TIME, "last_error": None},
         "catalog_differences": [],
         "model_catalog": [
@@ -52,6 +67,7 @@ def overview():
 
 
 def mock_requests(context, dist, requests, unexpected, state):
+    quote = stable_route()["quote"]
     fixtures = {
         ("POST", "/api/v1/auth/refresh"): {
             "access_token": "fixture-session", "identity": "teacher", "identities": ["teacher"],
@@ -60,7 +76,14 @@ def mock_requests(context, dist, requests, unexpected, state):
         ("GET", f"{TEACHER}/providers"): [{
             "id": "north", "name": "测试北辰", "base_url": "https://api.beichenapi.com", "status": "active", "credentials": [],
         }],
-        ("GET", f"{TEACHER}/models"): [],
+        ("GET", f"{TEACHER}/models"): [{
+            "provider_id": "north", "model_id": "lab/manual", "display_name": "lab/manual",
+            "status": "active", "route_ready": True, "addable": True,
+            "student_offers": {
+                "model_id": "lab/manual", "scope": "school_reference", "status": "stable",
+                "recommended_protocol": quote["protocol"], "quotes": [quote],
+            },
+        }],
         ("GET", f"{BEICHEN}/keys"): {
             "status": "stale", "last_seen": TIME,
             "keys": [{"id": 1, "name": "官网测试 Key", "group_name": "教学分组", "group_id": 7, "rate": "1",
@@ -133,6 +156,11 @@ def exercise(page, requests, state, screenshots, width):
     expect(region.get_by_role("button", name="同步北辰数据")).to_have_count(0)
     expect(region.get_by_role("button", name="一键启用")).to_have_count(0)
     expect(region.get_by_text("Key 实际发现", exact=False)).to_be_hidden()
+    summary = diagnostics.locator(".diagnostic-overview-compact" if width < 600 else ".diagnostic-overview-full")
+    expect(summary).to_be_visible()
+    expect(summary).to_contain_text("1 自动重试" if width < 600 else "1 个渠道自动重试中")
+    assert diagnostics.evaluate("(el) => el.getBoundingClientRect().height <= 32"), diagnostics.inner_text()
+    expect(region.get_by_role("region", name="待同步渠道 渠道诊断")).to_have_count(0)
     expect(region.locator(".model-table")).to_have_css("display", "block" if width < 500 else "table")
     baseline = list(requests)
     assert_no_page_overflow(page)
@@ -147,9 +175,19 @@ def exercise(page, requests, state, screenshots, width):
     batch = region.get_by_role("button", name="一键启用")
     tab_to(page, diagnostics)
     page.keyboard.press("Enter")
-    issue_list = region.get_by_role("list", name="待核对项目")
+    channel = region.get_by_role("region", name="待同步渠道 渠道诊断")
+    pending = channel.locator("details.diagnostic-group > summary")
+    expect(pending).to_have_text("后台自动处理中（1）")
+    expect(channel.get_by_text("等待同步当前 Key 的模型目录")).to_be_hidden()
+    pending.focus()
+    page.keyboard.press("Space")
+    expect(channel.get_by_text("等待同步当前 Key 的模型目录")).to_be_visible()
+    page.keyboard.press("Space")
+    expect(channel.get_by_text("等待同步当前 Key 的模型目录")).to_be_hidden()
+    issue_list = region.get_by_role("list", name="全局诊断")
     expect(issue_list.get_by_text("官网 Key 清单待刷新")).to_be_visible()
     keys_action = issue_list.get_by_role("button", name="查看官网 Key 清单")
+    diagnostics.focus()
     tab_to(page, keys_action)
     page.keyboard.press("Enter")
     keys_table = region.get_by_role("region", name="官网 Key 清单表")

@@ -544,25 +544,239 @@ describe('北辰模型管理', () => {
     const wrapper = await view()
     await flushPromises()
     const diagnostic = wrapper.get('.model-diagnostics')
-    expect(diagnostic.get('summary').text()).toBe('诊断信息')
-    expect(diagnostic.get('.diagnostic-content').text()).toContain('1 个渠道通过全部健康检查')
-    expect(diagnostic.find('[aria-label="待核对项目"]').exists()).toBe(false)
+    expect(diagnostic.attributes('open')).toBeUndefined()
+    expect(diagnostic.get('summary').text()).toBe('诊断信息 正常')
+    expect(diagnostic.get('[aria-label="正常渠道 渠道诊断"]').text()).toContain('影响 0 个型号')
+    expect(diagnostic.find('[aria-label="全局诊断"]').exists()).toBe(false)
 
     await button(wrapper, '重新读取模型').trigger('click')
     await flushPromises()
-    const issues = diagnostic.get('[aria-label="待核对项目"]')
+    const issues = diagnostic.get('[aria-label="全局诊断"]')
     expect(issues.text()).toContain('官网 Key 清单状态未知')
-    expect(issues.text()).toContain('上次记录')
+    expect(issues.text()).toContain('清单最近读取')
     const inventory = diagnostic.get('[aria-label="官网 Key 清单"]')
     expect(inventory.get('table').text()).toContain('测试分组')
     await button(inventory, '重新读取').trigger('click')
     await flushPromises()
     expect(inventory.text()).toContain('此北辰账号的 API 密钥列表为空')
     expect(inventory.find('table').exists()).toBe(false)
-    expect(issues.text()).not.toContain('清单状态未知')
+    expect(diagnostic.get('[aria-label="全局诊断"]').text()).not.toContain('清单状态未知')
     expect(api.beichenOverview).toHaveBeenCalledTimes(2)
     expect(api.beichenWebsiteKeys).toHaveBeenCalledTimes(3)
     expect(api.refreshBeichenWebsiteKeys).not.toHaveBeenCalled()
+  })
+
+  it('一个官网故障覆盖四个渠道，保留真实型号差异和报价覆盖，自动项初始收起', async () => {
+    const timestamp = '2026-12-07T02:30:00Z'
+    const ready = { state: 'available', message: '已核实' } as const
+    const health = { available_dimensions: 4, credential: ready, catalog: ready, pricing: ready, probe: ready }
+    const channels = ['CC1', 'G3', 'Gemini', 'GM1']
+    const data = overview(Array.from({ length: 6 }, (_, index) => ({ model: 'lab/gemini-' + index })))
+    data.credentials = channels.map(credential_id => ({
+      credential_id, label: credential_id === 'CC1' ? '课堂备用 Key' : credential_id, status: 'active', health,
+      catalog_last_success: timestamp,
+    }))
+    data.model_catalog![0].catalog_keys = [{ credential_id: 'CC1', label: '课堂备用 Key', school_channel: 'CC1', group_id: 1, state: 'listed' }]
+    data.credentials[2] = { ...data.credentials[2], model_count: 6, priced_model_count: 3, health: {
+      ...health, probe: { state: 'pending', message: '0/6 个模型至少有一个协议通过' },
+    } }
+    data.models = data.models!.map((row, index) => ({ ...row, credential_id: 'Gemini', catalog_source: 'key', price_covered: index < 3 }))
+    data.datasets = [
+      { credential_id: 'Gemini', kind: 'prices', refresh_error: '上游 HTTP 429', last_success: timestamp, effective_multiplier: null },
+      { credential_id: 'GM1', kind: 'prices', official_price_missing: true, last_error: '当前 Key 没有有效模型报价', effective_multiplier: null },
+    ]
+    data.website_directory = { state: 'stale', last_error: '官网目录抓取超时', last_success: timestamp }
+    data.catalog_differences = channels.map((credential_id, index) => ({
+      credential_id, label: credential_id, state: index === 0 ? 'unverified' : 'stale', group_id: index + 1,
+      checked_at: timestamp, website_only: index === 1 ? ['lab/website-only'] : [], key_only: index === 1 ? ['lab/key-only'] : [],
+    }))
+    data.probe_run = { state: 'queued', started_at: null, finished_at: null, error_code: null }
+    api.beichenOverview.mockResolvedValue(data)
+    api.beichenWebsiteKeys.mockResolvedValue(websiteKeys(...channels.map((credential_id, index) =>
+      ({ credential_id, group_id: index + 1, group_name: credential_id, rate: '1' }))))
+    const wrapper = await view()
+    const diagnostic = wrapper.get<HTMLDetailsElement>('.model-diagnostics')
+    const channel = (name: string) => diagnostic.get('[aria-label="' + name + ' 渠道诊断"]')
+    expect(diagnostic.attributes('open')).toBeUndefined()
+    expect(diagnostic.get('summary').text()).toContain('2 个渠道需要处理 · 2 个渠道自动重试中')
+    diagnostic.element.open = true
+    const global = diagnostic.get('[aria-label="全局诊断"]')
+    expect(global.findAll(':scope > li')).toHaveLength(1)
+    expect(global.text()).toContain('影响渠道 CC1、G3、Gemini、GM1')
+    expect(global.text()).toContain('官网目录抓取超时')
+    expect(diagnostic.text().match(/官网目录抓取超时/g)).toHaveLength(1)
+    expect(channel('CC1').get('.status-pill').text()).toBe('后台自动处理中')
+    expect(channel('CC1').get('.diagnostic-channel-summary').text()).toContain('目录最近成功 12/07 10:30')
+    expect(channel('CC1').find('button').exists()).toBe(false)
+    expect(channel('G3').text()).toContain('仅官网 · lab/website-only')
+    expect(channel('G3').text()).toContain('仅渠道 Key · lab/key-only')
+    expect(channel('G3').text()).toContain('至少影响 2 个型号')
+    expect(channel('GM1').text()).toContain('当前 Key 没有有效模型报价')
+    const automatic = channel('Gemini').get<HTMLDetailsElement>('details.diagnostic-group')
+    expect(automatic.get('summary').text()).toBe('后台自动处理中（2）')
+    expect(automatic.attributes('open')).toBeUndefined()
+    expect(automatic.text()).toContain('3/6 个模型有可计算报价，3 个待核')
+    expect(automatic.text()).toContain('0/6 个模型至少有一个协议通过')
+    expect(automatic.text()).toContain('上游 HTTP 429')
+    expect(channel('Gemini').text()).toContain('至少影响 6 个型号')
+    await button(channel('G3').get('header'), '查看官网目录').trigger('click')
+    expect(wrapper.get('[aria-label="官网目录"]').element.closest('.diagnostic-detail')?.hasAttribute('open')).toBe(true)
+    await button(channel('Gemini').get('header'), '查看同步选项').trigger('click')
+    expect(wrapper.get('[data-diagnostic-target="sync"]').element.closest('details')?.hasAttribute('open')).toBe(true)
+    expect(api.syncBeichen).not.toHaveBeenCalled()
+    expect(api.requestBeichenProbes).not.toHaveBeenCalled()
+  })
+
+  it('网页登录和同源抓取报错合并，独立的渠道扫描错误仍可查看', async () => {
+    const ready = { state: 'available', message: '已核实' } as const
+    const health = { available_dimensions: 4, credential: ready, catalog: ready, pricing: ready, probe: ready }
+    const loginError = '官网会话已过期，请重新授权'
+    const data = overview([])
+    data.web_login_required = true
+    data.credentials = ['CC1', 'G3'].map(label => ({ credential_id: label, label, status: 'active', health }))
+    data.website_directory = { state: 'stale', last_error: loginError, last_success: null }
+    data.catalog_differences = data.credentials.map(key => ({
+      credential_id: key.credential_id, label: key.label, state: 'stale', group_id: 1,
+      checked_at: null, website_only: [], key_only: [],
+    }))
+    data.datasets = [
+      { credential_id: 'CC1', kind: 'billing', group_status: 'pending', last_error: loginError, effective_multiplier: null },
+      { credential_id: 'G3', kind: 'prices', refresh_error: loginError, effective_multiplier: null },
+      { credential_id: 'G3', kind: 'catalog', last_error: '渠道目录第 2 页格式错误', effective_multiplier: null },
+    ]
+    api.beichenOverview.mockResolvedValue(data)
+    api.beichenWebsiteKeys.mockResolvedValue({ status: 'session_expired', last_seen: null, keys: [] })
+    const wrapper = await view()
+    const diagnostic = wrapper.get('.model-diagnostics')
+    const global = diagnostic.get('[aria-label="全局诊断"]')
+    expect(global.findAll(':scope > li')).toHaveLength(1)
+    expect(global.text()).toContain('影响渠道 CC1、G3')
+    expect(diagnostic.text().match(/官网会话已过期，请重新授权/g)).toHaveLength(1)
+    expect(diagnostic.get('[aria-label="CC1 渠道诊断"]').find('.diagnostic-group').exists()).toBe(false)
+    const g3 = diagnostic.get('[aria-label="G3 渠道诊断"]')
+    expect(g3.text()).toContain('渠道目录第 2 页格式错误')
+    expect(g3.text()).not.toContain('报价续期失败')
+    await button(g3.get('header'), '查看该渠道的同步选项').trigger('click')
+    expect((wrapper.get('[data-diagnostic-target="channel"]').element as HTMLSelectElement).value).toBe('G3')
+  })
+
+  it('已发布绑定问题归给故障线路，备用线路正常，且可以定位型号和绑定维护', async () => {
+    const model = 'lab/binding'
+    const ready = { state: 'available', message: '已核实' } as const
+    const health = { available_dimensions: 4, credential: ready, catalog: ready, pricing: ready, probe: ready }
+    const data = overview([{ model, active: true, catalog: {
+      published: true, binding_issue: { code: 'no_ready_binding', message: 'CC1 绑定缺少可用线路' },
+      bound_routes: [boundRoute(model, 'CC1', 2, { binding_ready: false }), boundRoute(model, 'GM1', 9)],
+    } }])
+    data.credentials = ['CC1', 'GM1'].map(label => ({ credential_id: label, label, status: 'active', health }))
+    api.beichenOverview.mockResolvedValue(data)
+    api.beichenWebsiteKeys.mockResolvedValue(websiteKeys(
+      { credential_id: 'CC1', group_id: 2, group_name: 'CC1', rate: '1' },
+      { credential_id: 'GM1', group_id: 9, group_name: 'GM1', rate: '1' },
+    ))
+    const wrapper = await view()
+    const diagnostic = wrapper.get('.model-diagnostics')
+    const cc1 = diagnostic.get('[aria-label="CC1 渠道诊断"]')
+    expect(cc1.get('header').text()).toContain('影响 1 个型号')
+    expect(cc1.text()).toContain('lab/binding · 绑定待核对')
+    expect(cc1.text()).toContain('CC1 绑定缺少可用线路')
+    const gm1 = diagnostic.get('[aria-label="GM1 渠道诊断"]')
+    expect(gm1.get('.status-pill').text()).toBe('正常')
+    expect(gm1.find('button').exists()).toBe(false)
+    expect(diagnostic.find('[aria-label="全局诊断"]').exists()).toBe(false)
+    await button(cc1, '查看型号详情').trigger('click')
+    const selected = wrapper.findAll('select').find(select => (select.element as HTMLSelectElement).value === model)
+    expect(selected?.element.closest('details')?.hasAttribute('open')).toBe(true)
+    await button(cc1.get('header'), '查看绑定维护').trigger('click')
+    expect(wrapper.get('[data-diagnostic-target="rebind"]').element.closest('details')?.hasAttribute('open')).toBe(true)
+    expect(api.previewBeichenRebind).not.toHaveBeenCalled()
+  })
+
+  it('探活待核无调度证据时保留人工入口，未知状态按待核对处理', async () => {
+    const ready = { state: 'available', message: '已核实' } as const
+    const health = { available_dimensions: 4, credential: ready, catalog: ready, pricing: ready, probe: ready }
+    const data = overview([])
+    data.credentials = [
+      { credential_id: 'Gemini', label: 'Gemini', status: 'active', health: {
+        ...health, probe: { state: 'pending', message: '等待首次探活' },
+      } },
+      { credential_id: 'CC1', label: 'CC1', status: 'future' as never, health: {
+        ...health, catalog: { state: 'future' as never, message: '目录返回了新状态' },
+      } },
+    ]
+    data.probe_run = { state: 'idle', started_at: null, finished_at: null, error_code: null }
+    api.beichenOverview.mockResolvedValue(data)
+    api.beichenWebsiteKeys.mockResolvedValue(websiteKeys({ credential_id: 'Gemini', group_id: 1, group_name: 'Gemini', rate: '1' }))
+    const wrapper = await view()
+    const diagnostic = wrapper.get('.model-diagnostics')
+    expect(diagnostic.get('summary').text()).toContain('2 个渠道需要处理')
+    expect(diagnostic.get('summary').text()).not.toContain('自动重试中')
+    expect(diagnostic.get('[aria-label="CC1 渠道诊断"]').text()).toContain('目录返回了新状态')
+    const gemini = diagnostic.get('[aria-label="Gemini 渠道诊断"]')
+    expect(gemini.text()).toContain('等待首次探活')
+    await button(gemini.get('header'), '查看探活选项').trigger('click')
+    expect(wrapper.get('[data-diagnostic-target="probe"]').element.closest('details')?.hasAttribute('open')).toBe(true)
+    expect(api.requestBeichenProbes).not.toHaveBeenCalled()
+  })
+
+  it('即使下一轮探活已排队，也保留协议拒绝和最近探活尝试', async () => {
+    const attempted = '2026-12-07T02:30:00Z'
+    const passed = '2026-12-06T22:15:00Z'
+    const model = 'lab/probe'
+    const ready = { state: 'available', message: '已核实' } as const
+    const health = {
+      available_dimensions: 3, credential: ready, catalog: ready, pricing: ready,
+      probe: { state: 'unavailable', message: '0/1 个模型至少有一个协议通过' },
+    } as const
+    const data = overview([{ model, active: true, catalog: { published: true, bound_routes: [
+      boundRoute(model, 'Gemini', 2, { probe_state: 'failed', probe: {
+        status_code: 404, error_code: 'unsupported_endpoint', checked_at: attempted, last_passed_at: passed,
+      } }),
+      boundRoute(model, 'G3', 2, { probe_state: 'failed', probe: { status_code: 429, checked_at: attempted } }),
+    ] } }])
+    data.credentials = ['Gemini', 'G3'].map(label => ({ credential_id: label, label, status: 'active', health }))
+    data.probe_run = { state: 'queued', started_at: null, finished_at: null, error_code: null }
+    api.beichenOverview.mockResolvedValue(data)
+    api.beichenWebsiteKeys.mockResolvedValue(websiteKeys(...data.credentials.map(({ label }) =>
+      ({ credential_id: label, group_id: 2, group_name: label, rate: '1' }))))
+    const wrapper = await view()
+    const diagnostic = wrapper.get('.model-diagnostics')
+    const gemini = diagnostic.get('[aria-label="Gemini 渠道诊断"]')
+    expect(gemini.get('.status-pill').text()).toBe('需要处理')
+    expect(gemini.get('header').text()).toContain('探活最近通过 12/07 06:15')
+    expect(gemini.text()).toContain('lab/probe · OpenAI Responses · 上游未提供该端点（HTTP 404） · unsupported_endpoint')
+    expect(gemini.text()).toContain('最近探活尝试 12/07 10:30')
+    const g3 = diagnostic.get('[aria-label="G3 渠道诊断"]')
+    expect(g3.get('.status-pill').text()).toBe('后台自动处理中')
+    expect(g3.get('details > summary').text()).toBe('后台自动处理中（1）')
+    expect(g3.text()).toContain('HTTP 429')
+  })
+
+  it('每 60 秒更新诊断，保留仍有后台任务的展开位置', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const ready = { state: 'available', message: '已核实' } as const
+    const health = { available_dimensions: 4, credential: ready, catalog: ready, pricing: ready, probe: ready }
+    const data = overview([])
+    data.credentials = [{ credential_id: 'G3', label: 'G3', status: 'active', health: {
+      ...health, catalog: { state: 'pending', message: '等待首次同步' },
+    } }]
+    const warning = { ...data, datasets: [{ credential_id: 'G3', kind: 'prices', effective_multiplier: null, official_price_missing: true }] }
+    api.beichenOverview.mockResolvedValueOnce(warning).mockResolvedValue(data)
+    api.beichenWebsiteKeys.mockResolvedValue(websiteKeys({ credential_id: 'G3', group_id: 1, group_name: 'G3', rate: '1' }))
+    const wrapper = await view()
+    const diagnostic = wrapper.get<HTMLDetailsElement>('.model-diagnostics')
+    const automatic = diagnostic.get<HTMLDetailsElement>('details.diagnostic-group')
+    diagnostic.element.open = true
+    automatic.element.open = true
+    expect(diagnostic.get('summary').text()).toContain('1 个渠道需要处理')
+    await vi.advanceTimersByTimeAsync(60_000)
+    await flushPromises()
+    expect(api.beichenOverview).toHaveBeenCalledTimes(2)
+    expect(diagnostic.get('summary').text()).toContain('1 个渠道自动重试中')
+    expect(diagnostic.element.open).toBe(true)
+    expect(diagnostic.get('details.diagnostic-group').element).toBe(automatic.element)
+    expect(automatic.element.open).toBe(true)
+    expect(api.syncBeichen).not.toHaveBeenCalled()
   })
 
   it('概况按已启用的校内 Key 计数，目录为空也能显示', async () => {
@@ -740,7 +954,11 @@ describe('北辰模型管理', () => {
       credential_id: 'G3', kind: 'prices', effective_multiplier: null,
       last_success: quoteObservedAt, last_error: null, refresh_error: '北辰网页会话续期失败',
     }]
-    data.credentials = [{ credential_id: 'G3', label: 'G3', status: 'active' }]
+    const ready = { state: 'available', message: '已核实' } as const
+    data.credentials = [{ credential_id: 'G3', label: 'G3', status: 'active', health: {
+      available_dimensions: 4, credential: ready, catalog: ready, probe: ready,
+      pricing: { state: 'available', message: '3/6 个模型有可计算报价' },
+    } }]
     api.beichenOverview.mockResolvedValue(data)
     api.beichenWebsiteKeys.mockResolvedValue(inventory)
     const wrapper = await view()
@@ -749,11 +967,12 @@ describe('北辰模型管理', () => {
     const row = wrapper.get('[data-model="gpt-6.1-sol"]')
     expect(currentGroupAmounts(await readModelDiagnosis(wrapper, row), 'cache5m')).toEqual(['2.5', '55'])
     const diagnostics = wrapper.get('.model-diagnostics')
-    expect(diagnostics.get('summary').text()).toContain('项待核对')
-    const issues = diagnostics.get('[aria-label="待核对项目"]')
-    expect(issues.text()).toContain('G3 · 报价续期失败')
+    expect(diagnostics.get('summary').text()).toContain('渠道需要处理')
+    const issues = diagnostics.get('[aria-label="G3 渠道诊断"]')
+    expect(issues.text()).toContain('报价续期失败')
     expect(issues.text()).toContain('北辰网页会话续期失败')
-    expect(issues.findAll('li').filter(issue => issue.text().includes('报价续期失败'))).toHaveLength(1)
+    expect(issues.text()).toContain('3/6 个模型有可计算报价')
+    expect(issues.findAll('.diagnostic-items > li').filter(issue => issue.text().includes('报价续期失败'))).toHaveLength(1)
   })
 
   it('只有 500000 起高档的旧式条件价不伪造基础档，499999 无价、500000 起用高档', async () => {

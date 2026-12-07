@@ -288,6 +288,7 @@ export type BeichenSchoolStatus = ModelStatus | 'not_configured'
 export type BeichenModel = {
   credential_id: string
   model: string
+  catalog_source?: string
   mode: BeichenPriceUpdate['mode']
   school_status?: BeichenSchoolStatus | null
   route_ready?: boolean | null
@@ -373,6 +374,11 @@ export type BeichenCredentialSummary = {
   credential_id: string
   label: string
   status?: ResourceStatus
+  catalog_last_success?: string | null
+  prices_last_success?: string | null
+  billing_last_success?: string | null
+  model_count?: number
+  priced_model_count?: number
   health?: Record<'credential' | 'catalog' | 'pricing' | 'probe', BeichenHealthDimension> & { available_dimensions: number }
 }
 export type BeichenKeyUsageMetric = {
