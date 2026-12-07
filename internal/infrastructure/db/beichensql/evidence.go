@@ -6,6 +6,9 @@ const (
 	GroupDenialKey   = "beichen_group_denial/"
 	CatalogAuthKey   = "beichen_catalog_auth/"
 	CatalogShrinkKey = "beichen_catalog_shrink/"
+	CatalogGraceKey  = "beichen_catalog_grace/"
+	PriceGraceKey    = "beichen_price_grace/"
+	PriceInvalidKey  = "beichen_price_invalidation/"
 	GraceWindowSQL   = `interval '72 hours'`
 )
 
@@ -24,16 +27,44 @@ const CatalogAuthFailureSQL = `EXISTS (
 
 const CatalogAuthReadySQL = `NOT (` + CatalogAuthFailureSQL + `)`
 
+const CatalogGraceSQL = `(e.catalog_grace_failure_at IS NOT NULL AND e.catalog_at IS NOT NULL
+ AND e.catalog_grace_failure_at BETWEEN e.evidence_since AND statement_timestamp()
+ AND e.catalog_grace_revision=e.revision AND e.key_enabled
+ AND ` + GroupAllowsRouteSQL + ` AND ` + CatalogAuthReadySQL + `
+ AND e.catalog_at BETWEEN e.evidence_since AND statement_timestamp()
+ AND e.catalog_at>statement_timestamp()-` + GraceWindowSQL + `)`
+
+// A model needs both its own observation and the Key-level catalog success to
+// be current. A partial scan refreshes only the rows it saw; an old success
+// cannot make an unseen model current again.
+const CatalogModelCurrentSQL = `COALESCE((k.catalog_source IN ('key','both') AND k.last_seen_at>=e.evidence_since
+ AND NOT COALESCE(jsonb_exists(e.catalog_missing,lower(btrim(k.model_id::text))),false) AND (
+  (e.catalog_error IS NULL AND k.last_seen_at>statement_timestamp()-interval '30 minutes'
+   AND COALESCE(e.catalog_at,k.last_seen_at)>=e.evidence_since
+   AND COALESCE(e.catalog_at,k.last_seen_at)>statement_timestamp()-interval '30 minutes')
+  OR (` + CatalogGraceSQL + ` AND k.last_seen_at>statement_timestamp()-` + GraceWindowSQL + `)
+ )),false)`
+
 // KeyEvidenceSQL is shared by model catalogs and activation preview.
 // A credential revision or an observed group transition invalidates earlier
 // catalog, pricing and probe evidence. Repeated reads of the same group do
 // not move that boundary.
 const KeyEvidenceSQL = `SELECT c.id AS credential_id, c.updated_at AS revision, c.status='active' AS key_enabled,
    cat.last_success AS catalog_at, cat.last_error AS catalog_error,
+   cat.catalog_complete_at AS catalog_complete_at,
+   catalog_grace.failure_at AS catalog_grace_failure_at,
+   catalog_grace.revision AS catalog_grace_revision,
    CASE WHEN pg_input_is_valid(removals.data->>'revision','timestamptz') THEN
      CASE WHEN (removals.data->>'revision')::timestamptz=c.updated_at THEN removals.data->'missing' END
    END AS catalog_missing,
    billing.last_success AS billing_at, billing.last_error AS billing_error,
+   price_grace.failure_at AS price_grace_failure_at,
+   price_grace.snapshot_at AS price_grace_snapshot_at,
+   price_grace.group_id AS price_grace_group_id,
+   price_grace.multiplier_version AS price_grace_multiplier_version,
+   price_grace.valid_until AS price_grace_valid_until,
+   price_invalidation.invalidated_at AS price_invalidated_at,
+   price_invalidation.snapshot_at AS price_invalidated_snapshot_at,
    mv.id AS multiplier_version, mv.effective_at AS multiplier_at, mv.stale_at AS multiplier_stale_at,
    boundary.evidence_since, inventory.enabled AS website_key_enabled,
    NULLIF(known.group_id,0) AS group_id,
@@ -62,9 +93,42 @@ const KeyEvidenceSQL = `SELECT c.id AS credential_id, c.updated_at AS revision, 
      ELSE 'current' END AS multiplier_state
  FROM provider_credentials c
  LEFT JOIN beichen_datasets cat ON cat.credential_id=c.id AND cat.kind='catalog'
+ LEFT JOIN LATERAL (
+   SELECT CASE WHEN pg_input_is_valid(g.data->>'failure_at','timestamptz')
+       THEN (g.data->>'failure_at')::timestamptz END AS failure_at,
+     CASE WHEN pg_input_is_valid(g.data->>'credential_revision','timestamptz')
+       THEN (g.data->>'credential_revision')::timestamptz END AS revision
+   FROM maintenance_state s
+   CROSS JOIN LATERAL (SELECT beichen_try_json(s.last_error) AS data) g
+   WHERE s.name='beichen_catalog_grace/'||c.id::text
+ ) catalog_grace ON true
  LEFT JOIN maintenance_state shrink ON shrink.name='` + CatalogShrinkKey + `'||c.id::text
  CROSS JOIN LATERAL (SELECT beichen_try_json(shrink.last_error) AS data) removals
  LEFT JOIN beichen_datasets billing ON billing.credential_id=c.id AND billing.kind='billing'
+ LEFT JOIN LATERAL (
+   SELECT CASE WHEN pg_input_is_valid(g.data->>'failure_at','timestamptz')
+       THEN (g.data->>'failure_at')::timestamptz END AS failure_at,
+     CASE WHEN pg_input_is_valid(g.data->>'snapshot_at','timestamptz')
+       THEN (g.data->>'snapshot_at')::timestamptz END AS snapshot_at,
+     CASE WHEN pg_input_is_valid(g.data->>'group_id','bigint')
+       THEN (g.data->>'group_id')::bigint END AS group_id,
+     CASE WHEN pg_input_is_valid(g.data->>'multiplier_version','bigint')
+       THEN (g.data->>'multiplier_version')::bigint END AS multiplier_version,
+     CASE WHEN pg_input_is_valid(g.data->>'valid_until','timestamptz')
+       THEN (g.data->>'valid_until')::timestamptz END AS valid_until
+   FROM maintenance_state s
+   CROSS JOIN LATERAL (SELECT beichen_try_json(s.last_error) AS data) g
+   WHERE s.name='beichen_price_grace/'||c.id::text
+ ) price_grace ON true
+ LEFT JOIN LATERAL (
+   SELECT CASE WHEN pg_input_is_valid(g.data->>'invalidated_at','timestamptz')
+       THEN (g.data->>'invalidated_at')::timestamptz END AS invalidated_at,
+     CASE WHEN pg_input_is_valid(g.data->>'snapshot_at','timestamptz')
+       THEN (g.data->>'snapshot_at')::timestamptz END AS snapshot_at
+   FROM maintenance_state s
+   CROSS JOIN LATERAL (SELECT beichen_try_json(s.last_error) AS data) g
+   WHERE s.name='beichen_price_invalidation/'||c.id::text
+ ) price_invalidation ON true
  LEFT JOIN LATERAL (
    SELECT state.updated_at AS checked_at,
      CASE WHEN pg_input_is_valid(denial.group_id,'bigint') THEN denial.group_id::bigint END AS group_id

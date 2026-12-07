@@ -144,6 +144,7 @@ func expectProxyAttempt(mock sqlmock.Sqlmock, candidate route, reservation usage
 	mock.ExpectExec(`WITH started AS .*quota_budget_tokens`).WithArgs(
 		sqlmock.AnyArg(), reservation.CallID, candidate.Provider.ID, candidate.Binding.ID, candidate.Provider.Name,
 		candidate.CredentialID, candidate.Binding.UpstreamModelName, int64(0), reservation.UserID, reservation.APIKeyID, reservation.ModelID,
+		nil, false,
 	).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 }

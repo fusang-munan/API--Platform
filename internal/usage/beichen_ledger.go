@@ -23,6 +23,117 @@ LEFT JOIN LATERAL (` + beichensql.KeyEvidenceSQL + ` WHERE c.id=k.credential_id)
 CROSS JOIN LATERAL beichen_price_at(k.credential_id,k.model_id,statement_timestamp()) live
 ` + beichensql.SelectedPriceJoinsSQL
 
+// ErrBeichenRouteChanged means the selected Key, group, directory or quote was
+// superseded before any request bytes were sent. The gateway may try another
+// candidate; it must not send through the stale route.
+var ErrBeichenRouteChanged = errors.New("北辰线路或报价在派发前已变化")
+
+type confirmedBeichenQuote struct {
+	raw              json.RawMessage
+	mode, source     string
+	school, upstream [4]sql.NullString
+	terms            []byte
+}
+
+func (quote confirmedBeichenQuote) ready() bool {
+	if quote.source == derivedPriceSource {
+		return false
+	}
+	if len(quote.terms) != 0 && string(quote.terms) != "null" {
+		if code, _ := BeichenPanelQuoteBlocker(quote.terms); code != "" {
+			return false
+		}
+		return true
+	}
+	// A manual price covers input and output even when its optional cache
+	// rates are absent; settlement falls back for those parts if needed.
+	if quote.mode == "manual" {
+		return quote.school[0].Valid && quote.school[1].Valid
+	}
+	for _, value := range quote.school {
+		if !value.Valid {
+			return false
+		}
+	}
+	return quote.mode == "follow"
+}
+
+func (s *Store) confirmBeichenQuote(ctx context.Context, tx *sql.Tx, route CallRoute) (confirmedBeichenQuote, error) {
+	var quote confirmedBeichenQuote
+	model := route.priceModel()
+	if !route.Beichen || route.CredentialID == uuid.Nil || route.ProviderID == uuid.Nil || model == "" {
+		return quote, nil
+	}
+	if route.CredentialRevision.IsZero() {
+		return quote, nil
+	}
+	var revision time.Time
+	if err := tx.QueryRowContext(ctx, `SELECT updated_at FROM provider_credentials
+WHERE id=$1 AND provider_id=$2 AND status='active' FOR SHARE`, route.CredentialID, route.ProviderID).Scan(&revision); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return quote, ErrBeichenRouteChanged
+		}
+		return quote, err
+	}
+	if !revision.Equal(route.CredentialRevision) {
+		return quote, ErrBeichenRouteChanged
+	}
+	err := tx.QueryRowContext(ctx, `SELECT `+beichensql.DispatchSnapshotSQL+`,
+  COALESCE(price.mode,''),COALESCE(version.source,''),
+  price.school_input,price.school_output,price.school_cache_read,price.school_cache_write,
+  price.upstream_input,price.upstream_output,price.upstream_cache_read,price.upstream_cache_write,
+  NULLIF(`+beichensql.PanelTermsSQL+`,'null'::jsonb)
+FROM provider_model_catalog k
+JOIN providers p ON p.id=$3 AND p.status='active'
+`+beichenCurrentPriceJoinsSQL+`
+WHERE k.provider_id=$3 AND k.credential_id=$1 AND k.status='active'
+  AND lower(k.model_id::text)=lower($2)
+  AND c.id=$1 AND c.provider_id=$3 AND c.status='active'
+  AND e.revision=$4::timestamptz
+  AND e.group_id IS NOT DISTINCT FROM $5::bigint
+  AND snap.effective_at IS NOT DISTINCT FROM $6::timestamptz
+  AND price.upstream_version IS NOT DISTINCT FROM $7::bigint
+  AND price.multiplier_version IS NOT DISTINCT FROM $8::bigint
+  AND price.school_version IS NOT DISTINCT FROM $9::bigint
+  AND e.key_enabled AND `+beichensql.GroupAllowsRouteSQL+`
+  AND (k.catalog_source='website' OR (`+beichensql.CatalogAuthReadySQL+` AND `+beichensql.CatalogModelCurrentSQL+`))
+  AND (COALESCE(version.source,'') NOT IN ('panel','derived_from_usage') OR `+beichensql.PanelQuoteCurrentSQL+`)`,
+		route.CredentialID, model, route.ProviderID, route.CredentialRevision,
+		route.GroupID, route.PriceSnapshotAt, route.PriceUpstreamVersion, route.PriceMultiplierVersion, route.PriceSchoolVersion).
+		Scan(&quote.raw, &quote.mode, &quote.source,
+			&quote.school[0], &quote.school[1], &quote.school[2], &quote.school[3],
+			&quote.upstream[0], &quote.upstream[1], &quote.upstream[2], &quote.upstream[3], &quote.terms)
+	if errors.Is(err, sql.ErrNoRows) {
+		return quote, ErrBeichenRouteChanged
+	}
+	if err != nil {
+		return quote, err
+	}
+	if len(quote.raw) == 0 || !json.Valid(quote.raw) {
+		return quote, ErrBeichenRouteChanged
+	}
+	if !quote.ready() {
+		return quote, ErrBeichenRouteChanged
+	}
+	return quote, nil
+}
+
+func currentGraceQuote(ctx context.Context, tx *sql.Tx, route CallRoute) json.RawMessage {
+	model := route.priceModel()
+	if !route.Beichen || route.CredentialID == uuid.Nil || model == "" {
+		return nil
+	}
+	var raw json.RawMessage
+	err := tx.QueryRowContext(ctx, `SELECT `+beichensql.GraceDispatchSnapshotSQL+`
+FROM (SELECT $1::uuid AS credential_id,$2::text AS model_id) k
+`+beichenCurrentPriceJoinsSQL+`
+WHERE `+beichensql.PriceGraceSQL, route.CredentialID, model).Scan(&raw)
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
 // PrepareDispatch records intent before sending anything billable upstream.
 // The gateway must stop sending if this write fails.
 func (s *Store) PrepareDispatch(ctx context.Context, callID uuid.UUID, route CallRoute) error {
@@ -30,7 +141,28 @@ func (s *Store) PrepareDispatch(ctx context.Context, callID uuid.UUID, route Cal
 	if route.Beichen {
 		kind = "beichen"
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE gateway_calls SET
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var quote json.RawMessage
+	guarded := route.Beichen && !route.CredentialRevision.IsZero()
+	if route.Beichen {
+		confirmed, quoteErr := s.confirmBeichenQuote(ctx, tx, route)
+		if quoteErr != nil {
+			return quoteErr
+		}
+		quote = confirmed.raw
+		if len(quote) == 0 {
+			quote = currentGraceQuote(ctx, tx, route)
+		}
+	}
+	var quoteArg any
+	if len(quote) != 0 {
+		quoteArg = string(quote)
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE gateway_calls SET
 		beichen_state=CASE WHEN $2='beichen' THEN 'reserved' ELSE beichen_state END,
 		beichen_school_multiplier=CASE WHEN $2='beichen' THEN CASE WHEN EXISTS (
 			SELECT 1 FROM beichen_provision_channels school
@@ -39,18 +171,25 @@ func (s *Store) PrepareDispatch(ctx context.Context, callID uuid.UUID, route Cal
 		) THEN 1.10 ELSE 1 END END,
 		beichen_dispatch_kind=$2,beichen_dispatch_at=$5,
 		beichen_dispatch_credential_id=$3,beichen_dispatch_model=NULLIF($4,''),
-		beichen_dispatch_quote=CASE WHEN $2='beichen' THEN COALESCE((
-			SELECT `+beichensql.GraceDispatchSnapshotSQL+`
-			FROM (SELECT $3::uuid AS credential_id,$4::text AS model_id) k
-			`+beichenCurrentPriceJoinsSQL+`
-		),beichen_dispatch_quote_at($3,$4,$5)) END,
+		beichen_dispatch_quote=CASE WHEN $2='beichen' THEN COALESCE(
+			NULLIF($10::jsonb,'null'),
+			CASE WHEN $11::boolean AND beichen_dispatch_credential_id=$3
+			  AND beichen_dispatch_model=$4 THEN beichen_dispatch_quote END,
+			beichen_dispatch_quote_at($3,$4,$5)) ELSE NULL END,
 		upstream_model_name=COALESCE(NULLIF($9,''),upstream_model_name),
 		reasoning_effort=CASE WHEN $2='beichen' THEN $7::text ELSE reasoning_effort END,
 		cache_ttl=CASE WHEN $2='beichen' THEN NULLIF($8,'') ELSE cache_ttl END,
 		lease_expires_at=clock_timestamp()+interval '15 minutes'
-		WHERE id=$1 AND billing_state='pending'`, callID, kind, nullableUUID(route.CredentialID), route.priceModel(),
-		time.Now().UTC().Truncate(time.Microsecond), nullableUUID(route.ProviderID), route.ReasoningEffort, route.CacheTTL, route.UpstreamModelName)
-	return requireLedgerRow(result, err)
+		WHERE id=$1 AND billing_state='pending'
+		  AND ($11::boolean=false OR (provider_id=$6 AND provider_credential_id=$3
+		    AND lower(upstream_model_name)=lower($4)))`,
+		callID, kind, nullableUUID(route.CredentialID), route.priceModel(),
+		time.Now().UTC().Truncate(time.Microsecond), nullableUUID(route.ProviderID), route.ReasoningEffort, route.CacheTTL,
+		route.UpstreamModelName, quoteArg, guarded)
+	if err := requireLedgerRow(result, err); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func requireLedgerRow(result sql.Result, err error) error {

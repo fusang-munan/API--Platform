@@ -27,10 +27,14 @@ const publishedBeichenProviderSQL = `lower(btrim(p.base_url)) IN
 const publishedProtocolRouteSQL = `(
  SELECT jsonb_build_object('credential_id',c.id,'ciphertext',encode(c.credential_ciphertext,'base64'),
   'upstream_model',k.model_id::text,'beichen',e.credential_id IS NOT NULL,
+  'credential_revision',e.revision,'group_id',e.group_id,
+  'catalog_error',e.catalog_error,'catalog_grace_at',e.catalog_grace_failure_at,
+  'price_snapshot_at',snap.effective_at,'price_upstream_version',price.upstream_version,
+  'price_multiplier_version',price.multiplier_version,'price_school_version',price.school_version,
   'auth_failed',COALESCE(NOT (` + BeichenCatalogAuthReadySQL + `),false),
   'group_blocked',COALESCE(` + BeichenGroupUnavailableSQL + `,false),
-  'catalog_pending',COALESCE(NOT (` + BeichenGroupAllowsRouteSQL + `) OR
-     NOT (` + BeichenKeyListsModelSQL + `),false),
+  'catalog_pending',COALESCE(e.credential_id IS NOT NULL AND k.catalog_source<>'website' AND
+     (NOT (` + BeichenGroupAllowsRouteSQL + `) OR NOT (` + BeichenKeyListsModelSQL + `)),false),
   'website_only',e.credential_id IS NOT NULL AND k.catalog_source='website',
   'catalog_blocked',COALESCE((k.catalog_source<>'website' AND k.last_seen_at<e.evidence_since) OR e.group_status='pending',false)
      OR ` + beichenKeyOmittedModelSQL + `,
@@ -53,33 +57,47 @@ const publishedProtocolRouteSQL = `(
 ) AS route_evidence`
 
 type bindingRouteEvidence struct {
-	CredentialID   uuid.UUID       `json:"credential_id"`
-	Ciphertext     []byte          `json:"ciphertext"`
-	UpstreamModel  string          `json:"upstream_model"`
-	Beichen        bool            `json:"beichen"`
-	AuthFailed     bool            `json:"auth_failed"`
-	GroupBlocked   bool            `json:"group_blocked"`
-	CatalogPending bool            `json:"catalog_pending"`
-	WebsiteOnly    bool            `json:"website_only"`
-	CatalogBlocked bool            `json:"catalog_blocked"`
-	ProbeBlocked   bool            `json:"probe_blocked"`
-	Probe          *ProbeEvidence  `json:"probe"`
-	LatestProbe    *ProbeEvidence  `json:"-"`
-	FixedPrice     bool            `json:"fixed_price"`
-	PriceTerms     json.RawMessage `json:"price_terms"`
+	CredentialID           uuid.UUID       `json:"credential_id"`
+	Ciphertext             []byte          `json:"ciphertext"`
+	UpstreamModel          string          `json:"upstream_model"`
+	CredentialRevision     time.Time       `json:"credential_revision"`
+	GroupID                *int64          `json:"group_id"`
+	CatalogError           string          `json:"catalog_error"`
+	CatalogGraceAt         *time.Time      `json:"catalog_grace_at"`
+	PriceSnapshotAt        *time.Time      `json:"price_snapshot_at"`
+	PriceUpstreamVersion   *int64          `json:"price_upstream_version"`
+	PriceMultiplierVersion *int64          `json:"price_multiplier_version"`
+	PriceSchoolVersion     *int64          `json:"price_school_version"`
+	Beichen                bool            `json:"beichen"`
+	AuthFailed             bool            `json:"auth_failed"`
+	GroupBlocked           bool            `json:"group_blocked"`
+	CatalogPending         bool            `json:"catalog_pending"`
+	WebsiteOnly            bool            `json:"website_only"`
+	CatalogBlocked         bool            `json:"catalog_blocked"`
+	ProbeBlocked           bool            `json:"probe_blocked"`
+	Probe                  *ProbeEvidence  `json:"probe"`
+	LatestProbe            *ProbeEvidence  `json:"-"`
+	FixedPrice             bool            `json:"fixed_price"`
+	PriceTerms             json.RawMessage `json:"price_terms"`
 
 	StudentPrice *studentQuoteEvidence `json:"student_price"`
 }
 
 // ModelRoute is the stored qualification for a single binding.
 type ModelRoute struct {
-	ModelID      uuid.UUID
-	CredentialID uuid.UUID
-	ProviderID   uuid.UUID
-	RouteRef     string
-	PriceModel   string
-	credential   string
-	option       ProtocolCapability
+	ModelID                uuid.UUID
+	CredentialID           uuid.UUID
+	ProviderID             uuid.UUID
+	RouteRef               string
+	PriceModel             string
+	CredentialRevision     time.Time
+	GroupID                *int64
+	PriceSnapshotAt        *time.Time
+	PriceUpstreamVersion   *int64
+	PriceMultiplierVersion *int64
+	PriceSchoolVersion     *int64
+	credential             string
+	option                 ProtocolCapability
 }
 
 func (r ModelRoute) DispatchCredential() string {
@@ -111,6 +129,10 @@ func (e bindingRouteEvidence) access(modelID uuid.UUID, adapter, credential stri
 		_, option.blockReason = availabilityProbeFailure(*e.Probe)
 	case credential == "":
 		option.blockState, option.blockReason = AvailabilityMaintenance, "学校服务无法读取渠道 Key。"
+	case e.CatalogError != "" && e.CatalogGraceAt == nil:
+		option.blockState, option.blockReason = AvailabilityUnverified, catalogPendingReason
+	case e.CatalogPending:
+		option.blockState, option.blockReason = AvailabilityUnverified, catalogPendingReason
 	case e.CatalogBlocked:
 		option.blockState, option.blockReason = AvailabilityUnverified, catalogPendingReason
 	case option.ProbeState == probeFailed && !recentlyProvenAvailable([]ProtocolCapability{option}, time.Now()):
@@ -125,7 +147,10 @@ func (e bindingRouteEvidence) access(modelID uuid.UUID, adapter, credential stri
 		priceModel = e.UpstreamModel
 	}
 	return ModelRoute{ModelID: modelID, CredentialID: e.CredentialID, PriceModel: priceModel,
-		credential: credential, option: option}
+		CredentialRevision: e.CredentialRevision, GroupID: e.GroupID, PriceSnapshotAt: e.PriceSnapshotAt,
+		PriceUpstreamVersion: e.PriceUpstreamVersion, PriceMultiplierVersion: e.PriceMultiplierVersion,
+		PriceSchoolVersion: e.PriceSchoolVersion,
+		credential:         credential, option: option}
 }
 
 // LoadModelRoutes reads the same evidence for the student catalog, grant

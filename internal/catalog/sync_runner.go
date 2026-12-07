@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/google/uuid"
@@ -276,7 +277,7 @@ func SaveBeichenKeyScan(ctx context.Context, tx *sql.Tx, provider, credential uu
 				return nil, err
 			}
 		}
-		return fetchErr, recordBeichenCatalogFailure(ctx, tx, credential, fetchErr)
+		return fetchErr, recordBeichenCatalogFailure(ctx, tx, credential, revision, fetchErr)
 	}
 	if err := saveBeichenGroupDenial(ctx, tx, provider, credential, revision, "", false); err != nil {
 		return nil, err
@@ -305,7 +306,25 @@ WHERE k.provider_id=$1 AND k.credential_id=$2 AND k.status='active' AND k.catalo
 	return nil, recordBeichenCatalogSuccess(ctx, tx, credential, snapshot.Complete)
 }
 
-func recordBeichenCatalogFailure(ctx context.Context, tx *sql.Tx, credential uuid.UUID, fetchErr error) error {
+type beichenCatalogGrace struct {
+	Revision  time.Time `json:"credential_revision"`
+	FailureAt time.Time `json:"failure_at"`
+}
+
+func beichenCatalogTemporary(err error) bool {
+	if err == nil || errors.Is(err, ErrBeichenKeyGroupNotAllowed) || beichenCatalogAuthFailure(err) {
+		return false
+	}
+	var status BeichenHTTPStatus
+	if errors.As(err, &status) {
+		code := int(status)
+		return code == 408 || code == 425 || code == 429 || (code >= 500 && code <= 599)
+	}
+	var network net.Error
+	return errors.As(err, &network)
+}
+
+func recordBeichenCatalogFailure(ctx context.Context, tx *sql.Tx, credential uuid.UUID, revision time.Time, fetchErr error) error {
 	var retryAt *time.Time
 	if at := BeichenRetryAt(fetchErr); !at.IsZero() {
 		retryAt = &at
@@ -315,18 +334,52 @@ INSERT INTO beichen_datasets (credential_id,kind,last_error,next_attempt,failure
 VALUES ($1,'catalog',$2,GREATEST(clock_timestamp()+interval '1 minute',$3::timestamptz),1)
 ON CONFLICT (credential_id,kind) DO UPDATE SET last_error=EXCLUDED.last_error,
   failure_count=LEAST(beichen_datasets.failure_count+1,6),
-  next_attempt=GREATEST(beichen_datasets.next_attempt,$3::timestamptz,
-    clock_timestamp()+power(2,beichen_datasets.failure_count)*interval '1 minute')`, credential, fetchErr.Error(), retryAt)
+	  next_attempt=GREATEST(beichen_datasets.next_attempt,$3::timestamptz,
+	    clock_timestamp()+power(2,beichen_datasets.failure_count)*interval '1 minute')`, credential, fetchErr.Error(), retryAt)
+	if err != nil {
+		return err
+	}
+	name := beichensql.CatalogGraceKey + credential.String()
+	if !beichenCatalogTemporary(fetchErr) {
+		_, err = tx.ExecContext(ctx, "DELETE FROM maintenance_state WHERE name=$1", name)
+		return err
+	}
+	var failureAt time.Time
+	if err := tx.QueryRowContext(ctx, "SELECT clock_timestamp()").Scan(&failureAt); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(beichenCatalogGrace{Revision: revision, FailureAt: failureAt})
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
+INSERT INTO maintenance_state (id,name,last_error,created_at,updated_at)
+VALUES ($1,$2,$3,clock_timestamp(),clock_timestamp())
+ON CONFLICT (name) DO UPDATE SET last_error=EXCLUDED.last_error,updated_at=EXCLUDED.updated_at`,
+		uuid.Must(uuid.NewV7()), name, string(raw))
 	return err
 }
 
 func recordBeichenCatalogSuccess(ctx context.Context, tx *sql.Tx, credential uuid.UUID, complete bool) error {
+	if !complete {
+		_, err := tx.ExecContext(ctx, `
+INSERT INTO beichen_datasets (credential_id,kind,last_success,catalog_complete_at,next_attempt)
+VALUES ($1,'catalog',statement_timestamp(),NULL,clock_timestamp())
+ON CONFLICT (credential_id,kind) DO UPDATE SET
+  last_success=EXCLUDED.last_success,
+  catalog_complete_at=NULL,last_error=NULL,failure_count=0,next_attempt=clock_timestamp()`, credential)
+		return err
+	}
 	_, err := tx.ExecContext(ctx, `
 INSERT INTO beichen_datasets (credential_id,kind,last_success,next_attempt,catalog_complete_at)
 VALUES ($1,'catalog',statement_timestamp(),clock_timestamp(),CASE WHEN $2 THEN statement_timestamp() END)
 ON CONFLICT (credential_id,kind) DO UPDATE SET last_success=EXCLUDED.last_success,last_error=NULL,failure_count=0,
   catalog_complete_at=EXCLUDED.catalog_complete_at,
   next_attempt=LEAST(COALESCE(beichen_datasets.next_attempt,clock_timestamp()),clock_timestamp())`, credential, complete)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "DELETE FROM maintenance_state WHERE name=$1", beichensql.CatalogGraceKey+credential.String())
 	return err
 }
 

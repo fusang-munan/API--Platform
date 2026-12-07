@@ -286,6 +286,11 @@ VALUES($1,'New-Name','school','manual','teacher',$2,1000000,2000000)`, first, ac
 		t.Fatalf("目录未变化时，重建应幂等: %+v (%v)", secondPreview, err)
 	}
 	exec("UPDATE beichen_datasets SET last_error='fixture' WHERE credential_id=$1 AND kind='catalog'", second)
+	exec(`INSERT INTO maintenance_state(id,name,last_error,created_at,updated_at)
+SELECT gen_random_uuid(),'beichen_catalog_grace/'||c.id::text,
+  jsonb_build_object('credential_revision',c.updated_at,'failure_at',clock_timestamp()),now(),now()
+FROM provider_credentials c WHERE c.id=$1
+ON CONFLICT(name) DO UPDATE SET last_error=EXCLUDED.last_error,updated_at=EXCLUDED.updated_at`, second)
 	if plan, err := service.Rebind(ctx, provider, actor, true, ""); err != nil || len(plan.Changes) != 0 ||
 		len(plan.EvidenceVersions) != 2 {
 		t.Fatalf("临时失败时仍可使用同一 Key 上次成功的重绑证据：%+v (%v)", plan, err)

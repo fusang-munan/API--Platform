@@ -18,7 +18,7 @@ const graceModel = "fixture-refresh-grace"
 type refreshGraceFixture struct {
 	*usageHTTPFixture
 	provider, key, model uuid.UUID
-	studentID            uuid.UUID
+	studentID, teacherID uuid.UUID
 	revision             time.Time
 	teacher, student     string
 }
@@ -26,7 +26,7 @@ type refreshGraceFixture struct {
 func newRefreshGraceFixture(t *testing.T) refreshGraceFixture {
 	t.Helper()
 	f := refreshGraceFixture{usageHTTPFixture: newUsageHTTPFixture(t), provider: uuid.New(), key: uuid.New(), model: uuid.New()}
-	_, f.teacher = f.account(t, "teacher")
+	f.teacherID, f.teacher = f.account(t, "teacher")
 	f.studentID, f.student = f.account(t, "student")
 	ciphertext, err := f.manager.EncryptCredential("fixture-refresh-grace-key")
 	if err != nil {
@@ -49,7 +49,7 @@ VALUES($1,$2,$3,'openai_responses',200,1,now(),now())`, f.provider, f.key, grace
 	return f
 }
 
-func (f refreshGraceFixture) chargeWithGrace(t *testing.T) {
+func (f refreshGraceFixture) reservation(t *testing.T, route usage.CallRoute) usage.Reservation {
 	t.Helper()
 	org, project, key := uuid.New(), uuid.New(), uuid.New()
 	f.exec(t, `INSERT INTO organizations(id,name,created_at,updated_at) VALUES($1,'Grace fixture',now(),now())`, org)
@@ -62,11 +62,18 @@ VALUES($1,$2,$3,'Grace fixture','active','fixture-grace-hash','fixture',now(),no
 	f.exec(t, `INSERT INTO student_project_model_grants(id,student_id,project_id,model_id,granted_at)
 VALUES(gen_random_uuid(),$1,$2,$3,now())`, f.studentID, project, f.model)
 	store := usage.NewStore(f.db)
-	route := usage.CallRoute{ProviderID: f.provider, CredentialID: f.key, UpstreamModelName: graceModel, Beichen: true}
 	call, err := store.Reserve(f.ctx, key, f.model, uuid.NewString(), "openai_responses", "/v1/responses", "", "", usage.CallCorrelation{}, route)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return call
+}
+
+func (f refreshGraceFixture) chargeWithGrace(t *testing.T) {
+	t.Helper()
+	route := usage.CallRoute{ProviderID: f.provider, CredentialID: f.key, UpstreamModelName: graceModel, Beichen: true}
+	call := f.reservation(t, route)
+	store := usage.NewStore(f.db)
 	if err := store.PrepareDispatch(f.ctx, call.CallID, route); err != nil {
 		t.Fatal(err)
 	}
@@ -87,13 +94,21 @@ FROM gateway_calls WHERE id=$1 AND billing_state='charged' AND pricing_detail->'
 }
 
 func (f refreshGraceFixture) scan(t *testing.T, model string, failure error) {
+	f.scanComplete(t, model, failure, true)
+}
+
+func (f refreshGraceFixture) scanPartial(t *testing.T, model string) {
+	f.scanComplete(t, model, nil, false)
+}
+
+func (f refreshGraceFixture) scanComplete(t *testing.T, model string, failure error, complete bool) {
 	t.Helper()
 	tx, err := f.db.BeginTx(f.ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	snapshot := catalog.BeichenModelSnapshot{Entries: []catalog.ProviderEntry{{ID: model, SupportedProtocols: []string{"openai_responses"}}}, Complete: true}
+	snapshot := catalog.BeichenModelSnapshot{Entries: []catalog.ProviderEntry{{ID: model, SupportedProtocols: []string{"openai_responses"}}}, Complete: complete}
 	observation, err := catalog.SaveBeichenKeyScan(f.ctx, tx, f.provider, f.key, f.revision, time.Now().UTC(), snapshot, failure)
 	if err != nil || !errors.Is(observation, failure) {
 		t.Fatalf("scan outcome: %v, write error: %v", observation, err)
@@ -105,6 +120,11 @@ func (f refreshGraceFixture) scan(t *testing.T, model string, failure error) {
 
 func (f refreshGraceFixture) price(t *testing.T, age, failure string) {
 	t.Helper()
+	f.exec(t, `DELETE FROM maintenance_state WHERE name IN
+('beichen_price_grace/'||$1::text,'beichen_price_invalidation/'||$1::text)`, f.key)
+	f.exec(t, `DELETE FROM beichen_panel_snapshots WHERE credential_id=$1`, f.key)
+	f.exec(t, `DELETE FROM beichen_price_versions WHERE credential_id=$1`, f.key)
+	f.exec(t, `DELETE FROM beichen_multiplier_versions WHERE credential_id=$1`, f.key)
 	f.exec(t, `WITH rate AS (
   INSERT INTO beichen_multiplier_versions(credential_id,effective_at,multiplier,group_id,peak_enabled)
   VALUES($1,statement_timestamp()-$2::interval,0.6,5,false)
@@ -120,6 +140,101 @@ func (f refreshGraceFixture) price(t *testing.T, age, failure string) {
 INSERT INTO beichen_datasets(credential_id,kind,last_success,last_error)
 SELECT credential_id,'billing',effective_at,NULLIF($4,'') FROM rate
 ON CONFLICT(credential_id,kind) DO UPDATE SET last_success=excluded.last_success,last_error=excluded.last_error`, f.key, age, graceModel, failure)
+	if failure == "" {
+		f.exec(t, `DELETE FROM maintenance_state WHERE name IN
+('beichen_price_grace/'||$1::uuid::text,'beichen_price_invalidation/'||$1::uuid::text)`, f.key)
+		return
+	}
+	f.exec(t, `INSERT INTO maintenance_state(id,name,last_error,created_at,updated_at)
+SELECT gen_random_uuid(),'beichen_price_grace/'||s.credential_id::text,
+  jsonb_build_object('credential_revision',s.credential_revision,'snapshot_at',s.effective_at,
+    'group_id',s.group_id,'multiplier_version',s.multiplier_version,'failure_at',clock_timestamp(),
+    'last_success_at',b.last_success,
+    'valid_until',LEAST(s.effective_at+interval '72 hours',b.last_success+interval '72 hours')),
+  clock_timestamp(),clock_timestamp()
+FROM beichen_panel_snapshots s
+JOIN beichen_datasets b ON b.credential_id=s.credential_id AND b.kind='billing'
+WHERE s.credential_id=$1 AND s.expires_at IS NOT NULL
+ORDER BY s.effective_at DESC LIMIT 1
+ON CONFLICT(name) DO UPDATE SET last_error=EXCLUDED.last_error,updated_at=EXCLUDED.updated_at`, f.key)
+}
+
+// A complete manual price covers all four rates, so an upstream quote in grace
+// must stay out of the reference quote, capability and dispatch audit.
+func (f refreshGraceFixture) manualPrice(t *testing.T) {
+	t.Helper()
+	f.exec(t, `INSERT INTO beichen_price_versions(credential_id,model,track,basis,source,actor_id,
+input_rate,output_rate,cache_read_rate,cache_write_rate)
+VALUES($1,$2,'school','manual','teacher',$3,1000000,2000000,0,0)`, f.key, graceModel, f.teacherID)
+}
+
+// quoteRoute reproduces the identity selected by LoadModelRoutes while the
+// original upstream snapshot is expired and covered by price grace.
+func (f refreshGraceFixture) quoteRoute(t *testing.T) usage.CallRoute {
+	t.Helper()
+	var multiplier, upstream, school int64
+	var snapshotAt time.Time
+	if err := f.db.QueryRowContext(f.ctx, `SELECT s.effective_at,saved.multiplier_version,saved.upstream_version,live.school_version
+FROM beichen_panel_snapshots s
+CROSS JOIN LATERAL beichen_price_at($1,$2,s.effective_at) saved
+CROSS JOIN LATERAL beichen_price_at($1,$2,statement_timestamp()) live
+WHERE s.credential_id=$1 ORDER BY s.effective_at DESC LIMIT 1`, f.key, graceModel).
+		Scan(&snapshotAt, &multiplier, &upstream, &school); err != nil {
+		t.Fatal(err)
+	}
+	group := int64(5)
+	return usage.CallRoute{ProviderID: f.provider, CredentialID: f.key, UpstreamModelName: graceModel, Beichen: true,
+		CredentialRevision: f.revision, GroupID: &group, PriceSnapshotAt: &snapshotAt,
+		PriceUpstreamVersion: &upstream, PriceMultiplierVersion: &multiplier, PriceSchoolVersion: &school}
+}
+
+func (f refreshGraceFixture) checkManualPrice(t *testing.T) {
+	t.Helper()
+	teacher := readUsageHTTPData[[]controlplane.ModelView](t, f.get("/api/v1/teacher/models", f.teacher))
+	found := false
+	for _, row := range teacher {
+		found = found || row.ModelID == graceModel
+	}
+	student := readUsageHTTPData[controlplane.StudentCatalogPage](t, f.get("/api/v1/student/model-catalog?q="+graceModel, f.student))
+	if !found || student.Total != 1 {
+		t.Fatalf("manual price should keep the model available: teacher=%t student count=%d", found, student.Total)
+	}
+	path := "/api/v1/teacher/providers/" + f.provider.String() + "/beichen"
+	overview := readUsageHTTPData[beichen.Overview](t, f.get(path, f.teacher))
+	caps := readUsageHTTPData[catalog.BeichenCapabilities](t, f.get(path+"/capabilities", f.teacher))
+	checkNoGrace := func(label string, flags catalog.RefreshGrace) {
+		t.Helper()
+		if flags.PriceGrace || flags.PriceLastSuccessAt != nil ||
+			flags.CatalogGrace != (flags.CatalogLastSuccessAt != nil) {
+			t.Fatalf("%s must not report price grace for a complete manual price: %+v", label, flags)
+		}
+	}
+	for _, row := range caps.Capabilities {
+		if row.Model == graceModel {
+			checkNoGrace("model capability", row.RefreshGrace)
+		}
+	}
+	for _, row := range overview.ModelCatalog {
+		if row.SchoolModelID == nil || *row.SchoolModelID != f.model {
+			continue
+		}
+		if len(row.BoundRoutes) != 1 || len(row.StudentOfferRoutes) != 1 {
+			t.Fatalf("missing teacher route diagnostics: %+v", row)
+		}
+		checkNoGrace("teacher bound route", row.BoundRoutes[0].RefreshGrace)
+		checkNoGrace("teacher offer route", row.StudentOfferRoutes[0].RefreshGrace)
+		if row.StudentOffers.Status != "stable" || len(row.StudentOffers.Quotes) != 1 {
+			t.Fatalf("complete manual price should publish one stable quote: %+v", row.StudentOffers)
+		}
+		q := row.StudentOffers.Quotes[0]
+		if q.Source != "manual" || q.PriceGrace || q.PriceLastSuccessAt != nil || q.ValidUntil != nil ||
+			len(q.Bands) != 1 || q.Bands[0].Rates.Input == nil || *q.Bands[0].Rates.Input != "1" ||
+			q.Bands[0].Rates.Output == nil || *q.Bands[0].Rates.Output != "2" {
+			t.Fatalf("manual quote must use its own complete rates without grace: %+v", q)
+		}
+		return
+	}
+	t.Fatal("missing school model in teacher overview")
 }
 
 func (f refreshGraceFixture) check(t *testing.T, available, catalogGrace, priceGrace bool) {
@@ -214,6 +329,39 @@ WHERE credential_id=$1 AND model_id=$3`, f.key, age.hours, graceModel)
 	}
 }
 
+func TestBeichenCatalogRefreshPartialAndDefinitiveFailuresHTTPPostgres(t *testing.T) {
+	t.Run("definitive 404 has no grace", func(t *testing.T) {
+		f := newRefreshGraceFixture(t)
+		f.price(t, "1 second", "")
+		f.scan(t, graceModel, catalog.BeichenHTTPStatus(http.StatusNotFound))
+		f.check(t, false, false, false)
+	})
+
+	t.Run("partial scan does not restore an old model", func(t *testing.T) {
+		f := newRefreshGraceFixture(t)
+		f.price(t, "1 second", "")
+		f.scan(t, graceModel, catalog.BeichenHTTPStatus(http.StatusServiceUnavailable))
+		f.exec(t, `UPDATE beichen_datasets SET last_success=now()-interval '73 hours',
+catalog_complete_at=now()-interval '73 hours' WHERE credential_id=$1 AND kind='catalog'`, f.key)
+		f.exec(t, `UPDATE provider_model_catalog SET last_seen_at=now()-interval '73 hours'
+WHERE credential_id=$1 AND model_id=$2`, f.key, graceModel)
+		f.scanPartial(t, "other-model")
+		f.check(t, false, false, false)
+	})
+
+	t.Run("partial scan preserves another model's grace", func(t *testing.T) {
+		f := newRefreshGraceFixture(t)
+		f.price(t, "1 second", "")
+		f.scan(t, graceModel, catalog.BeichenHTTPStatus(http.StatusServiceUnavailable))
+		f.exec(t, `UPDATE beichen_datasets SET last_success=now()-interval '24 hours',
+catalog_complete_at=now()-interval '24 hours' WHERE credential_id=$1 AND kind='catalog'`, f.key)
+		f.exec(t, `UPDATE provider_model_catalog SET last_seen_at=now()-interval '24 hours'
+WHERE credential_id=$1 AND model_id=$2`, f.key, graceModel)
+		f.scanPartial(t, "other-model")
+		f.check(t, true, true, false)
+	})
+}
+
 func TestBeichenPriceRefreshGraceHTTPPostgres(t *testing.T) {
 	t.Run("matching then refreshed", func(t *testing.T) {
 		f := newRefreshGraceFixture(t)
@@ -222,6 +370,41 @@ func TestBeichenPriceRefreshGraceHTTPPostgres(t *testing.T) {
 		f.chargeWithGrace(t)
 		f.price(t, "1 second", "")
 		f.check(t, true, false, false)
+	})
+	t.Run("complete manual price hides upstream grace", func(t *testing.T) {
+		f := newRefreshGraceFixture(t)
+		f.price(t, "24 hours", "HTTP 503")
+		f.manualPrice(t)
+		f.checkManualPrice(t)
+		route := f.quoteRoute(t)
+		call := f.reservation(t, route)
+		store := usage.NewStore(f.db)
+		if _, err := store.StartAttempt(f.ctx, call, route, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.PrepareDispatch(f.ctx, call.CallID, route); err != nil {
+			t.Fatal(err)
+		}
+		var grace, mode, success string
+		if err := f.db.QueryRowContext(f.ctx, `SELECT COALESCE(beichen_dispatch_quote->>'price_grace',''),
+COALESCE(beichen_dispatch_quote->>'mode',''),COALESCE(beichen_dispatch_quote->>'price_last_success_at','')
+FROM gateway_calls WHERE id=$1`, call.CallID).Scan(&grace, &mode, &success); err != nil || grace != "" ||
+			mode != "manual" || success != "" {
+			t.Fatalf("manual dispatch snapshot reported grace: grace=%q mode=%q success=%q (%v)", grace, mode, success, err)
+		}
+		route.SentAt = time.Now().UTC()
+		input, output, zero := int64(10_000), int64(2_500), int64(0)
+		metrics := usage.CallMetrics{State: usage.UsageReported, PromptTokens: &input, CompletionTokens: &output,
+			CacheHitTokens: &zero, CacheWriteTokens: &zero}
+		if err := store.Finalize(f.ctx, call, true, "succeeded", "", "", route, metrics); err != nil {
+			t.Fatal(err)
+		}
+		var state, source, detailGrace string
+		if err := f.db.QueryRowContext(f.ctx, `SELECT beichen_state,COALESCE(beichen_base_source,''),
+COALESCE(pricing_detail->>'price_grace','') FROM gateway_calls WHERE id=$1`, call.CallID).
+			Scan(&state, &source, &detailGrace); err != nil || state != "charged" || source != "teacher_manual_price" || detailGrace != "" {
+			t.Fatalf("manual settlement must stay outside grace: state=%q source=%q grace=%q (%v)", state, source, detailGrace, err)
+		}
 	})
 	t.Run("cutoff", func(t *testing.T) {
 		f := newRefreshGraceFixture(t)
@@ -241,11 +424,19 @@ WHERE credential_id=$1`, f.key, graceModel)
 		f := newRefreshGraceFixture(t)
 		f.price(t, "24 hours", "HTTP 503")
 		f.check(t, true, false, true)
-		f.exec(t, `UPDATE beichen_datasets SET last_error=NULL WHERE credential_id=$1 AND kind='billing'`, f.key)
-		f.check(t, false, false, false)
-		f.exec(t, `UPDATE beichen_datasets SET last_error='HTTP 403' WHERE credential_id=$1 AND kind='billing'`, f.key)
+		f.price(t, "1 second", "")
+		f.check(t, true, false, false)
+		f.price(t, "24 hours", "HTTP 503")
+		f.exec(t, `DELETE FROM maintenance_state WHERE name='beichen_price_grace/'||$1::text`, f.key)
+		f.exec(t, `INSERT INTO maintenance_state(id,name,last_error,created_at,updated_at)
+SELECT gen_random_uuid(),'beichen_price_invalidation/'||s.credential_id::text,
+  jsonb_build_object('credential_revision',s.credential_revision,'snapshot_at',s.effective_at,
+    'invalidated_at',clock_timestamp()),clock_timestamp(),clock_timestamp()
+FROM beichen_panel_snapshots s WHERE s.credential_id=$1 AND s.expires_at IS NOT NULL
+ORDER BY s.effective_at DESC LIMIT 1`, f.key)
 		f.check(t, false, false, false)
 		f.exec(t, `UPDATE beichen_datasets SET last_error='HTTP 503' WHERE credential_id=$1 AND kind='billing'`, f.key)
+		f.check(t, false, false, false)
 		f.exec(t, "UPDATE provider_credentials SET status='inactive' WHERE id=$1", f.key)
 		f.check(t, false, false, false)
 		f.exec(t, "UPDATE provider_credentials SET status='active' WHERE id=$1", f.key)
@@ -259,6 +450,9 @@ WHERE credential_id=$1`, f.key, graceModel)
  'id',6,'credential_revision',$2::timestamptz,'checked_at',clock_timestamp()) WHERE credential_id=$1 AND kind='billing'`, f.key, f.revision)
 		f.check(t, false, false, false)
 		f.exec(t, `UPDATE beichen_datasets SET website_group_observation=NULL WHERE credential_id=$1 AND kind='billing'`, f.key)
+		f.exec(t, `DELETE FROM maintenance_state WHERE name='beichen_price_invalidation/'||$1::text`, f.key)
+		f.price(t, "24 hours", "HTTP 503")
+		f.check(t, true, false, true)
 		f.exec(t, `INSERT INTO beichen_multiplier_versions(credential_id,effective_at,multiplier,group_id,peak_enabled)
 VALUES($1,now()-interval '1 hour',0.7,5,false)`, f.key)
 		f.check(t, false, false, false)
@@ -271,11 +465,11 @@ VALUES($1,now()-interval '1 hour',0.7,5,false)`, f.key)
 		f.exec(t, `UPDATE provider_credentials SET credential_ciphertext=$2,updated_at=clock_timestamp() WHERE id=$1`, f.key, newCiphertext)
 		f.check(t, false, false, false)
 	})
-	t.Run("peak boundary", func(t *testing.T) {
+	t.Run("stored grace deadline", func(t *testing.T) {
 		f := newRefreshGraceFixture(t)
 		f.price(t, "24 hours", "HTTP 503")
-		f.exec(t, `UPDATE beichen_multiplier_versions SET peak_enabled=true,timezone='UTC',
- peak_start='23:10',peak_end='23:20',peak_rate=1.2 WHERE credential_id=$1`, f.key)
+		f.exec(t, `UPDATE maintenance_state SET last_error=jsonb_set(last_error::jsonb,'{valid_until}',
+ to_jsonb(clock_timestamp()-interval '1 second'))::text WHERE name='beichen_price_grace/'||$1::text`, f.key)
 		f.check(t, false, false, false)
 	})
 }

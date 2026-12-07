@@ -69,8 +69,11 @@ func (candidate route) callRoute() usage.CallRoute {
 		Beichen:    isBeichenAPI(candidate.Provider.BaseURL),
 		ProviderID: candidate.Provider.ID, ProviderName: candidate.Provider.Name,
 		CredentialID: candidate.CredentialID, BindingID: candidate.Binding.ID,
-		UpstreamModelName: candidate.Binding.UpstreamModelName,
-		PriceModel:        candidate.PriceModel,
+		UpstreamModelName:  candidate.Binding.UpstreamModelName,
+		PriceModel:         candidate.PriceModel,
+		CredentialRevision: candidate.CredentialRevision, GroupID: candidate.GroupID,
+		PriceSnapshotAt: candidate.PriceSnapshotAt, PriceUpstreamVersion: candidate.PriceUpstreamVersion,
+		PriceMultiplierVersion: candidate.PriceMultiplierVersion, PriceSchoolVersion: candidate.PriceSchoolVersion,
 	}
 }
 
@@ -287,6 +290,10 @@ func (g *Gateway) proxyHTTP(w http.ResponseWriter, original *http.Request, repla
 			if err != nil {
 				cleanup()
 				category, message = "dispatch_rejected", "Unable to authorize upstream dispatch."
+				if errors.Is(err, usage.ErrBeichenRouteChanged) {
+					noteFailure(candidate, "route changed before dispatch")
+					continue
+				}
 				rejection = err
 				break
 			}
@@ -296,6 +303,10 @@ func (g *Gateway) proxyHTTP(w http.ResponseWriter, original *http.Request, repla
 					cleanup()
 					category, message = "connection", "Unable to record upstream dispatch."
 					g.finishAttempt(ctx, attemptID, started, false, nil, category, message)
+					if errors.Is(err, usage.ErrBeichenRouteChanged) {
+						noteFailure(candidate, "route changed before dispatch")
+						continue
+					}
 					break
 				}
 			}

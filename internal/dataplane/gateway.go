@@ -65,11 +65,17 @@ type Gateway struct {
 }
 
 type route struct {
-	Binding      *ent.ModelBinding
-	Provider     *ent.Provider
-	Credential   string
-	CredentialID uuid.UUID
-	PriceModel   string
+	Binding                *ent.ModelBinding
+	Provider               *ent.Provider
+	Credential             string
+	CredentialID           uuid.UUID
+	PriceModel             string
+	CredentialRevision     time.Time
+	GroupID                *int64
+	PriceSnapshotAt        *time.Time
+	PriceUpstreamVersion   *int64
+	PriceMultiplierVersion *int64
+	PriceSchoolVersion     *int64
 }
 
 func NewGateway(db *ent.Client, usageStore *usage.Store, securityManager *security.Manager, cfg Config) *Gateway {
@@ -550,7 +556,10 @@ func (g *Gateway) routesForModel(
 		qualified := evidence[binding.ID]
 		if credential := qualified.DispatchCredential(); credential != "" && qualified.MatchesBinding(binding) {
 			routes = append(routes, route{Binding: binding, Provider: binding.Edges.Provider, Credential: credential,
-				CredentialID: qualified.CredentialID, PriceModel: qualified.PriceModel})
+				CredentialID: qualified.CredentialID, PriceModel: qualified.PriceModel,
+				CredentialRevision: qualified.CredentialRevision, GroupID: qualified.GroupID,
+				PriceSnapshotAt: qualified.PriceSnapshotAt, PriceUpstreamVersion: qualified.PriceUpstreamVersion,
+				PriceMultiplierVersion: qualified.PriceMultiplierVersion, PriceSchoolVersion: qualified.PriceSchoolVersion})
 		}
 	}
 	return routes, nil
@@ -581,27 +590,20 @@ func (g *Gateway) resourceRoutes(ctx context.Context, key *ent.APIKey, resourceI
 		}
 		return nil, scope, err
 	}
-	routes := g.decryptRoutes(ctx, []*ent.ModelBinding{binding})
-	if len(routes) != 1 || routes[0].CredentialID != creation.CredentialID {
+	evidence, err := catalog.LoadModelRoutes(ctx, g.db, []uuid.UUID{creation.ModelID}, g.security)
+	if err != nil {
+		return nil, scope, err
+	}
+	qualified := evidence[binding.ID]
+	credential := qualified.DispatchCredential()
+	if credential == "" || !qualified.MatchesBinding(binding) || qualified.CredentialID != creation.CredentialID {
 		return nil, scope, errResourceRouteUnavailable
 	}
-	return routes, scope, nil
-}
-
-func (g *Gateway) decryptRoutes(ctx context.Context, bindings []*ent.ModelBinding) []route {
-	routes := make([]route, 0, len(bindings))
-	for _, binding := range bindings {
-		upstream := binding.Edges.Provider
-		if upstream == nil || upstream.Status != provider.StatusActive {
-			continue
-		}
-		credential, credentialID, err := catalog.ResolveBindingCredential(ctx, g.db, g.security, binding)
-		if err != nil || credential == "" {
-			continue
-		}
-		routes = append(routes, route{Binding: binding, Provider: upstream, Credential: credential, CredentialID: credentialID})
-	}
-	return routes
+	return []route{{Binding: binding, Provider: binding.Edges.Provider, Credential: credential,
+		CredentialID: qualified.CredentialID, PriceModel: qualified.PriceModel,
+		CredentialRevision: qualified.CredentialRevision, GroupID: qualified.GroupID,
+		PriceSnapshotAt: qualified.PriceSnapshotAt, PriceUpstreamVersion: qualified.PriceUpstreamVersion,
+		PriceMultiplierVersion: qualified.PriceMultiplierVersion, PriceSchoolVersion: qualified.PriceSchoolVersion}}, scope, nil
 }
 
 func (g *Gateway) upstreamRequest(original *http.Request, replay *replayBody, candidate route, adjustments ...func(map[string]json.RawMessage) error) (*http.Request, func(), error) {

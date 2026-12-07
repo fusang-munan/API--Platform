@@ -119,7 +119,7 @@ func SummarizeModelAvailability(modelID string, status entmodel.Status, capabili
 		routes:           capabilities,
 	}
 	for _, option := range capabilities {
-		if status == entmodel.StatusActive && !option.catalogPending && option.canDispatch() &&
+		if status == entmodel.StatusActive && !option.catalogPending && !option.websiteOnly && option.canDispatch() &&
 			slices.Contains(view.CallableProtocols, option.Protocol) && !slices.Contains(view.AddableProtocols, option.Protocol) {
 			view.AddableProtocols = append(view.AddableProtocols, option.Protocol)
 		}

@@ -279,6 +279,14 @@ WHERE credential_id=$1 AND multiplier_version=$2`, key, multiplierVersion(3))
 		t.Fatalf("stale should retain the last success and alert at three failures: %+v", stale)
 	}
 	graceVersion := multiplierVersion(3)
+	var graceMarker string
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE(last_error,'') FROM maintenance_state
+WHERE name='beichen_price_grace/'||$1::uuid::text`, key).Scan(&graceMarker); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(graceMarker, `"failure_at"`) {
+		t.Fatalf("temporary billing failure did not record grace evidence: %s", graceMarker)
+	}
 	graceCall, graceRoute := dispatch()
 	var dispatchGraceAt time.Time
 	if err := db.QueryRowContext(ctx, `SELECT (beichen_dispatch_quote->>'price_last_success_at')::timestamptz

@@ -105,27 +105,20 @@ const BeichenKeyEvidenceCTE = `beichen_key_evidence AS (
 // key or website, while imported or externally maintained rows may say both.
 const BeichenKeyCatalogSourcesSQL = `('key','both')`
 
-const beichenCatalogGraceSQL = `(e.catalog_error IS NOT NULL AND e.key_enabled AND
- ` + BeichenGroupAllowsRouteSQL + ` AND ` + BeichenCatalogAuthReadySQL + `
- AND e.catalog_at BETWEEN e.evidence_since AND statement_timestamp()
- AND e.catalog_at>statement_timestamp()-` + beichensql.GraceWindowSQL + `)`
+const beichenCatalogGraceSQL = beichensql.CatalogGraceSQL
 
-const BeichenCatalogCurrentSQL = `COALESCE((e.catalog_error IS NULL AND
- e.catalog_at>=e.evidence_since AND e.catalog_at>statement_timestamp()-interval '30 minutes')
+const BeichenCatalogCurrentSQL = `COALESCE((e.catalog_error IS NULL
+ AND e.catalog_at>=e.evidence_since
+ AND e.catalog_at>statement_timestamp()-interval '30 minutes')
  OR ` + beichenCatalogGraceSQL + `,false)`
 
 // The first complete scan that omits a model removes its current coverage.
 // The catalog row remains active until the existing removal count is reached.
 const beichenKeyOmittedModelSQL = `COALESCE(jsonb_exists(e.catalog_missing,lower(btrim(k.model_id::text))),false)`
 
-// A dated raw Key list also supplies evidence for older imports that predate the
-// catalog dataset marker. Website entries never establish a Key's coverage.
-const BeichenKeyListsModelSQL = `(k.catalog_source IN ` + BeichenKeyCatalogSourcesSQL + ` AND k.last_seen_at>=e.evidence_since AND
- NOT ` + beichenKeyOmittedModelSQL + ` AND (
-  (e.catalog_error IS NULL AND COALESCE(e.catalog_at,k.last_seen_at)>=e.evidence_since AND
-   COALESCE(e.catalog_at,k.last_seen_at)>statement_timestamp()-interval '30 minutes')
-  OR (` + beichenCatalogGraceSQL + ` AND k.last_seen_at>statement_timestamp()-` + beichensql.GraceWindowSQL + `)
- ))`
+// A per-model observation is current only from its own last_seen_at. A partial
+// scan must not make an older, unseen model current again.
+const BeichenKeyListsModelSQL = beichensql.CatalogModelCurrentSQL
 
 const beichenModelCatalogGraceAtSQL = `CASE WHEN ` + beichenCatalogGraceSQL + ` AND ` + BeichenKeyListsModelSQL + `
  THEN e.catalog_at END`

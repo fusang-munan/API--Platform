@@ -530,9 +530,9 @@ Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式�
 
 迁移 `0080_beichen_price_model_case.sql` 增加型号匹配索引。上游和学校报价按忽略大小写的型号选择生效版本，档位快照和回执也使用相同的型号语义。新调用在 `beichen_dispatch_model` 保存计价使用的目录原名，在 `upstream_model_name` 保存绑定派发原名。
 
-迁移 `0083_beichen_dispatch_quote.sql` 增加 `gateway_calls.beichen_dispatch_quote`。派发登记以同一语句的已提交视图保存当时已生效的手动价、官网固定费率、条件报价和适用倍率。首扣、回执补记、待核回放及教师试算复用这份快照。迁移前无快照的调用按原派发时间查历史报价。保存了缺项快照的调用维持当时的报价状态。
+迁移 `0083_beichen_dispatch_quote.sql` 增加 `gateway_calls.beichen_dispatch_quote`。派发登记以同一语句的已提交视图保存当时已生效的手动价、官网固定费率、条件报价和适用倍率。开始向上游写出第一字节前，网关在锁定 Key 行的同一事务内核对已选凭据修订、分组、目录、快照时间、上游版本、倍率版本和学校版本，并要求存在可结算报价；任何一项变化都重新选路或拒绝，未确认报价不会写入实际派发。额度试算、派发记录和结算复用这份确认后的快照，首扣、回执补记、待核回放及教师试算也使用它。迁移前无快照的调用按原派发时间查历史报价。保存了缺项快照的调用维持当时的报价状态。
 
-学校参考报价读取当前 `model_bindings`、Key 及分组目录、`upstream_probes` 和当前派发报价。固定跟随费率已经包含渠道倍率，条件价使用快照中的渠道倍率和适用条件。手动价以基础积分保存，读端按实际绑定应用学校系数。计费同步暂时失败时，取同一 Key 修订、分组和倍率版本内最新的 `beichen_panel_snapshots`。读取时按快照当时的上游价求出跟随费率，手动价仍取派发时有效版本。宽限截止取计费上次成功时间加 72 小时、快照生效时间加 72 小时和下一高峰边界中的最早时点。高峰边界无法核实时采用原报价有效期。`expires_at` 保留原采价截止，`beichen_dispatch_quote_at` 继续用于历史时点查询。新派发采用宽限报价时，在现有 `beichen_dispatch_quote` JSON 保存 `price_grace`、`price_last_success_at`。使用该价实际入账后，在现有 `pricing_detail` JSON 保存同样标记。
+学校参考报价读取当前 `model_bindings`、Key 及分组目录、`upstream_probes` 和当前派发报价。固定跟随费率已经包含渠道倍率，条件价使用快照中的渠道倍率和适用条件。手动价以基础积分保存，读端按实际绑定应用学校系数。只有计费同步把失败记录为临时中断时，才在 `maintenance_state` 写入 `beichen_price_grace/<credential_id>`，内容绑定凭据修订、快照生效时间、分组、倍率版本、失败时间、上次成功时间和最长截止；明确拒绝或倍率冲突写入 `beichen_price_invalidation/<credential_id>`。宽限只在原 `expires_at` 已过且临时失败时间位于原截止之后时生效，取计费上次成功时间加 72 小时、快照生效时间加 72 小时和下一高峰边界中的最早时点。高峰边界在失败保存时按该 Key 的报价计算一次，读端只读取保存的截止，不按绑定展开分钟序列；无法核实时采用原报价有效期。同一身份取得新的有效报价后清除两种标记。完整手动价覆盖整笔用量时不标记宽限。`expires_at` 保留原采价截止，`beichen_dispatch_quote_at` 继续用于历史时点查询。新派发采用宽限报价时，在现有 `beichen_dispatch_quote` JSON 保存 `price_grace`、`price_last_success_at`。使用该价实际入账后，在现有 `pricing_detail` JSON 保存同样标记。
 
 教师价事务最多 30 秒，先把新版本写为采样时刻后 1 分钟生效，提交后尝试前移。前移失败仍保留已保存的新版本，到点后自动生效。派发登记时，新价同时满足已提交和已生效才进入快照。
 
@@ -572,7 +572,7 @@ Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式�
 
 迁移 `0081_beichen_scan_evidence.sql` 增加 `beichen_datasets.catalog_complete_at`，只记录最近成功且有完整分页证据的 Key 清单。没有该时间的旧目录仍能证明已观察到的型号。目录比对还要求当前分组和凭据版本一致、没有未确认的型号缺席。官网 Key 分组历史中的无组记录同样参与失效时间计算，因此 A → 无组 → A 后不会重新采用第一次 A 组的目录或探活。
 
-实际 Key 目录的 `last_error` 有值时，读端可沿用同一凭据版本和分组下 72 小时内的 `last_success` 及型号 `last_seen_at`。`maintenance_state` 中现有的 `beichen_catalog_shrink/<credential_id>` 记录完整成功扫描发现的型号缺席。一次完整扫描的缺席立即撤销当前资格，三次确认后目录行才转为 `inactive`。明确认证或分组拒绝仍由原有独立证据阻断。
+实际 Key 目录只有在扫描被明确判定为临时中断时，才在 `maintenance_state` 写入 `beichen_catalog_grace/<credential_id>`，保存凭据修订和失败时间。读端据此沿用同一凭据版本和分组下 72 小时内的 `last_success` 及型号 `last_seen_at`；401/403、`GROUP_NOT_ALLOWED`、Key 停用等明确拒绝不写宽限。没有完整分页证据的部分成功只更新本次看到型号的 `last_seen_at`，把 `catalog_complete_at` 置空并清除本轮错误，但保留 `last_success` 供其他型号按各自 72 小时窗口判断，且不清除已有的目录宽限。`maintenance_state` 中现有的 `beichen_catalog_shrink/<credential_id>` 记录完整成功扫描发现的型号缺席。一次完整扫描的缺席立即撤销当前资格，三次确认后目录行才转为 `inactive`。
 
 探活先预留当天和当批次数，收到可确认的观测后保存状态、用量、终态及适用的上游 `retry_at`，再按线路分别提交最近结果。单条写入故障后，其他线路可继续派发和保存。任务约 5 秒后补写失败的最近结果。写入前在凭据锁内复核 Key 版本和分组证据，过期尝试只保留在历史。针对 HTTP 402、408、429 和 5xx 保存上游给出的未来截止时间，按当前 Key、证据边界、型号与协议取有效的最长截止时间。冷却等待不写最近结果。失败保留当前 Key 与分组下的 `last_passed_at`，成功时推进到本次派发时间。账户倍率表返回 402、429 或带 `Retry-After` 的暂时错误时，本轮 billing 不推进 `last_success`，保留上次倍率，`last_error` 记录 `rate_limited` 或 `budget_exhausted`，`next_attempt` 取上游截止时间。
 
@@ -624,7 +624,7 @@ Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式�
 
 迁移 `0051_beichen_billing_observations.sql` 在 `beichen_multiplier_versions` 保存当前 Key 的 `group_id`、`group_rate`、高峰开关、倍率及起止时间。版本的 `observed_at` 是首次采样时间，旧格式缺采样时间时记录本地读取时刻。迁移前的版本保留原生效时间，新增字段可为空。同步在核对 Key 版本及租约后，以数据库时刻作为新版本的 `effective_at`。相同计费规则重复读取只推进 `beichen_datasets.last_success`。分组或任一倍率规则变化时，报价快照与同一轮倍率版本关联。
 
-对采用官网报价的渠道，计费同步遇到官网账户倍率表整表失败、缺组或单条损坏时，先按 Key 与分组证据判断能否回退。无冲突且 Key 分组、标准余额计费、默认倍率和高峰关闭均明确时可写 `group_rate`。同一分组任一 Key 出现账单倍率与默认值不同、分组号冲突或高峰冲突时，整组停止形成回退倍率。失败在最近的倍率版本写一次 `stale_at`。临时读取失败保留原报价快照以供宽限判断，并保留倍率值、采样时间与上次成功时间。明确拒绝或证据冲突写入一条无 `expires_at` 的失效快照，即使前一条已过期。成功恢复时重新开立版本，即使数值相同。原有版本的用量仍按此前保存的派发报价查询。
+对采用官网报价的渠道，计费同步遇到官网账户倍率表整表失败、缺组或单条损坏时，先按 Key 与分组证据判断能否回退。无冲突且 Key 分组、标准余额计费、默认倍率和高峰关闭均明确时可写 `group_rate`。同一分组任一 Key 出现账单倍率与默认值不同、分组号冲突或高峰冲突时，整组停止形成回退倍率。失败在最近的倍率版本写一次 `stale_at`。临时读取失败保留原报价快照并写入持久宽限证据；明确拒绝或证据冲突写入无 `expires_at` 的失效快照和失效标记，即使前一条已过期，后续 503 也不能重新启用该快照。成功恢复并取得同身份新价时清除宽限与失效标记，即使数值相同也重新开立版本。原有版本的用量仍按此前保存的派发报价查询。
 
 迁移 `0070_beichen_account_rate_source.sql` 给倍率版本增加可空的 `account_rate_source`，原约束对非空来源只允许 `key_billing` 与 `peak_enabled=false`。迁移 `0071_beichen_group_rate_source.sql` 按 `0070` 的约束定义定位旧来源约束并重建：来源为空时允许任意高峰状态（包括 `peak_enabled` 为空）；`key_billing` 必须明确 `peak_enabled=false`；数据库约束为兼容历史版本仍保留 `group_rate` 且高峰启动或关闭的来源，但当前采价只会在高峰明确关闭时新写 `group_rate`，高峰开启或未知只能保持待核，不能形成新的回退倍率。未知高峰状态不能标记为这两种来源，只能保留空来源并走既有非回退路径。来源变化时会开立新版本，报价快照引用对应版本；0070 之前的倍率版本来源为空，0071 升级会保留 0070 已写入的 `key_billing`。
 
