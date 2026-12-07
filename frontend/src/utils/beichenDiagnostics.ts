@@ -1,4 +1,4 @@
-import type { BeichenDataset, BeichenHealthDimension, BeichenProbeRun, BeichenStudentRouteDiagnostic } from '../api/types'
+import type { BeichenDataset, BeichenHealthDimension, BeichenProbeResult, BeichenProbeRun, BeichenStudentRouteDiagnostic } from '../api/types'
 import { keyGroupIssue, type SchoolCatalogRow, type TeacherBoundRoute, type TeacherOverview } from './beichenModels'
 
 export type DiagnosticAction = 'read' | 'settings' | 'keys' | 'catalog' | 'channel' | 'sync' | 'probe' | 'rebind' | 'models'
@@ -13,6 +13,7 @@ export type DiagnosticIssue = {
   notes?: string[]
   models?: string[]
   modelCount?: number
+  modelsIncomplete?: boolean
   time?: DiagnosticTime
   modelKey?: string
   channels?: Set<string>
@@ -25,10 +26,18 @@ type DiagnosticModel = Pick<SchoolCatalogRow, 'model' | 'school' | 'catalogKey'>
   priceMissing: boolean
   priceBlocker?: string
   bindingIssue?: { code: string; message: string }
+  credentialIds: string[]
   legacyBoundIds: string[]
   boundRoutes: TeacherBoundRoute[]
   offerRoutes?: BeichenStudentRouteDiagnostic[]
 }
+type ProbeObservation = Pick<BeichenProbeResult, 'model' | 'status_code' | 'error_code' | 'last_passed_at'> & {
+  protocol: string
+  checked_at?: string | null
+  local?: boolean
+  retryAt?: string | null
+}
+type OfferEvidence = { route: BeichenStudentRouteDiagnostic; model: string }
 type Channel = {
   id: string
   label: string
@@ -36,13 +45,38 @@ type Channel = {
   shared: DiagnosticIssue[]
   lastSuccess?: DiagnosticTime
 }
+type DiagnosticOptions = {
+  loginRequired: boolean
+  loginAffectsAll: boolean
+  billing: ReadonlyMap<string, BeichenDataset>
+  groupDenials: ReadonlyMap<string, number | null>
+  probeRun?: BeichenProbeRun
+  probeResults?: BeichenProbeResult[]
+  describeProbe: (observation: ProbeObservation) => string
+  describeProtocol: (protocol: string) => string
+}
 
 const schoolChannels = ['CC1', 'G3', 'Gemini', 'GM1']
+// The recent probes endpoint caps the combined results for all credentials.
+const recentProbeResultLimit = 100
+const priceReasonCodes = new Set([
+  'price_missing', 'missing_price', 'price_expired', 'derived_price_requires_review', 'price_conditions_invalid',
+  'missing_upstream_multiplier', 'missing_reasoning_effort_multiplier', 'unsupported_protocol_pricing',
+  'billing_mode_non_token', 'effort_multiplier_invalid', 'missing_input', 'missing_output', 'price_invalid',
+  'tier_range_invalid', 'tier_missing_input', 'tier_missing_output', 'tier_price_invalid',
+])
 const temporaryError = /超时|限流|网络请求失败|暂时不可用|连续一致|覆盖待核验|(?:HTTP )?(?:408|429|5\d\d)\b|\b(?:timeout|network_error|rate_limited|retry_after)\b/iu
-export const websiteLoginError = /(?:官网|网站|网页|北辰渠道页|本机北辰会话).*(?:要求登录|重新登录|重新授权|完成登录验证|(?:授权|会话)(?:已)?(?:失效|过期))/u
+export function isWebsiteLoginError(error?: string | null, sessionExpired = false) {
+  if (!error) return false
+  return /(?:官网|网站|网页|北辰渠道页|本机北辰会话).*(?:要求登录|重新登录|重新授权|完成登录验证|(?:授权|会话)(?:已)?(?:失效|过期))|官网目录会话续期失败/u.test(error) ||
+    sessionExpired && /(?:官网|网站|网页).*会话续期失败/u.test(error)
+}
 
-export function diagnosticTime(label: string, value?: string | null): DiagnosticTime | undefined {
-  return value && Number.isFinite(Date.parse(value)) ? { label, at: value } : undefined
+export function diagnosticTime(label: string, ...values: Array<string | null | undefined>): DiagnosticTime | undefined {
+  for (const value of values) {
+    const at = value?.trim()
+    if (at && Number.isFinite(Date.parse(at))) return { label, at }
+  }
 }
 
 function latest(times: Array<DiagnosticTime | undefined>) {
@@ -54,11 +88,15 @@ function uniqueText(...items: Array<string | null | undefined>) {
   return [...new Set(items.flatMap(item => item?.trim() ? [item.trim()] : []))]
 }
 
-function modelNames(names: string[]) {
-  return [...new Map(names.map(name => [name.trim().toLowerCase(), name])).values()]
+function modelNameKey(name: string) {
+  return name.trim().toLowerCase()
 }
 
-function waitingForSync(state: string | undefined, errors: string[]) {
+function modelNames(names: string[]) {
+  return [...new Map(names.map(name => [modelNameKey(name), name])).values()]
+}
+
+function waitingForSync(state: string | null | undefined, errors: string[]) {
   return errors.length ? errors.every(error => temporaryError.test(error))
     : state === 'pending' || state === 'stale' || state === 'unverified'
 }
@@ -67,19 +105,131 @@ function knownHealth(state?: string): state is BeichenHealthDimension['state'] {
   return state === 'available' || state === 'pending' || state === 'unavailable'
 }
 
-function bindingNeedsReview(route: TeacherBoundRoute, code: string) {
-  if (!route.published) return false
-  if (code === 'group_not_allowed') return route.group_status === 'not_allowed'
-  if (code === 'partial_group_check') return ['not_allowed', 'not_found', 'pending'].includes(route.group_status ?? '')
-  if (code === 'catalog_stale') {
-    return !route.binding_ready && (['catalog_stale', 'catalog_unverified'].includes(route.catalog_state) || route.group_status === 'pending')
+function bindingProblem(route: TeacherBoundRoute, fallback?: { code: string; message: string }) {
+  if (!route.published) return
+  if (route.group_status === 'not_allowed') return { message: '绑定 Key 分组无权限', automatic: false }
+  if (route.group_status === 'not_found') return { message: '绑定 Key 分组不存在', automatic: false }
+  if (route.binding_ready) return
+  if (route.key_enabled === false) return { message: '绑定 Key 未启用或不可读取', automatic: false }
+  if (route.catalog_state === 'group_blocked') return { message: '绑定 Key 的分组阻止该线路', automatic: false }
+  if (['catalog_missing', 'website_only'].includes(route.catalog_state)) {
+    return { message: '绑定 Key 的目录缺少该型号', automatic: false }
   }
-  return !route.binding_ready
+  if (route.group_status === 'pending' || ['catalog_stale', 'catalog_unverified'].includes(route.catalog_state)) {
+    return { message: '等待后台核实绑定 Key 的分组或目录', automatic: true }
+  }
+  return { message: fallback?.code === 'no_ready_binding' ? fallback.message : '已发布绑定未就绪，请检查该线路配置', automatic: false }
+}
+
+function matchingOfferBinding(bindings: TeacherBoundRoute[], offer: BeichenStudentRouteDiagnostic) {
+  const matches = bindings.filter(binding => binding.published && binding.credential_id === offer.credential_id &&
+    binding.protocol === offer.protocol && binding.group_id === offer.group_id)
+  if (matches.length <= 1) return matches[0]
+  const samePriority = matches.filter(binding => binding.priority === offer.priority)
+  if (samePriority.length === 1) return samePriority[0]
 }
 
 export function probeWillContinue(run?: BeichenProbeRun) {
-  return run?.state === 'queued' || run?.state === 'running' || Boolean(run?.state === 'failed' && run.next_attempt &&
-    ['retry_after', 'budget_exhausted', 'sweep_limit_reached'].includes(run.error_code ?? ''))
+  return run?.state === 'queued' || run?.state === 'running' ||
+    run?.state === 'failed' && Number.isFinite(Date.parse(run.next_attempt ?? '')) &&
+    ['retry_after', 'budget_exhausted', 'sweep_limit_reached', 'incomplete'].includes(run.error_code ?? '')
+}
+
+function probePassed(observation: ProbeObservation) {
+  return !observation.local && !observation.error_code && observation.status_code >= 200 && observation.status_code < 300
+}
+
+function temporaryProbeFailure(observation: ProbeObservation) {
+  const status = observation.status_code
+  return !observation.local && !['GROUP_NOT_ALLOWED', 'credential_unreadable'].includes(observation.error_code ?? '') &&
+    ([408, 429].includes(status) || status >= 500 && status < 600 ||
+      status === 402 && Date.parse(observation.retryAt ?? '') > Date.now() ||
+      status === 0 && ['network_error', 'timeout', 'rate_limited', 'upstream_error'].includes(observation.error_code ?? ''))
+}
+
+function probeDiagnostics(id: string, health: BeichenHealthDimension | undefined, modelCount: number | undefined,
+  routes: TeacherBoundRoute[], offers: OfferEvidence[], options: DiagnosticOptions) {
+  const observations = new Map<string, ProbeObservation>()
+  const identity = (model: string, protocol: string) => modelNameKey(model) + ':' + protocol
+  let lastSuccess: DiagnosticTime | undefined
+  function remember(observation: ProbeObservation) {
+    if (!observation.local) {
+      lastSuccess = latest([lastSuccess, diagnosticTime('探活最近通过', observation.last_passed_at),
+        diagnosticTime('探活最近通过', probePassed(observation) ? observation.checked_at : undefined)])
+    }
+    const key = identity(observation.model, observation.protocol)
+    const old = observations.get(key)
+    const checkedAt = Date.parse(observation.checked_at ?? '')
+    const oldCheckedAt = Date.parse(old?.checked_at ?? '')
+    if (!old || Number.isFinite(checkedAt) && (!Number.isFinite(oldCheckedAt) || checkedAt >= oldCheckedAt)) {
+      observations.set(key, observation)
+    }
+  }
+  for (const route of routes) {
+    if (route.probe || route.probe_state === 'failed') {
+      remember({ ...route.probe, model: route.upstream_model, protocol: route.protocol,
+        status_code: route.probe?.status_code ?? 0, error_code: route.probe?.error_code ?? null })
+    }
+  }
+  for (const result of options.probeResults ?? []) {
+    if (result.credential_id === id && !result.detail?.deferred && (result.status_code || result.error_code)) {
+      remember({ ...result, local: result.detail?.local, retryAt: result.detail?.retry_at })
+    }
+  }
+  for (const failure of options.probeRun?.local_failures ?? []) {
+    if (failure.credential_id === id) remember({
+      model: failure.model, protocol: failure.protocol, local: true, checked_at: failure.detected_at,
+      status_code: 0, error_code: failure.error_code,
+    })
+  }
+  const observed = [...observations.values()]
+  const retrying = probeWillContinue(options.probeRun)
+  const noProtocol = health?.message?.includes('没有可限制为 1 个输出 Token 的协议')
+  const blocked = new Set(offers.filter(({ route }) => !route.dispatch_eligible &&
+    route.reason_codes?.some(code => code === 'probe_failed' || code === 'probe_degraded'))
+    .map(({ route, model }) => identity(model, route.protocol)))
+  const failures = observed.filter(observation => !probePassed(observation)).map(observation => ({
+    model: observation.model, automatic: retrying && !noProtocol &&
+      !blocked.has(identity(observation.model, observation.protocol)) && temporaryProbeFailure(observation),
+    note: options.describeProbe(observation),
+    time: diagnosticTime(observation.local ? '最近本地检查' : '最近探活尝试', observation.checked_at),
+  }))
+  const reported = new Set(observations.keys())
+  for (const { route, model } of offers) {
+    if (!route.reason_codes?.some(code => ['probe_failed', 'probe_stale', 'probe_degraded'].includes(code))) continue
+    const key = identity(model, route.protocol)
+    if (reported.has(key)) continue
+    reported.add(key)
+    failures.push({ model, automatic: retrying && !noProtocol && route.probe_state === 'stale',
+      note: model + ' · ' + options.describeProtocol(route.protocol) + ' · 探活待复核',
+      time: diagnosticTime('最近探活尝试', route.probe_checked_at) })
+  }
+  const healthUnresolved = knownHealth(health?.state) && health?.state !== 'available'
+  const coverage = health?.message?.match(/^(\d+)\/(\d+) 个模型至少有一个协议通过/u)
+  const affectedNames = new Set(failures.map(failure => modelNameKey(failure.model)))
+  const passingNames = new Set(observed.filter(probePassed).map(observation => modelNameKey(observation.model)))
+  const withoutKnownPass = [...affectedNames].filter(model => !passingNames.has(model)).length
+  const incompleteCoverage = coverage
+    ? passingNames.size < Number(coverage[1]) || withoutKnownPass < Number(coverage[2]) - Number(coverage[1])
+    : modelCount == null || affectedNames.size < modelCount
+  const recentResultsTruncated = (options.probeResults?.length ?? 0) >= recentProbeResultLimit &&
+    (modelCount == null || affectedNames.size < modelCount)
+  const modelsIncomplete = healthUnresolved && incompleteCoverage || recentResultsTruncated
+  const issues: DiagnosticIssue[] = []
+  for (const automatic of [false, true]) {
+    const items = failures.filter(failure => failure.automatic === automatic)
+    const waitingOnly = !failures.length && healthUnresolved && automatic === Boolean(retrying && !noProtocol && health?.state === 'pending')
+    if (!items.length && !waitingOnly) continue
+    const affected = modelNames(items.map(item => item.model))
+    issues.push({
+      id: automatic ? 'probe-waiting' : 'probe',
+      title: noProtocol ? '当前型号无可探活协议' : automatic ? '探活等待后台处理' : '探活结果待复核',
+      automatic, action: automatic || noProtocol ? undefined : options.probeRun ? 'probe' : 'models',
+      notes: uniqueText(health?.state !== 'available' ? health?.message : undefined, ...items.map(item => item.note)),
+      models: affected.length ? affected : undefined, modelsIncomplete, time: latest(items.map(item => item.time)),
+    })
+  }
+  return { issues, lastSuccess }
 }
 
 export function summarizeDiagnosticChannel(channel: Channel) {
@@ -89,8 +239,8 @@ export function summarizeDiagnosticChannel(channel: Channel) {
   const first = all.find(issue => !issue.automatic) ?? all[0]
   const named = modelNames(all.flatMap(issue => issue.models ?? []))
   const count = all.reduce((known, issue) => Math.max(known, issue.modelCount ?? 0), named.length)
-  const incomplete = all.some(issue => !issue.models || (issue.modelCount ?? 0) > issue.models.length)
-  const exact = !incomplete || all.length === 1 && first?.modelCount != null
+  const incomplete = all.some(issue => issue.modelsIncomplete || !issue.models || (issue.modelCount ?? 0) > issue.models.length)
+  const exact = !incomplete || all.length === 1 && !first?.modelsIncomplete && first?.modelCount != null
   return {
     ...channel, manual, automatic,
     status: first ? first.automatic ? 'automatic' : 'manual' : 'healthy',
@@ -102,14 +252,7 @@ export function summarizeDiagnosticChannel(channel: Channel) {
 export function buildBeichenDiagnostics(
   data: TeacherOverview | undefined,
   models: DiagnosticModel[],
-  options: {
-    loginRequired: boolean
-    loginAffectsAll: boolean
-    billing: ReadonlyMap<string, BeichenDataset>
-    groupDenials: ReadonlyMap<string, number | null>
-    probeRun?: BeichenProbeRun
-    describeProbe: (route: TeacherBoundRoute) => string
-  },
+  options: DiagnosticOptions,
 ) {
   const global: DiagnosticIssue[] = []
   const channels = new Map<string, Channel>()
@@ -148,40 +291,41 @@ export function buildBeichenDiagnostics(
   }
 
   const datasets = new Map(data?.datasets?.map(dataset => [dataset.credential_id + ':' + dataset.kind, dataset]))
-  const login: DiagnosticIssue | undefined = options.loginRequired ? {
-    id: 'login', title: '官网网页登录需要重新授权', action: 'settings', channels: new Set(),
-  } : undefined
-  if (login) global.push(login)
-
   const directory = data?.website_directory
   const crawl = directory?.last_run
   const directoryErrors = uniqueText(directory?.last_error, crawl?.key_model_error, crawl?.account_rate_error,
     ...(crawl?.failures ?? []).map(failure => failure.reason))
-  const directoryState = directory?.state
+  const loginErrors = directoryErrors.filter(error => isWebsiteLoginError(error, options.loginAffectsAll))
+  const login: DiagnosticIssue | undefined = options.loginRequired || loginErrors.length ? {
+    id: 'login', title: '官网网页登录需要重新授权', action: 'settings', channels: new Set(), notes: loginErrors,
+  } : undefined
+  if (login) global.push(login)
+  const directoryState = directory?.state?.trim()
   const directoryPending = directoryState === 'stale' || directoryState === 'unverified'
+  const directoryUnknown = directory && directoryState !== 'fresh' && !directoryPending
+  const directoryTime = diagnosticTime('官网目录最近成功', directory?.last_success)
   let sharedDirectory: DiagnosticIssue | undefined
-  if (directoryState && directoryState !== 'fresh' || directoryErrors.length) {
-    const loginErrors = login ? directoryErrors.filter(error => websiteLoginError.test(error)) : []
+  if (directory && directoryState !== 'fresh' || directoryErrors.length) {
     const otherErrors = directoryErrors.filter(error => !loginErrors.includes(error))
+    const stateNote = directoryUnknown ? '官网目录状态待确认' + (directoryState ? '（' + directoryState + '）' : '') : undefined
+    if (login && loginErrors.length) login.time = directoryTime
     if (login && (loginErrors.length && !otherErrors.length || directoryPending && !directoryErrors.length && options.loginAffectsAll)) {
-      login.notes = loginErrors
-      login.time = diagnosticTime('官网目录最近成功', directory?.last_success)
+      login.notes = uniqueText(...loginErrors, stateNote)
+      login.time = directoryTime
       sharedDirectory = login
     } else {
+      const automatic = (directoryPending || directoryState === 'fresh') && waitingForSync(directoryState, otherErrors)
       const issue: DiagnosticIssue = {
-        id: 'directory', title: '官网目录待复核', channels: new Set(), action: 'catalog',
-        automatic: (directoryPending || directoryState === 'fresh') && waitingForSync(directoryState, otherErrors),
-        notes: directoryState && directoryState !== 'fresh' && !directoryPending
-          ? uniqueText('官网目录状态待确认（' + directoryState + '）', ...otherErrors) : otherErrors,
-        time: diagnosticTime('官网目录最近成功', directory?.last_success),
+        id: 'directory', title: '官网目录待复核', channels: new Set(), automatic,
+        action: automatic && !otherErrors.length ? undefined : 'catalog',
+        notes: uniqueText(stateNote, ...otherErrors, automatic && !otherErrors.length ? '等待后台同步官网目录' : undefined),
+        time: directoryTime,
       }
-      if (login && loginErrors.length) login.notes = loginErrors
       global.push(issue)
       if (directoryPending) sharedDirectory = issue
     }
   }
 
-  const retryingProbes = probeWillContinue(options.probeRun)
   for (const key of activeKeys) {
     const id = key.credential_id
     const channel = channelFor(id)
@@ -196,15 +340,13 @@ export function buildBeichenDiagnostics(
     const compared = differences.get(id)
     const routes = models.flatMap(row => row.boundRoutes.filter(route => route.credential_id === id && route.key_enabled))
     const offers = models.flatMap(row => row.offerRoutes?.filter(route => route.credential_id === id)
-      .map(route => ({ route, model: row.model })) ?? [])
-    const reasonCodes = new Set(offers.flatMap(({ route }) => route.reason_codes))
-    const catalogTime = diagnosticTime('目录最近成功', catalog?.last_success ?? key.catalog_last_success)
-    const priceTime = diagnosticTime('报价最近成功', pricing?.last_success ?? key.prices_last_success)
-    const billingTime = diagnosticTime('分组最近成功', billing?.last_success ?? key.billing_last_success)
-    channel.lastSuccess = latest([channel.lastSuccess, catalogTime, priceTime, billingTime, ...routes.map(route =>
-      diagnosticTime('探活最近通过', route.probe?.last_passed_at ??
-        (route.probe_state === 'passed' && !route.probe_grace && !route.probe?.error_code &&
-          (route.probe?.status_code ?? 0) >= 200 && (route.probe?.status_code ?? 0) < 300 ? route.probe?.checked_at : undefined)))])
+      .map(route => ({ route, model: matchingOfferBinding(row.boundRoutes, route)?.upstream_model ?? row.model })) ?? [])
+    const reasonCodes = new Set(offers.flatMap(({ route }) => route.reason_codes ?? []))
+    const catalogTime = diagnosticTime('目录最近成功', catalog?.last_success, key.catalog_last_success)
+    const priceTime = diagnosticTime('报价最近成功', pricing?.last_success, key.prices_last_success)
+    const billingTime = diagnosticTime('分组最近成功', billing?.last_success, key.billing_last_success)
+    const probes = probeDiagnostics(id, health?.probe, keyCount, routes, offers, options)
+    channel.lastSuccess = latest([channel.lastSuccess, catalogTime, priceTime, billingTime, probes.lastSuccess])
 
     const add = (issue: DiagnosticIssue) => {
       channel.issues.push({ ...issue, id: issue.id + '-' + id, credentialId: id,
@@ -213,7 +355,7 @@ export function buildBeichenDiagnostics(
     const syncAction = key.status === 'active' ? 'channel' : 'settings'
     // The shared login only absorbs errors that explicitly refer to the website session.
     const localErrors = (...errors: Array<string | null | undefined>) => uniqueText(...errors).filter(error => {
-      if (!login || !websiteLoginError.test(error)) return true
+      if (!login || !isWebsiteLoginError(error, options.loginAffectsAll || loginErrors.length > 0)) return true
       login.notes = uniqueText(...(login.notes ?? []), error)
       share(login, channel, keyModels, keyCount)
       return false
@@ -221,14 +363,20 @@ export function buildBeichenDiagnostics(
     const catalogErrors = localErrors(catalog?.last_error, catalog?.refresh_error)
     const priceErrors = localErrors(pricing?.refresh_error, pricing?.last_error)
     const billingErrors = localErrors(billing?.last_error)
-    if (login && options.loginAffectsAll) share(login, channel)
+    if (login && (options.loginAffectsAll || loginErrors.length > 0)) share(login, channel)
 
-    if (key.status && key.status !== 'active' || health && [health.credential, health.catalog, health.pricing, health.probe]
+    if (health === null) add({ id: 'health', title: '渠道健康状态待核实', action: 'read', models: keyModels, modelCount: keyCount })
+    else if (key.status && key.status !== 'active' || health && [health.credential, health.catalog, health.pricing, health.probe]
       .some(dimension => !knownHealth(dimension?.state))) {
       add({ id: 'health', title: '渠道状态待核对', action: 'read', models: keyModels, modelCount: keyCount,
         notes: uniqueText(key.status && key.status !== 'active' ? '渠道状态未识别（' + key.status + '）' : undefined,
           ...[health?.credential, health?.catalog, health?.pricing, health?.probe]
           .filter(dimension => dimension && !knownHealth(dimension.state)).map(dimension => dimension?.message)) })
+    }
+    const unknownRoutes = offers.filter(({ route }) => route.reason_codes == null)
+    if (unknownRoutes.length) {
+      add({ id: 'route-evidence', title: '线路诊断证据待核实', action: 'models', models: modelNames(unknownRoutes.map(offer => offer.model)),
+        notes: uniqueText(...unknownRoutes.map(offer => offer.model + ' · ' + options.describeProtocol(offer.route.protocol))) })
     }
     if (health?.credential && knownHealth(health.credential.state) && health.credential.state !== 'available' ||
       reasonCodes.has('credential_unreadable') || reasonCodes.has('credential_blocked')) {
@@ -260,19 +408,24 @@ export function buildBeichenDiagnostics(
     if (compared) {
       const onlyWebsite = compared.website_only ?? []
       const onlyKey = compared.key_only ?? []
+      const incompleteDifference = compared.website_only == null || compared.key_only == null
       const hasDifferences = onlyWebsite.length > 0 || onlyKey.length > 0
       const waitingForDirectory = compared.state === 'stale' ||
         compared.state === 'unverified' && (catalogState === 'available' || directoryState === 'unverified')
       if (sharedDirectory && !groupIssue && !catalogHealthIssue && !catalogErrors.length && waitingForDirectory) {
         share(sharedDirectory, channel, keyModels, keyCount)
-      } else if (compared.state !== 'compared' && !groupIssue && !catalogHealthIssue && !catalogErrors.length) {
-        add({ id: 'comparison', title: '官网与渠道目录待复核', automatic: compared.state === 'stale' || compared.state === 'unverified',
-          notes: uniqueText(compared.state === 'stale' || compared.state === 'unverified' ? undefined : '目录比对状态待确认（' + compared.state + '）'),
-          action: 'catalog', models: keyModels, modelCount: keyCount, time: diagnosticTime('官网分组观察时间', compared.checked_at) })
+      } else if ((compared.state !== 'compared' || incompleteDifference) && !groupIssue && !catalogHealthIssue && !catalogErrors.length) {
+        const automatic = compared.state === 'stale' || compared.state === 'unverified'
+        const state = compared.state?.trim()
+        add({ id: 'comparison', title: '官网与渠道目录待复核', automatic,
+          notes: [automatic ? '等待目录资料齐全后自动核对' : incompleteDifference ? '目录差异清单缺少证据，待核实'
+            : '目录比对状态待确认' + (state ? '（' + state + '）' : '')],
+          action: automatic ? undefined : 'catalog', models: keyModels, modelCount: keyCount,
+          time: diagnosticTime('官网分组观察时间', compared.checked_at) })
       }
       if (hasDifferences) {
         add({ id: 'differences', title: compared.state === 'compared' ? '官网与渠道型号有差异' : '上次目录比对的型号差异',
-          action: 'catalog', models: modelNames([...onlyWebsite, ...onlyKey]),
+          action: 'catalog', models: modelNames([...onlyWebsite, ...onlyKey]), modelsIncomplete: incompleteDifference,
           notes: [...onlyWebsite.map(model => '仅官网 · ' + model), ...onlyKey.map(model => '仅渠道 Key · ' + model)],
           time: diagnosticTime('官网分组观察时间', compared.checked_at) })
       }
@@ -297,28 +450,10 @@ export function buildBeichenDiagnostics(
         modelCount: missingCount, time: priceTime })
     }
 
-    const probe = health?.probe
-    const failedRoutes = routes.filter(route => route.probe_state === 'failed')
-    const pendingOffers = offers.filter(({ route }) => route.reason_codes.some(code => code === 'probe_stale' || code === 'probe_degraded'))
-    const localFailures = options.probeRun?.local_failures?.filter(failure => failure.credential_id === id) ?? []
-    const noProtocol = probe?.message?.includes('没有可限制为 1 个输出 Token 的协议')
-    if (failedRoutes.length || pendingOffers.length || localFailures.length || !groupBlocked && probe && probe.state !== 'available' && knownHealth(probe.state)) {
-      const automatic = retryingProbes && !noProtocol && !localFailures.length && failedRoutes.every(({ probe: observation }) =>
-        !observation || [408, 429].includes(observation.status_code) || observation.status_code >= 500 ||
-        ['network_error', 'timeout'].includes(observation.error_code ?? ''))
-      const affected = modelNames([...failedRoutes.map(route => route.upstream_model), ...pendingOffers.map(offer => offer.model),
-        ...localFailures.map(failure => failure.model)])
-      add({ id: 'probe', title: noProtocol ? '当前型号无可探活协议' : '探活结果待复核', automatic,
-        action: noProtocol || automatic && !failedRoutes.length ? undefined : options.probeRun ? 'probe' : 'models',
-        notes: uniqueText(probe?.state !== 'available' ? probe?.message : undefined, ...failedRoutes.map(options.describeProbe),
-          ...pendingOffers.filter(offer => !failedRoutes.some(route => route.upstream_model === offer.model))
-            .map(({ model }) => model + ' · 探活待复核'), ...localFailures.map(failure => failure.model + ' · ' + failure.protocol + ' · ' + failure.error_code)),
-        models: affected.length ? affected : undefined,
-        time: latest([...failedRoutes.map(route => diagnosticTime('最近探活尝试', route.probe?.checked_at)),
-          ...pendingOffers.map(({ route }) => diagnosticTime('最近探活尝试', route.probe_checked_at)),
-          ...localFailures.map(failure => diagnosticTime('最近本地检查', failure.detected_at))]) })
+    for (const issue of probes.issues) {
+      if (!groupBlocked || issue.models?.length) add(issue)
     }
-    if (!health && !channel.issues.some(issue => issue.credentialId === id) && !channel.shared.length) {
+    if (health === undefined && !channel.issues.some(issue => issue.credentialId === id) && !channel.shared.length) {
       add({ id: 'health', title: '渠道健康状态未知', action: 'read', models: keyModels, modelCount: keyCount })
     }
   }
@@ -335,56 +470,73 @@ export function buildBeichenDiagnostics(
     }
     function addModelIssue(issue: DiagnosticIssue) {
       if (!owners.size) {
-        global.push({ ...issue, automatic: false, models: [row.model],
+        global.push({ ...issue, automatic: false, modelKey, models: [row.model],
           notes: uniqueText(...(issue.notes ?? []), '该型号的渠道待核实') })
       }
       for (const [id, owner] of owners) {
         const channel = channelFor(id, owner.label)
         const automatic = issue.automatic && credentials.get(id)?.status === 'active'
-        channel.issues.push({ ...issue, id: issue.id + '-' + id, models: owner.models,
-          automatic, action: automatic ? undefined : issue.action })
+        channel.issues.push({ ...issue, id: issue.id + '-' + id, models: owner.models, automatic,
+          modelKey: automatic && issue.action === 'rebind' ? undefined : modelKey,
+          action: automatic ? undefined : issue.action })
       }
       owners.clear()
     }
-    if (row.bindingIssue) {
+    const bindingFallback = {
+      title: row.school + ' · 绑定待核对', summary: '已发布线路的绑定待核对', action: 'rebind',
+    } as const
+    const faultyBindings = row.boundRoutes.flatMap((route, index) => {
+      const problem = bindingProblem(route, row.bindingIssue)
+      return problem ? [{ route, problem, index }] : []
+    })
+    for (const { route, problem, index } of faultyBindings) {
+      if (route.credential_id) addOwner(route.credential_id, route.upstream_model, route.credential_label)
+      addModelIssue({ ...bindingFallback, id: 'binding-' + modelKey + '-' + index, automatic: problem.automatic,
+        notes: [options.describeProtocol(route.protocol) + ' · ' + route.upstream_model + ' · ' + problem.message] })
+    }
+    if (!faultyBindings.length && row.bindingIssue) {
+      if (!row.boundRoutes.length) {
+        for (const id of row.legacyBoundIds) addOwner(id, row.model)
+        for (const route of row.offerRoutes ?? []) {
+          if (route.credential_id && route.reason_codes?.some(code =>
+            ['route_unavailable', 'group_blocked', 'catalog_unverified', 'credential_blocked'].includes(code))) {
+            addOwner(route.credential_id, row.model)
+          }
+        }
+      }
+      addModelIssue({ ...bindingFallback, id: 'binding-' + modelKey, notes: uniqueText(row.bindingIssue.message) })
+    }
+
+    const priceFallback = {
+      title: row.school + ' · 报价待核对', summary: '已发布型号的报价待核对', action: 'models',
+    } as const
+    const offerPrices = (row.offerRoutes ?? []).flatMap((route, index) => {
+      const blockers = route.reason_codes?.filter(code => priceReasonCodes.has(code)) ?? []
+      return blockers.length ? [{ route, blockers, index }] : []
+    })
+    for (const { route, blockers, index } of offerPrices) {
+      const bound = matchingOfferBinding(row.boundRoutes, route)
+      if (route.credential_id) addOwner(route.credential_id, bound?.upstream_model ?? row.model, bound?.credential_label)
+      addModelIssue({ ...priceFallback, id: 'published-price-' + modelKey + '-' + index,
+        automatic: !login && blockers.every(code => code === 'price_expired'),
+        notes: uniqueText(row.priceBlocker, options.describeProtocol(route.protocol) + ' · ' + blockers.join('、')) })
+    }
+    if (!offerPrices.length && row.modelGroup === 'unavailable' && (row.priceMissing || row.priceBlocker)) {
       for (const route of row.boundRoutes) {
-        if (route.credential_id && bindingNeedsReview(route, row.bindingIssue.code)) {
+        if (route.credential_id && route.published && route.price_covered === false) {
           addOwner(route.credential_id, route.upstream_model, route.credential_label)
         }
       }
       if (!row.boundRoutes.length) {
         for (const id of row.legacyBoundIds) addOwner(id, row.model)
-        for (const route of row.offerRoutes ?? []) {
-          if (route.reason_codes.some(code => ['route_unavailable', 'group_blocked', 'catalog_unverified', 'credential_blocked'].includes(code))) {
-            addOwner(route.credential_id, row.model)
-          }
+        const candidates = new Set([...row.credentialIds, ...(row.offerRoutes ?? []).map(route => route.credential_id)
+          .filter(id => credentials.has(id))])
+        if (!owners.size && candidates.size === 1) {
+          for (const id of candidates) addOwner(id, row.model)
         }
       }
-      addModelIssue({ id: 'binding-' + modelKey, title: row.school + ' · 绑定待核对', summary: '已发布线路的绑定待核对',
-        automatic: row.bindingIssue.code === 'catalog_stale', action: 'rebind', modelKey,
-        notes: uniqueText(row.bindingIssue.message) })
-    }
-    const offerPrices = row.offerRoutes?.filter(route => route.reason_codes.some(code =>
-      ['price_missing', 'price_expired', 'derived_price_requires_review'].includes(code)))
-    if (offerPrices?.length || !row.offerRoutes && row.modelGroup === 'unavailable' && row.priceMissing) {
-      for (const route of offerPrices ?? []) {
-        const bound = row.boundRoutes.find(bound => bound.credential_id === route.credential_id && bound.protocol === route.protocol)
-        addOwner(route.credential_id, bound?.upstream_model ?? row.model, bound?.credential_label)
-      }
-      if (!row.offerRoutes) {
-        for (const route of row.boundRoutes) {
-          if (route.credential_id && route.published && !route.price_covered) {
-            addOwner(route.credential_id, route.upstream_model, route.credential_label)
-          }
-        }
-        if (!row.boundRoutes.length) {
-          for (const id of row.legacyBoundIds) addOwner(id, row.model)
-        }
-      }
-      const onlyExpired = offerPrices?.length && offerPrices.every(route => route.reason_codes.includes('price_expired') &&
-        !route.reason_codes.some(code => code === 'price_missing' || code === 'derived_price_requires_review'))
-      addModelIssue({ id: 'published-price-' + modelKey, title: row.school + ' · 报价待核对', summary: '已发布型号的报价待核对',
-        automatic: Boolean(onlyExpired && !login), action: 'models', modelKey, notes: uniqueText(row.priceBlocker) })
+      addModelIssue({ ...priceFallback, id: 'published-price-' + modelKey,
+        notes: uniqueText(row.priceBlocker ?? '当前型号缺少可结算报价') })
     }
   }
 

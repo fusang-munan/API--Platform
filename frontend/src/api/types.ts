@@ -62,7 +62,7 @@ export type BeichenStudentRouteDiagnostic = {
   probe_grace?: boolean
   probe_checked_at: string | null
   stable: boolean
-  reason_codes: string[]
+  reason_codes: string[] | null
   quote?: BeichenStudentQuote
 }
 export type ModelProtocolInfo = {
@@ -350,7 +350,7 @@ export type BeichenOverview = {
   web_login_required?: boolean | null
   website_sync?: BeichenWebsiteSync | null
   website_directory?: {
-    state: 'fresh' | 'stale' | 'unverified'
+    state: 'fresh' | 'stale' | 'unverified' | null
     price_unit?: string
     last_success: string | null
     last_error: string | null
@@ -379,7 +379,7 @@ export type BeichenCredentialSummary = {
   billing_last_success?: string | null
   model_count?: number
   priced_model_count?: number
-  health?: Record<'credential' | 'catalog' | 'pricing' | 'probe', BeichenHealthDimension> & { available_dimensions: number }
+  health?: (Record<'credential' | 'catalog' | 'pricing' | 'probe', BeichenHealthDimension> & { available_dimensions: number }) | null
 }
 export type BeichenKeyUsageMetric = {
   date?: string
@@ -429,8 +429,8 @@ export type BeichenCatalogDifference = {
   state: 'compared' | 'stale' | 'unverified'
   group_id: number | null
   checked_at: string | null
-  website_only: string[]
-  key_only: string[]
+  website_only: string[] | null
+  key_only: string[] | null
 }
 export type BeichenWebsiteOnlyModel = {
   model: string
@@ -571,9 +571,9 @@ export type BeichenProbeResult = {
   duration_ms: number
   checked_at: string
   last_passed_at?: string
-  detail: { max_output_tokens: number }
+  detail: { max_output_tokens: number; deferred?: boolean; local?: boolean; retry_at?: string | null }
 }
-export type BeichenProbes = { run: BeichenProbeRun; results: BeichenProbeResult[] }
+export type BeichenProbes = { run: BeichenProbeRun; results: BeichenProbeResult[] | null }
 export type BeichenWebsiteSync = {
   channels: number
   priced_channels: number
