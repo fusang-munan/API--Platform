@@ -260,7 +260,7 @@ beichen_multiplier_version,beichen_state FROM gateway_calls WHERE id=$1`, call.C
 	if current.PeakRate == nil || *current.PeakRate != "0.8" {
 		t.Fatal("a peak rule change with the same effective multiplier must be saved")
 	}
-	exec(`UPDATE beichen_panel_snapshots SET expires_at=effective_at+interval '1 microsecond'
+	exec(`UPDATE beichen_panel_snapshots SET expires_at=clock_timestamp()+interval '20 minutes'
 WHERE credential_id=$1 AND multiplier_version=$2`, key, multiplierVersion(3))
 	websiteStatus = http.StatusServiceUnavailable
 	for range 3 {
@@ -268,31 +268,18 @@ WHERE credential_id=$1 AND multiplier_version=$2`, key, multiplierVersion(3))
 			t.Fatal("failed website billing read should be reported")
 		}
 	}
-	var oldPriceUsable bool
-	if err := db.QueryRowContext(ctx, `SELECT upstream_input IS NOT NULL FROM beichen_price_at($1,$2,statement_timestamp())`, key, model).
-		Scan(&oldPriceUsable); err != nil || oldPriceUsable {
-		t.Fatalf("old quote remained usable after the multiplier rule changed: %v", err)
+	// A transient 503 is a refresh diagnostic: it must not invalidate a quote
+	// whose original expires_at is still in the future.
+	var quoteUsable, multiplierFresh bool
+	if err := db.QueryRowContext(ctx, `SELECT upstream_input IS NOT NULL,
+  (SELECT stale_at IS NULL FROM beichen_multiplier_versions WHERE credential_id=$1 ORDER BY effective_at DESC,id DESC LIMIT 1)
+FROM beichen_price_at($1,$2,statement_timestamp())`, key, model).Scan(&quoteUsable, &multiplierFresh); err != nil || !quoteUsable || !multiplierFresh {
+		t.Fatalf("a transient 503 invalidated a still-valid quote: usable=%t fresh=%t (%v)", quoteUsable, multiplierFresh, err)
 	}
 	stale := billing(overview(), "stale", "0.6", 60)
 	if !stale.LastSuccess.Equal(*current.LastSuccess) || !stale.ObservedAt.Equal(*current.ObservedAt) ||
 		stale.LastError == nil || stale.FailureCount != 3 || !stale.Alert {
 		t.Fatalf("stale should retain the last success and alert at three failures: %+v", stale)
-	}
-	graceVersion := multiplierVersion(3)
-	var graceMarker string
-	if err := db.QueryRowContext(ctx, `SELECT COALESCE(last_error,'') FROM maintenance_state
-WHERE name='beichen_price_grace/'||$1::uuid::text`, key).Scan(&graceMarker); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(graceMarker, `"failure_at"`) {
-		t.Fatalf("temporary billing failure did not record grace evidence: %s", graceMarker)
-	}
-	graceCall, graceRoute := dispatch()
-	var dispatchGraceAt time.Time
-	if err := db.QueryRowContext(ctx, `SELECT (beichen_dispatch_quote->>'price_last_success_at')::timestamptz
-FROM gateway_calls WHERE id=$1 AND beichen_dispatch_quote->'price_grace'='true'::jsonb`, graceCall.CallID).
-		Scan(&dispatchGraceAt); err != nil || !dispatchGraceAt.Equal(*stale.LastSuccess) {
-		t.Fatalf("dispatch did not record the last successful quote: %v (%v)", dispatchGraceAt, err)
 	}
 	websiteStatus = http.StatusForbidden
 	if err := service.SyncCredential(ctx, provider, key); err == nil {
@@ -326,8 +313,6 @@ WHERE credential_id=$1 ORDER BY effective_at DESC LIMIT 1`, key).Scan(&invalidat
 	recoveredVersion := multiplierVersion(4)
 	recoveredCall, recoveredRoute := dispatch()
 	finalize(recoveredCall, recoveredRoute)
-	finalize(graceCall, graceRoute)
-	checkCharge(graceCall, graceVersion, "1.2", "1.32")
 	checkCharge(recoveredCall, recoveredVersion, "1.2", "1.32")
 	checkCharge(oldCall, oldVersion, "0.15", "0.165")
 	checkCharge(newCall, newVersion, "1.2", "1.32")
@@ -336,13 +321,7 @@ WHERE credential_id=$1 ORDER BY effective_at DESC LIMIT 1`, key).Scan(&invalidat
 		Scan(&state); err != nil || state != "pending_review" {
 		t.Fatalf("recovery should not backdate pricing into the stale interval: %s (%v)", state, err)
 	}
-	var settledGraceAt time.Time
-	if err := db.QueryRowContext(ctx, `SELECT (pricing_detail->>'price_last_success_at')::timestamptz
-FROM gateway_calls WHERE id=$1 AND pricing_detail->'price_grace'='true'::jsonb`, graceCall.CallID).
-		Scan(&settledGraceAt); err != nil || !settledGraceAt.Equal(dispatchGraceAt) {
-		t.Fatalf("grace settlement did not preserve evidence: %v (%v)", settledGraceAt, err)
-	}
-	t.Log("temporary failure retained the quote, explicit refusal invalidated it, and the captured quote settled at its original rate")
+	t.Log("temporary failure kept the unexpired quote, explicit refusal invalidated it, and recovery settled at the new rate")
 
 	ratesStatus = http.StatusServiceUnavailable
 	beforeOutage := keyBillingReads

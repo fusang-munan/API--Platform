@@ -65,8 +65,6 @@ type ModelCapability struct {
 type RefreshGrace struct {
 	CatalogGrace         bool       `json:"catalog_grace,omitempty"`
 	CatalogLastSuccessAt *time.Time `json:"catalog_last_success_at,omitempty"`
-	PriceGrace           bool       `json:"price_grace,omitempty"`
-	PriceLastSuccessAt   *time.Time `json:"price_last_success_at,omitempty"`
 }
 
 // BeichenBinding links the catalog's raw upstream ID to a school model.
@@ -257,7 +255,7 @@ SELECT COALESCE(k.model_id::text,b.model,w.model),n.credential_id,COALESCE(c.lab
  CASE WHEN ` + BeichenPanelQuoteCurrentSQL + ` THEN ` + beichensql.PanelTermsSQL + ` END,
  COALESCE(snap.expires_at<=statement_timestamp() AND ` + beichensql.PanelQuoteIdentitySQL + `
    AND NULLIF(` + beichensql.PanelTermsSQL + `,'null'::jsonb) IS NOT NULL,false),
- ` + beichenModelCatalogGraceAtSQL + `,` + beichensql.ModelPriceGraceAtSQL + `,
+ ` + beichenModelCatalogGraceAtSQL + `,
  COALESCE(e.multiplier_state,'not_applicable'),c.credential_ciphertext,
  NOT (` + BeichenCatalogAuthReadySQL + `)
 FROM names n JOIN providers p ON p.id=$1
@@ -426,7 +424,7 @@ func readCapabilityRows(ctx context.Context, tx *sql.Tx, providerID uuid.UUID, v
 			&row.keyListed, &row.websiteListed, &row.catalogCurrent, &row.hadCatalog,
 			&row.entryRaw, &row.declaredJSON, &row.Published, &row.bindingsJSON, &row.probesJSON,
 			&row.priceMode, &row.fixedPrice, &row.derivedPrice, &row.priceTerms, &row.priceExpired,
-			&row.CatalogLastSuccessAt, &row.PriceLastSuccessAt, &row.MultiplierState,
+			&row.CatalogLastSuccessAt, &row.MultiplierState,
 			&ciphertext, &row.authFailed); err != nil {
 			return err
 		}
@@ -585,10 +583,6 @@ func (row *capabilityRow) evaluate(view *BeichenCapabilities) error {
 	}
 	row.reportProbeGaps(view, whole)
 	row.reportPriceGaps(view, routeCurrent)
-	if !row.PriceCovered {
-		row.PriceLastSuccessAt = nil
-	}
-	row.PriceGrace = row.PriceLastSuccessAt != nil
 	for i := range row.Bindings {
 		binding := &row.Bindings[i]
 		binding.DispatchReady = row.PriceCovered && binding.canDispatch()

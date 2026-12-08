@@ -279,29 +279,33 @@ func SaveBeichenKeyScan(ctx context.Context, tx *sql.Tx, provider, credential uu
 		}
 		return fetchErr, recordBeichenCatalogFailure(ctx, tx, credential, revision, fetchErr)
 	}
-	if err := saveBeichenGroupDenial(ctx, tx, provider, credential, revision, "", false); err != nil {
-		return nil, err
-	}
-	if err := saveBeichenCatalogAuth(ctx, tx, credential, revision, false); err != nil {
-		return nil, err
-	}
-	if err := confirmBeichenCatalogRemovals(ctx, tx, provider, credential, revision, at, snapshot); err != nil {
-		return nil, err
+	if snapshot.Complete {
+		if err := saveBeichenGroupDenial(ctx, tx, provider, credential, revision, "", false); err != nil {
+			return nil, err
+		}
+		if err := saveBeichenCatalogAuth(ctx, tx, credential, revision, false); err != nil {
+			return nil, err
+		}
+		if err := confirmBeichenCatalogRemovals(ctx, tx, provider, credential, revision, at, snapshot); err != nil {
+			return nil, err
+		}
 	}
 	if _, err := upsertCredentialEntries(ctx, tx, provider, credential, snapshot.Entries, at); err != nil {
 		return nil, err
 	}
 	// Website discovery has its own snapshot. Remove only duplicate legacy
 	// website rows after ensuring no active binding still needs them.
-	if _, err := tx.ExecContext(ctx, `
+	if snapshot.Complete {
+		if _, err := tx.ExecContext(ctx, `
 UPDATE provider_model_catalog k SET status='inactive',synced_at=$4,updated_at=$4
 WHERE k.provider_id=$1 AND k.credential_id=$2 AND k.status='active' AND k.catalog_source='website'
   AND EXISTS (SELECT 1 FROM beichen_website_catalogs w,unnest(w.models) models(model_id)
     WHERE w.credential_id=k.credential_id AND w.credential_revision=$3 AND btrim(models.model_id)::citext=k.model_id)
   AND NOT EXISTS (SELECT 1 FROM model_bindings b WHERE b.provider_id=k.provider_id AND b.status='active'
     AND (b.credential_id=k.credential_id OR b.credential_id IS NULL) AND btrim(b.upstream_model_name)::citext=k.model_id)`,
-		provider, credential, revision, at); err != nil {
-		return nil, err
+			provider, credential, revision, at); err != nil {
+			return nil, err
+		}
 	}
 	return nil, recordBeichenCatalogSuccess(ctx, tx, credential, snapshot.Complete)
 }

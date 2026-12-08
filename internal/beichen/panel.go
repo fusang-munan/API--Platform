@@ -661,23 +661,18 @@ func saveBillingObservation(ctx context.Context, tx *sql.Tx, credentialID uuid.U
 	if err != nil {
 		return err
 	}
-	quoteInvalid := definitiveBillingFailure(quote.err) ||
-		((quote.verifiedKeyModels || quote.websiteModels != nil) && errors.Is(quote.err, errPanelEmpty))
+	quoteInvalid := definitiveBillingFailure(quote.err) || errors.Is(quote.err, errPanelEmpty)
 	if billingErr != nil {
-		hard := definitiveBillingFailure(billingErr) || quoteInvalid
-		if err := notePriceRefreshFailure(ctx, tx, credentialID, revision, effectiveAt, hard); err != nil {
-			return err
-		}
-		if err := markMultiplierStale(ctx, tx, credentialID, effectiveAt); err != nil {
-			return err
-		}
+		hard := definitiveBillingFailure(billingErr) || quoteInvalid || errors.Is(billingErr, errWebsiteDirectoryEmpty)
 		if hard {
+			if err := markMultiplierStale(ctx, tx, credentialID, effectiveAt); err != nil {
+				return err
+			}
 			if err := invalidateChangedPanelQuote(ctx, tx, credentialID, revision, effectiveAt, 0, false); err != nil {
 				return err
 			}
 		}
-		// Keep the latest snapshot for a temporary read failure. Its identity,
-		// effective boundary and grace deadline are checked when selecting it.
+		// A transient read failure keeps the last quote until its own expiry.
 		return recordDatasetError(ctx, tx, credentialID, "prices", billingErr.Error())
 	}
 	if err := saveMultiplier(ctx, tx, credentialID, info, effectiveAt); err != nil {
@@ -687,14 +682,14 @@ func saveBillingObservation(ctx context.Context, tx *sql.Tx, credentialID uuid.U
 		quote.err = errors.New("北辰报价已过期或同步期间跨越高峰边界")
 	}
 	if quote.err != nil {
-		if err := notePriceRefreshFailure(ctx, tx, credentialID, revision, effectiveAt, quoteInvalid); err != nil {
-			return err
-		}
-		if quoteInvalid {
+		hard := quoteInvalid || errors.Is(quote.err, errPanelGroupNotFound) || errors.Is(quote.err, errPanelRulesConflict)
+		if hard {
 			group = 0
 		}
-		if err := invalidateChangedPanelQuote(ctx, tx, credentialID, revision, effectiveAt, group, true); err != nil {
-			return err
+		if hard {
+			if err := invalidateChangedPanelQuote(ctx, tx, credentialID, revision, effectiveAt, group, true); err != nil {
+				return err
+			}
 		}
 		return recordDatasetError(ctx, tx, credentialID, "prices", quote.err.Error())
 	}
@@ -729,13 +724,7 @@ VALUES ($1, $2, 'upstream', 'base', 'panel', $3, $4, $5, $6, $7, $8)`,
 		}
 	}
 	if quote.verificationError != nil {
-		if err := notePriceRefreshFailure(ctx, tx, credentialID, revision, effectiveAt, true); err != nil {
-			return err
-		}
 		return recordDatasetError(ctx, tx, credentialID, "prices", quote.verificationError.Error())
-	}
-	if err := clearPriceRefreshMarkers(ctx, tx, credentialID); err != nil {
-		return err
 	}
 	return recordSuccess(ctx, tx, credentialID, "prices")
 }

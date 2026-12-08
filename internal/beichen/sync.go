@@ -448,9 +448,6 @@ func saveBilling(ctx context.Context, tx *sql.Tx, credentialID uuid.UUID, info b
 			return err
 		}
 	}
-	if err := clearPriceRefreshMarkers(ctx, tx, credentialID); err != nil {
-		return err
-	}
 	return recordSuccess(ctx, tx, credentialID, "prices")
 }
 

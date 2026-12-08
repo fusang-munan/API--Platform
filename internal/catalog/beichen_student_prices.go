@@ -72,7 +72,6 @@ type dispatchQuote struct {
 	Terms               json.RawMessage `json:"terms"`
 	ConditionVersion    *int64          `json:"condition_multiplier_version"`
 	ConditionMultiplier *json.Number    `json:"condition_multiplier"`
-	PriceLastSuccessAt  *time.Time      `json:"price_last_success_at"`
 }
 
 type studentPanelRates struct {
@@ -121,9 +120,7 @@ func (e studentQuoteEvidence) quote(protocol, routeRef string) (*StudentQuote, s
 	}
 	p := e.Snapshot
 	var followVersion, followMultiplier *int64
-	usesFollow := true
 	if p.Mode == "manual" && e.ManualAt != nil && p.SchoolInput != nil && p.SchoolOutput != nil {
-		usesFollow = false
 		quote.Source, quote.EffectiveAt = "manual", e.ManualAt.UTC()
 		rates := studentPanelRates{Input: p.SchoolInput, Output: p.SchoolOutput, CacheRead: p.SchoolCacheRead,
 			CacheWrite: p.SchoolCacheWrite, CacheWrite1h: p.SchoolCacheWrite, CacheWrite12h: p.SchoolCacheWrite}
@@ -139,7 +136,6 @@ func (e studentQuoteEvidence) quote(protocol, routeRef string) (*StudentQuote, s
 		if len(gaps) > 0 {
 			follow, _ := e.followPrice(protocol, school)
 			if len(follow.Bands) != 0 {
-				usesFollow = true
 				quote.FollowOption = &StudentQuoteFallback{UnpricedParts: gaps, Bands: follow.Bands}
 				quote.EffectiveAt = laterPriceTime(quote.EffectiveAt, follow.At)
 				quote.ValidUntil = follow.Until
@@ -153,10 +149,6 @@ func (e studentQuoteEvidence) quote(protocol, routeRef string) (*StudentQuote, s
 		}
 		quote.Bands, quote.EffectiveAt, quote.ValidUntil = follow.Bands, follow.At, follow.Until
 		followVersion, followMultiplier = follow.Version, follow.Multiplier
-	}
-	if usesFollow {
-		quote.PriceLastSuccessAt = utcPriceTime(p.PriceLastSuccessAt)
-		quote.PriceGrace = quote.PriceLastSuccessAt != nil
 	}
 	// Include the underlying version even for a numerically identical update.
 	// A default manual rate has no school_version, so manual_at and the rates

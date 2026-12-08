@@ -7,8 +7,6 @@ const (
 	CatalogAuthKey   = "beichen_catalog_auth/"
 	CatalogShrinkKey = "beichen_catalog_shrink/"
 	CatalogGraceKey  = "beichen_catalog_grace/"
-	PriceGraceKey    = "beichen_price_grace/"
-	PriceInvalidKey  = "beichen_price_invalidation/"
 	GraceWindowSQL   = `interval '72 hours'`
 )
 
@@ -58,13 +56,6 @@ const KeyEvidenceSQL = `SELECT c.id AS credential_id, c.updated_at AS revision, 
      CASE WHEN (removals.data->>'revision')::timestamptz=c.updated_at THEN removals.data->'missing' END
    END AS catalog_missing,
    billing.last_success AS billing_at, billing.last_error AS billing_error,
-   price_grace.failure_at AS price_grace_failure_at,
-   price_grace.snapshot_at AS price_grace_snapshot_at,
-   price_grace.group_id AS price_grace_group_id,
-   price_grace.multiplier_version AS price_grace_multiplier_version,
-   price_grace.valid_until AS price_grace_valid_until,
-   price_invalidation.invalidated_at AS price_invalidated_at,
-   price_invalidation.snapshot_at AS price_invalidated_snapshot_at,
    mv.id AS multiplier_version, mv.effective_at AS multiplier_at, mv.stale_at AS multiplier_stale_at,
    boundary.evidence_since, inventory.enabled AS website_key_enabled,
    NULLIF(known.group_id,0) AS group_id,
@@ -105,30 +96,6 @@ const KeyEvidenceSQL = `SELECT c.id AS credential_id, c.updated_at AS revision, 
  LEFT JOIN maintenance_state shrink ON shrink.name='` + CatalogShrinkKey + `'||c.id::text
  CROSS JOIN LATERAL (SELECT beichen_try_json(shrink.last_error) AS data) removals
  LEFT JOIN beichen_datasets billing ON billing.credential_id=c.id AND billing.kind='billing'
- LEFT JOIN LATERAL (
-   SELECT CASE WHEN pg_input_is_valid(g.data->>'failure_at','timestamptz')
-       THEN (g.data->>'failure_at')::timestamptz END AS failure_at,
-     CASE WHEN pg_input_is_valid(g.data->>'snapshot_at','timestamptz')
-       THEN (g.data->>'snapshot_at')::timestamptz END AS snapshot_at,
-     CASE WHEN pg_input_is_valid(g.data->>'group_id','bigint')
-       THEN (g.data->>'group_id')::bigint END AS group_id,
-     CASE WHEN pg_input_is_valid(g.data->>'multiplier_version','bigint')
-       THEN (g.data->>'multiplier_version')::bigint END AS multiplier_version,
-     CASE WHEN pg_input_is_valid(g.data->>'valid_until','timestamptz')
-       THEN (g.data->>'valid_until')::timestamptz END AS valid_until
-   FROM maintenance_state s
-   CROSS JOIN LATERAL (SELECT beichen_try_json(s.last_error) AS data) g
-   WHERE s.name='beichen_price_grace/'||c.id::text
- ) price_grace ON true
- LEFT JOIN LATERAL (
-   SELECT CASE WHEN pg_input_is_valid(g.data->>'invalidated_at','timestamptz')
-       THEN (g.data->>'invalidated_at')::timestamptz END AS invalidated_at,
-     CASE WHEN pg_input_is_valid(g.data->>'snapshot_at','timestamptz')
-       THEN (g.data->>'snapshot_at')::timestamptz END AS snapshot_at
-   FROM maintenance_state s
-   CROSS JOIN LATERAL (SELECT beichen_try_json(s.last_error) AS data) g
-   WHERE s.name='beichen_price_invalidation/'||c.id::text
- ) price_invalidation ON true
  LEFT JOIN LATERAL (
    SELECT state.updated_at AS checked_at,
      CASE WHEN pg_input_is_valid(denial.group_id,'bigint') THEN denial.group_id::bigint END AS group_id

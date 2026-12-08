@@ -538,7 +538,7 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 
 `model_catalog[].bound_routes` 按绑定返回 `school_model`、`upstream_model`、`credential_id`、`credential_label`、`key_enabled`、`protocol`、`priority`、`group_id`、`group_status`、`group_checked_at`、`catalog_state`、`price_state`、`price_covered`、`probe_state` 与最近探活 `probe`。`published` 表示校内模型和绑定已启用。`binding_ready` 还要求当前 Key 和分组的目录可核实。`bound_key_count` 按启用的绑定 Key 去重，`covered_bound_key_count` 只计目录当前确实列出绑定上游名的 Key。`bound_catalog_pending=true` 表示至少一条绑定的目录或分组待复核。`ready_count` 按已发布且就绪的 Key 和协议去重。部分已发布线路失去目录证据也会返回 `binding_issue`。
 
-`GET .../beichen/capabilities` 的 `capabilities[]` 与概览中的 `models[]`、`model_catalog[].bound_routes[]` 和 `model_catalog[].student_offer_routes[]` 可返回 `catalog_grace=true`、`catalog_last_success_at` 或 `price_grace=true`、`price_last_success_at`。两组字段各自表示该线路正在沿用目录或报价证据。时间为 RFC 3339。刷新成功或证据失效后省略对应字段。探活宽限仍通过 `probe_grace` 独立表达。
+`GET .../beichen/capabilities` 的 `capabilities[]` 与概览中的 `models[]`、`model_catalog[].bound_routes[]` 和 `model_catalog[].student_offer_routes[]` 可返回 `catalog_grace=true` 和 `catalog_last_success_at`，表示该线路正在沿用目录证据。时间为 RFC 3339。完整扫描或目录证据失效后省略对应字段。报价刷新失败只影响展示的待刷新状态，不再返回或使用报价宽限；探活宽限仍通过 `probe_grace` 独立表达。
 
 `model_catalog[].school_model_id` 是校内模型在 `models.id` 中的 UUID，与用量报表的 `school_model_id` 相同。每个有已确认校内身份的目录行都返回该字段，客户端据此精确关联同名上游模型的校内用量。同一上游名有多个当前校内目标时分别成行，各行使用自己的 UUID 和关联线路。当前目标的状态是 `active` 或 `pending_configuration`。有当前目标时，同名的 `inactive` 校内模型退出该上游名的当前目录行。仅官网发现、尚无校内身份的目录行省略该字段。旧响应没有此字段时，客户端可按 `school_model` 匹配，无法唯一确认时显示待确认。
 
@@ -548,7 +548,7 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 
 每条报价含 `protocol`、`route_ref`、`quote_version`、本次读取时刻 `quoted_at`、`effective_at`、可空 `valid_until`、`source=manual|follow`、`price_status=quoted|limited` 和 `bands[]`。单位 `credits_per_million_tokens` 用精确十进制字符串表示。费率为 `"0"` 时已确认零价，适用但缺项为 `null`，不适用项目列在 `not_applicable`。每档的 `min_input_tokens` 含端点，`max_input_tokens` 不含端点，空上限表示该档无额外上限。档位可带 `reasoning_effort`，Anthropic 缓存写按 5 分钟、1 小时和 12 小时拆分。旧手动价缺缓存项时，只有该线路有效的跟随报价才提供 `follow_fallback`。命中其中任一 `when_usage_includes` 项时，整笔使用 `follow_fallback.bands`。调用仍按实际派发时保存的快照结算。
 
-跟随报价或手动价的跟随补价处于宽限时，`quotes[]` 另有 `price_grace=true` 和 `price_last_success_at`，`valid_until` 为这份报价当前能沿用到的时间。宽限只在原报价 `expires_at` 已过且计费同步记录了临时失败后生效；未过期报价仍按普通价使用，明确拒绝、倍率冲突、换 Key 或换组会持续阻断旧快照，直到同一身份取得新的有效报价。完整手动价覆盖整笔报价时不显示宽限。普通档、稳定探活以及报价归属使用原有资格规则。实际以宽限报价扣分时，教师逐笔对账的 `pricing_detail` 带相同的两个字段，时间对应派发时保存的计费成功时间。
+`quotes[].valid_until` 始终是该报价原快照的 `expires_at`。报价过期后不再进入默认列表、准入或派发；计费刷新失败的型号可以继续在诊断中显示，但标记待刷新，直到取得新的有效报价。完整手动价优先于用量推算价，只要四项费率完整即可派发。普通档、稳定探活以及报价归属使用原有资格规则。派发和结算不会沿用过期报价，`pricing_detail` 不再写入 `price_grace` 或 `price_last_success_at`。
 
 同一上游名的目录和官网证据会分发到所有同名校内行。`catalog_keys` 和 `credential_ids` 随后按该行的 `preferred_routes`、`bound_routes` 中出现的渠道过滤，只保留当前校内模型可用的 Key。相同 Key 同时属于两个校内模型时，两行都会显示；不同渠道各自绑定时分别显示。某行只有在自己没有当前目录证据时才进入 `published_unavailable`，不会因为同上游其他校内行的 Key 被误判。
 
@@ -630,7 +630,7 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 概览的 `archived_usage` 以北京时间按日、模型和凭据汇总持续采集的原始流水。`rows`、`unmatched_rows`、`unpriced_rows` 分别表示已采集笔数、未能归属学校扣款的笔数和无法确认余额实扣的笔数。`observed_cost` 汇总已知原始实扣，`matched_cost`、`matched_base_credits`、`matched_charged_credits` 与 `margin_credits` 只比较同一批可匹配且金额齐全的调用。官网更正金额后会更新差额，保留原学生扣分。
 
-`website_sync` 汇总当前学校预配的有效渠道。按 `channels` 查看渠道总数。`priced_channels` 计入当前有效的网页报价渠道，含同一身份下仍符合宽限的报价。`price_last_seen` 表示最近观察到网页模型价格的时间。`receipt_checked_channels` 计数曾成功读取逐笔流水分页的渠道，`receipt_last_checked` 为最近成功读取一页的时间，`receipt_caught_up_channels` 计数已读到末页的渠道。时间可为空。这组状态反映当前同步进度，查询不同账日时含义相同。
+`website_sync` 汇总当前学校预配的有效渠道。按 `channels` 查看渠道总数。`priced_channels` 只计入当前有效、未过期的网页报价渠道。`price_last_seen` 表示最近观察到网页模型价格的时间。`receipt_checked_channels` 计数曾成功读取逐笔流水分页的渠道，`receipt_last_checked` 为最近成功读取一页的时间，`receipt_caught_up_channels` 计数已读到末页的渠道。时间可为空。这组状态反映当前同步进度，查询不同账日时含义相同。
 
 该概览响应使用 `Cache-Control: private, no-store`。通过学校维护 HTTPS 登录的指定教师可收到 `maintenance_workspace` 对象。对象为空表示等待校方提供远程应用地址，配置完成时包含 `launch_url`。其他账号的概览省略此字段。该字段只提供导航，网页授权状态和采集进度分别由 `web_login_required` 与 `website_sync` 表示。
 

@@ -33,19 +33,17 @@ type StudentOffers struct {
 }
 
 type StudentQuote struct {
-	Protocol           string                `json:"protocol"`
-	RouteRef           string                `json:"route_ref"`
-	Version            string                `json:"quote_version"`
-	QuotedAt           time.Time             `json:"quoted_at"`
-	EffectiveAt        time.Time             `json:"effective_at"`
-	ValidUntil         *time.Time            `json:"valid_until"`
-	PriceGrace         bool                  `json:"price_grace,omitempty"`
-	PriceLastSuccessAt *time.Time            `json:"price_last_success_at,omitempty"`
-	Unit               string                `json:"unit"`
-	Source             string                `json:"source"`
-	PriceStatus        string                `json:"price_status"`
-	Bands              []StudentQuoteBand    `json:"bands"`
-	FollowOption       *StudentQuoteFallback `json:"follow_fallback,omitempty"`
+	Protocol     string                `json:"protocol"`
+	RouteRef     string                `json:"route_ref"`
+	Version      string                `json:"quote_version"`
+	QuotedAt     time.Time             `json:"quoted_at"`
+	EffectiveAt  time.Time             `json:"effective_at"`
+	ValidUntil   *time.Time            `json:"valid_until"`
+	Unit         string                `json:"unit"`
+	Source       string                `json:"source"`
+	PriceStatus  string                `json:"price_status"`
+	Bands        []StudentQuoteBand    `json:"bands"`
+	FollowOption *StudentQuoteFallback `json:"follow_fallback,omitempty"`
 }
 
 type StudentRouteDiagnostic struct {
@@ -85,7 +83,7 @@ const publishedStudentQuoteSQL = `,
     'follow_current',COALESCE(` + BeichenFollowPriceCurrentSQL + `
       AND (version.source NOT IN ('billing','csv') OR version.effective_at>=e.evidence_since),false),
     'panel_current',COALESCE(` + BeichenPanelQuoteCurrentSQL + `,false),
-    'panel_at',snap.effective_at,'panel_until',` + beichensql.PanelValidUntilSQL + `,
+    'panel_at',snap.effective_at,'panel_until',snap.expires_at,
     'fixed_at',GREATEST(version.effective_at,(SELECT effective_at FROM beichen_multiplier_versions
       WHERE id=price.multiplier_version)),
     'school_channel',EXISTS (SELECT FROM beichen_provision_channels school WHERE school.credential_id=c.id),
@@ -193,9 +191,6 @@ func (e bindingRouteEvidence) studentOffer(option ProtocolCapability, bindingID 
 	healthy := item.DispatchEligible && len(item.Reasons) == 0
 	quote, blocker := price.quote(option.Protocol, item.RouteRef)
 	item.Quote = quote
-	if quote != nil && option.BindingReady {
-		item.PriceGrace, item.PriceLastSuccessAt = quote.PriceGrace, quote.PriceLastSuccessAt
-	}
 	if blocker != "" {
 		item.Reasons = append(item.Reasons, blocker)
 	}
