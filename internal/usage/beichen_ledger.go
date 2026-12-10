@@ -31,10 +31,10 @@ LEFT JOIN beichen_price_versions version ON version.id=price.upstream_version
 var ErrBeichenRouteChanged = errors.New("北辰线路或报价在派发前已变化")
 
 type confirmedBeichenQuote struct {
-	raw              json.RawMessage
-	mode, source     string
-	school, upstream [4]sql.NullString
-	terms            []byte
+	raw          json.RawMessage
+	mode, source string
+	school       [4]sql.NullString
+	terms        []byte
 }
 
 func (quote confirmedBeichenQuote) ready() bool {
@@ -80,14 +80,37 @@ WHERE id=$1 AND provider_id=$2 AND status='active' FOR SHARE`, route.CredentialI
 	if !revision.Equal(route.CredentialRevision) {
 		return quote, ErrBeichenRouteChanged
 	}
-	err := tx.QueryRowContext(ctx, `SELECT `+beichensql.DispatchSnapshotSQL+`,
+	return readConfirmedBeichenQuote(ctx, tx, route)
+}
+
+// CheckBeichenDispatch validates an upstream socket handshake or a Realtime
+// input frame without reserving a generation or altering the ledger.
+func (s *Store) CheckBeichenDispatch(ctx context.Context, route CallRoute) error {
+	if !route.Beichen || route.CredentialRevision.IsZero() {
+		return nil
+	}
+	_, err := readConfirmedBeichenQuote(ctx, s.db, route)
+	return err
+}
+
+func readConfirmedBeichenQuote(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, route CallRoute) (confirmedBeichenQuote, error) {
+	var quote confirmedBeichenQuote
+	err := db.QueryRowContext(ctx, `SELECT
+  (CASE WHEN `+beichensql.FollowPriceCurrentSQL+` THEN q.snapshot ELSE q.snapshot -
+     ARRAY['upstream_version','multiplier_version','upstream_source','upstream_input','upstream_output',
+           'upstream_cache_read','upstream_cache_write'] END)
+  - CASE WHEN `+beichensql.PanelQuoteCurrentSQL+` THEN ARRAY[]::text[]
+      ELSE ARRAY['terms','condition_multiplier_version','condition_multiplier'] END,
   COALESCE(price.mode,''),COALESCE(version.source,''),
   price.school_input,price.school_output,price.school_cache_read,price.school_cache_write,
-  price.upstream_input,price.upstream_output,price.upstream_cache_read,price.upstream_cache_write,
-  NULLIF(`+beichensql.PanelTermsSQL+`,'null'::jsonb)
+  CASE WHEN `+beichensql.PanelQuoteCurrentSQL+` AND quote_rate.id IS NOT NULL
+    THEN NULLIF(`+beichensql.PanelTermsSQL+`,'null'::jsonb) END
 FROM provider_model_catalog k
 JOIN providers p ON p.id=$3 AND p.status='active'
 `+beichenCurrentPriceJoinsSQL+`
+CROSS JOIN LATERAL (SELECT `+beichensql.DispatchSnapshotSQL+` AS snapshot) q
 WHERE k.provider_id=$3 AND k.credential_id=$1 AND k.status='active'
   AND lower(k.model_id::text)=lower($2)
   AND c.id=$1 AND c.provider_id=$3 AND c.status='active'
@@ -95,16 +118,16 @@ WHERE k.provider_id=$3 AND k.credential_id=$1 AND k.status='active'
   AND e.group_id IS NOT DISTINCT FROM $5::bigint
   AND snap.effective_at IS NOT DISTINCT FROM $6::timestamptz
   AND price.upstream_version IS NOT DISTINCT FROM $7::bigint
-  AND price.multiplier_version IS NOT DISTINCT FROM $8::bigint
+  AND `+beichensql.DispatchMultiplierVersionSQL+` IS NOT DISTINCT FROM $8::bigint
   AND price.school_version IS NOT DISTINCT FROM $9::bigint
   AND e.key_enabled AND `+beichensql.GroupAllowsRouteSQL+`
-  AND (k.catalog_source='website' OR (`+beichensql.CatalogAuthReadySQL+` AND `+beichensql.CatalogModelCurrentSQL+`))
-  AND (COALESCE(version.source,'') NOT IN ('panel','derived_from_usage') OR `+beichensql.PanelQuoteCurrentSQL+`)`,
-		route.CredentialID, model, route.ProviderID, route.CredentialRevision,
+  AND `+beichensql.CatalogAuthReadySQL+`
+  AND (`+beichensql.WebsiteCatalogBeforeKeySyncSQL+` OR `+beichensql.CatalogModelCurrentSQL+`)
+  AND (price.mode='manual' OR version.source IS NULL OR `+beichensql.FollowPriceCurrentSQL+`)`,
+		route.CredentialID, route.priceModel(), route.ProviderID, route.CredentialRevision,
 		route.GroupID, route.PriceSnapshotAt, route.PriceUpstreamVersion, route.PriceMultiplierVersion, route.PriceSchoolVersion).
 		Scan(&quote.raw, &quote.mode, &quote.source,
-			&quote.school[0], &quote.school[1], &quote.school[2], &quote.school[3],
-			&quote.upstream[0], &quote.upstream[1], &quote.upstream[2], &quote.upstream[3], &quote.terms)
+			&quote.school[0], &quote.school[1], &quote.school[2], &quote.school[3], &quote.terms)
 	if errors.Is(err, sql.ErrNoRows) {
 		return quote, ErrBeichenRouteChanged
 	}

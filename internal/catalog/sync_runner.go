@@ -286,9 +286,9 @@ func SaveBeichenKeyScan(ctx context.Context, tx *sql.Tx, provider, credential uu
 		if err := saveBeichenCatalogAuth(ctx, tx, credential, revision, false); err != nil {
 			return nil, err
 		}
-		if err := confirmBeichenCatalogRemovals(ctx, tx, provider, credential, revision, at, snapshot); err != nil {
-			return nil, err
-		}
+	}
+	if err := confirmBeichenCatalogRemovals(ctx, tx, provider, credential, revision, at, snapshot); err != nil {
+		return nil, err
 	}
 	if _, err := upsertCredentialEntries(ctx, tx, provider, credential, snapshot.Entries, at); err != nil {
 		return nil, err
@@ -311,8 +311,10 @@ WHERE k.provider_id=$1 AND k.credential_id=$2 AND k.status='active' AND k.catalo
 }
 
 type beichenCatalogGrace struct {
-	Revision  time.Time `json:"credential_revision"`
-	FailureAt time.Time `json:"failure_at"`
+	Revision  time.Time  `json:"credential_revision"`
+	FailureAt time.Time  `json:"failure_at"`
+	SuccessAt *time.Time `json:"success_at,omitempty"`
+	GroupID   *int64     `json:"group_id"`
 }
 
 func beichenCatalogTemporary(err error) bool {
@@ -348,11 +350,20 @@ ON CONFLICT (credential_id,kind) DO UPDATE SET last_error=EXCLUDED.last_error,
 		_, err = tx.ExecContext(ctx, "DELETE FROM maintenance_state WHERE name=$1", name)
 		return err
 	}
-	var failureAt time.Time
-	if err := tx.QueryRowContext(ctx, "SELECT clock_timestamp()").Scan(&failureAt); err != nil {
+	state := beichenCatalogGrace{Revision: revision}
+	if err := tx.QueryRowContext(ctx, `
+SELECT clock_timestamp(), e.group_id, CASE
+  WHEN e.catalog_grace_revision=e.revision AND
+   (NOT e.catalog_grace_has_group OR e.catalog_grace_group_id IS NOT DISTINCT FROM e.group_id)
+  THEN `+beichensql.CatalogGraceSuccessSQL+` ELSE e.catalog_at END
+FROM (`+BeichenKeyEvidenceSQL+` WHERE c.id=$1) e`, credential).
+		Scan(&state.FailureAt, &state.GroupID, &state.SuccessAt); err != nil {
 		return err
 	}
-	raw, err := json.Marshal(beichenCatalogGrace{Revision: revision, FailureAt: failureAt})
+	if state.SuccessAt == nil {
+		return nil
+	}
+	raw, err := json.Marshal(state)
 	if err != nil {
 		return err
 	}
@@ -367,11 +378,11 @@ ON CONFLICT (name) DO UPDATE SET last_error=EXCLUDED.last_error,updated_at=EXCLU
 func recordBeichenCatalogSuccess(ctx context.Context, tx *sql.Tx, credential uuid.UUID, complete bool) error {
 	if !complete {
 		_, err := tx.ExecContext(ctx, `
-INSERT INTO beichen_datasets (credential_id,kind,last_success,catalog_complete_at,next_attempt)
-VALUES ($1,'catalog',statement_timestamp(),NULL,clock_timestamp())
+INSERT INTO beichen_datasets (credential_id,kind,last_success,next_attempt)
+VALUES ($1,'catalog',statement_timestamp(),clock_timestamp())
 ON CONFLICT (credential_id,kind) DO UPDATE SET
   last_success=EXCLUDED.last_success,
-  catalog_complete_at=NULL,last_error=NULL,failure_count=0,next_attempt=clock_timestamp()`, credential)
+  last_error=NULL,failure_count=0,next_attempt=clock_timestamp()`, credential)
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `
@@ -523,6 +534,9 @@ func confirmBeichenCatalogRemovals(ctx context.Context, tx *sql.Tx, provider, cr
 	var previous beichenCatalogRemovals
 	if json.Unmarshal([]byte(saved.String), &previous) != nil || !previous.Revision.Equal(revision) {
 		previous.Missing = nil
+	}
+	if !snapshot.Complete && len(previous.Missing) == 0 {
+		return nil
 	}
 	var raw []byte
 	err = tx.QueryRowContext(ctx, `

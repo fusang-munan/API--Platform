@@ -10,6 +10,7 @@ import (
 	entsql "entgo.io/ent/dialect/sql"
 	"github.com/google/uuid"
 	security "github.com/starprince1234/Nebula-api/internal/infrastructure/crypto"
+	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/beichensql"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
 	"github.com/starprince1234/Nebula-api/internal/usage"
@@ -30,10 +31,10 @@ const publishedProtocolRouteSQL = `(
   'credential_revision',e.revision,'group_id',e.group_id,
   'catalog_error',e.catalog_error,'catalog_grace_at',e.catalog_grace_failure_at,
   'price_snapshot_at',snap.effective_at,'price_upstream_version',price.upstream_version,
-  'price_multiplier_version',price.multiplier_version,'price_school_version',price.school_version,
+  'price_multiplier_version',` + beichensql.DispatchMultiplierVersionSQL + `,'price_school_version',price.school_version,
   'auth_failed',COALESCE(NOT (` + BeichenCatalogAuthReadySQL + `),false),
   'group_blocked',COALESCE(` + BeichenGroupUnavailableSQL + `,false),
-  'catalog_pending',COALESCE(e.credential_id IS NOT NULL AND k.catalog_source<>'website' AND
+  'catalog_pending',COALESCE(e.credential_id IS NOT NULL AND NOT (` + beichensql.WebsiteCatalogBeforeKeySyncSQL + `) AND
      (NOT (` + BeichenGroupAllowsRouteSQL + `) OR NOT (` + BeichenKeyListsModelSQL + `)),false),
   'website_only',e.credential_id IS NOT NULL AND k.catalog_source='website',
   'catalog_blocked',COALESCE((k.catalog_source<>'website' AND k.last_seen_at<e.evidence_since) OR e.group_status='pending',false)

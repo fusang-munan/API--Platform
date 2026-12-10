@@ -3,11 +3,12 @@
 package beichensql
 
 const (
-	GroupDenialKey   = "beichen_group_denial/"
-	CatalogAuthKey   = "beichen_catalog_auth/"
-	CatalogShrinkKey = "beichen_catalog_shrink/"
-	CatalogGraceKey  = "beichen_catalog_grace/"
-	GraceWindowSQL   = `interval '72 hours'`
+	GroupDenialKey        = "beichen_group_denial/"
+	CatalogAuthKey        = "beichen_catalog_auth/"
+	CatalogShrinkKey      = "beichen_catalog_shrink/"
+	CatalogGraceKey       = "beichen_catalog_grace/"
+	WebsiteGroupChangeKey = "beichen_website_group/"
+	GraceWindowSQL        = `interval '72 hours'`
 )
 
 // A confirmed restriction differs from a group that is still awaiting review.
@@ -25,12 +26,21 @@ const CatalogAuthFailureSQL = `EXISTS (
 
 const CatalogAuthReadySQL = `NOT (` + CatalogAuthFailureSQL + `)`
 
+// Existing website-only bindings can be used until a complete catalog for
+// the current Key and group is known. They cannot qualify a new grant.
+const WebsiteCatalogBeforeKeySyncSQL = `(k.catalog_source='website'
+ AND (e.catalog_complete_at IS NULL OR e.catalog_complete_at<e.evidence_since)
+ AND (e.evidence_since=e.revision OR k.last_seen_at>=e.evidence_since))`
+
 const CatalogGraceSQL = `(e.catalog_grace_failure_at IS NOT NULL AND e.catalog_at IS NOT NULL
  AND e.catalog_grace_failure_at BETWEEN e.evidence_since AND statement_timestamp()
  AND e.catalog_grace_revision=e.revision AND e.key_enabled
+ AND (NOT e.catalog_grace_has_group OR e.catalog_grace_group_id IS NOT DISTINCT FROM e.group_id)
  AND ` + GroupAllowsRouteSQL + ` AND ` + CatalogAuthReadySQL + `
- AND e.catalog_at BETWEEN e.evidence_since AND statement_timestamp()
- AND e.catalog_at>statement_timestamp()-` + GraceWindowSQL + `)`
+ AND ` + CatalogGraceSuccessSQL + ` BETWEEN e.evidence_since AND statement_timestamp()
+ AND ` + CatalogGraceSuccessSQL + `>statement_timestamp()-` + GraceWindowSQL + `)`
+
+const CatalogGraceSuccessSQL = `LEAST(e.catalog_grace_success_at,e.catalog_at)`
 
 // A model needs both its own observation and the Key-level catalog success to
 // be current. A partial scan refreshes only the rows it saw; an old success
@@ -52,6 +62,9 @@ const KeyEvidenceSQL = `SELECT c.id AS credential_id, c.updated_at AS revision, 
    cat.catalog_complete_at AS catalog_complete_at,
    catalog_grace.failure_at AS catalog_grace_failure_at,
    catalog_grace.revision AS catalog_grace_revision,
+   catalog_grace.success_at AS catalog_grace_success_at,
+   catalog_grace.has_group AS catalog_grace_has_group,
+   catalog_grace.group_id AS catalog_grace_group_id,
    CASE WHEN pg_input_is_valid(removals.data->>'revision','timestamptz') THEN
      CASE WHEN (removals.data->>'revision')::timestamptz=c.updated_at THEN removals.data->'missing' END
    END AS catalog_missing,
@@ -88,7 +101,12 @@ const KeyEvidenceSQL = `SELECT c.id AS credential_id, c.updated_at AS revision, 
    SELECT CASE WHEN pg_input_is_valid(g.data->>'failure_at','timestamptz')
        THEN (g.data->>'failure_at')::timestamptz END AS failure_at,
      CASE WHEN pg_input_is_valid(g.data->>'credential_revision','timestamptz')
-       THEN (g.data->>'credential_revision')::timestamptz END AS revision
+       THEN (g.data->>'credential_revision')::timestamptz END AS revision,
+     CASE WHEN pg_input_is_valid(g.data->>'success_at','timestamptz')
+       THEN (g.data->>'success_at')::timestamptz END AS success_at,
+     g.data ? 'group_id' AS has_group,
+     CASE WHEN pg_input_is_valid(g.data->>'group_id','bigint')
+       THEN (g.data->>'group_id')::bigint END AS group_id
    FROM maintenance_state s
    CROSS JOIN LATERAL (SELECT beichen_try_json(s.last_error) AS data) g
    WHERE s.name='beichen_catalog_grace/'||c.id::text
@@ -116,6 +134,8 @@ const KeyEvidenceSQL = `SELECT c.id AS credential_id, c.updated_at AS revision, 
  ) scan_denial ON true
  LEFT JOIN beichen_panel_access access ON access.credential_id=c.id AND access.updated_at=c.updated_at
  LEFT JOIN beichen_website_catalogs w ON w.credential_id=c.id AND w.credential_revision=c.updated_at
+ LEFT JOIN maintenance_state website_change ON website_change.name='` + WebsiteGroupChangeKey + `'||c.id::text
+ CROSS JOIN LATERAL (SELECT beichen_try_json(website_change.last_error)->>'credential_revision' AS revision) website_change_evidence
  LEFT JOIN LATERAL (
    SELECT CASE WHEN pg_input_is_valid(b->>'key_id','bigint') THEN (b->>'key_id')::bigint END AS key_id,
      CASE WHEN pg_input_is_valid(b->>'group_id','bigint') THEN (b->>'group_id')::bigint END AS group_id,
@@ -165,6 +185,13 @@ const KeyEvidenceSQL = `SELECT c.id AS credential_id, c.updated_at AS revision, 
  ) known
  CROSS JOIN LATERAL (
    SELECT GREATEST(c.updated_at, changed.group_at, history.group_at, identity.changed_at,
+     CASE WHEN COALESCE(inventory.group_id,identity.group_id,observed.group_id) IS NULL AND w.group_id IS NOT NULL
+       THEN COALESCE(
+         CASE WHEN CASE WHEN pg_input_is_valid(website_change_evidence.revision,'timestamptz')
+              THEN website_change_evidence.revision::timestamptz END=c.updated_at
+           THEN website_change.updated_at END,
+         CASE WHEN w.group_id<>COALESCE(mv.group_id,access.group_id) THEN w.checked_at END)
+     END,
      CASE WHEN identity.key_id IS NOT NULL AND
           (observed.key_id <> identity.key_id OR access.upstream_key_id <> identity.key_id)
        THEN identity.checked_at END,

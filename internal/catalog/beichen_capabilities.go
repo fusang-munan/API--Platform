@@ -119,7 +119,7 @@ const beichenKeyOmittedModelSQL = `COALESCE(jsonb_exists(e.catalog_missing,lower
 const BeichenKeyListsModelSQL = beichensql.CatalogModelCurrentSQL
 
 const beichenModelCatalogGraceAtSQL = `CASE WHEN ` + beichenCatalogGraceSQL + ` AND ` + BeichenKeyListsModelSQL + `
- THEN e.catalog_at END`
+ THEN ` + beichensql.CatalogGraceSuccessSQL + ` END`
 
 // A sweep saves its outcome after dispatch. When an attempt reservation is
 // present, also require its dispatch time to belong to the current group.
@@ -155,8 +155,7 @@ const BeichenVerifiedLastPassSQL = `COALESCE(CASE WHEN ` + beichenCurrentLastPas
 
 const BeichenPanelQuoteCurrentSQL = beichensql.PanelQuoteCurrentSQL
 
-const BeichenFollowPriceCurrentSQL = `((version.source NOT IN ('panel','derived_from_usage') OR ` + BeichenPanelQuoteCurrentSQL + `)
- AND (e.evidence_since=e.revision OR version.effective_at>=e.evidence_since))`
+const BeichenFollowPriceCurrentSQL = beichensql.FollowPriceCurrentSQL
 
 const BeichenFixedPriceSQL = `(price.school_input IS NOT NULL AND price.school_output IS NOT NULL
  AND (price.mode='manual' OR (

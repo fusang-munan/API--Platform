@@ -532,7 +532,7 @@ Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式�
 
 迁移 `0083_beichen_dispatch_quote.sql` 增加 `gateway_calls.beichen_dispatch_quote`。派发登记以同一语句的已提交视图保存当时已生效的手动价、官网固定费率、条件报价和适用倍率。开始向上游写出第一字节前，网关在锁定 Key 行的同一事务内核对已选凭据修订、分组、目录、快照时间、上游版本、倍率版本和学校版本，并要求存在可结算报价；任何一项变化都重新选路或拒绝，未确认报价不会写入实际派发。额度试算、派发记录和结算复用这份确认后的快照，首扣、回执补记、待核回放及教师试算也使用它。迁移前无快照的调用按原派发时间查历史报价。保存了缺项快照的调用维持当时的报价状态。
 
-学校参考报价读取当前 `model_bindings`、Key 及分组目录、`upstream_probes` 和当前派发报价。固定跟随费率已经包含渠道倍率，条件价使用快照中的渠道倍率和适用条件。手动价以基础积分保存，读端按实际绑定应用学校系数。报价严格以 `beichen_panel_snapshots.expires_at` 为界；过期快照不再用于列表、准入、派发或结算。计费刷新暂时失败只记录 `beichen_datasets.last_error`，不得把仍在有效期内的快照置为失效，也不得把倍率提前标记为陈旧。明确拒绝或倍率冲突仍按原规则写入失效快照并标记 `stale_at`。`beichen_dispatch_quote_at` 继续用于历史时点查询，但当前派发只保存仍在有效期的报价；不再写入 `price_grace` 或 `price_last_success_at`，也不存在报价宽限标记。完整手动价优先于用量推算价。
+学校参考报价读取当前 `model_bindings`、Key 及分组目录、`upstream_probes` 和当前派发报价。固定跟随费率已经包含渠道倍率，条件价使用快照中的渠道倍率和适用条件。手动价以基础积分保存，读端按实际绑定应用学校系数。跟随报价以 `beichen_panel_snapshots.expires_at` 为准，派发时重新核对条件价与倍率版本。计费刷新临时失败时，仅在 `beichen_datasets` 的 `prices` 记录 `last_error`。明确拒绝或倍率冲突按原规则写入失效快照并标记 `stale_at`。已派发请求按写入 `gateway_calls.beichen_dispatch_quote` 的费率结算，历史记录缺少派发快照时由 `beichen_dispatch_quote_at` 按派发时点查询。完整手动价优先于用量推算价。
 
 教师价事务最多 30 秒，先把新版本写为采样时刻后 1 分钟生效，提交后尝试前移。前移失败仍保留已保存的新版本，到点后自动生效。派发登记时，新价同时满足已提交和已生效才进入快照。
 
@@ -572,7 +572,7 @@ Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式�
 
 迁移 `0081_beichen_scan_evidence.sql` 增加 `beichen_datasets.catalog_complete_at`，只记录最近成功且有完整分页证据的 Key 清单。没有该时间的旧目录仍能证明已观察到的型号。目录比对还要求当前分组和凭据版本一致、没有未确认的型号缺席。官网 Key 分组历史中的无组记录同样参与失效时间计算，因此 A → 无组 → A 后不会重新采用第一次 A 组的目录或探活。
 
-实际 Key 目录只有在扫描被明确判定为临时中断时，才在 `maintenance_state` 写入 `beichen_catalog_grace/<credential_id>`，保存凭据修订和失败时间。读端据此沿用同一凭据版本和分组下 72 小时内的 `last_success` 及型号 `last_seen_at`；401/403、`GROUP_NOT_ALLOWED`、Key 停用等明确拒绝不写宽限。没有完整分页证据的部分成功只更新本次看到型号的 `last_seen_at`，把 `catalog_complete_at` 置空并清除本轮错误，但保留 `last_success` 供其他型号按各自 72 小时窗口判断，且不清除已有的目录宽限。`maintenance_state` 中现有的 `beichen_catalog_shrink/<credential_id>` 记录完整成功扫描发现的型号缺席。一次完整扫描的缺席立即撤销当前资格，三次确认后目录行才转为 `inactive`。
+实际 Key 目录扫描确认临时中断时，在 `maintenance_state` 写入 `beichen_catalog_grace/<credential_id>`，保存凭据修订、分组、失败时间和进入宽限前的成功时间。同一身份的目录成功时间或型号 `last_seen_at` 满 72 小时即失去宽限。官网目录单独发现分组变化时，`beichen_website_group/<credential_id>` 记录该修订的变化时间，供当前目录、探活和报价判断证据是否属于现行分组。部分成功记录本次 `last_success`，只刷新见到的型号，并保留 `catalog_complete_at`、目录拒绝和已有宽限。`beichen_catalog_shrink/<credential_id>` 记录完整扫描发现的型号缺席。完整扫描确认缺席一次即失去当前资格，三次后目录行转为 `inactive`。部分清单明确再见到某型号时，清除该型号的缺席记录。
 
 探活先预留当天和当批次数，收到可确认的观测后保存状态、用量、终态及适用的上游 `retry_at`，再按线路分别提交最近结果。单条写入故障后，其他线路可继续派发和保存。任务约 5 秒后补写失败的最近结果。写入前在凭据锁内复核 Key 版本和分组证据，过期尝试只保留在历史。针对 HTTP 402、408、429 和 5xx 保存上游给出的未来截止时间，按当前 Key、证据边界、型号与协议取有效的最长截止时间。冷却等待不写最近结果。失败保留当前 Key 与分组下的 `last_passed_at`，成功时推进到本次派发时间。账户倍率表返回 402、429 或带 `Retry-After` 的暂时错误时，本轮 billing 不推进 `last_success`，保留上次倍率，`last_error` 记录 `rate_limited` 或 `budget_exhausted`，`next_attempt` 取上游截止时间。
 

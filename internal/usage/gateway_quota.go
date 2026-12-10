@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/access"
 	"github.com/starprince1234/Nebula-api/internal/domain"
+	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/beichensql"
 )
 
 const (
@@ -213,7 +214,7 @@ func (s *Store) BeichenOutputPrice(ctx context.Context, route CallRoute) (string
 		  AND e.group_id IS NOT DISTINCT FROM $7::bigint
 		  AND snap.effective_at IS NOT DISTINCT FROM $8::timestamptz
 		  AND price.upstream_version IS NOT DISTINCT FROM $9::bigint
-		  AND price.multiplier_version IS NOT DISTINCT FROM $10::bigint
+		  AND `+beichensql.DispatchMultiplierVersionSQL+` IS NOT DISTINCT FROM $10::bigint
 		  AND price.school_version IS NOT DISTINCT FROM $11::bigint))`,
 		route.CredentialID, route.priceModel(), route.ProviderID, derivedPriceSource,
 		!route.CredentialRevision.IsZero(), route.CredentialRevision, route.GroupID,

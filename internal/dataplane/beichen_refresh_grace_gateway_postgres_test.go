@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+	"github.com/starprince1234/Nebula-api/internal/catalog"
 	"github.com/starprince1234/Nebula-api/internal/usage"
 )
 
@@ -104,6 +107,8 @@ func TestBeichenGatewayReroutesAfterPreDispatchRouteChangePostgres(t *testing.T)
 	}{
 		{"key revision", `UPDATE provider_credentials SET updated_at=clock_timestamp() WHERE id='%s'`},
 		{"group", `UPDATE beichen_panel_access SET group_id=6 WHERE credential_id='%s'`},
+		{"quote revoked", `INSERT INTO beichen_panel_snapshots(credential_id,effective_at,credential_revision)
+SELECT id,clock_timestamp(),updated_at FROM provider_credentials WHERE id='%s'`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newBeichenGatewayFixture(t, ctx)
@@ -140,6 +145,9 @@ VALUES($1,$2,'upstream','base','billing',now()-interval '1 hour',3000000,5000000
 			if _, err := f.db.ExecContext(ctx, `INSERT INTO beichen_multiplier_versions(credential_id,effective_at,multiplier)
 VALUES($1,now()-interval '1 hour',0.6)`, f.credential); err != nil {
 				t.Fatal(err)
+			}
+			if tc.name == "quote revoked" {
+				seedStrictPrice(t, ctx, f, 20*time.Minute, "")
 			}
 			if tc.name == "group" {
 				if _, err := f.db.ExecContext(ctx, `INSERT INTO beichen_panel_access
@@ -322,4 +330,283 @@ WHERE credential_id=$1`, f.credential); err != nil {
 			t.Fatalf("expired catalog reached upstream: calls=%d status=%d body=%s", sent.Load(), w.Code, w.Body)
 		}
 	})
+}
+
+func TestBeichenGatewayConditionalQuoteExpiresBeforeDispatchPostgres(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	f := newBeichenGatewayFixture(t, ctx)
+	seedStrictPrice(t, ctx, f, 20*time.Minute, "")
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := f.db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`DELETE FROM beichen_price_versions WHERE credential_id=$1`, f.credential)
+	exec(`UPDATE beichen_panel_snapshots SET model_pricing=jsonb_build_object($2::text,$3::jsonb)
+WHERE credential_id=$1`, f.credential, upstreamModel,
+		`{"billing_mode":"token","intervals":[{"min_tokens":0,"input_price":0.000002,"output_price":0.000004,"cache_read_price":0,"cache_write_price":0}]}`)
+	sent := 0
+	f.gateway.client.Transport = beichenGatewayTestTransport(func(r *http.Request) (*http.Response, error) {
+		sent++
+		httptrace.ContextClientTrace(r.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+		return gatewayFailoverResponse(http.StatusOK, "application/json", gatewayFailoverBeichenBody), nil
+	})
+	if w := graceRequest(t, ctx, f, "conditional-live"); w.Code != http.StatusOK || sent != 1 {
+		t.Fatalf("valid conditional quote: status=%d sends=%d", w.Code, sent)
+	}
+	var state string
+	if err := f.db.QueryRowContext(ctx, `SELECT beichen_state FROM gateway_calls WHERE request_id='conditional-live'`).
+		Scan(&state); err != nil || state != "charged" {
+		t.Fatalf("valid conditional quote did not settle: state=%s err=%v", state, err)
+	}
+	exec(`CREATE FUNCTION expire_conditional_quote() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE beichen_panel_snapshots SET expires_at=clock_timestamp()
+  WHERE credential_id IN (SELECT id FROM provider_credentials WHERE provider_id=NEW.provider_id);
+  RETURN NEW;
+END $$;
+CREATE TRIGGER expire_conditional_quote AFTER INSERT ON gateway_call_attempts
+FOR EACH ROW EXECUTE FUNCTION expire_conditional_quote()`)
+	w := graceRequest(t, ctx, f, "conditional-expired")
+	if w.Code != http.StatusBadGateway || sent != 1 {
+		t.Fatalf("expired conditional quote: status=%d sends=%d", w.Code, sent)
+	}
+	assertGraceDispatchReleased(t, ctx, f, "conditional-expired")
+}
+
+func TestBeichenGatewayRechecksAfterConnectionWaitPostgres(t *testing.T) {
+	for _, tc := range []struct {
+		name, change string
+		http2        bool
+	}{
+		{"HTTP/1.1 Key revision", `UPDATE provider_credentials SET updated_at=clock_timestamp() WHERE id=$1`, false},
+		{"HTTP/2 quote expiry", `UPDATE beichen_panel_snapshots SET expires_at=clock_timestamp() WHERE credential_id=$1`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			f := newBeichenGatewayFixture(t, ctx)
+			seedStrictPrice(t, ctx, f, 20*time.Minute, "")
+			var sent atomic.Int32
+			upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				sent.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			upstream.EnableHTTP2 = tc.http2
+			upstream.StartTLS()
+			defer upstream.Close()
+			transport := upstream.Client().Transport.(*http.Transport).Clone()
+			defer transport.CloseIdleConnections()
+			transport.TLSClientConfig.ServerName = "127.0.0.1"
+			changeResult := make(chan error, 1)
+			transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+				_, err := f.db.ExecContext(ctx, tc.change, f.credential)
+				changeResult <- err
+				if err != nil {
+					return nil, err
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, upstream.Listener.Addr().String())
+			}
+			f.gateway.client.Transport = transport
+			const id = "route-change-in-dial"
+			w := graceRequest(t, ctx, f, id)
+			select {
+			case err := <-changeResult:
+				if err != nil {
+					t.Fatal(err)
+				}
+			default:
+				t.Fatal("fixture did not change evidence during TCP dial")
+			}
+			if w.Code != http.StatusBadGateway || sent.Load() != 0 {
+				t.Fatalf("changed route: status=%d sends=%d", w.Code, sent.Load())
+			}
+			assertGraceDispatchReleased(t, ctx, f, id)
+		})
+	}
+	t.Run("WebSocket Key revision", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		f := newBeichenGatewayFixture(t, ctx)
+		seedStrictPrice(t, ctx, f, 20*time.Minute, "")
+		addIntegrityRealtimeBinding(t, ctx, f)
+		var upgrades atomic.Int32
+		upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			upgrades.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		defer upstream.Close()
+		UseGatewayWebSocketFixture(f.gateway, upstream)
+		dial := f.gateway.dialer.NetDialContext
+		changed := make(chan error, 1)
+		f.gateway.dialer.NetDialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			_, err := f.db.ExecContext(ctx, `UPDATE provider_credentials SET updated_at=clock_timestamp() WHERE id=$1`, f.credential)
+			changed <- err
+			if err != nil {
+				return nil, err
+			}
+			return dial(ctx, network, address)
+		}
+		front := httptest.NewServer(f.gateway)
+		defer front.Close()
+		conn, response, err := websocket.DefaultDialer.DialContext(ctx, "ws"+strings.TrimPrefix(front.URL, "http")+
+			"/v1/realtime?model="+publicModel, http.Header{"Authorization": {"Bearer " + studentKey}})
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if response != nil {
+			_ = response.Body.Close()
+		}
+		if err == nil || response == nil || response.StatusCode != http.StatusBadGateway || upgrades.Load() != 0 {
+			t.Fatalf("rotated Key reached upstream handshake: upgrades=%d error=%v", upgrades.Load(), err)
+		}
+		select {
+		case err := <-changed:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("fixture did not change the Key during TCP dial")
+		}
+	})
+}
+
+func TestBeichenGatewayWebsiteGroupChangesCatalogGracePostgres(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	f := newBeichenGatewayFixture(t, ctx)
+	seedStrictPrice(t, ctx, f, 20*time.Minute, "")
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := f.db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO beichen_price_versions(credential_id,model,track,basis,source,actor_id,
+input_rate,output_rate,cache_read_rate,cache_write_rate,effective_at)
+VALUES($1,$2,'school','manual','teacher',$3,1000000,2000000,0,0,clock_timestamp())`, f.credential, upstreamModel, f.teacher)
+	exec(`UPDATE provider_model_catalog SET last_seen_at=clock_timestamp()-interval '1 hour' WHERE credential_id=$1`, f.credential)
+	exec(`INSERT INTO beichen_datasets(credential_id,kind,last_success) VALUES($1,'catalog',clock_timestamp()-interval '1 hour')`, f.credential)
+	var revision time.Time
+	if err := f.db.QueryRowContext(ctx, `SELECT updated_at FROM provider_credentials WHERE id=$1`,
+		f.credential).Scan(&revision); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := f.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := catalog.SaveBeichenKeyScan(ctx, tx, f.provider, f.credential, revision, time.Now().UTC(),
+		catalog.BeichenModelSnapshot{}, catalog.BeichenHTTPStatus(http.StatusServiceUnavailable)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	sent := graceUpstreamCounter(t, f)
+	if w := graceRequest(t, ctx, f, "manual-before-group-change"); w.Code != http.StatusOK || sent.Load() != 1 {
+		t.Fatalf("manual with active directory grace: status=%d sends=%d", w.Code, sent.Load())
+	}
+	exec(`INSERT INTO beichen_website_catalogs(credential_id,credential_revision,group_id,checked_at,models)
+VALUES($1,$2,6,clock_timestamp(),ARRAY[$3::text])`, f.credential, revision, upstreamModel)
+	w := graceRequest(t, ctx, f, "manual-after-group-change")
+	if w.Code != http.StatusServiceUnavailable || sent.Load() != 1 {
+		t.Fatalf("old group directory was used with a manual price: status=%d sends=%d", w.Code, sent.Load())
+	}
+	exec(`UPDATE provider_model_catalog SET catalog_source='website' WHERE credential_id=$1`, f.credential)
+	w = graceRequest(t, ctx, f, "website-only-after-group-change")
+	if w.Code != http.StatusServiceUnavailable || sent.Load() != 1 {
+		t.Fatalf("website-only directory bypassed the group boundary: status=%d sends=%d", w.Code, sent.Load())
+	}
+}
+
+func TestBeichenRealtimeBlocksStaleInputPostgres(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	f := newBeichenGatewayFixture(t, ctx)
+	seedStrictPrice(t, ctx, f, 20*time.Minute, "")
+	addIntegrityRealtimeBinding(t, ctx, f)
+	frames := make(chan []byte, 1)
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(
+			`{"type":"session.created","session":{"turn_detection":{"type":"server_vad","create_response":true}}}`))
+		_, frame, err := conn.ReadMessage()
+		if err != nil || rawString(jsonObject(frame)["type"]) != "session.update" {
+			frames <- frame
+			return
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"session.updated"}`))
+		_, frame, _ = conn.ReadMessage()
+		frames <- frame
+	}))
+	defer upstream.Close()
+	UseGatewayWebSocketFixture(f.gateway, upstream)
+	front := httptest.NewServer(f.gateway)
+	defer front.Close()
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, "ws"+strings.TrimPrefix(front.URL, "http")+
+		"/v1/realtime?model="+publicModel, http.Header{"Authorization": {"Bearer " + studentKey}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, frame, err := conn.ReadMessage(); err != nil || rawString(jsonObject(frame)["type"]) != "session.created" {
+		t.Fatalf("expected live Realtime connection: %q %v", frame, err)
+	}
+	if _, err := f.db.ExecContext(ctx, `WITH new_time AS (
+  UPDATE beichen_panel_snapshots SET effective_at=statement_timestamp() WHERE credential_id=$1
+  RETURNING effective_at
+)
+UPDATE beichen_price_versions SET effective_at=(SELECT effective_at FROM new_time)
+WHERE credential_id=$1 AND source='panel'`, f.credential); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"session.update","session":{}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, frame, err := conn.ReadMessage(); err != nil || rawString(jsonObject(frame)["type"]) != "session.updated" {
+		t.Fatalf("same-group quote refresh interrupted the Realtime connection: %q %v", frame, err)
+	}
+	if _, err := f.db.ExecContext(ctx, `UPDATE beichen_panel_snapshots SET expires_at=clock_timestamp()
+WHERE credential_id=$1`, f.credential); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"input_audio_buffer.append","audio":"AA=="}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, frame, err := conn.ReadMessage(); err != nil || !strings.Contains(string(frame), "upstream_unavailable") {
+		t.Fatalf("expected route rejection before forwarding audio: %q %v", frame, err)
+	}
+	select {
+	case frame := <-frames:
+		if len(frame) != 0 {
+			t.Fatalf("upstream received input with an expired quote: %s", frame)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	var calls int
+	if err := f.db.QueryRowContext(ctx, `SELECT count(*) FROM gateway_calls`).Scan(&calls); err != nil || calls != 0 {
+		t.Fatalf("rejected Realtime input created a call: count=%d err=%v", calls, err)
+	}
+}
+
+func assertGraceDispatchReleased(t *testing.T, ctx context.Context, f beichenGatewayFixture, id string) {
+	t.Helper()
+	var state string
+	var sent, prepared bool
+	if err := f.db.QueryRowContext(ctx, `SELECT beichen_state,sent_at IS NOT NULL,beichen_dispatch_at IS NOT NULL
+FROM gateway_calls WHERE request_id=$1`, id).Scan(&state, &sent, &prepared); err != nil ||
+		state != "released" || sent || prepared {
+		t.Fatalf("state=%s sent=%t prepared=%t err=%v", state, sent, prepared, err)
+	}
 }

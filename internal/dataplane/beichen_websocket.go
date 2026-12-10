@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"github.com/starprince1234/Nebula-api/internal/catalog"
 	"github.com/starprince1234/Nebula-api/internal/domain"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
 	"github.com/starprince1234/Nebula-api/internal/lifecycle"
@@ -119,12 +120,42 @@ func newSocketRelay(g *Gateway, ctx context.Context, client, upstream *websocket
 }
 
 func (s *socketRelay) openCall(data []byte) (*socketCall, error) {
+	if err := s.checkPinnedRoute(s.ctx); err != nil {
+		return nil, err
+	}
 	requestID := usage.RequestID(s.ctx)
 	if s.turnID != uuid.Nil || requestID == "" {
 		requestID = uuid.Must(uuid.NewV7()).String()
 	}
 	return s.g.openSocketCall(s.ctx, s.scope, s.selected, s.path, s.adapter,
 		requestID, s.turnID, data)
+}
+
+// A socket can outlive a routine quote refresh. It can use newly published
+// terms for another turn only while the connected Key and group still match.
+func (s *socketRelay) checkPinnedRoute(ctx context.Context) error {
+	selected := &s.selected
+	err := s.g.usage.CheckBeichenDispatch(ctx, selected.callRoute())
+	if !errors.Is(err, usage.ErrBeichenRouteChanged) {
+		return err
+	}
+	routes, err := catalog.LoadModelRoutes(ctx, s.g.db, []uuid.UUID{selected.Binding.ModelID}, s.g.security)
+	if err != nil {
+		return err
+	}
+	current := routes[selected.Binding.ID]
+	sameGroup := current.GroupID == nil && selected.GroupID == nil ||
+		current.GroupID != nil && selected.GroupID != nil && *current.GroupID == *selected.GroupID
+	if !sameGroup || current.CredentialID != selected.CredentialID ||
+		!current.CredentialRevision.Equal(selected.CredentialRevision) || !current.MatchesBinding(selected.Binding) ||
+		current.DispatchCredential() != selected.Credential {
+		return usage.ErrBeichenRouteChanged
+	}
+	selected.PriceSnapshotAt = current.PriceSnapshotAt
+	selected.PriceUpstreamVersion = current.PriceUpstreamVersion
+	selected.PriceMultiplierVersion = current.PriceMultiplierVersion
+	selected.PriceSchoolVersion = current.PriceSchoolVersion
+	return s.g.usage.CheckBeichenDispatch(ctx, selected.callRoute())
 }
 
 func (s *socketRelay) beginDispatch(call *socketCall) error {
@@ -216,8 +247,15 @@ func (s *socketRelay) clientFrame(kind int, data []byte) error {
 	if s.adapter == modelbinding.AdapterOpenaiRealtime {
 		ctx, cancel := context.WithTimeout(s.ctx, webSocketAccessCheckInterval)
 		_, err := s.g.usage.ReadGatewayModelAccess(ctx, s.scope)
+		if err == nil && (kind != websocket.TextMessage || event == "session.update" ||
+			event == "input_audio_buffer.append" || event == "input_audio_buffer.commit") {
+			err = s.checkPinnedRoute(ctx)
+		}
 		cancel()
 		if err != nil {
+			if errors.Is(err, usage.ErrBeichenRouteChanged) {
+				return &socketRelayError{code: "upstream_unavailable", message: "The upstream route changed. Reconnect to continue."}
+			}
 			if domain.ErrorCode(err) == domain.CodeNotFound {
 				return err
 			}

@@ -925,12 +925,12 @@ go test -p 1 -count=1 ./internal/usage ./internal/beichen ./internal/api/http -r
 
 出现 401/403、`GROUP_NOT_ALLOWED` 或官网停用时，先恢复对应 Key 权限再重扫。换 Key、换组或倍率冲突时，核对新身份与新价并重新同步。目录宽限出现后，确认 `maintenance_state` 里的失败时间是临时错误；401/403 后即使后续部分扫描只看到其他型号，也不能恢复原型号。报价过期或刷新失败时，核对 `valid_until` 和 `datasets.billing.last_error`；计费 503 不应让仍在有效期内的报价提前失效，过期报价不得放行。网关报“线路或报价在派发前已变化”时，核对请求前后的 Key 修订、分组和报价版本，确认是否已自动切换备用线路。无价或报价不可结算时不得放行，应重新预览或恢复报价。完整手动价优先于用量推算价，只要四项费率完整即可派发。
 
-将 `NEBULA_TEST_POSTGRES` 设为隔离的本机库，执行下列回归。用例覆盖目录临时故障 1、24、71 与 72 小时、401/403/`GROUP_NOT_ALLOWED`、部分清单、拒绝后部分扫描和成功扫描缺席；报价严格到期、计费 503 不影响未过期报价、过期报价网关拒绝、派发前换 Key/换组、无价拒绝和健康备用线路重新选路；完整手动价优先于用量推算价；实际扣分严格按派发快照。上游采价和网关使用模拟响应。
+将 `NEBULA_TEST_POSTGRES` 设为隔离的本机库，执行下列回归。用例核对目录 1、24、71 与 72 小时边界、401/403/`GROUP_NOT_ALLOWED`、部分扫描只恢复实际出现的型号，以及官网单独换组后旧组目录失效。报价用例核对计费 503 保留有效报价、手动价优先于推算价，以及报价在候选选出后到期时无派发和无待核账。网络用例在等待 TCP 连接时修改 Key 或报价，检查 HTTP/1.1、HTTP/2 的上游请求计数和账本，再检查 Realtime 报价到期后的音频帧是否被转发。上游采价和网关使用模拟响应。
 
 ```powershell
 go test ./internal/api/http -run 'TestBeichenCatalogRefresh(Grace|PartialAndDefinitiveFailures)HTTPPostgres$' -count=1 -v
 go test ./internal/beichen -run 'TestBeichenBillingGroupRefreshPostgres$' -count=1 -v
-go test ./internal/dataplane -run 'TestBeichenGateway(HonorsStrictPriceExpiry|RejectsPreDispatchRouteChange|ReroutesAfterPreDispatchRouteChange)Postgres$' -count=1 -v
+go test ./internal/dataplane -run 'TestBeichen(Gateway(HonorsStrictPriceExpiry|RejectsPreDispatchRouteChange|ReroutesAfterPreDispatchRouteChange|ConditionalQuoteExpiresBeforeDispatch|RechecksAfterConnectionWait|WebsiteGroupChangesCatalogGrace)|RealtimeBlocksStaleInput)Postgres$' -count=1 -v
 ```
 
 直接提交模型申请返回 `409 MODEL_NOT_READY` 时，先根据 `error.details.reason_code` 核对线路或报价，再刷新模型广场。将 `NEBULA_TEST_POSTGRES` 指向 `127.0.0.1:55432` 上一次性的 `nebula_test` 库，运行 `go test ./internal/api/http -run '^TestStudentModelApplicationRequiresAvailableModelPostgres$' -count=1 -v`。用例先建立有效学生项目成员资格，再直接调用申请接口，依次验证缺价、仅官网目录、停用 Key、从未验证通过的 404 线路及合格备用 Key。拒绝时核对申请和提交审计行数，确认教师仍可查询未报价的扫描结果。

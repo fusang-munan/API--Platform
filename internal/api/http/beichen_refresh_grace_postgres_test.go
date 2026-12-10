@@ -191,6 +191,26 @@ WHERE credential_id=$1 AND model_id=$3`, f.key, age.hours, graceModel)
 }
 
 func TestBeichenCatalogRefreshPartialAndDefinitiveFailuresHTTPPostgres(t *testing.T) {
+	t.Run("partial scan restores only the observed model", func(t *testing.T) {
+		f := newRefreshGraceFixture(t)
+		f.price(t)
+		f.scan(t, "other-model", nil)
+		f.check(t, false, false)
+		var completeAt time.Time
+		if err := f.db.QueryRowContext(f.ctx, `SELECT catalog_complete_at FROM beichen_datasets
+WHERE credential_id=$1 AND kind='catalog'`, f.key).Scan(&completeAt); err != nil {
+			t.Fatal(err)
+		}
+		f.scanPartial(t, graceModel)
+		f.check(t, true, false)
+		var preserved bool
+		if err := f.db.QueryRowContext(f.ctx, `SELECT catalog_complete_at=$2 AND catalog_complete_at<>last_success
+FROM beichen_datasets WHERE credential_id=$1 AND kind='catalog'`, f.key, completeAt).
+			Scan(&preserved); err != nil || !preserved {
+			t.Fatalf("partial scan changed the completed scan timestamp: preserved=%t err=%v", preserved, err)
+		}
+	})
+
 	t.Run("definitive 404 has no grace", func(t *testing.T) {
 		f := newRefreshGraceFixture(t)
 		f.price(t)
@@ -206,6 +226,17 @@ func TestBeichenCatalogRefreshPartialAndDefinitiveFailuresHTTPPostgres(t *testin
 catalog_complete_at=now()-interval '73 hours' WHERE credential_id=$1 AND kind='catalog'`, f.key)
 		f.exec(t, `UPDATE provider_model_catalog SET last_seen_at=now()-interval '73 hours'
 WHERE credential_id=$1 AND model_id=$2`, f.key, graceModel)
+		f.scanPartial(t, "other-model")
+		f.check(t, false, false)
+	})
+
+	t.Run("partial scan cannot create grace retroactively", func(t *testing.T) {
+		f := newRefreshGraceFixture(t)
+		f.price(t)
+		f.exec(t, `DELETE FROM beichen_datasets WHERE credential_id=$1 AND kind='catalog'`, f.key)
+		f.exec(t, `UPDATE provider_model_catalog SET last_seen_at=now()-interval '1 hour'
+WHERE credential_id=$1 AND model_id=$2`, f.key, graceModel)
+		f.scan(t, graceModel, catalog.BeichenHTTPStatus(http.StatusServiceUnavailable))
 		f.scanPartial(t, "other-model")
 		f.check(t, false, false)
 	})

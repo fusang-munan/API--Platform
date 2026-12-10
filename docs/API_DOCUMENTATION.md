@@ -548,7 +548,9 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 
 每条报价含 `protocol`、`route_ref`、`quote_version`、本次读取时刻 `quoted_at`、`effective_at`、可空 `valid_until`、`source=manual|follow`、`price_status=quoted|limited` 和 `bands[]`。单位 `credits_per_million_tokens` 用精确十进制字符串表示。费率为 `"0"` 时已确认零价，适用但缺项为 `null`，不适用项目列在 `not_applicable`。每档的 `min_input_tokens` 含端点，`max_input_tokens` 不含端点，空上限表示该档无额外上限。档位可带 `reasoning_effort`，Anthropic 缓存写按 5 分钟、1 小时和 12 小时拆分。旧手动价缺缓存项时，只有该线路有效的跟随报价才提供 `follow_fallback`。命中其中任一 `when_usage_includes` 项时，整笔使用 `follow_fallback.bands`。调用仍按实际派发时保存的快照结算。
 
-`quotes[].valid_until` 始终是该报价原快照的 `expires_at`。报价过期后不再进入默认列表、准入或派发；计费刷新失败的型号可以继续在诊断中显示，但标记待刷新，直到取得新的有效报价。完整手动价优先于用量推算价，只要四项费率完整即可派发。普通档、稳定探活以及报价归属使用原有资格规则。派发和结算不会沿用过期报价，`pricing_detail` 不再写入 `price_grace` 或 `price_last_success_at`。
+`quotes[].valid_until` 对应跟随报价快照的 `expires_at`。计费临时刷新失败时，仍在有效期内的报价可用于新准入和派发。过期报价仅在诊断中显示待刷新。完整手动价优先于用量推算价，同时仍须符合线路的目录、分组及探活资格。已派发的请求按当次保存的计费证据结算。
+
+北辰 HTTP 请求在上游连接就绪后核对线路和报价。已选线路在等待连接时变更，网关可尝试同协议的备用线路。Responses 和 Realtime 的上游 WebSocket 握手也使用相同检查。已连接的会话可在同一 Key 修订与分组下使用新一版报价。Key 或分组变化时，客户端需重新连接。Realtime 的会话设置及音频输入可触发自动生成，网关在转发这些帧前检查当前线路。
 
 同一上游名的目录和官网证据会分发到所有同名校内行。`catalog_keys` 和 `credential_ids` 随后按该行的 `preferred_routes`、`bound_routes` 中出现的渠道过滤，只保留当前校内模型可用的 Key。相同 Key 同时属于两个校内模型时，两行都会显示；不同渠道各自绑定时分别显示。某行只有在自己没有当前目录证据时才进入 `published_unavailable`，不会因为同上游其他校内行的 Key 被误判。
 

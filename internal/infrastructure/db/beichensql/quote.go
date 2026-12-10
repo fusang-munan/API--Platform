@@ -13,11 +13,17 @@ const panelQuoteFreshSQL = `(snap.expires_at>statement_timestamp() AND ` + Panel
 
 const PanelQuoteCurrentSQL = panelQuoteFreshSQL
 
+const FollowPriceCurrentSQL = `((version.source NOT IN ('panel','derived_from_usage') OR ` + PanelQuoteCurrentSQL + `)
+ AND (e.evidence_since=e.revision OR version.effective_at>=e.evidence_since))`
+
 const PanelTermsSQL = `(
  SELECT term.value FROM jsonb_each(snap.model_pricing) term
  WHERE lower(term.key)=lower(k.model_id::text)
  ORDER BY term.key COLLATE "C" LIMIT 1
 )`
+
+const DispatchMultiplierVersionSQL = `COALESCE(price.multiplier_version,
+ CASE WHEN ` + PanelQuoteCurrentSQL + ` AND NULLIF(` + PanelTermsSQL + `,'null'::jsonb) IS NOT NULL THEN quote_rate.id END)`
 
 // PanelQuoteJoinsSQL supplies the latest channel snapshot. An expired or
 // identity-mismatched snapshot stays unavailable until a new successful price
