@@ -135,7 +135,7 @@ const KeyEvidenceSQL = `SELECT c.id AS credential_id, c.updated_at AS revision, 
  LEFT JOIN beichen_panel_access access ON access.credential_id=c.id AND access.updated_at=c.updated_at
  LEFT JOIN beichen_website_catalogs w ON w.credential_id=c.id AND w.credential_revision=c.updated_at
  LEFT JOIN maintenance_state website_change ON website_change.name='` + WebsiteGroupChangeKey + `'||c.id::text
- CROSS JOIN LATERAL (SELECT beichen_try_json(website_change.last_error)->>'credential_revision' AS revision) website_change_evidence
+ CROSS JOIN LATERAL (SELECT beichen_try_json(website_change.last_error) AS data) website_change_evidence
  LEFT JOIN LATERAL (
    SELECT CASE WHEN pg_input_is_valid(b->>'key_id','bigint') THEN (b->>'key_id')::bigint END AS key_id,
      CASE WHEN pg_input_is_valid(b->>'group_id','bigint') THEN (b->>'group_id')::bigint END AS group_id,
@@ -187,8 +187,10 @@ const KeyEvidenceSQL = `SELECT c.id AS credential_id, c.updated_at AS revision, 
    SELECT GREATEST(c.updated_at, changed.group_at, history.group_at, identity.changed_at,
      CASE WHEN COALESCE(inventory.group_id,identity.group_id,observed.group_id) IS NULL AND w.group_id IS NOT NULL
        THEN COALESCE(
-         CASE WHEN CASE WHEN pg_input_is_valid(website_change_evidence.revision,'timestamptz')
-              THEN website_change_evidence.revision::timestamptz END=c.updated_at
+         CASE WHEN CASE WHEN pg_input_is_valid(website_change_evidence.data->>'credential_revision','timestamptz')
+              THEN (website_change_evidence.data->>'credential_revision')::timestamptz END=c.updated_at
+           AND CASE WHEN pg_input_is_valid(website_change_evidence.data->>'group_id','bigint')
+              THEN (website_change_evidence.data->>'group_id')::bigint END=w.group_id
            THEN website_change.updated_at END,
          CASE WHEN w.group_id<>COALESCE(mv.group_id,access.group_id) THEN w.checked_at END)
      END,

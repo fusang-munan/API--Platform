@@ -572,7 +572,7 @@ Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式�
 
 迁移 `0081_beichen_scan_evidence.sql` 增加 `beichen_datasets.catalog_complete_at`，只记录最近成功且有完整分页证据的 Key 清单。没有该时间的旧目录仍能证明已观察到的型号。目录比对还要求当前分组和凭据版本一致、没有未确认的型号缺席。官网 Key 分组历史中的无组记录同样参与失效时间计算，因此 A → 无组 → A 后不会重新采用第一次 A 组的目录或探活。
 
-实际 Key 目录扫描确认临时中断时，在 `maintenance_state` 写入 `beichen_catalog_grace/<credential_id>`，保存凭据修订、分组、失败时间和进入宽限前的成功时间。同一身份的目录成功时间或型号 `last_seen_at` 满 72 小时即失去宽限。官网目录单独发现分组变化时，`beichen_website_group/<credential_id>` 记录该修订的变化时间，供当前目录、探活和报价判断证据是否属于现行分组。部分成功记录本次 `last_success`，只刷新见到的型号，并保留 `catalog_complete_at`、目录拒绝和已有宽限。`beichen_catalog_shrink/<credential_id>` 记录完整扫描发现的型号缺席。完整扫描确认缺席一次即失去当前资格，三次后目录行转为 `inactive`。部分清单明确再见到某型号时，清除该型号的缺席记录。
+实际 Key 目录扫描确认临时中断时，在 `maintenance_state` 写入 `beichen_catalog_grace/<credential_id>`，保存凭据修订、分组、失败时间和进入宽限前的成功时间。同一身份的目录成功时间或型号 `last_seen_at` 满 72 小时即失去宽限。官网目录单独发现分组变化时，`beichen_website_group/<credential_id>` 记录凭据修订、目标分组和变化时间。同一修订及分组的目录、探活和报价据此判断证据的有效起点。部分成功记录本次 `last_success`，只刷新见到的型号，并保留 `catalog_complete_at`、目录拒绝和已有宽限。`beichen_catalog_shrink/<credential_id>` 记录完整扫描发现的型号缺席。完整扫描确认缺席一次即失去当前资格，三次后目录行转为 `inactive`。部分清单明确再见到某型号时，清除该型号的缺席记录。
 
 探活先预留当天和当批次数，收到可确认的观测后保存状态、用量、终态及适用的上游 `retry_at`，再按线路分别提交最近结果。单条写入故障后，其他线路可继续派发和保存。任务约 5 秒后补写失败的最近结果。写入前在凭据锁内复核 Key 版本和分组证据，过期尝试只保留在历史。针对 HTTP 402、408、429 和 5xx 保存上游给出的未来截止时间，按当前 Key、证据边界、型号与协议取有效的最长截止时间。冷却等待不写最近结果。失败保留当前 Key 与分组下的 `last_passed_at`，成功时推进到本次派发时间。账户倍率表返回 402、429 或带 `Retry-After` 的暂时错误时，本轮 billing 不推进 `last_success`，保留上次倍率，`last_error` 记录 `rate_limited` 或 `budget_exhausted`，`next_attempt` 取上游截止时间。
 

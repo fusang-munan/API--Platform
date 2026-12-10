@@ -89,7 +89,8 @@ WITH previous AS (
  RETURNING checked_at
 )
 INSERT INTO maintenance_state (id,name,last_error,created_at,updated_at)
-SELECT $5,$6,jsonb_build_object('credential_revision',$2::timestamptz)::text,saved.checked_at,saved.checked_at
+SELECT $5,$6,jsonb_build_object('credential_revision',$2::timestamptz,'group_id',$3::bigint)::text,
+  saved.checked_at,saved.checked_at
 FROM previous CROSS JOIN saved WHERE previous.group_id<>$3
 ON CONFLICT (name) DO UPDATE SET last_error=EXCLUDED.last_error,updated_at=EXCLUDED.updated_at`,
 		credentialID, revision, quote.groupID, string(models), uuid.Must(uuid.NewV7()), beichensql.WebsiteGroupChangeKey+credentialID.String())
