@@ -127,7 +127,7 @@ func TestBeichenCrawlModelProtocolDecoding(t *testing.T) {
 		{field: `,"supported_protocols":[]`, expected: []string{}},
 		{field: `,"supported_protocols":["anthropic"]`, expected: []string{"anthropic"}},
 		{field: `,"supported_protocols":"anthropic"`, invalid: true},
-		{field: `,"supported_protocols":null`, invalid: true},
+		{field: `,"supported_protocols":null`},
 		{field: `,"supported_protocols":["anthropic",null]`, invalid: true},
 		{field: `,"supported_protocols":["anthropic",42]`, invalid: true},
 		{field: `,"supported_protocols":["anthropic"," "]`, invalid: true},

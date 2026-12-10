@@ -309,8 +309,8 @@ func decodeDirectoryModel(raw json.RawMessage, at time.Time) (model directoryMod
 		}
 		model.GroupID = groupID
 	}
-	if len(input.Protocols) != 0 {
-		protocolIssue = json.Unmarshal(input.Protocols, &model.Protocols) != nil || model.Protocols == nil ||
+	if protocolsRaw := bytes.TrimSpace(input.Protocols); len(protocolsRaw) != 0 && !bytes.Equal(protocolsRaw, []byte("null")) {
+		protocolIssue = json.Unmarshal(protocolsRaw, &model.Protocols) != nil || model.Protocols == nil ||
 			slices.ContainsFunc(model.Protocols, func(protocol string) bool { return strings.TrimSpace(protocol) == "" })
 		if protocolIssue {
 			model.Protocols = nil
