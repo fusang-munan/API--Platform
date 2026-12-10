@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBeichenCrawlFixture(t *testing.T) {
@@ -113,6 +114,81 @@ func TestBeichenCrawlPartialFixture(t *testing.T) {
 	}
 	if price := crawlTestModel(t, report, "works").Sources[0]; !price.PriceComplete {
 		t.Fatalf("failed sibling affected the healthy platform: %+v", price)
+	}
+}
+
+func TestBeichenCrawlModelProtocolDecoding(t *testing.T) {
+	for _, tc := range []struct {
+		field    string
+		expected []string
+		invalid  bool
+	}{
+		{field: ""},
+		{field: `,"supported_protocols":[]`, expected: []string{}},
+		{field: `,"supported_protocols":["anthropic"]`, expected: []string{"anthropic"}},
+		{field: `,"supported_protocols":"anthropic"`, invalid: true},
+		{field: `,"supported_protocols":null`},
+		{field: `,"supported_protocols":["anthropic",null]`, invalid: true},
+		{field: `,"supported_protocols":["anthropic",42]`, invalid: true},
+		{field: `,"supported_protocols":["anthropic"," "]`, invalid: true},
+	} {
+		model, membershipIssue, protocolIssue := decodeDirectoryModel(
+			json.RawMessage(`{"id":"fixture-model","platform":"anthropic","group_id":"6"`+tc.field+`}`), time.Now())
+		if membershipIssue != "" || protocolIssue != tc.invalid || model.Name != "fixture-model" ||
+			model.GroupID != 6 || (model.Protocols == nil) != (tc.expected == nil) || !slices.Equal(model.Protocols, tc.expected) {
+			t.Errorf("wrong decoding for %q: model=%+v, membership issue=%q, protocol issue=%t", tc.field, model, membershipIssue, protocolIssue)
+		}
+	}
+}
+
+func TestBeichenCrawlScopedFaultsKeepBillingGuards(t *testing.T) {
+	const price = `{"name":"fixture-model","pricing":{"input_price":0.000001,"output_price":0.000002}}`
+	const damagedPrice = `{"name":"fixture-model","pricing":"invalid"}`
+	group := websiteGroupFixture(6, "1", price)
+	composite := strings.Replace(group, `"platform":"anthropic","subscription_type"`, `"platform":"composite","subscription_type"`, 1)
+	composite = strings.Replace(composite, `]}]}]}`, `]},{
+"platform":"openai","groups":[{"id":6,"platform":"composite","subscription_type":"standard","rate_multiplier":2,"peak_rate_enabled":false}],
+"models":["other-model"]}]}]}`, 1)
+	for _, tc := range []struct {
+		name string
+		body string
+		rate json.Number
+		want error
+	}{
+		{name: "duplicate with invalid price", body: websiteGroupFixture(6, "1", damagedPrice+","+price), want: errPanelGroupUnverified},
+		{name: "invalid model group id", body: websiteGroupFixture(6, "1", price+`,{"name":"invalid","group_id":[]}`), want: errWebsiteDirectoryPartial},
+		{name: "unregistered group id", body: websiteGroupFixture(6, "1", price+`,{"name":"invalid","group_id":7}`), want: errWebsiteDirectoryPartial},
+		{name: "invalid model platform", body: websiteGroupFixture(6, "1", price+`,{"name":"invalid","platform":42}`), want: errWebsiteDirectoryPartial},
+		{name: "conflicting model platform", body: websiteGroupFixture(6, "1", price+`,{"name":"invalid","platform":"openai"}`), want: errPanelGroupUnverified},
+		{name: "invalid model identity", body: websiteGroupFixture(6, "1", price+`,{"id":false}`), want: errWebsiteDirectoryPartial},
+		{name: "composite rule mismatch", body: composite, want: errPanelGroupUnverified},
+		{name: "inactive channel", body: strings.Replace(group, `"status":"active"`, `"status":"inactive"`, 1), want: errPanelGroupUnverified},
+		{name: "inactive group", body: strings.Replace(group, `"id":6`, `"id":6,"status":"inactive"`, 1), want: errPanelGroupUnverified},
+		{name: "conflicting group rate", body: group, rate: "2", want: errPanelRulesConflict},
+		{name: "invalid groups list", body: `[{"platforms":[{"platform":"anthropic","groups":{},"models":["fixture-model"]}]}]`, want: errWebsiteDirectoryPartial},
+		{name: "invalid top level", body: `{"code":0,"data":`},
+		{name: "no usable quotes", body: websiteGroupFixture(6, "1", damagedPrice), want: errPanelEmpty},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := New(nil, nil)
+			service.client.Transport = panelTransport(func(r *http.Request) (*http.Response, error) {
+				return scanResponse(http.StatusOK, tc.body), nil
+			})
+			key := listedKey{ID: 1, GroupID: 6, Group: &panelGroup{Rate: tc.rate}}
+			directory, err := service.fetchWebsiteKeyCatalog(context.Background(), "fixture-session", key)
+			if errors.Is(tc.want, errPanelEmpty) && err == nil {
+				rate := json.Number("1")
+				directory.group.AccountRate = &rate
+				_, quote, billingErr := directory.billing()
+				if billingErr != nil || len(quote.terms) != 0 || len(quote.rows) != 0 {
+					t.Fatalf("invalid pricing yielded a charge or incorrect billing error: %+v (%v)", quote, billingErr)
+				}
+				err = quote.err
+			}
+			if err == nil || (tc.want != nil && !errors.Is(err, tc.want)) {
+				t.Fatalf("guard failed: err=%v, want %v", err, tc.want)
+			}
+		})
 	}
 }
 

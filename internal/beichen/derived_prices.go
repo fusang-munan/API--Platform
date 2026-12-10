@@ -71,11 +71,12 @@ func (s *Service) fetchBillingCatalog(ctx context.Context, job syncJob, token, k
 			directory.keyBillingSampleAt, directory.at = info.ObservedAt, at
 		case errors.Is(err, errKeyGroupNotAllowed), errors.Is(err, errAccountRateConflict), keyBillingAuthFailure(err):
 			directory.accountRateErr = err
-			return directory, nil
 		case !setGroupAccountRate(&directory.group, identity):
 			directory.accountRateErr = err
+		}
+		if directory.accountRateErr != nil {
 			if rateErr != nil {
-				directory.accountRateErr = errors.Join(accountRateReadFailed(websiteAccountRatesReadFailure, rateErr), err)
+				directory.accountRateErr = errors.Join(accountRateReadFailed(websiteAccountRatesReadFailure, rateErr), directory.accountRateErr)
 			}
 			return directory, nil
 		}

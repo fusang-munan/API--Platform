@@ -276,49 +276,34 @@ func mergePartialWebsiteDirectory(previous, current []directoryPlatform, removed
 			continue
 		}
 		section := &current[i]
-		if !section.Incomplete {
+		if !section.MembershipIncomplete {
 			continue
 		}
 		section.Groups = slices.Clone(section.Groups)
 		section.Models = slices.Clone(section.Models)
-		if section.MembershipIncomplete {
-			for _, group := range old.Groups {
-				if !slices.ContainsFunc(section.Groups, func(candidate directoryGroup) bool {
-					return group.ID == candidate.ID && (group.ID != 0 || group.Name == candidate.Name)
-				}) {
-					group.Retained = true
-					if group.ObservedAt == nil {
-						at := old.ObservedAt
-						group.ObservedAt = &at
-					}
-					section.Groups = append(section.Groups, group)
+		for _, group := range old.Groups {
+			if !slices.ContainsFunc(section.Groups, func(candidate directoryGroup) bool {
+				return group.ID == candidate.ID && (group.ID != 0 || group.Name == candidate.Name)
+			}) {
+				group.Retained = true
+				if group.ObservedAt == nil {
+					at := old.ObservedAt
+					group.ObservedAt = &at
 				}
+				section.Groups = append(section.Groups, group)
 			}
 		}
 		type modelScope struct {
 			group int64
 			name  string
 		}
-		oldModels := make(map[modelScope]bool, len(old.Models))
-		for _, model := range old.Models {
-			oldModels[modelScope{model.GroupID, model.Name}] = true
-		}
-		invalidPrices := map[modelScope]bool{}
-		section.Models = slices.DeleteFunc(section.Models, func(model directoryModel) bool {
-			id := modelScope{model.GroupID, model.Name}
-			if model.priceBlocker == crawlPriceInvalid && oldModels[id] {
-				invalidPrices[id] = true
-				return true
-			}
-			return false
-		})
 		models := make(map[modelScope]bool, len(section.Models))
 		for _, model := range section.Models {
 			models[modelScope{model.GroupID, model.Name}] = true
 		}
 		for _, model := range old.Models {
 			id := modelScope{model.GroupID, model.Name}
-			if !models[id] && (section.MembershipIncomplete || invalidPrices[id]) {
+			if !models[id] {
 				section.Models = append(section.Models, model)
 				for _, affected := range directoryModelGroups(*section, model) {
 					for j := range section.Groups {

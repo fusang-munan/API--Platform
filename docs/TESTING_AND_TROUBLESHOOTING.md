@@ -528,7 +528,7 @@ go test ./internal/dataplane ./internal/usage -run 'TestBeichenGemini' -count=1
 
 运行 `go test -p 1 ./internal/infrastructure/db/migrations ./internal/beichen ./internal/controlplane -run 'Test(BeichenUpgradeChain|AccountRateConflictBlocks|PeerKeyConflict|RebindRestoresOnly|ScheduledBeichenMaterialization|GeminiCatalogMaterialization)' -count=1 -v` 复查回归。用例覆盖 0065 未改动的凭据经 0067 回填后仍需确认、0072 原 SQL 重放、账单缺分组号仍识别倍率冲突、两把 Key 顺序采价和 401/403 后旧重绑令牌失效。`NEBULA_TEST_POSTGRES` 支持白名单内的本机 `nebula_test_integration` 与 `nebula_test_rev_integration`。已配置却不合规的目录集成测试连接会报错。
 
-1. 在隔离的本机 PostgreSQL 测试库运行 `go test ./...`。设置 `NEBULA_TEST_POSTGRES` 指向回环地址上的 `nebula_test` 后，可验证报价快照、小数精度、重复流水、延迟结算及并发超额。前端运行 `npm run typecheck`、`npm run test` 和 `npm run build`。
+1. 在隔离的本机 PostgreSQL 测试库运行 `go test ./...`。将 `NEBULA_TEST_POSTGRES` 设为回环地址上的白名单库（如 `nebula_test`），使用 `nebula_qa` 角色和 `sslmode=disable`，以运行控制面目录集成测试。渠道迁移和登录审计分别使用 `NEBULA_CHANNEL_TEST_POSTGRES` 与 `NEBULA_TEST_REDIS` 指定的独立测试服务。前端运行 `npm run typecheck`、`npm run test` 和 `npm run build`。
 2. 从已核实的学校 HTTPS 入口核对镜像版本与收件公钥。教师页应直接显示同一模型的首选倍率和启用状态。目录有模型但暂缺倍率时要显示待同步。核对价格时查看同一把北辰 Key 的分组、基础输入输出价、缓存价格、倍率和适用时段。
 3. 校方准备好真实验收后，使用同一把学生 Key，四条渠道各发一笔短文本请求。依次记录学生可用额、学校请求编号、上游响应编号，以及北辰官网使用明细的数字 Key ID、模型、用量和实扣。收到响应但账单尚未出现时保留待核，继续读取相同编号。
 4. 校内扣分应等于该次基础积分乘发件时的学校系数。把北辰实扣乘 100 换为积分后，再与校内扣分相减。此差额可为正或负。缺价格的调用可能靠官方流水补记，验证时也要记录基础积分来源。
@@ -612,6 +612,12 @@ Group 16 的渠道目录缺少正式价时，查看模型页是否标记「反�
 在隔离测试库运行 `go test ./internal/beichen -run 'TestBeichen(GroupDenialError|BillingGroupDenialPostgres|WebsiteCC2KeyUsagePostgres|DerivedPricesPostgres)$' -count=1 -v`。在 `frontend` 下运行 `npm run test -- BeichenKeyCapabilities BeichenSchoolModels`，覆盖旧错误、三个异常状态、G3 的倍率和模型、CC2 的倍率核对。测试使用预设响应。
 
 用 `go test ./cmd/beichen-crawl ./internal/beichen -run 'Test(BeichenCrawl|CrawlCommand|BeichenWebsiteDirectoryPostgres)' -count=1 -v` 复查退出码、完整计数、单平台损坏、空价与零价、教师别名和抓取记录入库。看到 `complete=false` 时，用 `failures[].path` 和 `reason` 定位错误。网页不可读时教师页上次抓取可显示 0，先前已保存的目录仍可用于查看。需要核对 Key 时加 `--match-db` 并设置 `DATABASE_URL`，`key_matching=not_checked` 表示本轮没有执行这项核对。`key_matching=failed` 时查看 `key_match_error`。
+
+倍率表单独返回 401 或 403 时，先确认官网目录和 Key 清单都能读到当前分组，再检查 Key 账单和近期实付。回退失败时，查看 `billing.last_error` 中的表接口状态码和具体原因。若 `failures[].reason` 指向单模型的 `pricing`，该模型的当前官网报价缺失。若指向 `supported_protocols`，该模型可使用平台默认协议并继续采价。使用隔离 PostgreSQL 执行以下回归，验证串组和异常报价拦截，以及其他模型跨过旧报价的 20 分钟到期点后仍可结算。
+
+```powershell
+go test ./internal/beichen -run 'TestBeichen(RateTableAuthFallbackPostgres|WebsiteModelFaultIsolationPostgres|CrawlScopedFaultsKeepBillingGuards|CrawlModelProtocolDecoding)$' -count=1 -v
+```
 
 #### 北辰网页登录、续期或抓取失败
 

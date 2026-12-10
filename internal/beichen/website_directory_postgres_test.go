@@ -3,7 +3,9 @@ package beichen
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -247,8 +249,8 @@ WHERE d.provider_id=$1 GROUP BY d.platforms`, provider).Scan(&platformCount, &oc
 	partialRun := stale.WebsiteDirectory.LastRun
 	if stale.WebsiteDirectory.State != "stale" || findModel(stale, "grok-4.4").Source != "website" ||
 		!findModel(stale, "claude-fable-5").WebsiteLocations[0].Stale ||
-		!findModel(stale, "grok-4.2").WebsiteLocations[0].HasPrice {
-		t.Fatal("部分失败未保留旧平台或未采纳有效平台")
+		findModel(stale, "grok-4.2").WebsiteLocations[0].HasPrice {
+		t.Fatal("部分失败未保留旧平台、未采纳有效平台，或继续展示损坏型号的旧价")
 	}
 	if partialRun == nil || !partialRun.StartedAt.After(fullRun.StartedAt) ||
 		partialRun.PlatformCount != 8 || partialRun.ModelCount != 17 || partialRun.ExpectedModelCount != 20 ||
@@ -291,6 +293,133 @@ WHERE d.provider_id=$1 GROUP BY d.platforms`, provider).Scan(&platformCount, &oc
 		t.Fatal("官网恢复后应更新快照时间并清空退避状态")
 	}
 	t.Log("官网 9 个平台范围、21 条记录、20 个不同型号，合并后 22 个原始型号行（14 个仅官网），Claude 覆盖 1/4 → 0/4 → 1/4")
+}
+
+func TestBeichenWebsiteModelFaultIsolationPostgres(t *testing.T) {
+	ctx, db, provider, _, keys := newActionsPostgres(t)
+	service := New(db, switchTestManager(t))
+	service.ConfigurePanelFallback("fixture-isolation-web")
+	const miniMax = "minimax-m3.1-flash"
+	const deepSeekPro = "deepseek-v4-pro"
+	const deepSeekFlash = "deepseek-v4.1-flash"
+	const claude = "claude-fable-5"
+	gm, cc := keys[1], keys[3]
+	for i, credential := range []uuid.UUID{gm, cc} {
+		secret := []string{"sk-fixture-isolation-gm", "sk-fixture-isolation-cc"}[i]
+		cipher, err := service.crypto.EncryptCredential(secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		execCatalogTestSQL(t, ctx, db, "UPDATE provider_credentials SET credential_ciphertext=$2 WHERE id=$1", credential, cipher)
+	}
+	original := readWebsitePricingFixture(t)
+	body := original
+	service.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/api/v1/keys":
+			return scanResponse(http.StatusOK, `{"code":0,"data":{"items":[
+{"id":106,"user_id":13,"key":"sk-fixture-isolation-gm","group_id":6,"name":"GM1","status":"active"},
+{"id":102,"user_id":13,"key":"sk-fixture-isolation-cc","group_id":2,"name":"CC1","status":"active"}
+],"total":2,"page":1,"page_size":100,"pages":1}}`), nil
+		case "/api/v1/channels/available":
+			return scanResponse(http.StatusOK, string(body)), nil
+		case "/api/v1/groups/rates":
+			return scanResponse(http.StatusOK, `{"code":0,"data":{"2":0.15,"6":0.1}}`), nil
+		case modelsPath:
+			switch req.Header.Get("Authorization") {
+			case "Bearer sk-fixture-isolation-gm":
+				return scanResponse(http.StatusOK, `{"data":[{"id":"deepseek-v4-pro"},{"id":"deepseek-v4.1-flash"},{"id":"minimax-m3.1-flash"}],"total":3}`), nil
+			case "Bearer sk-fixture-isolation-cc":
+				return scanResponse(http.StatusOK, `{"data":[{"id":"claude-fable-5"}],"total":1}`), nil
+			}
+		default:
+			return nil, fmt.Errorf("unexpected fixture path %s", req.URL.Path)
+		}
+		return nil, errors.New("unexpected fixture Key")
+	})
+	renew := func(credential uuid.UUID) time.Time {
+		t.Helper()
+		if busy, err := service.runJob(ctx, syncJob{provider: provider, credential: credential, kind: "billing"}, true); busy || err != nil {
+			t.Fatalf("billing renewal failed: %t, %v", busy, err)
+		}
+		var expires time.Time
+		if err := db.QueryRowContext(ctx, `SELECT expires_at FROM beichen_panel_snapshots WHERE credential_id=$1
+ORDER BY effective_at DESC LIMIT 1`, credential).Scan(&expires); err != nil {
+			t.Fatal(err)
+		}
+		return expires
+	}
+	checkQuote := func(credential uuid.UUID, model string, at time.Time, wantInput string) {
+		t.Helper()
+		var input string
+		err := db.QueryRowContext(ctx, `
+SELECT COALESCE(beichen_dispatch_quote_at($1,$2,$3)->'terms'->>'input_price','')`,
+			credential, model, at).Scan(&input)
+		if err != nil || input != wantInput {
+			t.Fatalf("dispatch quote for %s at %s: input=%q, want %q (%v)", model, at, input, wantInput, err)
+		}
+	}
+	if _, err := service.syncWebsiteDirectory(ctx, provider, true); err != nil {
+		t.Fatal(err)
+	}
+	gmExpiry, ccExpiry := renew(gm), renew(cc)
+	checkQuote(gm, miniMax, gmExpiry.Add(-time.Second), "0.000001")
+	for _, tc := range []struct {
+		field     string
+		miniPrice string
+	}{
+		{field: "pricing"},
+		{field: "supported_protocols", miniPrice: "0.000001"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			var payload struct {
+				Data []struct {
+					Platforms []struct {
+						Models []map[string]json.RawMessage `json:"supported_models"`
+					}
+				}
+			}
+			if err := json.Unmarshal(original, &payload); err != nil {
+				t.Fatal(err)
+			}
+			model := payload.Data[1].Platforms[0].Models[2]
+			if string(model["name"]) != `"minimax-m3.1-flash"` {
+				t.Fatal("fixture model moved")
+			}
+			nameAt := strings.Index(string(original), `"minimax-m3.1-flash"`)
+			head, modelTail := string(original[:nameAt]), string(original[nameAt:])
+			switch tc.field {
+			case "pricing":
+				body = []byte(head + strings.Replace(modelTail, string(model["pricing"]), `"malformed"`, 1))
+			case "supported_protocols":
+				body = []byte(head + strings.Replace(modelTail, `"platform": "openai",`, `"platform": "openai", "supported_protocols": "openai",`, 1))
+			}
+			summary, err := service.syncWebsiteDirectory(ctx, provider, true)
+			if !errors.Is(err, errWebsiteDirectoryPartial) || len(summary.FailureDetails) != 1 ||
+				!strings.Contains(summary.FailureDetails[0].Reason, miniMax) ||
+				!strings.Contains(summary.FailureDetails[0].Reason, tc.field) || summary.FailureDetails[0].Retained {
+				t.Fatalf("wrong diagnostic for isolated model: %+v (%v)", summary.FailureDetails, err)
+			}
+			status, platforms := readScanWebsiteDirectory(t, ctx, db, provider)
+			if status.LastRun == nil || len(status.LastRun.Failures) != 1 || status.LastRun.Failures[0] != summary.FailureDetails[0] {
+				t.Fatalf("teacher directory lost model diagnostic: %+v", status.LastRun)
+			}
+			directory, err := selectWebsiteKeyCatalog(platforms, 6)
+			if err != nil || len(directory.entries) != 3 || directory.entries[2].ID != miniMax ||
+				!slices.Equal(directory.entries[2].SupportedProtocols, []string{"openai_compatible"}) {
+				t.Fatalf("model lost its group or the platform protocol: %+v (%v)", directory.entries, err)
+			}
+			currentGM, currentCC := renew(gm), renew(cc)
+			if !currentGM.After(gmExpiry) || !currentCC.After(ccExpiry) {
+				t.Fatalf("expiry did not advance: %s -> %s, %s -> %s", gmExpiry, currentGM, ccExpiry, currentCC)
+			}
+			checkQuote(gm, deepSeekPro, gmExpiry, "0.000009")
+			checkQuote(gm, deepSeekFlash, gmExpiry, "0.000002")
+			checkQuote(gm, miniMax, gmExpiry, tc.miniPrice)
+			checkQuote(cc, claude, ccExpiry, "0.00001")
+			gmExpiry, ccExpiry = currentGM, currentCC
+		})
+	}
 }
 
 func TestBeichenScanRobustnessWebsiteDirectorySessionVersionPostgres(t *testing.T) {

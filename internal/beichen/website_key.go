@@ -127,7 +127,7 @@ func (s *Service) fetchWebsiteKeyCatalog(ctx context.Context, token string, key 
 	if errors.Is(err, errWebsiteDirectoryEmpty) && crawl.membershipComplete && crawl.GroupCount == 0 {
 		return observed, errors.Join(err, errPanelGroupNotFound)
 	}
-	// A bad price in another group can leave every group identifiable.
+	// Model price and protocol diagnostics leave group membership verifiable.
 	if err != nil && !(errors.Is(err, errWebsiteDirectoryPartial) && crawl.membershipComplete) {
 		return observed, err
 	}
@@ -257,6 +257,10 @@ func selectWebsiteGroupCatalog(platforms []directoryPlatform, groupID int64, che
 				raw["supported_protocols"] = protocols
 				entries[name] = catalog.ProviderEntry{ID: model.Name, SupportedProtocols: protocols, Raw: raw}
 				directory.prices[model.Name] = model.Pricing
+				if model.priceBlocker == crawlPriceInvalid {
+					// Explicitly covered, but unusable. This also blocks a derived price.
+					directory.prices[model.Name] = json.RawMessage("null")
+				}
 			}
 		}
 	}
@@ -333,7 +337,7 @@ func (directory websiteKeyCatalog) billing() (billingInfo, panelQuote, error) {
 		raw := directory.prices[model.ID]
 		if hasPanelPrice(raw) {
 			quote.terms[model.ID] = raw
-		} else if directory.keyBilling != nil {
+		} else if directory.keyBilling != nil || bytes.Equal(raw, []byte("null")) {
 			quote.notListed = append(quote.notListed, model.ID)
 		}
 		if rates, ok := flatPanelRates(raw); ok {

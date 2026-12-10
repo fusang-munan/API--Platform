@@ -347,6 +347,10 @@ func (s *Service) checkCrawlKeyModels(ctx context.Context, result *CrawlKeyModel
 		result.State, result.Error = "unavailable", errAccountRateConflict.Error()+"："+err.Error()
 		return crawlKeyRate{groupID: group.ID, conflict: errAccountRateConflict}
 	}
+	if keyBillingAuthFailure(err) {
+		result.State, result.Error = "unavailable", err.Error()
+		return crawlKeyRate{groupID: group.ID, conflict: accountRateUnverified(result.Error)}
+	}
 	if errors.Is(err, errAccountRateConflict) {
 		result.Error = err.Error()
 		return crawlKeyRate{groupID: group.ID, conflict: err}

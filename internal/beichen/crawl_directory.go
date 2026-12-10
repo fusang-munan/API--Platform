@@ -117,7 +117,7 @@ func decodeWebsiteDirectory(body []byte, observedAt time.Time) (directoryCrawl, 
 			crawl.membershipComplete = crawl.membershipComplete && !problems.membershipIncomplete
 			if readable {
 				platform.Scope = directoryScope(platform, i)
-				platform.Incomplete = len(problems.messages) != 0
+				platform.Incomplete = problems.membershipIncomplete
 				platform.MembershipIncomplete = problems.membershipIncomplete
 				crawl.platforms = append(crawl.platforms, platform)
 			}
@@ -231,24 +231,28 @@ func readDirectoryModels(section *directoryPlatform, input websiteModelLists, gr
 		}
 		hasModelList = true
 		for i, item := range rows {
-			model, problem := decodeDirectoryModel(item, section.ObservedAt)
+			path := fmt.Sprintf("%s%s[%d]", prefix, list.name, i)
+			model, membershipIssue, protocolIssue := decodeDirectoryModel(item, section.ObservedAt)
 			if model.Name != "" {
 				*sourceNames = append(*sourceNames, model.Name)
 			}
+			if membershipIssue != "" {
+				problems.add(path + " " + membershipIssue)
+				continue
+			}
 			if groupID != 0 && model.GroupID != 0 && model.GroupID != groupID {
-				problems.add(fmt.Sprintf("%s%s[%d] 的 group_id 与所属分组冲突", prefix, list.name, i))
+				problems.add(path + " 的 group_id 与所属分组冲突")
 				continue
 			}
 			if groupID != 0 {
 				model.GroupID = groupID
 			}
-			if validModel(model.Name) {
-				section.Models = append(section.Models, model)
+			section.Models = append(section.Models, model)
+			if protocolIssue {
+				problems.messages = append(problems.messages, fmt.Sprintf("%s（%s）supported_protocols 格式无效", path, model.Name))
 			}
-			if problem != "" {
-				problems.add(fmt.Sprintf("%s%s[%d] %s", prefix, list.name, i, problem))
-			} else if model.priceBlocker == crawlPriceInvalid {
-				problems.messages = append(problems.messages, fmt.Sprintf("%s%s[%d] pricing 报价格式无效", prefix, list.name, i))
+			if model.priceBlocker == crawlPriceInvalid {
+				problems.messages = append(problems.messages, fmt.Sprintf("%s（%s）pricing 报价格式无效", path, model.Name))
 			}
 		}
 	}
@@ -257,39 +261,59 @@ func readDirectoryModels(section *directoryPlatform, input websiteModelLists, gr
 
 const crawlPriceInvalid = "price_conditions_invalid"
 
-func decodeDirectoryModel(raw json.RawMessage, at time.Time) (directoryModel, string) {
+func decodeDirectoryModel(raw json.RawMessage, at time.Time) (model directoryModel, membershipIssue string, protocolIssue bool) {
 	var input struct {
-		Name      string          `json:"name"`
+		Name      json.RawMessage `json:"name"`
 		ID        json.RawMessage `json:"id"`
-		Platform  string          `json:"platform"`
+		Platform  json.RawMessage `json:"platform"`
 		GroupID   json.RawMessage `json:"group_id"`
-		Protocols []string        `json:"supported_protocols"`
+		Protocols json.RawMessage `json:"supported_protocols"`
 		Pricing   json.RawMessage `json:"pricing"`
 	}
-	err := json.Unmarshal(raw, &input)
-	if len(raw) != 0 && raw[0] == '"' {
-		err = json.Unmarshal(raw, &input.Name)
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return model, "模型资料格式无效", false
 	}
-	name := strings.TrimSpace(input.Name)
-	if name == "" {
-		var id string
-		if json.Unmarshal(input.ID, &id) == nil {
-			name = strings.TrimSpace(id)
+	switch raw[0] {
+	case '"':
+		input.Name = raw
+	case '{':
+		if json.Unmarshal(raw, &input) != nil {
+			return model, "模型资料格式无效", false
 		}
+	default:
+		return model, "模型资料格式无效", false
 	}
-	if !validModel(name) {
-		return directoryModel{Name: name}, "缺少有效模型名称"
+	var name string
+	if len(input.Name) != 0 && json.Unmarshal(input.Name, &name) != nil {
+		return model, "模型名称格式无效", false
 	}
-	var groupID int64
+	if strings.TrimSpace(name) == "" && len(input.ID) != 0 && json.Unmarshal(input.ID, &name) != nil {
+		return model, "模型 ID 格式无效", false
+	}
+	model.Name = strings.TrimSpace(name)
+	if !validModel(model.Name) {
+		return model, "缺少有效模型名称", false
+	}
+	if len(input.Platform) != 0 && json.Unmarshal(input.Platform, &model.Platform) != nil {
+		return model, "platform 格式无效", false
+	}
 	if !websiteMissing(input.GroupID) {
 		var number json.Number
 		if json.Unmarshal(input.GroupID, &number) != nil {
-			return directoryModel{}, "group_id 格式无效"
+			return model, "group_id 格式无效", false
 		}
-		var groupErr error
-		groupID, groupErr = number.Int64()
-		if groupErr != nil || groupID < 0 || groupID > 9007199254740991 {
-			return directoryModel{}, "group_id 格式无效"
+		groupID, err := number.Int64()
+		if err != nil || groupID < 0 || groupID > 9007199254740991 {
+			return model, "group_id 格式无效", false
+		}
+		model.GroupID = groupID
+	}
+	if protocolsRaw := bytes.TrimSpace(input.Protocols); len(protocolsRaw) != 0 && !bytes.Equal(protocolsRaw, []byte("null")) {
+		protocolIssue = json.Unmarshal(protocolsRaw, &model.Protocols) != nil || model.Protocols == nil ||
+			slices.ContainsFunc(model.Protocols, func(protocol string) bool { return strings.TrimSpace(protocol) == "" })
+		if protocolIssue {
+			model.Protocols = nil
 		}
 	}
 	pricing := normalizeWebsitePricing(input.Pricing)
@@ -299,13 +323,12 @@ func decodeDirectoryModel(raw json.RawMessage, at time.Time) (directoryModel, st
 			pricing = nil
 		}
 	}
-	blocker := usage.BeichenDirectoryQuoteBlocker(pricing)
-	model := directoryModel{Name: name, Platform: input.Platform, GroupID: groupID, Protocols: input.Protocols,
-		Pricing: pricing, ObservedAt: at, priceBlocker: blocker}
-	if err != nil {
-		return model, "模型资料格式无效"
+	model.priceBlocker = usage.BeichenDirectoryQuoteBlocker(pricing)
+	if model.priceBlocker != crawlPriceInvalid {
+		model.Pricing = pricing
 	}
-	return model, ""
+	model.ObservedAt = at
+	return model, "", protocolIssue
 }
 
 func (crawl *directoryCrawl) countModelsAndGroups() {
