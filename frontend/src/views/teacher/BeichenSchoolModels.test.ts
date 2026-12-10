@@ -431,6 +431,38 @@ describe('北辰模型管理', () => {
     expect(wrapper.get('[data-model="lab/evidence"] [data-testid="model-group-reason"]').text()).toContain('Key 分组受限')
   })
 
+  it('目录处于宽限时，已过期的报价仍退出可使用分组并保留原因', async () => {
+    const model = 'lab/expired-price'
+    const oldRoute = studentRoute('G3')
+    const expired = {
+      ...oldRoute, catalog_grace: true, catalog_last_success_at: oldRoute.probe_checked_at,
+      stable: false, reason_codes: ['price_expired'], quote: undefined,
+    }
+    const data = overview([{ model, active: true, priced: false, catalog: {
+      school_model_id: 'expired-price', published: true, price_state: 'missing', price_covered: false,
+      bound_routes: [boundRoute(model, 'G3', 2, { price_covered: false, price_state: 'missing' })],
+      student_offer_routes: [expired],
+    } }])
+    data.credentials = [{ credential_id: 'G3', label: 'G3', status: 'active', model_count: 1, priced_model_count: 0 }]
+    api.beichenOverview.mockResolvedValue(data)
+    api.beichenWebsiteKeys.mockResolvedValue(websiteKeys({ credential_id: 'G3', group_id: 2, group_name: 'G3', rate: '1' }))
+    api.models.mockResolvedValue([{ provider_id: 'north', model_id: model, school_model_id: 'expired-price', addable: true,
+      student_offers: { model_id: model, scope: 'school_reference', status: 'stable', quotes: [oldRoute.quote!] } }])
+
+    const wrapper = mountModelPage()
+    await flushPromises()
+    expect(group(wrapper, 'available').text()).toMatch(/0$/)
+    expect(wrapper.find('[data-model="' + model + '"]').exists()).toBe(false)
+    await group(wrapper, 'unavailable').trigger('click')
+    const row = wrapper.get('[data-model="' + model + '"]')
+    expect(row.get('[data-testid="model-group-reason"]').text()).toBe('报价已过期')
+    expect(row.text()).not.toContain('2.123456')
+    const diagnostic = wrapper.get('[aria-label="G3 渠道诊断"]')
+    expect(diagnostic.text()).toContain('price_expired')
+    await button(diagnostic, '查看型号详情').trigger('click')
+    expect(wrapper.get('[data-diagnostic-model]').text()).toContain('报价已过期')
+  })
+
   it('两组互斥，按校内 ID 合并，稳定性与学生价取同一条发布线路', async () => {
     const healthyNoPrice = studentRoute('healthy-no-price', { quote: undefined, stable: false, reason_codes: ['price_missing'] })
     const pricedDegraded = studentRoute('priced-degraded', { probe_state: 'failed', stable: false, reason_codes: ['probe_degraded'] })

@@ -3,6 +3,7 @@
 import argparse
 import json
 import re
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -16,6 +17,10 @@ BEICHEN = f"{TEACHER}/providers/north/beichen"
 TIME = "2026-12-04T02:00:00Z"
 KEY = {"credential_id": "classroom", "label": "教学渠道", "status": "active"}
 PROBE_RUN = {"state": "queued", "started_at": None, "finished_at": None, "error_code": None}
+
+
+def probe_failure_time(index):
+    return (datetime.fromisoformat(TIME.rstrip("Z")) + timedelta(minutes=index)).isoformat() + "Z"
 
 
 def stable_route():
@@ -106,6 +111,10 @@ def review_probe_overview():
     payload["model_catalog"] = [{
         "model": model, "school_status": "active", "published": True, "catalog_state": "key_listed",
         "credential_ids": ["Gemini"],
+        "student_offer_routes": [{
+            **stable_route(), "credential_id": "Gemini", "dispatch_eligible": False, "probe_state": "failed",
+            "stable": False, "reason_codes": ["probe_failed"], "quote": None,
+        }],
         "bound_routes": [{
             "school_model": model, "upstream_model": model, "credential_id": "Gemini", "credential_label": "Gemini",
             "priority": 1, "published": True, "key_enabled": True, "group_id": 7, "group_status": "assigned",
@@ -388,13 +397,19 @@ def exercise_probe_review(page, requests):
     for index in range(5):
         failure = f"lab/unpublished-{index} · OpenAI Responses · 上游未提供该端点（HTTP 404） · endpoint_unsupported"
         expect(manual.get_by_text(failure, exact=True)).to_be_visible()
+    rate_limited = "lab/rate-limited · OpenAI Responses · 上游暂时限流（HTTP 429） · rate_limited"
+    expect(manual.get_by_text(rate_limited, exact=True)).to_have_count(0)
     automatic = channel.locator("details.diagnostic-group")
     pending = automatic.locator("summary")
     expect(pending).to_have_text("后台自动处理中（1）")
     pending.focus()
     page.keyboard.press("Space")
-    expect(automatic.get_by_text("lab/rate-limited · OpenAI Responses · 上游暂时限流（HTTP 429） · rate_limited",
-                                 exact=True)).to_be_visible()
+    expect(automatic.get_by_text(rate_limited, exact=True)).to_be_visible()
+    for index in range(5):
+        observation = manual.get_by_text(f"lab/unpublished-{index} · OpenAI Responses", exact=False).locator("..")
+        observed_at = observation.locator("time")
+        expect(observed_at).to_have_attribute("datetime", probe_failure_time(index))
+        expect(observed_at).to_contain_text(f"12/04 10:0{index}（北京时间）")
     assert ("GET", f"{BEICHEN}/probes") in requests, requests
     assert all(method == "GET" for method, _ in requests), requests
     assert_no_page_overflow(page)
@@ -440,7 +455,7 @@ def main():
                     state["probes"] = {"run": PROBE_RUN, "results": [
                         {"provider_id": "north", "credential_id": "Gemini", "model": f"lab/unpublished-{index}",
                          "protocol": "openai_responses", "status_code": 404, "error_code": "endpoint_unsupported",
-                         "duration_ms": 22, "checked_at": TIME, "detail": {"max_output_tokens": 1}}
+                         "duration_ms": 22, "checked_at": probe_failure_time(index), "detail": {"max_output_tokens": 1}}
                         for index in range(5)
                     ]}
                 mock_requests(context, dist, requests, unexpected, state)

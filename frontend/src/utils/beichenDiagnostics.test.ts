@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { BeichenProbeResult } from '../api/types'
+import type { BeichenProbeResult, BeichenStudentRouteDiagnostic } from '../api/types'
 import { buildBeichenDiagnostics } from './beichenDiagnostics'
 import type { TeacherBoundRoute, TeacherOverview } from './beichenModels'
 
@@ -53,13 +53,33 @@ describe('北辰诊断归类', () => {
     expect(partial.status).toBe('automatic')
     expect(partial.impact).toBe('至少影响 1 个型号')
     expect(partial.automatic[0].notes).toContain('0/6 个模型至少有一个协议通过')
-    const results = Array.from({ length: 5 }, (_, index) => probe('lab/unpublished-' + index))
+    const results = Array.from({ length: 5 }, (_, index) => probe('lab/unpublished-' + index, {
+      checked_at: '2026-12-07T02:3' + index + ':00Z',
+    }))
     const complete = buildBeichenDiagnostics(data, [row], { ...requests, probeResults: results }).channels[0]
     expect(complete.status).toBe('manual')
     expect(complete.impact).toBe('影响 6 个型号')
     expect(complete.manual[0].models).toEqual(results.map(result => result.model))
-    expect(complete.manual[0].notes).toContain('lab/unpublished-4 · openai_responses · 404 · endpoint_unsupported')
-    expect(complete.automatic[0]).toMatchObject({ models: ['lab/retry'], notes: expect.arrayContaining(['lab/retry · openai_responses · 429 · rate_limited']) })
+    expect(complete.manual[0].observations).toEqual(results.map(result => ({
+      id: result.model + ':openai_responses', note: result.model + ' · openai_responses · 404 · endpoint_unsupported',
+      time: { label: '最近探活尝试', at: result.checked_at },
+    })))
+    expect(complete.automatic[0]).toMatchObject({
+      models: ['lab/retry'], observations: [{ note: 'lab/retry · openai_responses · 429 · rate_limited' }],
+    })
+
+    const route: BeichenStudentRouteDiagnostic = {
+      binding_id: 'retry', priority: 1, protocol: 'openai_responses', credential_id: 'Gemini', group_id: 2,
+      credential_revision: checkedAt, evidence_since: checkedAt, route_ref: 'route-retry', dispatch_eligible: false,
+      probe_state: 'failed', probe_checked_at: checkedAt, stable: false, reason_codes: ['probe_failed'],
+    }
+    const retry = buildBeichenDiagnostics(data, [{ ...row, offerRoutes: [route] }], requests).channels[0]
+    expect(retry.automatic[0].models).toEqual(['lab/retry'])
+    const denied = buildBeichenDiagnostics(data, [{
+      ...row, offerRoutes: [{ ...route, reason_codes: ['probe_failed', 'group_blocked'] }],
+    }], requests).channels[0]
+    expect(denied.automatic).toEqual([])
+    expect(denied.manual.find(issue => issue.id === 'probe-Gemini')?.models).toEqual(['lab/retry'])
   })
 
   it('新观测按同一型号和协议替换旧探活结果，跳过没有真实派发的等待记录', () => {
@@ -93,8 +113,8 @@ describe('北辰诊断归类', () => {
     const read = (probeResults: BeichenProbeResult[]) => buildBeichenDiagnostics(data, [], { ...options, probeResults }).channels[0]
     const partial = read(results)
     expect(partial.impact).toBe('至少影响 1 个型号')
-    expect(partial.manual[0].notes).toEqual([
-      '1/2 个模型至少有一个协议通过',
+    expect(partial.manual[0].notes).toEqual(['1/2 个模型至少有一个协议通过'])
+    expect(partial.manual[0].observations?.map(observation => observation.note)).toEqual([
       'lab/multi · openai_responses · 404 · endpoint_unsupported',
       'LAB/multi · google_gemini_v1beta · 404 · endpoint_unsupported',
     ])

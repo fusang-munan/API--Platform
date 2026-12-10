@@ -14,6 +14,15 @@ defineEmits<{ showModel: [key: string] }>()
     <ul v-else-if="issue.notes?.length" class="beichen-note">
       <li v-for="note in issue.notes" :key="note">{{ note }}</li>
     </ul>
+    <ul v-if="issue.observations?.length" class="beichen-note">
+      <li v-for="observation in issue.observations" :key="observation.id">
+        <span>{{ observation.note }}</span>
+        <time v-if="observation.time" class="row-note" :datetime="observation.time.at">
+          {{ observation.time.label }} {{ formatTime(observation.time.at) }}（北京时间）
+        </time>
+        <small v-else class="row-note">检查时间待核实</small>
+      </li>
+    </ul>
     <small v-if="issue.time" class="row-note">{{ issue.time.label }} {{ formatTime(issue.time.at) }}（北京时间）</small>
     <button v-if="issue.modelKey" type="button" class="button ghost" @click="$emit('showModel', issue.modelKey)">查看型号详情</button>
   </div>

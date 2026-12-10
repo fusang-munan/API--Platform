@@ -3,6 +3,7 @@ import { keyGroupIssue, type SchoolCatalogRow, type TeacherBoundRoute, type Teac
 
 export type DiagnosticAction = 'read' | 'settings' | 'keys' | 'catalog' | 'channel' | 'sync' | 'probe' | 'rebind' | 'models'
 type DiagnosticTime = { label: string; at: string }
+type DiagnosticObservation = { id: string; note: string; time?: DiagnosticTime }
 export type DiagnosticIssue = {
   id: string
   title: string
@@ -11,6 +12,7 @@ export type DiagnosticIssue = {
   action?: DiagnosticAction
   credentialId?: string
   notes?: string[]
+  observations?: DiagnosticObservation[]
   models?: string[]
   modelCount?: number
   modelsIncomplete?: boolean
@@ -185,11 +187,13 @@ function probeDiagnostics(id: string, health: BeichenHealthDimension | undefined
   const observed = [...observations.values()]
   const retrying = probeWillContinue(options.probeRun)
   const noProtocol = health?.message?.includes('没有可限制为 1 个输出 Token 的协议')
+  // A failed probe can itself make a route ineligible. Only independent
+  // credential, group or catalog blocks prevent a temporary probe retry.
   const blocked = new Set(offers.filter(({ route }) => !route.dispatch_eligible &&
-    route.reason_codes?.some(code => code === 'probe_failed' || code === 'probe_degraded'))
+    route.reason_codes?.some(code => ['credential_blocked', 'credential_unreadable', 'group_blocked', 'catalog_unverified'].includes(code)))
     .map(({ route, model }) => identity(model, route.protocol)))
   const failures = observed.filter(observation => !probePassed(observation)).map(observation => ({
-    model: observation.model, automatic: retrying && !noProtocol &&
+    id: identity(observation.model, observation.protocol), model: observation.model, automatic: retrying && !noProtocol &&
       !blocked.has(identity(observation.model, observation.protocol)) && temporaryProbeFailure(observation),
     note: options.describeProbe(observation),
     time: diagnosticTime(observation.local ? '最近本地检查' : '最近探活尝试', observation.checked_at),
@@ -200,7 +204,7 @@ function probeDiagnostics(id: string, health: BeichenHealthDimension | undefined
     const key = identity(model, route.protocol)
     if (reported.has(key)) continue
     reported.add(key)
-    failures.push({ model, automatic: retrying && !noProtocol && route.probe_state === 'stale',
+    failures.push({ id: key, model, automatic: retrying && !noProtocol && route.probe_state === 'stale',
       note: model + ' · ' + options.describeProtocol(route.protocol) + ' · 探活待复核',
       time: diagnosticTime('最近探活尝试', route.probe_checked_at) })
   }
@@ -225,8 +229,9 @@ function probeDiagnostics(id: string, health: BeichenHealthDimension | undefined
       id: automatic ? 'probe-waiting' : 'probe',
       title: noProtocol ? '当前型号无可探活协议' : automatic ? '探活等待后台处理' : '探活结果待复核',
       automatic, action: automatic || noProtocol ? undefined : options.probeRun ? 'probe' : 'models',
-      notes: uniqueText(health?.state !== 'available' ? health?.message : undefined, ...items.map(item => item.note)),
-      models: affected.length ? affected : undefined, modelsIncomplete, time: latest(items.map(item => item.time)),
+      notes: uniqueText(health?.state !== 'available' ? health?.message : undefined),
+      observations: items.map(({ id, note, time }) => ({ id, note, time })),
+      models: affected.length ? affected : undefined, modelsIncomplete,
     })
   }
   return { issues, lastSuccess }
