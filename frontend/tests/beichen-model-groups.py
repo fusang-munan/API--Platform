@@ -3,6 +3,7 @@
 import argparse
 import json
 import re
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -15,6 +16,11 @@ TEACHER = "/api/v1/teacher"
 BEICHEN = f"{TEACHER}/providers/north/beichen"
 TIME = "2026-12-04T02:00:00Z"
 KEY = {"credential_id": "classroom", "label": "教学渠道", "status": "active"}
+PROBE_RUN = {"state": "queued", "started_at": None, "finished_at": None, "error_code": None}
+
+
+def probe_failure_time(index):
+    return (datetime.fromisoformat(TIME.rstrip("Z")) + timedelta(minutes=index)).isoformat() + "Z"
 
 
 def stable_route():
@@ -35,8 +41,23 @@ def stable_route():
 
 def overview():
     route = stable_route()
+    ready = {"state": "available", "message": "已核实"}
+    primary = {
+        **KEY, "catalog_last_success": TIME,
+        "health": {
+            "available_dimensions": 3, "credential": ready, "pricing": ready, "catalog": ready,
+            "probe": {"state": "unavailable", "message": "1/2 个模型至少有一个协议通过"},
+        },
+    }
+    syncing = {
+        "credential_id": "syncing", "label": "待同步渠道", "status": "active",
+        "health": {
+            "available_dimensions": 3, "credential": ready, "pricing": ready, "probe": ready,
+            "catalog": {"state": "pending", "message": "等待同步当前 Key 的模型目录"},
+        },
+    }
     return {
-        "credentials": [KEY], "comparison": [], "models": [], "datasets": [],
+        "credentials": [primary, syncing], "comparison": [], "models": [], "datasets": [],
         "website_directory": {"state": "fresh", "last_success": TIME, "last_error": None},
         "catalog_differences": [],
         "model_catalog": [
@@ -51,7 +72,66 @@ def overview():
     }
 
 
+def review_overview():
+    payload = overview()
+    payload.update(models=None, comparison=None)
+    ready = {"state": "available", "message": "已核实"}
+    pending = {"state": "pending", "message": "等待同步当前 Key 的模型目录"}
+    payload["credentials"] = [
+        {"credential_id": channel, "label": channel, "status": "active",
+         "prices_last_success": "2026-12-07T03:22:00Z" if channel == "G3" else None,
+         "health": None if channel == "Gemini" else {
+             "available_dimensions": 3, "credential": ready, "catalog": pending, "pricing": ready, "probe": ready,
+         }}
+        for channel in ("CC1", "G3", "Gemini", "GM1")
+    ]
+    payload["datasets"] = [{"credential_id": "G3", "kind": "prices", "effective_multiplier": None, "last_success": ""}]
+    payload["website_directory"] = {"state": None, "last_success": None, "last_error": None}
+    payload["catalog_differences"] = [{
+        "credential_id": "Gemini", "label": "Gemini", "state": "compared", "group_id": 7,
+        "checked_at": None, "website_only": None, "key_only": None,
+    }]
+    payload["model_catalog"][0]["credential_ids"] = ["Gemini"]
+    payload["model_catalog"][0]["student_offer_routes"][0]["credential_id"] = "Gemini"
+    payload["model_catalog"][2].update(price_state="confirmed", price_covered=True)
+    payload["model_catalog"][2]["student_offer_routes"][0].update(credential_id="Gemini", reason_codes=None)
+    return payload
+
+
+def review_probe_overview():
+    payload = overview()
+    ready = {"state": "available", "message": "已核实"}
+    model = "lab/rate-limited"
+    payload["credentials"] = [{
+        "credential_id": "Gemini", "label": "Gemini", "status": "active", "model_count": 6,
+        "health": {"available_dimensions": 3, "credential": ready, "catalog": ready, "pricing": ready,
+                   "probe": {"state": "unavailable", "message": "0/6 个模型至少有一个协议通过"}},
+    }]
+    payload["probe_run"] = PROBE_RUN
+    payload["model_catalog"] = [{
+        "model": model, "school_status": "active", "published": True, "catalog_state": "key_listed",
+        "credential_ids": ["Gemini"],
+        "student_offer_routes": [{
+            **stable_route(), "credential_id": "Gemini", "dispatch_eligible": False, "probe_state": "failed",
+            "stable": False, "reason_codes": ["probe_failed"], "quote": None,
+        }],
+        "bound_routes": [{
+            "school_model": model, "upstream_model": model, "credential_id": "Gemini", "credential_label": "Gemini",
+            "priority": 1, "published": True, "key_enabled": True, "group_id": 7, "group_status": "assigned",
+            "binding_ready": True, "catalog_state": "key_listed", "price_state": "confirmed", "price_covered": True,
+            "protocol": "openai_responses", "probe_state": "failed",
+            "probe": {"checked_at": TIME, "status_code": 429, "error_code": "rate_limited"},
+        }],
+    }, *[
+        {"model": f"lab/unpublished-{index}", "school_status": "pending_configuration", "published": False,
+         "catalog_state": "key_listed", "credential_ids": ["Gemini"]}
+        for index in range(5)
+    ]]
+    return payload
+
+
 def mock_requests(context, dist, requests, unexpected, state):
+    quote = stable_route()["quote"]
     fixtures = {
         ("POST", "/api/v1/auth/refresh"): {
             "access_token": "fixture-session", "identity": "teacher", "identities": ["teacher"],
@@ -60,14 +140,23 @@ def mock_requests(context, dist, requests, unexpected, state):
         ("GET", f"{TEACHER}/providers"): [{
             "id": "north", "name": "测试北辰", "base_url": "https://api.beichenapi.com", "status": "active", "credentials": [],
         }],
-        ("GET", f"{TEACHER}/models"): [],
-        ("GET", f"{BEICHEN}/keys"): {
+        ("GET", f"{TEACHER}/models"): [{
+            "provider_id": "north", "model_id": "lab/manual", "display_name": "lab/manual",
+            "status": "active", "route_ready": True, "addable": True,
+            "student_offers": {
+                "model_id": "lab/manual", "scope": "school_reference", "status": "stable",
+                "recommended_protocol": quote["protocol"], "quotes": [quote],
+            },
+        }],
+        ("GET", f"{BEICHEN}/keys"): state.get("website_keys", {
             "status": "stale", "last_seen": TIME,
             "keys": [{"id": 1, "name": "官网测试 Key", "group_name": "教学分组", "group_id": 7, "rate": "1",
                       "status": "active", "enabled": True, "credential_id": "classroom", "match_status": "matched"}],
-        },
+        }),
         ("GET", f"{TEACHER}/model-usage"): {"totals": {"credits": "12.25", "tokens": 180}, "models": [], "students": [], "keys": []},
     }
+    if "probes" in state:
+        fixtures[("GET", f"{BEICHEN}/probes")] = state["probes"]
 
     def respond(route):
         target = urlsplit(route.request.url)
@@ -78,7 +167,7 @@ def mock_requests(context, dist, requests, unexpected, state):
             if endpoint == ("GET", BEICHEN):
                 if state["deny_overview"]:
                     return route.fulfill(status=403, json={"error": {"code": "FORBIDDEN", "message": "无权限"}})
-                return route.fulfill(json={"data": overview()})
+                return route.fulfill(json={"data": state.get("overview", overview)()})
             if endpoint in fixtures:
                 return route.fulfill(json={"data": fixtures[endpoint]})
             if endpoint == ("GET", "/api/v1/events"):
@@ -133,6 +222,12 @@ def exercise(page, requests, state, screenshots, width):
     expect(region.get_by_role("button", name="同步北辰数据")).to_have_count(0)
     expect(region.get_by_role("button", name="一键启用")).to_have_count(0)
     expect(region.get_by_text("Key 实际发现", exact=False)).to_be_hidden()
+    summary = diagnostics.locator(".diagnostic-overview-compact" if width < 600 else ".diagnostic-overview-full")
+    expect(summary).to_be_visible()
+    expect(summary).to_contain_text("1 重试" if width < 600 else "1 个渠道自动重试中")
+    expect(diagnostics).to_have_attribute("aria-label", re.compile(r"1 个渠道自动重试中"))
+    assert diagnostics.evaluate("(el) => el.getBoundingClientRect().height <= 32"), diagnostics.inner_text()
+    expect(region.get_by_role("region", name="待同步渠道 渠道诊断")).to_have_count(0)
     expect(region.locator(".model-table")).to_have_css("display", "block" if width < 500 else "table")
     baseline = list(requests)
     assert_no_page_overflow(page)
@@ -147,9 +242,19 @@ def exercise(page, requests, state, screenshots, width):
     batch = region.get_by_role("button", name="一键启用")
     tab_to(page, diagnostics)
     page.keyboard.press("Enter")
-    issue_list = region.get_by_role("list", name="待核对项目")
+    channel = region.get_by_role("region", name="待同步渠道 渠道诊断")
+    pending = channel.locator("details.diagnostic-group > summary")
+    expect(pending).to_have_text("后台自动处理中（1）")
+    expect(channel.get_by_text("等待同步当前 Key 的模型目录")).to_be_hidden()
+    pending.focus()
+    page.keyboard.press("Space")
+    expect(channel.get_by_text("等待同步当前 Key 的模型目录")).to_be_visible()
+    page.keyboard.press("Space")
+    expect(channel.get_by_text("等待同步当前 Key 的模型目录")).to_be_hidden()
+    issue_list = region.get_by_role("list", name="全局诊断")
     expect(issue_list.get_by_text("官网 Key 清单待刷新")).to_be_visible()
     keys_action = issue_list.get_by_role("button", name="查看官网 Key 清单")
+    diagnostics.focus()
     tab_to(page, keys_action)
     page.keyboard.press("Enter")
     keys_table = region.get_by_role("region", name="官网 Key 清单表")
@@ -229,6 +334,88 @@ def exercise(page, requests, state, screenshots, width):
     return len(requests)
 
 
+def exercise_default_summary(page, requests, screenshots, width):
+    page.goto(ORIGIN + MODEL_PAGE)
+    region = page.get_by_role("region", name="北辰模型目录")
+    diagnostic = region.locator(".model-diagnostics > summary")
+    full = "诊断信息 1 个渠道需要处理 · 3 个渠道自动重试中 · 1 项全局问题待处理"
+    expect(diagnostic).to_have_accessible_name(full)
+    expect(region.get_by_role("region", name="Gemini 渠道诊断")).to_have_count(0)
+    summary_text = diagnostic.locator(".diagnostic-overview-compact" if width < 600 else ".diagnostic-overview-full")
+    if width < 600:
+        expect(summary_text).to_have_text("1 待办 · 3 重试 · 1 全局")
+    else:
+        expect(summary_text).to_have_text(full.removeprefix("诊断信息 "))
+    expect(summary_text).to_be_visible()
+    assert summary_text.evaluate("""element => {
+        const range = document.createRange()
+        range.selectNodeContents(element)
+        const lines = [...range.getClientRects()]
+        return lines.length === 1 && lines[0].right <= element.closest('summary').getBoundingClientRect().right + 1
+    }"""), summary_text.inner_text()
+    assert diagnostic.evaluate("(el) => el.getBoundingClientRect().height <= 32"), diagnostic.inner_text()
+    assert_no_page_overflow(page)
+    if screenshots:
+        diagnostic.screenshot(path=screenshots / f"default-summary-{width}.png", animations="disabled")
+
+    diagnostic.focus()
+    page.keyboard.press("Enter")
+    gemini = region.get_by_role("region", name="Gemini 渠道诊断")
+    expect(gemini.get_by_text("渠道健康状态待核实", exact=True).last).to_be_visible()
+    expect(gemini.get_by_text("目录差异清单缺少证据，待核实", exact=True)).to_be_visible()
+    expect(region.get_by_role("region", name="G3 渠道诊断")).to_contain_text("报价最近成功 12/07 11:22")
+    global_list = region.get_by_role("list", name="全局诊断")
+    expect(global_list.get_by_text("官网目录状态待确认", exact=True)).to_be_visible()
+    global_list.get_by_role("button", name="查看官网目录").click()
+    catalog = region.get_by_role("region", name="官网目录", exact=True)
+    expect(catalog.get_by_role("combobox", name="选择要同步的渠道 Key")).to_have_accessible_description(
+        "核对所选渠道的 Key、分组、报价和目录。"
+    )
+    catalog.locator(".catalog-differences > summary").click()
+    expect(catalog.get_by_text("目录差异清单缺少证据，待核实。", exact=True)).to_be_visible()
+    expect(catalog.get_by_text("网页和 Key 目录一致。", exact=True)).to_have_count(0)
+    region.get_by_role("button", name=re.compile(r"^暂不可使用\s+2$")).click()
+    row = region.locator("[data-model='lab/degraded']")
+    expect(row.locator("[data-testid='model-group-reason']")).to_have_text("线路诊断证据待核实")
+    assert_no_page_overflow(page)
+    assert all(method == "GET" for method, _ in requests), requests
+    return len(requests)
+
+
+def exercise_probe_review(page, requests):
+    page.goto(ORIGIN + MODEL_PAGE)
+    region = page.get_by_role("region", name="北辰模型目录")
+    summary = region.locator(".model-diagnostics > summary")
+    expect(summary).to_have_accessible_name("诊断信息 1 个渠道需要处理")
+    summary.focus()
+    page.keyboard.press("Enter")
+    channel = region.get_by_role("region", name="Gemini 渠道诊断")
+    expect(channel.get_by_text("影响 6 个型号", exact=True)).to_be_visible()
+    manual = channel.locator("div.diagnostic-group")
+    expect(manual.get_by_role("heading", name="需要你处理")).to_be_visible()
+    expect(manual.get_by_text("0/6 个模型至少有一个协议通过")).to_be_visible()
+    for index in range(5):
+        failure = f"lab/unpublished-{index} · OpenAI Responses · 上游未提供该端点（HTTP 404） · endpoint_unsupported"
+        expect(manual.get_by_text(failure, exact=True)).to_be_visible()
+    rate_limited = "lab/rate-limited · OpenAI Responses · 上游暂时限流（HTTP 429） · rate_limited"
+    expect(manual.get_by_text(rate_limited, exact=True)).to_have_count(0)
+    automatic = channel.locator("details.diagnostic-group")
+    pending = automatic.locator("summary")
+    expect(pending).to_have_text("后台自动处理中（1）")
+    pending.focus()
+    page.keyboard.press("Space")
+    expect(automatic.get_by_text(rate_limited, exact=True)).to_be_visible()
+    for index in range(5):
+        observation = manual.get_by_text(f"lab/unpublished-{index} · OpenAI Responses", exact=False).locator("..")
+        observed_at = observation.locator("time")
+        expect(observed_at).to_have_attribute("datetime", probe_failure_time(index))
+        expect(observed_at).to_contain_text(f"12/04 10:0{index}（北京时间）")
+    assert ("GET", f"{BEICHEN}/probes") in requests, requests
+    assert all(method == "GET" for method, _ in requests), requests
+    assert_no_page_overflow(page)
+    return len(requests)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dist", required=True, type=Path)
@@ -245,22 +432,46 @@ def main():
             "--disable-background-networking", "--disable-component-update", "--proxy-server=http://127.0.0.1:1",
             "--proxy-bypass-list=<-loopback>", "--host-resolver-rules=MAP * ~NOTFOUND",
         ])
-        cases = ((width, height, motion) for width, height in [(375, 812), (1280, 900)]
-                 for motion in ("reduce", "no-preference"))
-        for width, height, motion in cases:
+        scoped = [(width, height, motion, "provider") for width, height in [(375, 812), (1280, 900)]
+                  for motion in ("reduce", "no-preference")]
+        default = [(width, 900, "reduce", "default") for width in (320, 360, 375, 1280)]
+        for width, height, motion, entry in scoped + default + [(375, 900, "reduce", "probe")]:
             context = browser.new_context(viewport={"width": width, "height": height}, locale="zh-CN",
                                           timezone_id="Asia/Shanghai", service_workers="block", reduced_motion=motion)
             try:
                 requests, unexpected, errors = [], [], []
                 state = {"deny_overview": False}
+                if entry != "provider":
+                    channels = ("CC1", "G3", "Gemini", "GM1") if entry == "default" else ("Gemini",)
+                    state["website_keys"] = {"status": "current", "last_seen": TIME, "keys": [
+                        {"id": index + 1, "name": channel, "group_name": channel, "group_id": 7, "rate": "1",
+                         "status": "active", "enabled": True, "credential_id": channel, "match_status": "matched"}
+                        for index, channel in enumerate(channels)
+                    ]}
+                if entry == "default":
+                    state["overview"] = review_overview
+                if entry == "probe":
+                    state["overview"] = review_probe_overview
+                    state["probes"] = {"run": PROBE_RUN, "results": [
+                        {"provider_id": "north", "credential_id": "Gemini", "model": f"lab/unpublished-{index}",
+                         "protocol": "openai_responses", "status_code": 404, "error_code": "endpoint_unsupported",
+                         "duration_ms": 22, "checked_at": probe_failure_time(index), "detail": {"max_output_tokens": 1}}
+                        for index in range(5)
+                    ]}
                 mock_requests(context, dist, requests, unexpected, state)
                 page = context.new_page()
                 page.set_default_timeout(5_000)
                 page.on("pageerror", lambda error: errors.append(str(error)))
-                count = exercise(page, requests, state, args.screenshots if motion == "reduce" else None, width)
+                if entry == "default":
+                    count = exercise_default_summary(page, requests, args.screenshots, width)
+                elif entry == "probe":
+                    count = exercise_probe_review(page, requests)
+                else:
+                    count = exercise(page, requests, state, args.screenshots if motion == "reduce" else None, width)
                 assert not errors, errors
                 assert not unexpected, unexpected
-                report = {"width": width, "height": height, "motion": motion, "read_requests": count, "writes": 0, "status": "passed"}
+                report = {"entry": entry, "width": width, "height": height,
+                          "motion": motion, "read_requests": count, "writes": 0, "status": "passed"}
                 print(json.dumps(report), flush=True)
             finally:
                 context.close()
