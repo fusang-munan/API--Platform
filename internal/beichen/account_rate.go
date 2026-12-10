@@ -46,8 +46,6 @@ func accountRateRoundFailure(err error) error {
 	at := catalog.BeichenRetryAt(err)
 	code := int(status)
 	switch {
-	case code == http.StatusUnauthorized || code == http.StatusForbidden:
-		return err
 	case code == http.StatusPaymentRequired:
 		return accountRateRoundDeadline(err, fmt.Sprintf("官网账户倍率表读取失败：budget_exhausted（HTTP %d）", code), at)
 	case code == http.StatusTooManyRequests:
@@ -55,7 +53,7 @@ func accountRateRoundFailure(err error) error {
 	case !at.IsZero():
 		return accountRateRoundDeadline(err, fmt.Sprintf("官网账户倍率表读取失败（HTTP %d）", code), at)
 	default:
-		// A plain outage still allows the already accepted group fallback.
+		// An isolated table denial or outage still allows independently verified fallback.
 		return nil
 	}
 }

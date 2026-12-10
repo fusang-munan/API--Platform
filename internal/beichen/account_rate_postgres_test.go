@@ -356,6 +356,98 @@ SELECT (SELECT upstream_input IS NOT NULL FROM beichen_price_at($1,$2,statement_
 	}
 }
 
+func TestBeichenRateTableAuthFallbackPostgres(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		ratesStatus   int
+		sessionPath   string
+		billingStatus int
+		groupDenied   bool
+		gm1           bool
+		conflict      bool
+		usage         bool
+		wantSource    string
+		wantReason    string
+	}{
+		{name: "403 with verified usage", ratesStatus: http.StatusForbidden, usage: true, wantSource: keyBillingRateSource},
+		{name: "401 with safe group default", ratesStatus: http.StatusUnauthorized, wantSource: groupRateSource},
+		{name: "GM1 override without usage", ratesStatus: http.StatusForbidden, gm1: true, wantReason: keyBillingEffectiveMismatch},
+		{name: "Key billing auth denied", ratesStatus: http.StatusForbidden, billingStatus: http.StatusForbidden, wantReason: "Key 的当前计费倍率无法读取"},
+		{name: "Key group denied", ratesStatus: http.StatusForbidden, billingStatus: http.StatusForbidden, groupDenied: true},
+		{name: "Key billing group conflict", ratesStatus: http.StatusForbidden, conflict: true, wantReason: "Key 账单分组号与官网不一致"},
+		{name: "directory session denied", sessionPath: "/api/v1/channels/available"},
+		{name: "Key list session denied", sessionPath: "/api/v1/keys"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAccountRateJobFixture(t)
+			if tc.gm1 {
+				f.groupID = 6
+				f.quote = websiteGroupFixture(6, "0.6", accountRateFixtureTerms)
+				execCatalogTestSQL(t, f.ctx, f.db, "UPDATE provider_credentials SET label='GM1 fixture' WHERE id=$1", f.job.credential)
+			}
+			f.rates = fmt.Sprintf(`{"%d":0.6}`, f.groupID)
+			f.syncBilling()
+			var baseline time.Time
+			if err := f.db.QueryRowContext(f.ctx, "SELECT statement_timestamp()").Scan(&baseline); err != nil {
+				t.Fatal(err)
+			}
+			f.checkPersonalQuote(baseline, true)
+			if tc.usage {
+				f.refreshUsage()
+			}
+			if tc.gm1 {
+				f.billingEffective = "0.3"
+			}
+			if tc.conflict {
+				f.billingGroup = f.groupID + 1
+			}
+			if tc.ratesStatus != 0 {
+				f.ratesStatus = tc.ratesStatus
+			}
+			original := f.service.client.Transport
+			keyReads := 0
+			f.service.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.Path {
+				case tc.sessionPath:
+					return scanResponse(http.StatusForbidden, "fixture web refusal"), nil
+				case billingPath:
+					keyReads++
+					if tc.groupDenied {
+						return scanResponse(tc.billingStatus, `{"error":{"type":"GROUP_NOT_ALLOWED"}}`), nil
+					}
+					if tc.billingStatus != 0 {
+						return scanResponse(tc.billingStatus, "fixture Key refusal"), nil
+					}
+				}
+				return original.RoundTrip(req)
+			})
+			busy, err := f.service.runJob(f.ctx, f.job, true)
+			item, _ := f.readBilling()
+			if busy || (tc.sessionPath == "" && keyReads != 1) || (tc.sessionPath != "" && keyReads != 0) {
+				t.Fatalf("unexpected fallback attempts: busy=%t Key reads=%d err=%v", busy, keyReads, err)
+			}
+			if tc.wantSource != "" {
+				if err != nil || item.BillingState != "current" || item.AccountRateSource != tc.wantSource || item.LastError != nil {
+					t.Fatalf("fallback failed: billing=%+v err=%v", item, err)
+				}
+				f.checkPersonalQuote(baseline, true)
+				return
+			}
+			if !definitiveBillingFailure(err) || item.BillingState != "stale" || item.AccountRateSource != "" || item.LastError == nil {
+				t.Fatalf("unsafe fallback was not blocked: billing=%+v err=%v", item, err)
+			}
+			if (tc.ratesStatus != 0 && !strings.Contains(*item.LastError, fmt.Sprintf("HTTP %d", tc.ratesStatus))) ||
+				(tc.wantReason != "" && !strings.Contains(*item.LastError, tc.wantReason)) ||
+				(tc.groupDenied && (!errors.Is(err, errKeyGroupNotAllowed) || item.GroupStatus != "not_allowed")) ||
+				(tc.gm1 || tc.conflict) && !errors.Is(err, errAccountRateConflict) ||
+				(tc.billingStatus != 0 && !tc.groupDenied && !keyBillingAuthFailure(err)) {
+				t.Fatalf("missing or incorrect billing diagnostic: %q err=%v", *item.LastError, err)
+			}
+			f.checkPersonalQuote(baseline, false)
+		})
+	}
+}
+
 func TestAccountRateConflictBlocksGroupFallbackPostgres(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
