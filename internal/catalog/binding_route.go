@@ -150,17 +150,6 @@ func beichenPriorPass(p *ProbeEvidence) bool {
 		p.LastPassedAt != nil && p.LastPassedAt.Before(p.CheckedAt)
 }
 
-// These predicates use the same Key evidence (e) in gateway routing.
-const BeichenCatalogAuthFailureSQL = `EXISTS (
-  SELECT 1 FROM maintenance_state s
-  CROSS JOIN LATERAL (SELECT beichen_try_json(s.last_error)->>'credential_revision' AS revision) evidence
-  WHERE s.name='` + beichenCatalogAuthKey + `'||e.credential_id::text
-    AND CASE WHEN pg_input_is_valid(evidence.revision,'timestamptz')
-      THEN evidence.revision::timestamptz END=e.revision
-)`
-
-const BeichenCatalogAuthReadySQL = `NOT (` + BeichenCatalogAuthFailureSQL + `)`
-
 const BeichenCurrentCatalogProbeSQL = `r.provider_id=k.provider_id AND r.credential_id=k.credential_id
   AND lower(r.model)=lower(k.model_id::text) AND k.status='active' AND k.catalog_source IN ` + BeichenKeyCatalogSourcesSQL + `
   AND ` + BeichenCurrentProbeSQL
@@ -228,6 +217,7 @@ func bindingRouteCredential(ctx context.Context, client *ent.Client, binding *en
 					WriteString(s.C(providercredential.FieldID)).WriteString(`) e
 WHERE NOT (` + BeichenGroupUnavailableSQL + `)
   AND ` + BeichenCatalogAuthReadySQL + `
+  AND NOT COALESCE(jsonb_exists(e.catalog_missing,lower(`).Arg(upstream).WriteString(`)),false)
   AND NOT EXISTS (
     SELECT 1 FROM provider_model_catalog k JOIN upstream_probes r ON ` + BeichenCurrentCatalogProbeSQL + `
     WHERE k.provider_id=`).Arg(binding.ProviderID).WriteString(` AND k.credential_id=e.credential_id

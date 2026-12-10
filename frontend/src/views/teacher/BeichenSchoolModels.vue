@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { teacherAPI } from '../../api/teacher'
 import { APIError, apiErrorMessage } from '../../api/client'
 import { schoolReferencePrice, schoolReferenceRates } from '../../api/modelAvailability'
-import type { BeichenActivationBlockerCode, BeichenActivationDiagnostics, BeichenHealthDimension, BeichenModelUsage, BeichenProbeRun, BeichenUsageRange, BindingAdapter } from '../../api/types'
+import type { BeichenActivationBlockerCode, BeichenActivationDiagnostics, BeichenHealthDimension, BeichenModelUsage, BeichenProbeResult, BeichenProbeRun, BeichenUsageRange, BindingAdapter } from '../../api/types'
 import type { BeichenCatalogKey, BeichenPreferredRoute, BeichenPriceConditions, BeichenRebindPlan, BeichenRebindRoute, BeichenStudentQuote, BeichenStudentRouteDiagnostic, BeichenWebsiteKeyInventory, BeichenWebsiteLocation, Model } from '../../api/types'
 import { useVisibilityPolling } from '../../composables/useVisibilityPolling'
 import { useToast } from '../../composables/useToast'
@@ -16,6 +16,7 @@ import {
   verifiedWebsiteKeyBilling, websiteKeyEffectiveRate, type SchoolCatalogRow, type SchoolQuote,
   type StudentPrice, type TeacherBoundRoute, type TeacherCatalogModel, type TeacherOverview, type TeacherPriceModel,
 } from '../../utils/beichenModels'
+import { buildBeichenDiagnostics, diagnosticTime, isWebsiteLoginError, probeWillContinue, type DiagnosticAction, type DiagnosticIssue } from '../../utils/beichenDiagnostics'
 import { bindingAdapterMeta } from '../../utils/bindingAdapters'
 import { formatPriceAmount, formatPriceDetail, formatTokens, shiftDecimal } from '../../utils/credits'
 import { buildCurrentGroupPriceRow, priceReferenceText } from '../../utils/groupPriceRows'
@@ -24,6 +25,7 @@ import AppDialog from '../../components/AppDialog.vue'
 import BeichenGroupPrices from '../../components/BeichenGroupPrices.vue'
 import BeichenPriceDrawer from '../../components/BeichenPriceDrawer.vue'
 import BeichenModelUsageDrawer from '../../components/BeichenModelUsageDrawer.vue'
+import BeichenDiagnosticEvidence from './BeichenDiagnosticEvidence.vue'
 import BeichenKeyCapabilities from './BeichenKeyCapabilities.vue'
 import BeichenWebsiteKeys from './BeichenWebsiteKeys.vue'
 
@@ -36,8 +38,6 @@ type ProbeBudget = { date: string; used: number; limit: number; remaining: numbe
 type ProbeRunWithBudget = BeichenProbeRun & { budget?: ProbeBudget }
 type ModelGroup = 'available' | 'unavailable'
 type ModelDialog = 'usage' | 'price' | 'tiers' | 'batch' | 'rebind'
-type DiagnosticAction = 'read' | 'settings' | 'keys' | 'catalog' | 'channel' | 'sync' | 'probe' | 'rebind' | 'models'
-type DiagnosticIssue = { id: string; title: string; detail?: string | null; at?: string | null; action: DiagnosticAction; credentialId?: string }
 
 const routeBlockerCodes = new Set(['no_ready_route', 'no_candidate', 'multi_school', 'multi_candidate', 'auth_failed', 'probe_failed'])
 const priceBlockerCodes = new Set(['missing_price', 'price_missing', 'conditional_price'])
@@ -129,7 +129,9 @@ const rebindError = ref('')
 const rebindActions = { add: '新增', update: '调整', enable: '启用', disable: '停用' } as const
 const probeSubmitting = ref(false)
 const probeOverride = ref<ProbeRunWithBudget>()
-const probeError = ref('')
+const probeResults = ref<BeichenProbeResult[]>([])
+const probeReadError = ref('')
+const probeSubmitError = ref('')
 const error = ref('')
 const toast = useToast()
 const reasonId = useId()
@@ -472,7 +474,7 @@ function probeObservedFailure(probe: TeacherBoundRoute['probe']) {
   return Boolean(probe?.error_code) || status < 200 || status >= 300
 }
 
-function probeFailureReason(probe: TeacherBoundRoute['probe']) {
+function probeFailureReason(probe?: { status_code: number; error_code?: string | null } | null) {
   const status = probe?.status_code ?? 0
   if (status === 402 || probe?.error_code === 'payment_required') return '渠道计费待核对（HTTP 402）'
   if (status === 401) return '上游认证失败（HTTP 401）'
@@ -699,7 +701,7 @@ const catalog = computed(() => {
     const priceState = changedGroup ? (priceStates.size > 1 ? 'mixed' : priceStates.values().next().value ?? 'unverified')
       : entry.price_state ?? oldPriceState(row)
     const reportedMissingPrice = !changedGroup && entry.price_state === 'missing'
-    const priceBlocker = changedGroup ? undefined : entry.price_blocker?.message.trim()
+    const priceBlocker = changedGroup ? undefined : entry.price_blocker?.message?.trim()
     const hasBindingSnapshot = Boolean(entry.bound_routes?.length)
     const legacyManualPrice = !hasBindingSnapshot && row.quotes.some(quote => quote.mode === 'manual' && quote.priceReady)
     const legacyQuotePrice = !hasBindingSnapshot && row.quotes.some(quote =>
@@ -743,12 +745,12 @@ const catalog = computed(() => {
     const canonicalRoute = canonicalPrice?.quote && offerRoutes?.find(route =>
       route.route_ref === canonicalPrice.quote.route_ref && route.protocol === canonicalPrice.quote.protocol)
     const currentDiagnostic = diagnosticOffers.find(({ route, quote }) =>
-      route.stable && route.dispatch_eligible && route.reason_codes.length === 0 &&
+      route.stable && route.dispatch_eligible && route.reason_codes?.length === 0 &&
       quote.price_status === 'quoted')
     // Browser evidence can be newer than the overview and default-list reads.
     // A canonical quote remains usable only when its own route still passes.
     const canonicalEvidenceCurrent = canonicalRoute
-      ? canonicalRoute.stable && canonicalRoute.dispatch_eligible && canonicalRoute.reason_codes.length === 0
+      ? canonicalRoute.stable && canonicalRoute.dispatch_eligible && canonicalRoute.reason_codes?.length === 0
       : offerRoutes === undefined ? !changedGroup : false
     const canonical = canonicalPrice && canonicalEvidenceCurrent ? canonicalPrice : undefined
     // Old list responses may omit addable. Their route diagnostics still
@@ -853,7 +855,8 @@ const catalog = computed(() => {
       offerRoutes, referenceOffers: diagnosticOffers, referenceQuote, referenceBand, referenceRates, upstreamPrice,
       quoteRoute, offerReason: entry.student_offers?.reason_code,
       enableSelector: entry.school_model_id?.trim() || row.model,
-      boundRoutes, boundKeyCount: entry.bound_key_count ?? boundIds.size, keyCoverage, catalogPending,
+      boundRoutes, legacyBoundIds, credentialIds: [...rowCredentialIds], boundKeyCount: entry.bound_key_count ?? boundIds.size,
+      keyCoverage, catalogPending,
       historicalChannels: entry.historical_channels ?? [],
       routeCount, readyCount, priceState, priceCovered, priceMissing, routeBlocked,
       blockers: [...new Set(blockerMessages)], priceBlocker, authBlockerMessage,
@@ -903,6 +906,7 @@ const probeRunLabel = computed(() => {
         budget_exhausted: '本轮探活未完成，今日额度已用尽',
         sweep_limit_reached: '本轮达到探活次数上限，剩余线路等待下一轮',
         retry_after: '部分线路正在等待上游允许重试',
+        incomplete: '本轮探活结果待补写，后台将继续处理',
       }
       const message = messages[run.error_code ?? ''] ?? '探活未完成，可重新提交'
       const code = run.error_code ? `（${run.error_code}）` : ''
@@ -993,112 +997,101 @@ const healthLabels: Record<BeichenHealthDimension['state'], string> = { availabl
 const keyHealth = computed(() => (overview.value?.credentials ?? []).filter(key => !key.status || key.status === 'active'))
 const lastSync = computed(() => overview.value?.website_sync?.price_last_seen ??
   (overview.value?.datasets ?? []).filter(row => row.kind === 'prices' && row.last_success).map(row => row.last_success!).sort().at(-1))
-const websiteLoginError = /重新授权|重新登录|完成登录验证|(?:官网|网站).*(?:授权|会话)(?:已)?(?:失效|过期)/u
-const loginNeeded = computed(() => overview.value?.web_login_required ?? overview.value?.datasets?.some(row =>
-  websiteLoginError.test(row.last_error ?? '')))
-const diagnosticActions: Record<Exclude<DiagnosticAction, 'settings'>, string> = {
+const loginAffectsAll = computed(() => Boolean(overview.value?.web_login_required || websiteKeyInventory.value?.status === 'session_expired'))
+const loginNeeded = computed(() => loginAffectsAll.value || isWebsiteLoginError(websiteKeyInventory.value?.last_error) ||
+  overview.value?.datasets?.some(row => isWebsiteLoginError(row.last_error) || isWebsiteLoginError(row.refresh_error)))
+const diagnosticActions: Record<DiagnosticAction, string> = {
   read: '重试读取', keys: '查看官网 Key 清单', channel: '查看该渠道的同步选项', catalog: '查看官网目录',
   sync: '查看同步选项', probe: '查看探活选项', rebind: '查看绑定维护', models: '查看暂不可使用的型号',
+  settings: '前往供应商设置',
 }
+const channelStatus = {
+  manual: { label: '需要处理', tone: 'danger' },
+  automatic: { label: '后台自动处理中', tone: 'pending' },
+  healthy: { label: '正常', tone: 'active' },
+} as const
+const diagnosticGroups = [
+  { key: 'manual', label: '需要你处理' },
+  { key: 'automatic', label: '后台自动处理中' },
+] as const
 const diagnostics = computed(() => {
-  const issues: DiagnosticIssue[] = []
-  const data = overview.value
+  const view = buildBeichenDiagnostics(overview.value, currentModels.value, {
+    loginRequired: Boolean(loginNeeded.value), loginAffectsAll: loginAffectsAll.value,
+    billing: billingByKey.value, groupDenials: bindingGroupDenials.value, probeRun: probeRun.value, probeResults: probeResults.value,
+    describeProtocol: protocolLabel,
+    describeProbe: observation => [observation.model, protocolLabel(observation.protocol),
+      observation.local ? '本地未派发' : probeFailureReason(observation), observation.error_code].filter(Boolean).join(' · '),
+  })
   const inventory = websiteKeyInventory.value
-  const login = loginNeeded.value || inventory?.status === 'session_expired'
-  const failedProbe = probeRun.value?.state === 'failed'
-  if (overviewReadError.value) issues.push({ id: 'overview', title: '模型状态未知', detail: overviewReadError.value, action: 'read' })
-  if (login) issues.push({ id: 'login', title: '官网网页登录需要重新授权', action: 'settings' })
-  if (websiteKeyReadFailed.value || websiteKeyRefreshError.value) {
-    issues.push({ id: 'website-keys', title: websiteKeyReadFailed.value ? '官网 Key 清单状态未知' : '官网 Key 清单刷新失败',
-      at: inventory?.last_seen, action: 'keys' })
-  } else if (inventory && inventory.status !== 'session_expired' && websiteKeysNeedRefresh.value) {
-    issues.push({ id: 'website-keys', title: inventory.status === 'current' ? '官网 Key 匹配待核对' : '官网 Key 清单待刷新',
-      at: inventory.last_seen, action: 'keys' })
+  const login = view.global.find(issue => issue.id === 'login')
+  const inventoryErrors = [...new Set([websiteKeyRefreshError.value, inventory?.last_error].filter((note): note is string => Boolean(note)))]
+  const relatedErrors = login ? inventoryErrors.filter(error => isWebsiteLoginError(error, loginAffectsAll.value)) : []
+  if (login && relatedErrors.length) login.notes = [...new Set([...(login.notes ?? []), ...relatedErrors])]
+  if (overviewReadError.value) {
+    view.global.unshift({ id: 'overview', title: '模型状态未知', notes: [overviewReadError.value], action: 'read' })
   }
-  if (!data) return issues
-
-  const catalogDatasets = new Map((data.datasets ?? []).filter(row => row.kind === 'catalog').map(row => [row.credential_id, row]))
-  const differences = new Map(data.catalog_differences?.map(row => [row.credential_id, row]))
-  const routeReasons = new Map<string, Set<string>>()
-  for (const row of currentModels.value) {
-    for (const route of row.offerRoutes ?? []) {
-      const reasons = routeReasons.get(route.credential_id) ?? new Set<string>()
-      route.reason_codes.forEach(reason => reasons.add(reason))
-      routeReasons.set(route.credential_id, reasons)
-    }
+  if (websiteKeyReadFailed.value || websiteKeyRefreshError.value && !relatedErrors.includes(websiteKeyRefreshError.value) ||
+    inventory && inventory.status !== 'session_expired' && websiteKeysNeedRefresh.value) {
+    const title = websiteKeyReadFailed.value ? '官网 Key 清单状态未知' : websiteKeyRefreshError.value ? '官网 Key 清单刷新失败'
+      : inventory?.status === 'current' ? '官网 Key 匹配待核对' : '官网 Key 清单待刷新'
+    const notes = inventoryErrors.filter(note => !relatedErrors.includes(note))
+    view.global.push({ id: 'website-keys', title, notes, action: 'keys', time: diagnosticTime('清单最近读取', inventory?.last_seen) })
   }
-  for (const key of keyHealth.value) {
-    const id = key.credential_id
-    const issuesBeforeKey = issues.length
-    const health = key.health
-    const reasons = routeReasons.get(id)
-    const billing = billingByKey.value.get(id)
-    const scanned = catalogDatasets.get(id)
-    const compared = differences.get(id)
-    const pricing = pricesByKey.value.get(id)
-    const reported = new Set<string>()
-    const addIssue = (kind: string, title: string, action: DiagnosticAction, detail?: string | null, at?: string | null) => {
-      const message = detail?.trim()
-      if (message && (reported.has(message) || login && websiteLoginError.test(message))) return
-      if (message) reported.add(message)
-      const actionForKey = action === 'channel' && key.status !== 'active' ? 'settings' : action
-      issues.push({ id: kind + '-' + id, title: key.label + ' · ' + title, action: actionForKey, detail: message, at, credentialId: id })
-    }
-    if (health?.credential.state === 'unavailable' || reasons?.has('credential_unreadable') || reasons?.has('credential_blocked')) {
-      addIssue('credential', '凭据异常', 'settings', health?.credential.state === 'unavailable' ? health.credential.message : '请检查渠道 Key 和上游授权')
-      continue
-    }
-    const groupIssue = keyGroupIssue(billing) || (reasons?.has('group_blocked') || bindingGroupDenials.value.has(id) ? '分组权限待核对' : '')
-    if (groupIssue || billing?.billing_state === 'stale' || billing?.billing_state === 'unverified' || billing?.last_error) {
-      addIssue('billing', '分组或倍率待核对', billing?.group_status === 'not_allowed' || billing?.group_status === 'not_found' ? 'settings' : 'channel',
-        groupIssue || billing?.last_error, billing?.last_success)
-    }
-    if (!groupIssue && (health?.catalog.state !== 'available' && Boolean(health) || scanned?.last_error || reasons?.has('catalog_unverified'))) {
-      const detail = scanned?.last_error ?? (health?.catalog.state !== 'available' ? health?.catalog.message : undefined)
-      addIssue('catalog', '渠道目录待复核', 'channel', detail, scanned?.last_success)
-    } else if (!groupIssue && compared && (compared.state !== 'compared' || compared.website_only.length || compared.key_only.length)) {
-      addIssue('catalog', '官网与渠道目录待核对', 'catalog', undefined, compared.checked_at)
-    }
-    if (pricing?.refresh_error) {
-      addIssue('price', '报价续期失败', 'sync', pricing.refresh_error, pricing.last_success)
-    } else if (!groupIssue && (health?.pricing.state !== 'available' && Boolean(health) || pricing?.last_error || pricing?.official_price_missing)) {
-      addIssue('price', '报价待核对', 'sync', pricing?.last_error ?? health?.pricing.message, pricing?.last_success)
-    }
-    if (!groupIssue && !failedProbe && !probeError.value &&
-      (health && health.probe.state !== 'available' || reasons?.has('probe_stale') || reasons?.has('probe_degraded'))) {
-      addIssue('probe', '探活结果待复核', probeRun.value ? 'probe' : 'models',
-        health?.probe.state !== 'available' ? health?.probe.message : undefined)
-    }
-    if (!health && issues.length === issuesBeforeKey) addIssue('health', '渠道健康状态未知', 'read', undefined, scanned?.last_success)
+  if (probeReadError.value) {
+    view.global.push({ id: 'probe-read', title: probeReadError.value, action: 'read' })
   }
-  if (websiteDirectory.value && websiteDirectory.value.state !== 'fresh' || lastCrawl.value?.failures.length ||
-    lastCrawl.value?.key_model_error || lastCrawl.value?.account_rate_error) {
-    const reason = websiteDirectory.value?.last_error ?? lastCrawl.value?.key_model_error ?? lastCrawl.value?.account_rate_error
-    if (!login || !websiteLoginError.test(reason ?? '')) {
-      issues.push({ id: 'directory', title: '官网目录待复核', detail: websiteDirectory.value?.last_error,
-        at: websiteDirectory.value?.last_success, action: 'catalog' })
-    }
+  if (probeSubmitError.value) {
+    view.global.push({ id: 'probe-submit', title: probeSubmitError.value, action: 'probe' })
   }
-  if (failedProbe || probeError.value) {
-    issues.push({ id: 'probe-run', title: probeError.value || probeRunLabel.value, action: 'probe', at: probeRun.value?.finished_at })
+  const run = probeRun.value
+  if (run?.state === 'failed') {
+    const automatic = probeWillContinue(run)
+    view.global.push({ id: 'probe-run', title: probeRunLabel.value, automatic, action: automatic ? undefined : 'probe',
+      time: diagnosticTime('最近探活尝试', run.finished_at) })
+  } else if (run && !['idle', 'queued', 'running', 'completed'].includes(run.state)) {
+    view.global.push({ id: 'probe-run', title: '探活任务状态待核对' + (run.state ? '（' + run.state + '）' : ''), action: 'probe' })
   }
-  const affected = currentModels.value.filter(row => row.modelGroup === 'unavailable' && row.published)
-  if (affected.some(row => row.bindingIssue && !row.partialGroupCheck) &&
-    !issues.some(issue => ['settings', 'channel'].includes(issue.action))) {
-    issues.push({ id: 'binding', title: '有已发布线路的绑定待核对', action: 'rebind' })
-  }
-  const unpriced = affected.filter(row => row.offerRoutes
-    ? row.offerRoutes.some(route => route.reason_codes.some(code => ['price_missing', 'price_expired', 'derived_price_requires_review'].includes(code)))
-    : row.priceMissing)
-  if (unpriced.length && !issues.some(issue => issue.action === 'sync')) {
-    issues.push({ id: 'model-prices', title: `${formatTokens(unpriced.length)} 个已发布型号的报价待核对`, action: 'models' })
-  }
-  return issues
+  return view
 })
-const healthyKeyCount = computed(() => {
-  const affected = new Set(diagnostics.value.map(issue => issue.credentialId))
-  return keyHealth.value.filter(key => key.health?.available_dimensions === 4 && !affected.has(key.credential_id)).length
+const diagnosticOverview = computed(() => {
+  const { channels, global } = diagnostics.value
+  const manual = channels.filter(channel => channel.status === 'manual').length
+  const automatic = channels.filter(channel => channel.status === 'automatic').length
+  const globalManual = global.filter(issue => !issue.automatic).length
+  const globalAutomatic = global.length - globalManual
+  const full: string[] = []
+  const compact: string[] = []
+  if (manual) {
+    full.push(manual + ' 个渠道需要处理')
+    compact.push(manual + ' 待办')
+  }
+  if (automatic) {
+    full.push(automatic + ' 个渠道自动重试中')
+    compact.push(automatic + ' 重试')
+  }
+  if (globalManual) full.push(globalManual + ' 项全局问题待处理')
+  if (globalAutomatic) full.push(globalAutomatic + ' 项全局任务处理中')
+  if (global.length) compact.push(global.length + ' 全局')
+  const empty = channels.length ? '正常' : overview.value?.credentials ? '暂无启用渠道' : '暂无渠道诊断记录'
+  return {
+    full: full.join(' · ') || empty,
+    compact: compact.join(' · ') || empty,
+  }
 })
+function diagnosticLinks(issues: DiagnosticIssue[]) {
+  const actions = new Map<string, DiagnosticIssue & { action: DiagnosticAction }>()
+  for (const issue of issues) {
+    if (issue.action) {
+      const key = issue.action === 'channel' ? 'channel-' + issue.credentialId : issue.action
+      if (!actions.has(key)) actions.set(key, { ...issue, action: issue.action })
+    }
+  }
+  return [...actions.values()]
+}
+function showDiagnosticModel(key: string) {
+  const row = catalogById.value.get(key.toLowerCase())
+  if (row) openModelDiagnostics(row)
+}
 
 function focusGroup() {
   groupControls.value?.querySelector<HTMLElement>('button[aria-pressed="true"]')?.focus()
@@ -1140,13 +1133,15 @@ function restoreDialogFocus(dialog: ModelDialog, event: Event) {
 
 let overviewRequest = 0
 let websiteKeysRefreshRequest = 0
+let probeReadRequest = 0
+let activeProbeRead: number | undefined
 let initialized = false
 let disposed = false
-async function load(refreshedInventory?: BeichenWebsiteKeyInventory) {
+async function load(refreshedInventory?: BeichenWebsiteKeyInventory, refreshProbeEvidence = true) {
   const request = ++overviewRequest
   const providerId = props.providerId
+  const probeRequestAtStart = probeReadRequest
   loading.value = true
-  overviewReadError.value = ''
   try {
     const [result, keyInventory, modelList] = await Promise.allSettled([
       teacherAPI.beichenOverview(providerId, schoolDay()),
@@ -1158,7 +1153,13 @@ async function load(refreshedInventory?: BeichenWebsiteKeyInventory) {
     const modelRows = modelList.status === 'fulfilled' ? modelList.value : undefined
     availableModels.value = modelRows && (modelRows.length === 0 || modelRows.some(row => row.addable !== undefined)) ? modelRows : undefined
     if (result.status === 'rejected') throw result.reason
+    overviewReadError.value = ''
     overview.value = result.value
+    if (probeReadRequest === probeRequestAtStart && !probeInProgress.value) probeOverride.value = undefined
+    const run = result.value.probe_run
+    if (refreshProbeEvidence && !props.retiredOnly && run && (run.state !== 'idle' || probeResults.value.length || probeReadError.value)) {
+      void readProbes(probeInProgress.value)
+    }
     if (priceRow.value && catalogById.value.get((priceRow.value.catalogKey ?? priceRow.value.model).toLowerCase())?.retired) priceRow.value = undefined
     if (conditionsModel.value) {
       const key = conditionsModel.value.trim().toLowerCase()
@@ -1171,6 +1172,12 @@ async function load(refreshedInventory?: BeichenWebsiteKeyInventory) {
       if (e instanceof APIError && [401, 403].includes(e.status)) {
         websiteKeyInventory.value = undefined
         availableModels.value = undefined
+        probeReadRequest++
+        probeResults.value = []
+        probeOverride.value = undefined
+        probeReadError.value = ''
+        probeSubmitError.value = ''
+        probeSubmitting.value = false
       } else {
         const fallback = (availableModels.value ?? []).filter(model => {
           // An explicit unknown quote owner must never fall back to the
@@ -1277,9 +1284,10 @@ function modelGroupReason(row: CatalogRow) {
   if (!row.published) return '未发布'
   if (row.referenceQuote?.price_status === 'limited') return offerReasonLabels.limited_price
   if (row.offerRoutes) {
-    const codes = new Set(row.offerRoutes.flatMap(route => route.reason_codes))
+    const codes = new Set(row.offerRoutes.flatMap(route => route.reason_codes ?? []))
     const reason = Object.keys(offerReasonLabels).find(code => codes.has(code))
     if (reason === 'probe_failed' && row.failedProbeState) return probeLabels[row.failedProbeState]
+    if (!reason && row.offerRoutes.some(route => route.reason_codes == null)) return '线路诊断证据待核实'
     return offerReasonLabels[reason ?? row.offerReason ?? 'route_unavailable'] ?? offerReasonLabels.route_unavailable
   }
   if (row.primaryGroupDenial) return 'Key 分组无权限'
@@ -1501,36 +1509,55 @@ function routeDescription(route: BeichenRebindRoute) {
 async function requestProbes() {
   if (probeSubmitting.value || probeInProgress.value) return
   const providerId = props.providerId
-  const current = () => !disposed && props.providerId === providerId
+  const request = ++probeReadRequest
+  const current = () => !disposed && request === probeReadRequest && props.providerId === providerId
   probeSubmitting.value = true
-  probeError.value = ''
+  probeSubmitError.value = ''
   try {
     const run = await teacherAPI.requestBeichenProbes(providerId)
-    if (current()) {
-      probeOverride.value = run
-      if (!probeInProgress.value) await load()
-    }
+    if (!current()) return
+    probeOverride.value = run
   } catch (e) {
-    if (current()) probeError.value = apiErrorMessage(e, '提交探活失败，请稍后重试')
+    if (current()) probeSubmitError.value = apiErrorMessage(e, '提交探活失败，请稍后重试')
+    return
   } finally {
     if (current()) probeSubmitting.value = false
   }
+  if (!probeInProgress.value) await load()
 }
 
 async function pollProbes() {
-  if (!probeInProgress.value) return
+  if (props.retiredOnly || !probeInProgress.value) return
+  await readProbes(true)
+}
+
+async function readProbes(followRun: boolean) {
+  if (activeProbeRead === probeReadRequest || probeSubmitting.value) return
+  const request = ++probeReadRequest
+  activeProbeRead = request
   const providerId = props.providerId
+  const current = () => !disposed && request === probeReadRequest && props.providerId === providerId
   try {
     const view = await teacherAPI.beichenProbes(providerId)
-    if (disposed || props.providerId !== providerId) return
-    probeOverride.value = view.run
-    probeError.value = ''
-    if (!probeInProgress.value) {
-      await load()
-      if (!disposed && props.providerId === providerId && overview.value?.probe_run) probeOverride.value = undefined
+    if (!current() || !view) return
+    if (view.results == null) {
+      probeReadError.value = '探活结果缺少证据，请重新读取模型'
+    } else {
+      probeResults.value = view.results.filter(result => result.provider_id === providerId)
+      probeReadError.value = ''
+    }
+    const run = view.run
+    if (run) probeOverride.value = run
+    if (followRun && run && !probeInProgress.value) {
+      await load(undefined, false)
+      if (current() && overview.value?.probe_run) probeOverride.value = undefined
     }
   } catch (e) {
-    if (!disposed && props.providerId === providerId) probeError.value = apiErrorMessage(e, '读取探活进度失败，稍后会自动重试')
+    if (!current()) return
+    if (e instanceof APIError && [401, 403].includes(e.status)) probeResults.value = []
+    probeReadError.value = apiErrorMessage(e, followRun ? '读取探活进度失败，稍后会自动重试' : '读取探活结果失败，请重新读取模型')
+  } finally {
+    if (activeProbeRead === request) activeProbeRead = undefined
   }
 }
 
@@ -1716,8 +1743,11 @@ watch(() => props.providerId, () => {
   readingWebsiteKeys.value = false
   websiteKeyRefreshError.value = ''
   websiteKeyReadFailed.value = false
+  probeReadRequest++
   probeOverride.value = undefined
-  probeError.value = ''
+  probeResults.value = []
+  probeReadError.value = ''
+  probeSubmitError.value = ''
   probeSubmitting.value = false
   rescanKey.value = ''
   rescanning.value = false
@@ -1800,28 +1830,61 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
     </div>
     <p v-if="overviewReadError" class="error" role="alert">{{ overviewReadError }}</p>
     <p v-if="error && !batchSelection" class="error" role="alert">{{ error }}</p>
-    <details v-if="overview || websiteKeyInventory || websiteKeyReadFailed" class="beichen-card model-diagnostics">
-      <summary>诊断信息 <span v-if="diagnostics.length" class="status-pill pending">{{ diagnostics.length }} 项待核对</span></summary>
+    <details v-if="overview || websiteKeyInventory || websiteKeyReadFailed || overviewReadError" class="beichen-card model-diagnostics">
+      <summary :aria-label="'诊断信息 ' + diagnosticOverview.full">
+        <span class="diagnostic-heading-full">诊断信息</span><span class="diagnostic-heading-compact">诊断</span>
+        <span class="diagnostic-overview" aria-live="polite">
+          <span class="diagnostic-overview-full">{{ diagnosticOverview.full }}</span>
+          <span class="diagnostic-overview-compact">{{ diagnosticOverview.compact }}</span>
+        </span>
+      </summary>
       <div class="diagnostic-content">
-        <ul v-if="diagnostics.length" class="diagnostic-issues" aria-label="待核对项目">
-          <li v-for="issue in diagnostics" :key="issue.id">
-            <div>
-              <strong>{{ issue.title }}</strong>
-              <p v-if="issue.detail" class="beichen-note">{{ issue.detail }}</p>
-              <small v-if="issue.at" class="row-note">上次记录 {{ syncTime(issue.at) }}（北京时间）</small>
-            </div>
+        <ul v-if="diagnostics.global.length" class="diagnostic-global" aria-label="全局诊断">
+          <li v-for="issue in diagnostics.global" :key="issue.id">
+            <BeichenDiagnosticEvidence :issue="issue" :format-time="syncTime" show-status @show-model="showDiagnosticModel" />
             <RouterLink v-if="issue.action === 'settings'"
               :to="{ name: 'teacher-providers', query: { provider_id: providerId, settings: '1' } }" class="button ghost">
-              {{ issue.id === 'login' ? '前往供应商设置恢复网页登录' : '前往供应商设置' }}
+              {{ issue.id === 'login' ? '前往供应商设置恢复网页登录' : diagnosticActions.settings }}
             </RouterLink>
-            <button v-else type="button" class="button ghost" @click="openDiagnosticTarget(issue.action, issue.credentialId)">
+            <button v-else-if="issue.action" type="button" class="button ghost" @click="openDiagnosticTarget(issue.action, issue.credentialId)">
               {{ diagnosticActions[issue.action] }}
             </button>
           </li>
         </ul>
-        <p v-if="healthyKeyCount" class="beichen-note">{{ healthyKeyCount }} 个渠道通过全部健康检查。</p>
-        <p v-else-if="!diagnostics.length" class="beichen-note">暂无渠道诊断记录。</p>
-        <p v-else-if="overview?.credentials && !keyHealth.length" class="beichen-note">当前没有启用的渠道 Key。</p>
+        <section v-for="channel in diagnostics.channels" :key="channel.id" :aria-label="channel.label + ' 渠道诊断'" class="diagnostic-channel">
+          <header class="diagnostic-channel-summary">
+            <h3>{{ channel.label }}</h3>
+            <span class="status-pill" :class="channelStatus[channel.status].tone">{{ channelStatus[channel.status].label }}</span>
+            <span class="beichen-note">{{ channel.impact }}</span>
+            <span class="diagnostic-reason">{{ channel.reason }}</span>
+            <small class="row-note">
+              <template v-if="channel.lastSuccess">{{ channel.lastSuccess.label }} {{ syncTime(channel.lastSuccess.at) }}（北京时间）</template>
+              <template v-else>暂无成功记录</template>
+            </small>
+            <div class="diagnostic-actions">
+              <template v-for="link in diagnosticLinks(channel.issues)" :key="link.action + (link.credentialId ?? '')">
+                <RouterLink v-if="link.action === 'settings'"
+                  :to="{ name: 'teacher-providers', query: { provider_id: providerId, settings: '1' } }" class="button ghost">
+                  {{ diagnosticActions.settings }}
+                </RouterLink>
+                <button v-else type="button" class="button ghost" @click="openDiagnosticTarget(link.action, link.credentialId)">
+                  {{ diagnosticActions[link.action] }}<template v-if="link.action === 'channel' && link.keyLabel"> · {{ link.keyLabel }}</template>
+                </button>
+              </template>
+            </div>
+          </header>
+          <template v-for="group in diagnosticGroups" :key="group.key">
+            <component :is="group.key === 'automatic' ? 'details' : 'div'" v-if="channel[group.key].length" class="diagnostic-group">
+              <summary v-if="group.key === 'automatic'">{{ group.label }}（{{ channel.automatic.length }}）</summary>
+              <h4 v-else>{{ group.label }}</h4>
+              <ul class="diagnostic-items">
+                <li v-for="issue in channel[group.key]" :key="issue.id">
+                  <BeichenDiagnosticEvidence :issue="issue" :format-time="syncTime" @show-model="showDiagnosticModel" />
+                </li>
+              </ul>
+            </component>
+          </template>
+        </section>
         <details v-if="overview" ref="maintenanceDetails" class="diagnostic-detail">
           <summary>读取与维护</summary>
           <ul class="diagnostic-tools">
@@ -1836,7 +1899,7 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
             </li>
             <li v-if="probeRun">
               <div>
-                <p class="beichen-note">检查已发布线路的协议，会消耗上游用量。</p>
+                <p class="beichen-note">检查当前渠道 Key 目录中的模型协议，会消耗上游用量。</p>
                 <p v-if="probeRunLabel" class="beichen-note" role="status" data-testid="probe-run-status">{{ probeRunLabel }}</p>
                 <ul v-if="probeRun.local_failures?.length" class="beichen-note" data-testid="probe-local-failures">
                   <li v-for="failure in probeRun.local_failures" :key="failure.credential_id + failure.model + failure.protocol">
@@ -1871,20 +1934,24 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
         <details v-if="overview" ref="catalogDetails" class="diagnostic-detail">
           <summary>官网目录与差异</summary>
           <section class="beichen-stack website-catalog" aria-label="官网目录">
-            <form v-if="rescanKeys.length" class="actions" @submit.prevent="rescanCatalog()">
-              <label class="sr-only" :for="reasonId + '-rescan-key'">选择要同步的渠道 Key</label>
-              <select :id="reasonId + '-rescan-key'" v-model="rescanKey" :disabled="busy" data-diagnostic-target="channel">
-                <option value="">选择渠道 Key</option>
-                <option v-for="key in rescanKeys" :key="key.credential_id" :value="key.credential_id">{{ key.label }}</option>
-              </select>
-              <button type="submit" class="button secondary" :disabled="busy || !rescanKeyAvailable">{{ rescanning ? '同步中…' : '同步所选渠道' }}</button>
-              <p class="beichen-note">核对所选渠道的 Key、分组、报价和目录。</p>
-            </form>
+            <template v-if="rescanKeys.length">
+              <form class="actions" @submit.prevent="rescanCatalog()">
+                <label class="sr-only" :for="reasonId + '-rescan-key'">选择要同步的渠道 Key</label>
+                <select :id="reasonId + '-rescan-key'" v-model="rescanKey" :disabled="busy" data-diagnostic-target="channel"
+                  :aria-describedby="reasonId + '-rescan-help'">
+                  <option value="">选择渠道 Key</option>
+                  <option v-for="key in rescanKeys" :key="key.credential_id" :value="key.credential_id">{{ key.label }}</option>
+                </select>
+                <button type="submit" class="button secondary" :disabled="busy || !rescanKeyAvailable">{{ rescanning ? '同步中…' : '同步所选渠道' }}</button>
+              </form>
+              <p :id="reasonId + '-rescan-help'" class="beichen-note">核对所选渠道的 Key、分组、报价和目录。</p>
+            </template>
             <p v-if="rescanError" class="error" role="alert">{{ rescanError }}</p>
             <p v-if="websiteDirectory?.state === 'stale'" class="beichen-note">
               {{ websiteDirectory.last_success ? '保留上次官网目录（待更新）' : '官网目录部分待更新' }}
             </p>
             <p v-else-if="websiteDirectory?.state === 'unverified'" class="beichen-note">官网完整目录待同步</p>
+            <p v-else-if="websiteDirectory && websiteDirectory.state !== 'fresh'" class="beichen-note">官网目录状态待核实</p>
             <p v-if="websiteDirectory?.last_success" class="beichen-note">最近完整读取 {{ syncTime(websiteDirectory.last_success) }}（北京时间）</p>
             <p class="beichen-note">官网报价单位为{{ websiteDirectory?.price_unit ?? '元（北辰余额单位）' }}。</p>
             <details v-if="overview.catalog_differences != null" class="beichen-note catalog-differences">
@@ -1893,21 +1960,22 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
               <p v-if="!overview.catalog_differences.length">当前没有启用的渠道 Key。</p>
               <section v-for="channel in overview.catalog_differences" :key="channel.credential_id">
                 <h4>{{ channel.label }}<template v-if="channel.group_id != null"> · 分组 {{ channel.group_id }}</template></h4>
-                <p v-if="channel.state === 'unverified'">待核对。请检查官网授权和分组，再同步目录。</p>
+                <p v-if="channel.state !== 'compared' && channel.state !== 'stale'">待核对。目录比对证据尚不完整。</p>
                 <template v-else>
                   <p v-if="channel.state === 'stale'">官网目录待更新，以下为保留的分组清单。</p>
                   <p>核对时间 {{ syncTime(channel.checked_at) }}（北京时间）</p>
-                  <p v-if="!channel.website_only.length && !channel.key_only.length">网页和 Key 目录一致。</p>
-                  <div v-else class="catalog-difference-groups">
+                  <p v-if="channel.website_only == null || channel.key_only == null">目录差异清单缺少证据，待核实。</p>
+                  <p v-else-if="!channel.website_only.length && !channel.key_only.length">网页和 Key 目录一致。</p>
+                  <div v-if="channel.website_only?.length || channel.key_only?.length" class="catalog-difference-groups">
                     <div>
-                      <h5>网页有 Key 无（{{ channel.website_only.length }}）</h5>
-                      <p v-if="channel.website_only.length">确认这把 Key 是否归属该分组，或更换为能访问这些模型的 Key。</p>
-                      <ul v-if="channel.website_only.length"><li v-for="model in channel.website_only" :key="model">{{ model }}</li></ul>
+                      <h5>网页有 Key 无（{{ channel.website_only?.length ?? '待核实' }}）</h5>
+                      <p v-if="channel.website_only?.length">确认这把 Key 是否归属该分组，或更换为能访问这些模型的 Key。</p>
+                      <ul v-if="channel.website_only?.length"><li v-for="model in channel.website_only" :key="model">{{ model }}</li></ul>
                     </div>
                     <div>
-                      <h5>Key 有 网页无（{{ channel.key_only.length }}）</h5>
-                      <p v-if="channel.key_only.length">核对分组映射，并在官网补齐分组或模型配置后同步。</p>
-                      <ul v-if="channel.key_only.length"><li v-for="model in channel.key_only" :key="model">{{ model }}</li></ul>
+                      <h5>Key 有 网页无（{{ channel.key_only?.length ?? '待核实' }}）</h5>
+                      <p v-if="channel.key_only?.length">核对分组映射，并在官网补齐分组或模型配置后同步。</p>
+                      <ul v-if="channel.key_only?.length"><li v-for="model in channel.key_only" :key="model">{{ model }}</li></ul>
                     </div>
                   </div>
                 </template>
@@ -1918,10 +1986,10 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
                 上次抓取 {{ syncTime(lastCrawl.started_at) }}（北京时间），读到 {{ lastCrawl.model_count }} 个模型、{{ lastCrawl.platform_count }} 个平台、{{ lastCrawl.group_count }} 个分组，耗时 {{ lastCrawl.duration_ms }} 毫秒
                 <template v-if="lastCrawl.model_count !== lastCrawl.expected_model_count">。响应中能辨认出 {{ lastCrawl.expected_model_count }} 个不同型号。</template>
               </p>
-              <ul v-if="lastCrawl.failures.length" class="beichen-note" aria-label="抓取失败项">
+              <ul v-if="lastCrawl.failures?.length" class="beichen-note" aria-label="抓取失败项">
                 <li v-for="failure in lastCrawl.failures" :key="failure.path">
                   {{ [failure.channel || (failure.channel_id ? `渠道 ${failure.channel_id}` : ''), failure.platform].filter(Boolean).join(' / ') || '官网响应' }} · {{ failure.reason }}
-                  <small v-if="!failure.platform && failure.path.startsWith('data[')">（{{ failure.path }}）</small>
+                  <small v-if="!failure.platform && failure.path?.startsWith('data[')">（{{ failure.path }}）</small>
                 </li>
               </ul>
               <p v-if="lastCrawl.key_model_error" class="beichen-note" role="status">{{ lastCrawl.key_model_error }}</p>
@@ -1933,7 +2001,7 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
                     <strong>{{ comparison.channel }}</strong>
                     <template v-if="comparison.group_id != null"> · 分组 {{ comparison.group_id }}</template>
                     <template v-if="comparison.state === 'checked'">
-                      · 匹配 {{ comparison.matched.length }} · 仅 Key {{ comparison.only_key.length }} · 仅官网 {{ comparison.only_channel.length }}
+                      · 匹配 {{ comparison.matched?.length ?? '待核实' }} · 仅 Key {{ comparison.only_key?.length ?? '待核实' }} · 仅官网 {{ comparison.only_channel?.length ?? '待核实' }}
                     </template>
                     <template v-else> · {{ comparison.error ?? '目录待核实' }}</template>
                   </p>
@@ -1942,8 +2010,8 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
                       {{ match.key_model }}<template v-if="match.key_model !== match.channel_model"> → {{ match.channel_model }}</template>
                       <template v-if="!match.price_complete">（报价待核对）</template>
                     </li>
-                    <li v-if="comparison.only_key.length">仅 Key · {{ comparison.only_key.join('、') }}</li>
-                    <li v-if="comparison.only_channel.length">仅官网 · {{ comparison.only_channel.join('、') }}</li>
+                    <li v-if="comparison.only_key?.length">仅 Key · {{ comparison.only_key.join('、') }}</li>
+                    <li v-if="comparison.only_channel?.length">仅官网 · {{ comparison.only_channel.join('、') }}</li>
                   </ul>
                 </div>
               </details>
@@ -2006,7 +2074,8 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
                     <li v-for="route in row.offerRoutes" :key="route.binding_id">
                       {{ protocolLabel(route.protocol) }} · {{ credentialLabel(route.credential_id) }} · 优先级 {{ route.priority }}
                       <template v-if="route.group_id != null"> · 分组 {{ route.group_id }}</template>
-                      · {{ route.stable ? '稳定' : route.reason_codes.map(code => offerReasonLabels[code] ?? '状态待核实').join('、') || '待核实' }}
+                      · {{ route.stable && route.reason_codes?.length === 0 ? '稳定'
+                        : route.reason_codes?.map(code => offerReasonLabels[code] ?? '状态待核实（' + code + '）').join('、') || '待核实' }}
                       <template v-if="route.probe_checked_at"> · 上次探活 {{ syncTime(route.probe_checked_at) }}（北京时间）</template>
                     </li>
                   </ul>
@@ -2054,6 +2123,7 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
                   </div>
                   <h4>渠道定价记录</h4>
                   <div class="model-price-content">
+                    <p v-if="row.priceMissing && row.priceBlocker" class="beichen-note">{{ row.priceBlocker }}</p>
                     <span v-if="row.mode !== 'follow'" class="status-pill manual model-price-mode">
                       {{ row.mode === 'manual' ? '手动价生效' : '部分 Key 使用手动价' }} · 官网报价供参考
                     </span>
@@ -2098,9 +2168,9 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
               <div v-for="key in keyHealth" :key="key.credential_id" class="key-health-row">
                 <strong>{{ key.label }} · {{ key.health ? key.health.available_dimensions + '/4 项正常' : '状态未知' }}</strong>
                 <dl v-if="key.health">
-                  <div v-for="[dimension, label] in healthDimensions" :key="dimension" :data-state="key.health[dimension].state">
-                    <dt>{{ label }} · {{ healthLabels[key.health[dimension].state] }}</dt>
-                    <dd>{{ key.health[dimension].message }}</dd>
+                  <div v-for="[dimension, label] in healthDimensions" :key="dimension" :data-state="key.health[dimension]?.state">
+                    <dt>{{ label }} · {{ healthLabels[key.health[dimension]?.state] ?? '待确认' }}</dt>
+                    <dd>{{ key.health[dimension]?.message }}</dd>
                   </div>
                 </dl>
               </div>
@@ -2420,22 +2490,42 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
 .monthly-stats dd small { display: inline; margin-inline-start: 6px; font-weight: 400; }
 .model-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 14px; }
 .batch-disabled-note, .search-count { flex-basis: 100%; }
-.model-diagnostics > summary { cursor: pointer; font-weight: 700; min-height: 28px; }
-.model-diagnostics > summary .status-pill { margin-inline-start: 8px; }
+.model-diagnostics { padding-block: 8px; container-type: inline-size; }
+.model-diagnostics > summary { cursor: pointer; font-weight: 700; padding-block: 4px; }
+.diagnostic-overview { color: var(--ink-soft); font-size: 13px; font-weight: 500; margin-inline-start: 8px; }
+.diagnostic-heading-compact, .diagnostic-overview-compact { display: none; }
+@container (max-width: 640px) {
+  .model-diagnostics > summary { white-space: nowrap; }
+  .diagnostic-heading-full, .diagnostic-overview-full { display: none; }
+  .diagnostic-heading-compact, .diagnostic-overview-compact { display: inline; }
+  .diagnostic-overview { margin-inline-start: 4px; font-size: 12px; }
+}
 .diagnostic-content { display: grid; gap: 10px; margin-top: 8px; }
 .diagnostic-content, .diagnostic-content .beichen-stack { grid-template-columns: minmax(0, 1fr); }
-.diagnostic-issues, .diagnostic-tools { display: grid; margin: 0; padding: 0; list-style: none; }
-.diagnostic-issues > li, .diagnostic-tools > li {
+.diagnostic-global, .diagnostic-items, .diagnostic-tools { display: grid; margin: 0; padding: 0; list-style: none; }
+.diagnostic-global > li, .diagnostic-tools > li {
   display: flex; justify-content: space-between; align-items: center; gap: 8px 16px; flex-wrap: wrap;
-  border-bottom: 1px solid var(--line); padding: 9px 0;
+  padding: 8px 0;
 }
-.diagnostic-issues strong { display: block; margin-bottom: 2px; font-size: 13px; }
-.diagnostic-issues .row-note { margin-top: 2px; }
+.diagnostic-tools > li { border-bottom: 1px solid var(--line); }
+.diagnostic-global > li + li { border-top: 1px solid var(--line); }
+.diagnostic-channel { min-width: 0; border-top: 1px solid var(--line); padding-top: 8px; }
+.diagnostic-channel-summary, .diagnostic-actions { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.diagnostic-channel-summary > h3, .diagnostic-group > h4 { margin: 0; font-size: 13px; }
+.diagnostic-reason { flex: 1 1 auto; font-size: 13px; }
+.diagnostic-actions:empty { display: none; }
+.diagnostic-group { margin-top: 6px; padding-inline-start: 10px; }
+.diagnostic-group > summary { font-size: 13px; cursor: pointer; padding-block: 4px; }
+.diagnostic-items { gap: 6px; margin-block: 4px 8px; }
 .diagnostic-detail { min-width: 0; border-top: 1px solid var(--line); }
 .diagnostic-detail > summary { cursor: pointer; padding: 9px 0; font-size: 13px; font-weight: 650; }
 .diagnostic-detail[open] > summary { margin-bottom: 4px; }
 .diagnostic-detail .website-catalog form { justify-content: flex-start; }
-.diagnostic-detail .website-catalog form p { flex-basis: 100%; }
+.website-catalog form select { min-width: 0; max-width: 100%; }
+@container (max-width: 360px) {
+  .diagnostic-detail .website-catalog form { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; }
+  .website-catalog form select { width: 100%; }
+}
 .technical-details { gap: 10px; }
 .model-list { container-type: inline-size; min-width: 0; overflow-x: hidden; }
 .model-table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; font-size: 13px; min-width: 0; overflow-x: hidden; }

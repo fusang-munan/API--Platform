@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/catalog"
+	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/beichensql"
 )
 
 type WebsiteSyncStatus struct {
@@ -20,9 +22,11 @@ type WebsiteSyncStatus struct {
 func readWebsiteSyncStatus(ctx context.Context, tx *sql.Tx, providerID uuid.UUID) (WebsiteSyncStatus, error) {
 	var status WebsiteSyncStatus
 	err := tx.QueryRowContext(ctx, `
+WITH `+catalog.BeichenKeyEvidenceCTE+`
 SELECT count(DISTINCT school.channel),
        count(DISTINCT school.channel) FILTER (
-           WHERE latest.effective_at = observed.effective_at AND latest.expires_at > statement_timestamp()),
+           WHERE snap.effective_at = observed.effective_at AND `+beichensql.PanelQuoteCurrentSQL+`
+             AND `+beichensql.GroupAllowsRouteSQL+` AND `+beichensql.CatalogAuthReadySQL+`),
        max(observed.effective_at) AT TIME ZONE 'UTC',
        count(DISTINCT school.channel) FILTER (WHERE cp.last_success IS NOT NULL),
        max(cp.last_success) AT TIME ZONE 'UTC',
@@ -30,12 +34,8 @@ SELECT count(DISTINCT school.channel),
 FROM beichen_provision_channels school
 JOIN provider_credentials c ON c.id = school.credential_id
 JOIN providers p ON p.id = c.provider_id
-LEFT JOIN LATERAL (
-    -- A later empty or revoked snapshot supersedes a previously usable one.
-    SELECT effective_at, expires_at FROM beichen_panel_snapshots
-    WHERE credential_id = c.id AND effective_at <= statement_timestamp()
-    ORDER BY effective_at DESC LIMIT 1
-) latest ON true
+JOIN beichen_key_evidence e ON e.credential_id=c.id
+`+beichensql.PanelQuoteJoinsSQL+`
 LEFT JOIN LATERAL (
     -- Keep the last actual observation for this key even after expiry or revocation.
     SELECT s.effective_at FROM beichen_panel_snapshots s

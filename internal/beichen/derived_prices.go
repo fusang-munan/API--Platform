@@ -33,7 +33,7 @@ func (s *Service) fetchBillingCatalog(ctx context.Context, job syncJob, token, k
 	directory, websiteErr := s.fetchWebsiteKeyCatalog(ctx, token, identity)
 	if errors.Is(websiteErr, errPanelGroupNotFound) {
 		fallback, err := s.fetchKeyBillingCatalog(ctx, key, identity)
-		if err != nil && errors.Is(websiteErr, errWebsiteDirectoryEmpty) && !errors.Is(err, errKeyGroupNotAllowed) {
+		if err != nil && errors.Is(websiteErr, errWebsiteDirectoryEmpty) && !definitiveBillingFailure(err) {
 			return directory, errWebsiteDirectoryEmpty
 		}
 		fallback.keyGroup, fallback.keyGroupAt, fallback.keyID = directory.keyGroup, directory.keyGroupAt, directory.keyID
@@ -69,7 +69,7 @@ func (s *Service) fetchBillingCatalog(ctx context.Context, job syncJob, token, k
 		case err == nil:
 			directory.group.setKeyAccountRate(info)
 			directory.keyBillingSampleAt, directory.at = info.ObservedAt, at
-		case errors.Is(err, errKeyGroupNotAllowed), errors.Is(err, errAccountRateConflict):
+		case errors.Is(err, errKeyGroupNotAllowed), errors.Is(err, errAccountRateConflict), keyBillingAuthFailure(err):
 			directory.accountRateErr = err
 			return directory, nil
 		case !setGroupAccountRate(&directory.group, identity):
@@ -197,6 +197,11 @@ func keyBillingIdentityIssue(info billingInfo, identity listedKey) string {
 type keyBillingReadError struct{ cause error }
 
 func (keyBillingReadError) Error() string { return "北辰 Key 的当前计费倍率无法读取" }
+
+func keyBillingAuthFailure(err error) bool {
+	var readErr keyBillingReadError
+	return errors.As(err, &readErr) && panelAuthFailed(readErr.cause)
+}
 
 func (s *Service) fetchKeyBillingCatalog(ctx context.Context, key string, identity listedKey) (websiteKeyCatalog, error) {
 	info, err := s.fetchKeyBillingInfo(ctx, key, identity.GroupID)

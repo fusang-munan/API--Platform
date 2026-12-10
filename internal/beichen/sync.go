@@ -258,7 +258,7 @@ WHERE c.id = $1 AND p.id = $2 AND p.status = 'active' AND c.status = 'active' AN
 	}
 	key, err := s.crypto.DecryptCredential(credential.ciphertext)
 	if err != nil {
-		result := fetchResult{err: errors.New("北辰凭据解密失败")}
+		result := fetchResult{err: errBillingCredentialUnreadable}
 		if job.kind == "billing" || job.kind == "catalog" {
 			result.catalog = &keyCatalogScan{err: result.err}
 			result.save = func(ctx context.Context, tx *sql.Tx) error {

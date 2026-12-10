@@ -47,6 +47,7 @@ type Dataset struct {
 }
 
 type Model struct {
+	catalog.RefreshGrace
 	CredentialID         uuid.UUID       `json:"credential_id"`
 	Model                string          `json:"model"`
 	CatalogSource        string          `json:"catalog_source,omitempty"`
@@ -205,6 +206,7 @@ type CatalogModel struct {
 
 type CatalogBoundRoute struct {
 	catalog.BeichenBinding
+	catalog.RefreshGrace
 	UpstreamModel   string       `json:"upstream_model"`
 	CredentialID    *uuid.UUID   `json:"credential_id"`
 	CredentialLabel string       `json:"credential_label"`
@@ -471,12 +473,7 @@ JOIN providers owner ON owner.id = c.provider_id
 JOIN beichen_key_evidence e ON e.credential_id=c.id
 CROSS JOIN LATERAL (SELECT `+catalog.BeichenKeyListsModelSQL+` AS current) key_catalog
 LEFT JOIN models named ON named.model_id = k.model_id
-LEFT JOIN LATERAL (
-  SELECT effective_at,expires_at,credential_revision,credential_ciphertext_sha256,group_id,model_pricing,multiplier_version FROM beichen_panel_snapshots
-  WHERE credential_id = c.id AND effective_at <= statement_timestamp() ORDER BY effective_at DESC LIMIT 1
-) snap ON true
-LEFT JOIN beichen_multiplier_versions quote_rate ON quote_rate.id=snap.multiplier_version
-  AND quote_rate.credential_id=c.id AND quote_rate.effective_at<=snap.effective_at
+`+catalog.BeichenRoutePriceJoinsSQL+`
 LEFT JOIN LATERAL (
   SELECT school.status AS school_status, b.status = 'active' AS binding_ready
   FROM model_bindings b JOIN models school ON school.id = b.model_id
@@ -495,8 +492,6 @@ LEFT JOIN LATERAL (
     AND `+catalog.BeichenCurrentProbeSQL+` AND key_catalog.current AND `+catalog.BeichenGroupAllowsRouteSQL+`
     AND (cardinality(k.supported_protocols) = 0 OR r.protocol = ANY(k.supported_protocols))
 ) probe ON true
-CROSS JOIN LATERAL beichen_price_at(k.credential_id, k.model_id::text, statement_timestamp()) price
-LEFT JOIN beichen_price_versions version ON version.id=price.upstream_version
 CROSS JOIN LATERAL (SELECT `+catalog.BeichenFollowPriceCurrentSQL+` AS current) follow
 CROSS JOIN LATERAL (SELECT CASE WHEN price.mode = 'follow' THEN 100 ELSE 1 END AS factor) f
 WHERE k.provider_id = $1 AND k.status = 'active'
@@ -722,6 +717,7 @@ func readPreferredRoutes(ctx context.Context, tx *sql.Tx, providerID uuid.UUID, 
 		for _, route := range capabilities[name] {
 			if route.CredentialID != nil && *route.CredentialID == row.CredentialID {
 				row.RouteReady, row.PriceCovered = route.BindingState == "ready", route.PriceCovered
+				row.RefreshGrace = route.RefreshGrace
 				row.QuoteUsable = route.PriceCovered && row.QuoteEffectiveMultiplier != nil &&
 					(route.PriceState == "conditional" && row.priceReadiness.conditional && row.priceReadiness.ready() ||
 						route.PriceState == "confirmed" && row.PriceSource == "panel")
@@ -941,7 +937,7 @@ func (item *CatalogModel) applyRouteEvidence(rows []catalog.ModelCapability,
 			}
 			studentPrice := studentPriceForRoute(record, row, b.Published, b.BindingReady)
 			item.BoundRoutes = append(item.BoundRoutes, CatalogBoundRoute{
-				BeichenBinding: b, UpstreamModel: row.Model, CredentialID: row.CredentialID, CredentialLabel: row.CredentialLabel,
+				BeichenBinding: b, RefreshGrace: row.RefreshGrace, UpstreamModel: row.Model, CredentialID: row.CredentialID, CredentialLabel: row.CredentialLabel,
 				GroupID: row.GroupID, GroupStatus: row.GroupStatus, GroupCheckedAt: row.GroupCheckedAt, KeyEnabled: row.KeyEnabled,
 				CatalogState: row.CatalogState, PriceState: row.PriceState, PriceCovered: row.PriceCovered, StudentPrice: studentPrice,
 			})

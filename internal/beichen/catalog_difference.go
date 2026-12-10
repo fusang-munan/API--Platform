@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/catalog"
+	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/beichensql"
 	"github.com/starprince1234/Nebula-api/internal/usage"
 )
 
@@ -76,11 +77,23 @@ func saveWebsiteCatalog(ctx context.Context, tx *sql.Tx, credentialID uuid.UUID,
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `
-INSERT INTO beichen_website_catalogs (credential_id, credential_revision, group_id, checked_at, models)
-VALUES ($1, $2, $3, clock_timestamp(), ARRAY(SELECT jsonb_array_elements_text($4::jsonb)))
-ON CONFLICT (credential_id) DO UPDATE SET credential_revision = EXCLUDED.credential_revision,
-  group_id = EXCLUDED.group_id, checked_at = EXCLUDED.checked_at, models = EXCLUDED.models`,
-		credentialID, revision, quote.groupID, string(models))
+WITH previous AS (
+ SELECT COALESCE(w.group_id,e.group_id) AS group_id
+ FROM (`+beichensql.KeyEvidenceSQL+` WHERE c.id=$1 AND c.updated_at=$2) e
+ LEFT JOIN beichen_website_catalogs w ON w.credential_id=$1 AND w.credential_revision=$2
+), saved AS (
+ INSERT INTO beichen_website_catalogs (credential_id, credential_revision, group_id, checked_at, models)
+ VALUES ($1, $2, $3, clock_timestamp(), ARRAY(SELECT jsonb_array_elements_text($4::jsonb)))
+ ON CONFLICT (credential_id) DO UPDATE SET credential_revision = EXCLUDED.credential_revision,
+   group_id = EXCLUDED.group_id, checked_at = EXCLUDED.checked_at, models = EXCLUDED.models
+ RETURNING checked_at
+)
+INSERT INTO maintenance_state (id,name,last_error,created_at,updated_at)
+SELECT $5,$6,jsonb_build_object('credential_revision',$2::timestamptz,'group_id',$3::bigint)::text,
+  saved.checked_at,saved.checked_at
+FROM previous CROSS JOIN saved WHERE previous.group_id<>$3
+ON CONFLICT (name) DO UPDATE SET last_error=EXCLUDED.last_error,updated_at=EXCLUDED.updated_at`,
+		credentialID, revision, quote.groupID, string(models), uuid.Must(uuid.NewV7()), beichensql.WebsiteGroupChangeKey+credentialID.String())
 	return err
 }
 
@@ -137,14 +150,14 @@ ORDER BY c.label, c.id`, provider)
 			return nil, err
 		}
 		switch {
-		case scanned:
-			key.State = "missing"
 		case failed:
 			key.State, key.Stale = "failed", true
+		case scanned:
+			key.State = "missing"
 		default:
 			key.State, key.Stale = "pending", previouslyScanned
 		}
-		key.complete = key.complete && scanned
+		key.complete = key.complete && scanned && !failed
 		if key.legacyAt != nil {
 			at := key.legacyAt.UTC()
 			key.legacyAt = &at

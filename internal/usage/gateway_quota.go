@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/access"
 	"github.com/starprince1234/Nebula-api/internal/domain"
+	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/beichensql"
 )
 
 const (
@@ -154,6 +155,16 @@ func (s *Store) StartAttempt(ctx context.Context, r Reservation, route CallRoute
 		return uuid.Nil, err
 	}
 	defer tx.Rollback()
+	var confirmed interface{}
+	if route.Beichen {
+		quote, quoteErr := s.confirmBeichenQuote(ctx, tx, route)
+		if quoteErr != nil {
+			return uuid.Nil, quoteErr
+		}
+		if len(quote.raw) != 0 {
+			confirmed = string(quote.raw)
+		}
+	}
 	var studentID uuid.UUID
 	if err = tx.QueryRowContext(ctx, `SELECT u.id `+activeCallAccessSQL,
 		r.APIKeyID, r.ModelID, r.keyVersion, nullableUUID(r.modelGrantID)).Scan(&studentID); err != nil {
@@ -169,10 +180,11 @@ func (s *Store) StartAttempt(ctx context.Context, r Reservation, route CallRoute
 	)
 	UPDATE gateway_calls SET provider_id=$3,binding_id=$4,provider_name=$5,
 		provider_credential_id=$6,upstream_model_name=NULLIF($7,''),
-		quota_budget_tokens=NULLIF($8::bigint,0),lease_expires_at=now()+interval '15 minutes'
+		quota_budget_tokens=NULLIF($8::bigint,0),lease_expires_at=now()+interval '15 minutes',
+		beichen_dispatch_quote=CASE WHEN $13::boolean THEN $12::jsonb ELSE NULL END
 	WHERE id=(SELECT call_id FROM started) AND user_id=$9 AND api_key_id=$10 AND model_id=$11 AND billing_state='pending'`,
 		id, r.CallID, route.ProviderID, route.BindingID, route.ProviderName, nullableUUID(route.CredentialID), route.UpstreamModelName,
-		quotaBudgetTokens, studentID, r.APIKeyID, r.ModelID)
+		quotaBudgetTokens, studentID, r.APIKeyID, r.ModelID, confirmed, route.Beichen)
 	if err := requireLedgerRow(result, err); err != nil {
 		return uuid.Nil, err
 	}
@@ -188,17 +200,25 @@ func (s *Store) StartAttempt(ctx context.Context, r Reservation, route CallRoute
 func (s *Store) BeichenOutputPrice(ctx context.Context, route CallRoute) (string, error) {
 	var price sql.NullString
 	err := s.db.QueryRowContext(ctx, `SELECT
-		trim_scale(CASE WHEN p.mode='manual' OR version.source IS DISTINCT FROM $4 THEN
-			p.school_output * CASE WHEN p.mode='manual' THEN 0.00000001 ELSE 0.000001 END *
+		trim_scale(CASE WHEN price.mode='manual' OR version.source IS DISTINCT FROM $4 THEN
+			price.school_output * CASE WHEN price.mode='manual' THEN 0.00000001 ELSE 0.000001 END *
 			CASE WHEN EXISTS (
 				SELECT 1 FROM beichen_provision_channels school
 				JOIN provider_credentials pc ON pc.id=school.credential_id
 				WHERE school.credential_id=$1 AND pc.provider_id=$3
 			) THEN 1.10 ELSE 1 END
 		END)::text
-		FROM beichen_price_at($1,$2,statement_timestamp()) p
-		LEFT JOIN beichen_price_versions version ON version.id=p.upstream_version`,
-		route.CredentialID, route.UpstreamModelName, route.ProviderID, derivedPriceSource).
+		FROM (SELECT $1::uuid AS credential_id,$2::text AS model_id) k
+		`+beichenCurrentPriceJoinsSQL+`
+		WHERE ($5::boolean=false OR (e.revision=$6::timestamptz
+		  AND e.group_id IS NOT DISTINCT FROM $7::bigint
+		  AND snap.effective_at IS NOT DISTINCT FROM $8::timestamptz
+		  AND price.upstream_version IS NOT DISTINCT FROM $9::bigint
+		  AND `+beichensql.DispatchMultiplierVersionSQL+` IS NOT DISTINCT FROM $10::bigint
+		  AND price.school_version IS NOT DISTINCT FROM $11::bigint))`,
+		route.CredentialID, route.priceModel(), route.ProviderID, derivedPriceSource,
+		!route.CredentialRevision.IsZero(), route.CredentialRevision, route.GroupID,
+		route.PriceSnapshotAt, route.PriceUpstreamVersion, route.PriceMultiplierVersion, route.PriceSchoolVersion).
 		Scan(&price)
 	return price.String, err
 }
