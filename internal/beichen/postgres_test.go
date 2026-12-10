@@ -47,6 +47,8 @@ CREATE TABLE provider_credentials (id uuid PRIMARY KEY, provider_id uuid, label 
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   credential_ciphertext bytea, status text);
 CREATE TABLE users (id uuid PRIMARY KEY);
+CREATE TABLE maintenance_state(id uuid PRIMARY KEY,name varchar(64) NOT NULL UNIQUE,
+  last_success_at timestamptz,last_error varchar(1000),created_at timestamptz NOT NULL,updated_at timestamptz NOT NULL);
 CREATE TABLE gateway_calls (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   provider_id uuid, provider_credential_id uuid, binding_id uuid, upstream_model_name text,

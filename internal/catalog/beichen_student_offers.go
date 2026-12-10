@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	security "github.com/starprince1234/Nebula-api/internal/infrastructure/crypto"
+	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/beichensql"
 )
 
 const (
@@ -46,6 +47,7 @@ type StudentQuote struct {
 }
 
 type StudentRouteDiagnostic struct {
+	RefreshGrace
 	BindingID          uuid.UUID     `json:"binding_id"`
 	CredentialID       uuid.UUID     `json:"credential_id"`
 	CredentialRevision time.Time     `json:"credential_revision"`
@@ -76,7 +78,8 @@ const publishedStudentQuoteSQL = `,
   'student_price',CASE WHEN e.credential_id IS NOT NULL AND %s THEN jsonb_build_object(
     'read_at',statement_timestamp(),'credential_revision',e.revision,
     'evidence_since',e.evidence_since,'group_id',e.group_id,
-    'snapshot',beichen_dispatch_quote_at(c.id,k.model_id::text,statement_timestamp()),
+    'catalog_last_success_at',` + beichenModelCatalogGraceAtSQL + `,
+    'snapshot',` + beichensql.DispatchSnapshotSQL + `,
     'follow_current',COALESCE(` + BeichenFollowPriceCurrentSQL + `
       AND (version.source NOT IN ('billing','csv') OR version.effective_at>=e.evidence_since),false),
     'panel_current',COALESCE(` + BeichenPanelQuoteCurrentSQL + `,false),
@@ -154,6 +157,10 @@ func (e bindingRouteEvidence) studentOffer(option ProtocolCapability, bindingID 
 			e.CredentialID, price.CredentialRevision.UTC(), price.EvidenceSince.UTC(), price.GroupID),
 		DispatchEligible: option.canDispatchAt(price.ReadAt), ProbeState: option.ProbeState, Reasons: []string{},
 		ProbeGrace: e.Beichen && !e.ProbeBlocked && beichenPriorPass(e.LatestProbe),
+	}
+	if option.BindingReady {
+		item.CatalogLastSuccessAt = utcPriceTime(price.CatalogLastSuccessAt)
+		item.CatalogGrace = item.CatalogLastSuccessAt != nil
 	}
 	if e.LatestProbe != nil {
 		checkedAt := e.LatestProbe.CheckedAt.UTC()

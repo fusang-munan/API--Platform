@@ -3,6 +3,7 @@ package dataplane
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -69,8 +70,11 @@ func (candidate route) callRoute() usage.CallRoute {
 		Beichen:    isBeichenAPI(candidate.Provider.BaseURL),
 		ProviderID: candidate.Provider.ID, ProviderName: candidate.Provider.Name,
 		CredentialID: candidate.CredentialID, BindingID: candidate.Binding.ID,
-		UpstreamModelName: candidate.Binding.UpstreamModelName,
-		PriceModel:        candidate.PriceModel,
+		UpstreamModelName:  candidate.Binding.UpstreamModelName,
+		PriceModel:         candidate.PriceModel,
+		CredentialRevision: candidate.CredentialRevision, GroupID: candidate.GroupID,
+		PriceSnapshotAt: candidate.PriceSnapshotAt, PriceUpstreamVersion: candidate.PriceUpstreamVersion,
+		PriceMultiplierVersion: candidate.PriceMultiplierVersion, PriceSchoolVersion: candidate.PriceSchoolVersion,
 	}
 }
 
@@ -281,21 +285,31 @@ func (g *Gateway) proxyHTTP(w http.ResponseWriter, original *http.Request, repla
 		var attemptID uuid.UUID
 		var writeObservation func() (time.Time, bool)
 		var cancelAttempt context.CancelFunc
+		_, standardTransport := g.client.Transport.(*http.Transport)
+		guardAtConnect := routed && north && !attempted.CredentialRevision.IsZero() && standardTransport
 		if reservation != nil {
 			attempted.DefinitelyNotSent = true
 			attemptID, err = g.usage.StartAttempt(ctx, *reservation, attempted, quotaBudget)
 			if err != nil {
 				cleanup()
 				category, message = "dispatch_rejected", "Unable to authorize upstream dispatch."
+				if errors.Is(err, usage.ErrBeichenRouteChanged) {
+					noteFailure(candidate, "route changed before dispatch")
+					continue
+				}
 				rejection = err
 				break
 			}
-			if routed {
+			if routed && !guardAtConnect {
 				err = g.usage.PrepareDispatch(ctx, reservation.CallID, attempted)
 				if err != nil {
 					cleanup()
 					category, message = "connection", "Unable to record upstream dispatch."
 					g.finishAttempt(ctx, attemptID, started, false, nil, category, message)
+					if errors.Is(err, usage.ErrBeichenRouteChanged) {
+						noteFailure(candidate, "route changed before dispatch")
+						continue
+					}
 					break
 				}
 			}
@@ -338,19 +352,51 @@ func (g *Gateway) proxyHTTP(w http.ResponseWriter, original *http.Request, repla
 				return
 			}
 		}
+		var dispatchErr error
+		if guardAtConnect {
+			// The transport may spend seconds waiting for a usable connection.
+			// Confirm after that wait, before it can write request headers.
+			trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+				dispatchErr = g.usage.PrepareDispatch(request.Context(), reservation.CallID, attempted)
+				if dispatchErr == nil {
+					return
+				}
+				cancelBody()
+				// HTTP/1 can queue a write despite cancellation at GotConn.
+				// HTTP/2 checks cancellation before sending headers and its
+				// connection may carry other students' requests.
+				if conn, ok := info.Conn.(interface{ ConnectionState() tls.ConnectionState }); !ok ||
+					conn.ConnectionState().NegotiatedProtocol != "h2" {
+					_ = info.Conn.Close()
+				}
+			}}
+			request = request.WithContext(httptrace.WithClientTrace(request.Context(), trace))
+		}
 		response, err := client.Do(request)
 		cleanup()
-		if cancelAttempt != nil && err == nil {
-			// A routed response is final. Keep its context through the body read.
-			defer cancelAttempt()
-		}
 		sentAt, connected := writeObservation()
 		attempted.SentAt = sentAt
 		attempted.DefinitelyNotSent = !connected && response == nil && sentAt.IsZero()
-		if reservation != nil && routed {
-			if response != nil || !attempted.SentAt.IsZero() {
-				g.markCallSent(ctx, reservation.CallID)
+		if reservation != nil && routed && (response != nil || !sentAt.IsZero()) {
+			g.markCallSent(ctx, reservation.CallID)
+		}
+		if dispatchErr != nil {
+			attempted.DefinitelyNotSent = sentAt.IsZero()
+			cancelBody()
+			if cancelAttempt != nil {
+				cancelAttempt()
 			}
+			category, message = "dispatch_rejected", "Unable to record upstream dispatch."
+			g.finishAttempt(ctx, attemptID, started, false, nil, category, message)
+			if attempted.DefinitelyNotSent && errors.Is(dispatchErr, usage.ErrBeichenRouteChanged) {
+				noteFailure(candidate, "route changed before dispatch")
+				continue
+			}
+			break
+		}
+		if cancelAttempt != nil && err == nil {
+			// A routed response is final. Keep its context through the body read.
+			defer cancelAttempt()
 		}
 		if err != nil {
 			cancelBody()

@@ -108,13 +108,19 @@ const (
 )
 
 type CallRoute struct {
-	Beichen           bool
-	DefinitelyNotSent bool
-	ProviderID        uuid.UUID
-	ProviderName      string
-	CredentialID      uuid.UUID
-	BindingID         uuid.UUID
-	UpstreamModelName string
+	Beichen                bool
+	DefinitelyNotSent      bool
+	ProviderID             uuid.UUID
+	ProviderName           string
+	CredentialID           uuid.UUID
+	BindingID              uuid.UUID
+	UpstreamModelName      string
+	CredentialRevision     time.Time
+	GroupID                *int64
+	PriceSnapshotAt        *time.Time
+	PriceUpstreamVersion   *int64
+	PriceMultiplierVersion *int64
+	PriceSchoolVersion     *int64
 	// PriceModel holds the catalog spelling for Beichen settlement and receipts.
 	PriceModel string
 	// UpstreamStatus is the final HTTP status returned by the upstream, when known.

@@ -613,7 +613,7 @@ VALUES(gen_random_uuid(),$1,$3,NULL,'configured','openai_compatible',0,now(),now
 		lastError  *string
 	}{
 		{name: "expired", minutesAgo: 31},
-		{name: "scan failed", lastError: &scanError},
+		{name: "scan failed and grace expired", minutesAgo: 72 * 60, lastError: &scanError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			exec(`UPDATE beichen_datasets SET last_success=now()-make_interval(mins=>$2),last_error=$3

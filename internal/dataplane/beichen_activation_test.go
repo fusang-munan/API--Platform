@@ -221,12 +221,16 @@ WHERE credential_id=$1 AND kind='catalog'`, key)
 		stale.ModelAvailability.Availability != "unverified" || !stale.BoundCatalogPending {
 		t.Fatalf("expired Key evidence should need a refresh while the published route stays active: %+v", stale)
 	}
-	if !strings.Contains(request("GET", "/v1/models", studentKey, "", 200), model) {
-		t.Fatal("published model disappeared from the student gateway after catalogue expiry")
+	if strings.Contains(request("GET", "/v1/models", studentKey, "", 200), model) {
+		t.Fatal("expired catalogue evidence must stop listing the published model")
 	}
-	request("POST", "/v1/responses", studentKey, postBody, 200)
-	if sends != 2 {
-		t.Fatalf("expected the existing route to reach the fake upstream after catalogue expiry, sends=%d", sends)
+	req := httptest.NewRequest("POST", "https://school.example/v1/responses", strings.NewReader(postBody)).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer "+studentKey)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+	if rec.Code == 200 || sends != 1 {
+		t.Fatalf("expired catalogue evidence must block dispatch: status=%d sends=%d body=%s", rec.Code, sends, rec.Body.String())
 	}
 	t.Run("published website catalog remains usable until the first Key sync", func(t *testing.T) {
 		const websiteOnly = "fixture-website-only"

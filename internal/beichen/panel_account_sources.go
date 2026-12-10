@@ -100,13 +100,14 @@ func readWithPanelSession[T any](ctx context.Context, service *Service, provider
 	if !panelAuthFailed(err) {
 		return value, err
 	}
+	rejected := err
 	if authorization.checkAccount && len(authorization.tokenVersion) != 0 && !panelSessionExpired(err) {
 		return value, errors.Join(err, service.markPanelTemporarilyUnavailable(ctx, provider, authorization, err))
 	}
 	if authorization.local {
 		renewed, err := service.localLoginAuthorization(ctx, authorization.bearer)
 		if err != nil {
-			return value, err
+			return value, errors.Join(err, rejected)
 		}
 		renewed.accountGeneration, renewed.checkAccount = authorization.accountGeneration, authorization.checkAccount
 		value, err = read(renewed)
@@ -118,10 +119,10 @@ func readWithPanelSession[T any](ctx context.Context, service *Service, provider
 	if authorization.shared {
 		renewed, err := service.requestSharedPanelSession(ctx, panelBearerDigest(authorization.bearer))
 		if err != nil {
-			return value, err
+			return value, errors.Join(err, rejected)
 		}
 		if !retry || renewed.bearer == authorization.bearer {
-			return value, errors.New("本次检测使用的北辰网页会话遭到拒绝，请查看学校服务器会话状态后重试")
+			return value, errors.Join(errors.New("本次检测使用的北辰网页会话遭到拒绝，请查看学校服务器会话状态后重试"), rejected)
 		}
 		renewed.accountGeneration, renewed.checkAccount = authorization.accountGeneration, authorization.checkAccount
 		return read(renewed)
@@ -133,24 +134,24 @@ func readWithPanelSession[T any](ctx context.Context, service *Service, provider
 		return value, errEnvironmentPanelToken
 	}
 	if err := service.markPanelRejected(ctx, provider, authorization, false); err != nil {
-		return value, err
+		return value, errors.Join(err, rejected)
 	}
 	renewed, found, err := service.storedPanelAuthorization(ctx, provider)
 	if err != nil {
-		return value, err
+		return value, errors.Join(err, rejected)
 	}
 	if !found {
 		return value, errPanelAccountMissing
 	}
 	if !retry {
-		return value, errors.New("北辰拒绝本次检查使用的 Token，网页会话已更新，请重新运行 check")
+		return value, errors.Join(errors.New("北辰拒绝本次检查使用的 Token，网页会话已更新，请重新运行 check"), rejected)
 	}
 	value, err = read(renewed)
 	if panelSessionExpired(err) {
-		if err := service.markPanelRejected(ctx, provider, renewed, true); err != nil {
-			return value, err
+		if recordErr := service.markPanelRejected(ctx, provider, renewed, true); recordErr != nil {
+			return value, errors.Join(recordErr, err)
 		}
-		return value, errors.New("续期后北辰渠道页仍拒绝网页会话")
+		return value, errors.Join(errors.New("续期后北辰渠道页仍拒绝网页会话"), err)
 	}
 	if panelAuthFailed(err) {
 		return value, errors.Join(err, service.markPanelTemporarilyUnavailable(ctx, provider, renewed, err))

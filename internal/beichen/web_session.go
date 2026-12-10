@@ -135,10 +135,14 @@ const capturedWebVersionSize = 8
 
 func readWithCapturedPanelSession[T any](ctx context.Context, s *Service, retry bool,
 	read func(panelAuthorization) (T, error)) (T, error) {
+	var rejected error
 	for {
 		bearer, generation, err := s.webPanelAccess(ctx, false)
 		if err != nil {
 			var zero T
+			if rejected != nil {
+				return zero, errors.Join(err, rejected)
+			}
 			return zero, err
 		}
 		auth := panelAuthorization{bearer: bearer}
@@ -153,6 +157,7 @@ func readWithCapturedPanelSession[T any](ctx context.Context, s *Service, retry 
 		if !retry {
 			return value, err
 		}
+		rejected = err
 		retry = false
 	}
 }

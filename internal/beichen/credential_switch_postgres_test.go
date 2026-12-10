@@ -294,7 +294,7 @@ WHERE credential_id=$1 AND model_id='replacement'`, to, source, rowMinutesAgo)
 		minutesAgo, rowMinutesAgo int
 	}{
 		{name: "expired dataset", source: "key", minutesAgo: 31},
-		{name: "failed scan", source: "key", scanError: "fixture scan failed"},
+		{name: "failed scan after grace expiry", source: "key", minutesAgo: 72 * 60, scanError: "fixture scan failed"},
 		{name: "website row", source: "website"},
 		{name: "old Key revision", source: "key", rowMinutesAgo: 121},
 	} {

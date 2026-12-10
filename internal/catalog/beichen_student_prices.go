@@ -39,18 +39,19 @@ type StudentQuoteFallback struct {
 }
 
 type studentQuoteEvidence struct {
-	ReadAt             time.Time     `json:"read_at"`
-	CredentialRevision time.Time     `json:"credential_revision"`
-	EvidenceSince      time.Time     `json:"evidence_since"`
-	GroupID            *int64        `json:"group_id"`
-	Snapshot           dispatchQuote `json:"snapshot"`
-	FollowCurrent      bool          `json:"follow_current"`
-	PanelCurrent       bool          `json:"panel_current"`
-	PanelAt            *time.Time    `json:"panel_at"`
-	PanelUntil         *time.Time    `json:"panel_until"`
-	FixedAt            *time.Time    `json:"fixed_at"`
-	SchoolChannel      bool          `json:"school_channel"`
-	ManualAt           *time.Time    `json:"manual_at"`
+	ReadAt               time.Time     `json:"read_at"`
+	CredentialRevision   time.Time     `json:"credential_revision"`
+	EvidenceSince        time.Time     `json:"evidence_since"`
+	GroupID              *int64        `json:"group_id"`
+	CatalogLastSuccessAt *time.Time    `json:"catalog_last_success_at"`
+	Snapshot             dispatchQuote `json:"snapshot"`
+	FollowCurrent        bool          `json:"follow_current"`
+	PanelCurrent         bool          `json:"panel_current"`
+	PanelAt              *time.Time    `json:"panel_at"`
+	PanelUntil           *time.Time    `json:"panel_until"`
+	FixedAt              *time.Time    `json:"fixed_at"`
+	SchoolChannel        bool          `json:"school_channel"`
+	ManualAt             *time.Time    `json:"manual_at"`
 }
 
 // Field names match beichen_dispatch_quote_at, including historical rates.

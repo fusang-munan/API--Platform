@@ -1,10 +1,12 @@
 package dataplane
 
 import (
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"time"
@@ -244,7 +246,40 @@ func (g *Gateway) dialGatewayWebSocket(r *http.Request, routes []route, adapter 
 		target = strings.Replace(target, "https://", "wss://", 1)
 		target = strings.Replace(target, "http://", "ws://", 1)
 		selected = candidate
-		upstream, response, err := dialer.DialContext(ctx, target, upstreamWebSocketHeaders(r.Header, candidate.Credential))
+		dialCtx := ctx
+		var checkErr error
+		if !candidate.CredentialRevision.IsZero() {
+			// Gorilla reports the TCP connection before TLS. For wss wait
+			// until TLS completes, then confirm before sending the upgrade.
+			var connection httptrace.GotConnInfo
+			check := func() {
+				checkErr = g.usage.CheckBeichenDispatch(ctx, candidate.callRoute())
+				if checkErr != nil && connection.Conn != nil {
+					_ = connection.Conn.Close()
+				}
+			}
+			beforeTLS := !strings.HasPrefix(target, "wss://") || dialer.NetDialTLSContext != nil
+			dialCtx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+				GotConn: func(info httptrace.GotConnInfo) {
+					connection = info
+					if beforeTLS {
+						check()
+					}
+				},
+				TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+					if err == nil {
+						check()
+					}
+				},
+			})
+		}
+		upstream, response, err := dialer.DialContext(dialCtx, target, upstreamWebSocketHeaders(r.Header, candidate.Credential))
+		if checkErr != nil {
+			if errors.Is(checkErr, usage.ErrBeichenRouteChanged) {
+				continue
+			}
+			return nil, selected, 0, checkErr
+		}
 		if err == nil {
 			return upstream, candidate, 0, nil
 		}

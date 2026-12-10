@@ -260,30 +260,47 @@ beichen_multiplier_version,beichen_state FROM gateway_calls WHERE id=$1`, call.C
 	if current.PeakRate == nil || *current.PeakRate != "0.8" {
 		t.Fatal("a peak rule change with the same effective multiplier must be saved")
 	}
+	exec(`UPDATE beichen_panel_snapshots SET expires_at=clock_timestamp()+interval '20 minutes'
+WHERE credential_id=$1 AND multiplier_version=$2`, key, multiplierVersion(3))
 	websiteStatus = http.StatusServiceUnavailable
 	for range 3 {
 		if err := service.SyncCredential(ctx, provider, key); err == nil {
 			t.Fatal("failed website billing read should be reported")
 		}
 	}
-	var oldPriceUsable bool
-	if err := db.QueryRowContext(ctx, `SELECT upstream_input IS NOT NULL FROM beichen_price_at($1,$2,statement_timestamp())`, key, model).
-		Scan(&oldPriceUsable); err != nil || oldPriceUsable {
-		t.Fatalf("old quote remained usable after the multiplier rule changed: %v", err)
+	// A transient 503 is a refresh diagnostic: it must not invalidate a quote
+	// whose original expires_at is still in the future.
+	var quoteUsable, multiplierFresh bool
+	if err := db.QueryRowContext(ctx, `SELECT upstream_input IS NOT NULL,
+  (SELECT stale_at IS NULL FROM beichen_multiplier_versions WHERE credential_id=$1 ORDER BY effective_at DESC,id DESC LIMIT 1)
+FROM beichen_price_at($1,$2,statement_timestamp())`, key, model).Scan(&quoteUsable, &multiplierFresh); err != nil || !quoteUsable || !multiplierFresh {
+		t.Fatalf("a transient 503 invalidated a still-valid quote: usable=%t fresh=%t (%v)", quoteUsable, multiplierFresh, err)
 	}
 	stale := billing(overview(), "stale", "0.6", 60)
 	if !stale.LastSuccess.Equal(*current.LastSuccess) || !stale.ObservedAt.Equal(*current.ObservedAt) ||
 		stale.LastError == nil || stale.FailureCount != 3 || !stale.Alert {
 		t.Fatalf("stale should retain the last success and alert at three failures: %+v", stale)
 	}
-	multiplierVersion(3)
+	websiteStatus = http.StatusForbidden
+	if err := service.SyncCredential(ctx, provider, key); err == nil {
+		t.Fatal("explicit billing refusal must be reported")
+	}
+	var invalidated bool
+	if err := db.QueryRowContext(ctx, `SELECT expires_at IS NULL FROM beichen_panel_snapshots
+WHERE credential_id=$1 ORDER BY effective_at DESC LIMIT 1`, key).Scan(&invalidated); err != nil || !invalidated {
+		t.Fatalf("explicit refusal must invalidate even an expired snapshot: %t (%v)", invalidated, err)
+	}
+	websiteStatus = http.StatusServiceUnavailable
+	if err := service.SyncCredential(ctx, provider, key); err == nil {
+		t.Fatal("failed read must be reported after refusal")
+	}
 	unpriced, unpricedRoute := dispatch()
 	finalize(unpriced, unpricedRoute)
 	var state string
 	var debit sql.NullString
 	if err := db.QueryRowContext(ctx, `SELECT beichen_state,student_credits::text FROM gateway_calls WHERE id=$1`, unpriced.CallID).
 		Scan(&state, &debit); err != nil || state != "pending_review" || debit.Valid {
-		t.Fatalf("stale price used for a new call: %s %+v (%v)", state, debit, err)
+		t.Fatalf("a transient error restored the invalidated quote: %s %+v (%v)", state, debit, err)
 	}
 	websiteStatus = http.StatusOK
 	if err := service.SyncCredential(ctx, provider, key); err != nil {
@@ -304,7 +321,7 @@ beichen_multiplier_version,beichen_state FROM gateway_calls WHERE id=$1`, call.C
 		Scan(&state); err != nil || state != "pending_review" {
 		t.Fatalf("recovery should not backdate pricing into the stale interval: %s (%v)", state, err)
 	}
-	t.Log("stale preserves 0.6 and last_success, alerts at 3 failures, and leaves new costs pending until billing recovers")
+	t.Log("temporary failure kept the unexpired quote, explicit refusal invalidated it, and recovery settled at the new rate")
 
 	ratesStatus = http.StatusServiceUnavailable
 	beforeOutage := keyBillingReads
