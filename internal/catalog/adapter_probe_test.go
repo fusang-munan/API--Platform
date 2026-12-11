@@ -19,7 +19,7 @@ func TestGeminiProbeRejectsIncompleteCandidates(t *testing.T) {
 		`{"candidates":[]}`, `{"candidates":[null]}`,
 		`{"candidates":[{"content":{"parts":[{"text":"OK"}]}}]}`,
 		`{"candidates":[{"finishReason":"FINISH_REASON_UNSPECIFIED","content":{"parts":[{"text":"OK"}]}}]}`,
-		`{"error":null,"candidates":[{"finishReason":"MAX_TOKENS"}]}`,
+		`{"error":{"message":"upstream failure"},"candidates":[{"finishReason":"MAX_TOKENS"}]}`,
 		`{"candidates":[{"finishReason":"MAX_TOKENS"},{"content":{"parts":[{"text":"OK"}]}}]}`,
 	} {
 		if GeminiProbeResponseOK([]byte(body), BindingRouteProbeGenerateContent) {
@@ -236,5 +236,14 @@ func TestGeminiProbeRejectsEmptyOrIncompleteGeneration(t *testing.T) {
 				t.Fatalf("incomplete response passed the probe: %+v %v", step, err)
 			}
 		})
+	}
+}
+
+func TestGeminiProbeAcceptsNullErrorAndTrailingNullCandidates(t *testing.T) {
+	if !GeminiProbeResponseOK([]byte(`{"error":null,"candidates":[{"finishReason":"MAX_TOKENS"}]}`), BindingRouteProbeGenerateContent) {
+		t.Fatal("generateContent response with error=null and MAX_TOKENS finish should pass")
+	}
+	if !GeminiProbeResponseOK([]byte(`[{"error":null,"candidates":[{"finishReason":"MAX_TOKENS"}]},{"error":null,"candidates":null,"usageMetadata":{"totalTokenCount":2}}]`), BindingRouteProbeStreamGenerateContent) {
+		t.Fatal("streamGenerateContent response with error=null and trailing candidates=null usage frame should pass")
 	}
 }

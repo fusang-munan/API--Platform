@@ -434,7 +434,7 @@ func GeminiProbeResponseOK(body []byte, endpoint BindingRouteProbeEndpoint) bool
 		}
 		state := geminiProbeState{}
 		for _, frame := range frames {
-			if frame == nil || frame["error"] != nil || !state.observe(frame) {
+			if !probeResponseObjectOK(frame) || !state.observe(frame) {
 				return false
 			}
 		}
@@ -449,7 +449,7 @@ func GeminiProbeResponseOK(body []byte, endpoint BindingRouteProbeEndpoint) bool
 		return json.Unmarshal(fields["embedding"], &embedding) == nil && len(embedding.Values) > 0
 	}
 	state := geminiProbeState{}
-	return fields["error"] == nil && state.observe(fields) && state.complete()
+	return state.observe(fields) && state.complete()
 }
 
 type geminiProbeState struct {
@@ -462,11 +462,12 @@ type geminiProbeCandidate struct {
 }
 
 func (state *geminiProbeState) observe(fields map[string]json.RawMessage) bool {
-	if fields["candidates"] == nil {
+	rawCandidates := bytes.TrimSpace(fields["candidates"])
+	if len(rawCandidates) == 0 || bytes.Equal(rawCandidates, []byte("null")) {
 		return true // A stream may end with a usage-only frame.
 	}
 	var candidates []map[string]json.RawMessage
-	if json.Unmarshal(fields["candidates"], &candidates) != nil || candidates == nil {
+	if json.Unmarshal(rawCandidates, &candidates) != nil || candidates == nil {
 		return false
 	}
 	if state.candidates == nil {
