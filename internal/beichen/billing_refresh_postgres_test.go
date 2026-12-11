@@ -200,7 +200,7 @@ VALUES(gen_random_uuid(),$1,$2,$3,$4,'anthropic','active',10,now(),now())`, scho
 	if routes := findModel(view, model).PreferredRoutes; len(routes) != 1 || routes[0].EffectiveMultiplierText != "0.6" {
 		t.Fatalf("model page routes should report 0.6 after one manual sync: %+v", routes)
 	}
-	for name, reason := range map[string]string{"claude-opus-5": "model_outside_key_group", "claude-key-listed": "price_outside_key_group"} {
+	for name, reason := range map[string]string{"claude-opus-5": "model_outside_key_group", "claude-key-listed": ""} {
 		row := findModel(view, name)
 		if len(row.CatalogKeys) != 1 || row.CatalogKeys[0].GroupID == nil || *row.CatalogKeys[0].GroupID != 60 ||
 			row.CatalogKeys[0].GroupDiagnosis != reason || len(row.WebsiteLocations) == 0 ||
@@ -209,9 +209,16 @@ VALUES(gen_random_uuid(),$1,$2,$3,$4,'anthropic','active',10,now(),now())`, scho
 			row.WebsiteLocations[0].PriceConditionsExact["input_price"] == nil {
 			t.Fatalf("expected %s with both group prices/rates for %s: %+v", reason, name, row)
 		}
-		for _, quoted := range view.Models {
-			if quoted.Model == name && quoted.UpstreamRates != nil {
-				t.Fatalf("price from group 15 was reused for group 60: %+v", quoted)
+	}
+	for _, quoted := range view.Models {
+		switch quoted.Model {
+		case "claude-opus-5":
+			if quoted.UpstreamRates != nil {
+				t.Fatalf("model outside the Key directory gained a price: %+v", quoted)
+			}
+		case "claude-key-listed":
+			if !quoted.PriceCovered || quoted.PriceConditionsExact["input_price"] != "0.000005" {
+				t.Fatalf("missing shared base price for the model listed by the Key: %+v", quoted)
 			}
 		}
 	}

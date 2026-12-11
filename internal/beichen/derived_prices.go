@@ -3,7 +3,6 @@ package beichen
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -56,8 +55,8 @@ func (s *Service) fetchBillingCatalogWithScan(ctx context.Context, job syncJob, 
 		if fallback.keyGroup.Rate == nil {
 			fallback.keyGroup.Rate = fallback.group.Rate
 		}
-		fallback.prices = matchWebsitePrices(fallback.entries, directory.prices)
-		directory = fallback
+		fallback.platform, fallback.basePrices = directory.platform, directory.basePrices
+		directory = fallback.withSharedBasePrices(nil)
 	} else if websiteErr != nil {
 		return directory, websiteErr
 	}
@@ -98,6 +97,7 @@ func (s *Service) fetchBillingCatalogWithScan(ctx context.Context, job syncJob, 
 		scan := keyScan()
 		if scan.err == nil {
 			actual := scan.snapshot.Entries
+			spellings := actual
 			if !scan.snapshot.Complete {
 				known, err := s.knownBillingModels(ctx, job, identity.GroupID)
 				if err != nil {
@@ -109,13 +109,13 @@ func (s *Service) fetchBillingCatalogWithScan(ctx context.Context, job syncJob, 
 				}
 				for _, model := range known {
 					if !names[strings.ToLower(model.ID)] {
-						actual = append(actual, model)
+						spellings = append(spellings, model)
 					}
 				}
 			}
-			directory = directory.withBillingKeySpelling(actual)
+			return directory.withBillingKeySpelling(spellings).withSharedBasePrices(actual), nil
 		}
-		return directory, nil
+		return directory.withSharedBasePrices(nil), nil
 	}
 	// Existing evidence can require reconciling legacy model spellings even
 	// after the group is published. Quote terms still come from the website.
@@ -127,7 +127,7 @@ WHERE provider_id=$1 AND group_id=$2 AND source='derived_from_usage' AND observe
 		return directory, errPanelAccountDB
 	}
 	if !hasEvidence {
-		return directory, nil
+		return directory.withSharedBasePrices(nil), nil
 	}
 	actual, err := actualModels()
 	if err != nil {
@@ -207,9 +207,11 @@ SELECT pg_advisory_xact_lock(hashtextextended(
 }
 
 func (directory websiteKeyCatalog) withActualModels(actual []catalog.ProviderEntry) websiteKeyCatalog {
-	directory.websiteModels = crawlModelIDs(directory.entries)
+	directory = directory.withBillingKeySpelling(actual).withSharedBasePrices(actual)
+	if directory.websiteModels == nil {
+		directory.websiteModels = crawlModelIDs(directory.entries)
+	}
 	directory.entries = actual
-	directory.prices = matchWebsitePrices(actual, directory.prices)
 	return directory
 }
 
@@ -229,23 +231,17 @@ func (directory websiteKeyCatalog) withBillingKeySpelling(actual []catalog.Provi
 	directory.websiteModels = crawlModelIDs(directory.entries)
 	directory.entries = slices.Clone(directory.entries)
 	directory.prices = maps.Clone(directory.prices)
+	directory.modelPlatforms = maps.Clone(directory.modelPlatforms)
 	for i, model := range directory.entries {
 		if actualName, ok := renamed[model.ID]; ok {
 			directory.entries[i].ID = actualName
 			directory.prices[actualName] = directory.prices[model.ID]
 			delete(directory.prices, model.ID)
+			directory.modelPlatforms[actualName] = directory.modelPlatforms[model.ID]
+			delete(directory.modelPlatforms, model.ID)
 		}
 	}
 	return directory
-}
-
-func matchWebsitePrices(actual []catalog.ProviderEntry, official map[string]json.RawMessage) map[string]json.RawMessage {
-	pairs, _, _ := compareCrawlModelNames(crawlModelIDs(actual), slices.Sorted(maps.Keys(official)))
-	prices := make(map[string]json.RawMessage, len(pairs))
-	for _, pair := range pairs {
-		prices[pair.KeyModel] = official[pair.ChannelModel]
-	}
-	return prices
 }
 
 func (s *Service) fetchKeyBillingInfo(ctx context.Context, key string, groupID int64) (billingInfo, error) {

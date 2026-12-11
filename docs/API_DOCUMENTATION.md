@@ -592,7 +592,9 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 个人生效倍率与分组默认不同且独立核验通过时，使用 `key_billing`。缺少近期用量、比值不符或账单缺少独立身份字段时记录冲突，禁止以分组默认值覆盖。每把 Key 发布回退报价前会检查同组已有的账单冲突及近期目录中对应分组的冲突。
 
-`website_locations` 带官网原名、渠道、平台、分组、采集时间、缓存状态、`price_scope` 和报价存在标记。`price_scope=platform` 表示平台级共享基础价，可用于同一平台同名型号的跨组回退；`price_scope=group` 表示分组专属价，只能用于该分组本身；缺少该字段的旧数据按分组专属价处理。`price_complete` 表示该官网报价具备所声明计价方式的必要单价，`has_price` 表示至少找到一个数值单价。`catalog_keys` 带实际覆盖的 Key 及上游型号，或者给出需要核查的 Key。`state` 可为 `listed`、`missing`、`pending`、`failed` 或 `ambiguous`。已覆盖条目用 `match` 说明原名、名称归一或教师别名，并保留独立的 Key 型号 ID 供教师操作。弱匹配可以识别唯一的日期版本，保留型号数字和具有实际含义的变体。当前 Key 的报价待确认时，官网价栏显示已读到的完整报价及其所属分组。当前 Key 分组没有自己的完整官网价表时（如分组 16），上游基础价取同一平台公开的 `group_id=0` 同名型号报价，再乘当前 Key 生效倍率（测试样例为 0.60）；其他分组的专属报价不当作基础价。学生实价继续乘学校 1.10 系数。
+`website_locations` 带官网原名、渠道、平台、分组、采集时间、缓存状态、`price_scope` 和报价存在标记。`price_scope=platform` 表示报价发布在平台条目，`price_scope=group` 表示发布在分组条目。缺少该字段的旧数据按分组条目显示。`price_complete` 表示该官网报价具备所声明计价方式的必要单价，`has_price` 表示至少找到一个数值单价。`catalog_keys` 带实际覆盖的 Key 及上游型号，或者给出需要核查的 Key。`state` 可为 `listed`、`missing`、`pending`、`failed` 或 `ambiguous`。已覆盖条目用 `match` 说明原名、名称归一或教师别名，并保留独立的 Key 型号 ID 供教师操作。弱匹配可以识别唯一的日期版本，保留型号数字和具有实际含义的变体。当前 Key 的报价待确认时，官网价栏显示已读到的完整报价及其所属分组。
+
+当前分组缺少该型号的官网基础价时，采价先查同一平台的活跃分组和平台级条目，同平台无匹配价时再查其他平台。范围限本轮官网目录，已停用和缓存保留的报价不参与。忽略大小写的精确型号名优先，归一化拼写只在双向唯一匹配时采用。匹配到的有效 Token 价必须一致。比较使用实际计费字段，保留 Token 单价缺失与显式零价的差别。报价冲突记录在 `datasets` 的 `prices` 条目，当前分组有损坏价时保持缺价。共享基础价继续乘当前 Key 已核实的生效倍率，学生实价再乘学校系数。
 
 `catalog_differences` 按启用 Key 返回已知分组、核对时间、`website_only` 和 `key_only`。官网分组与当前 Key 目录均可对比时标为 `compared`。比较使用保留的官网数据时标为 `stale`。缺少一方证据时标为 `unverified`。`website_only_models` 汇总当前 Key 均未匹配的官网型号及候选渠道，`website_only_status` 表示该汇总的核对状态。
 
@@ -630,7 +632,7 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 官网 Key 清单显式返回 `group_id: 0` 或 `group_id: null`，且没有可用的嵌套分组 ID 时，可以判定无组并返回 `not_found`。网络失败、清单不可用或分组字段缺失不能据此判定无组。系统可保留上次确认绑定，同时本轮归属显示 `pending`。
 
-本轮已在当前分组的有效价表中查找该模型，而价表缺少同名条目时，概览的 `models[].price_status` 返回 `not_listed`。当前分组整组缺少官方价表时，有公开官网同名基础价的型号按该基础价计价并标 `confirmed`；只有历史流水的型号标 `derived`，仅作审计。分组待核、价表缺失或过期、已列出的同名条目缺少有效价格，通常返回 `pending_confirmation`。
+本轮已核对该模型而没有可用报价时，概览的 `models[].price_status` 可返回 `not_listed`。官网目录未列出当前分组时，经 Key 账单和实际型号清单核实后，同样可用本轮官网的一致基础价。只有历史流水的型号标 `derived`，仅作审计。分组待核、价表缺失或过期、已列出的同名条目缺少有效价格，通常返回 `pending_confirmation`。
 
 概览的 `archived_usage` 以北京时间按日、模型和凭据汇总持续采集的原始流水。`rows`、`unmatched_rows`、`unpriced_rows` 分别表示已采集笔数、未能归属学校扣款的笔数和无法确认余额实扣的笔数。`observed_cost` 汇总已知原始实扣，`matched_cost`、`matched_base_credits`、`matched_charged_credits` 与 `margin_credits` 只比较同一批可匹配且金额齐全的调用。官网更正金额后会更新差额，保留原学生扣分。
 

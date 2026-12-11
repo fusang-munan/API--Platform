@@ -605,7 +605,9 @@ Key 卡片显示旧个人倍率、错误 Key 编号或旧直接表值时，检�
 
 若北辰有价而教师页显示缺价，运行 `go run ./cmd/beichen-crawl --fixture ./internal/beichen/testdata/website-price-details.json`。以 `sources[].price_complete` 确认官网报价，在 `base_token_prices_per_million` 查每百万 Token 的原价。`cache_write_price` 是 5 分钟缓存写入价，`cache_write_1h_price` 是 1 小时缓存写入价，`cache_read_price` 是缓存读取价。Claude 的 1 小时价为 `null`，对应未列单价。官网分组与 Key 分组不同时，到当前模型的「型号详情」核对两个分组号。运行 `go test ./internal/beichen -run TestBeichenWebsitePriceDetails -count=1 -v` 与 `npm test -- BeichenSchoolModels` 验收原价、同组匹配和教师页展示。
 
-Group 16 的渠道目录缺少正式价时，查看模型页是否标记「反推价，待核对」及观察时间。若报价缺失，先核对 `0058` 是否已应用、Key 是否仍属于 group 16，以及实际型号清单和当前倍率是否核实成功。用隔离的 PostgreSQL 运行 `go test ./internal/beichen -run '^TestBeichenDerivedPricesPostgres$' -count=1 -v`，回归两款 Claude 的自动结算、缓存缺价待核账、手动修正，以及官网固定价和分档价生效后的版本切换。
+当前分组型号显示缺价时，先核实 Key 的分组和实际型号清单，再查看同一轮官网目录的活跃条目。采价先用同平台的一致基础价，再尝试其他平台。若 `prices.last_error` 包含「北辰同轮官网基础价冲突」，对照所列型号的输入、输出、缓存、分档和推理强度倍率。缓存写入单价缺失与显式 0 会产生不同的结算结果。「反推价，待核对」来源于历史流水，仅供审计。
+
+使用隔离 PostgreSQL 运行 `go test ./internal/beichen -run 'Test(BeichenGM1SharedBasePriceSettlementPostgres|BeichenDerivedPricesPostgres|WebsiteGroupMissingModelPrices|WebsiteSampleCacheWriteTermsConflict)$' -count=1 -v`，核对本组有价优先、同平台与跨平台回退、冲突或损坏价阻断、GM1 以 0.08 倍结算，以及官网未列出当前分组时的回退。
 
 若 Key 清单有 group 5 而渠道目录未列出该组，核对计费或型号清单的错误码。明确返回 `GROUP_NOT_ALLOWED` 时，模型行和 Key 卡片应显示「账号无 group 5 权限」，并保留分组名和倍率。Key 清单匹配成功但未绑定分组时显示「Key 分组不存在」，缺少归属证据时显示「分组待同步」。计费倍率已核实、官方价表缺失且没有适用流水证据的模型显示「官方价表缺失」。
 

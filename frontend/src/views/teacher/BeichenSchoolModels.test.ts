@@ -3224,6 +3224,31 @@ describe('北辰模型管理', () => {
     expect(rowDiagnosis54.get('.current-group-prices time').text()).toContain('2026/11/21 19:30')
   })
 
+  it('展示当前 Key 已核实的跨组固定基础价', async () => {
+    const model = 'deepseek-v4-pro'
+    const credential = 'key-' + model
+    const observed = '2026-11-21T13:09:00Z'
+    const data = overview([{ model, active: true, catalog: {
+      bound_routes: [boundRoute(model, credential, 6, { price_state: 'confirmed', group_checked_at: observed })],
+      website_locations: [
+        { name: model, platform: 'openai', observed_at: observed, groups: [{ id: 6 }], has_price: false },
+        { ...pricedLocation(34, 'GM3', '0.35', '0.000009', '0.000027', 'GM3', true, 'group'), name: model, platform: 'openai' },
+      ],
+    } }])
+    data.models![0] = { ...data.models![0], price_covered: true, quote_effective_multiplier: '0.08',
+      price_observed_at: observed, price_conditions_exact: { input_price: '0.000009', output_price: '0.000027' },
+      school_rates: { input: 72000000, output: 216000000 }, school_rates_include_effective_multiplier: true }
+    api.beichenOverview.mockResolvedValue(data)
+    api.beichenWebsiteKeys.mockResolvedValue(websiteKeys({ credential_id: credential, group_id: 6, group_name: 'GM1', rate: '0.1' }))
+    const wrapper = await view()
+    await flushPromises()
+    const diagnosis = await readModelDiagnosis(wrapper, wrapper.get('[data-model="deepseek-v4-pro"]'))
+    expect(diagnosis.find('[data-testid="price-base-missing"]').exists()).toBe(false)
+    expect(diagnosis.get('.current-group-prices .group-prices-head strong').text()).toBe('当前 Key 分组 6 · 生效 0.08×')
+    expect(currentGroupAmounts(diagnosis, 'input')).toEqual(['9', '79.2'])
+    expect(currentGroupAmounts(diagnosis, 'output')).toEqual(['27', '237.6'])
+  })
+
   it('按 200 个分批显示进度，展示逐项原因，重试只发送失败项', async () => {
     const entries = Array.from({ length: 201 }, (_, index) => ({ model: 'batch/' + index }))
     const first = deferred<BeichenBatchEnableResult>()

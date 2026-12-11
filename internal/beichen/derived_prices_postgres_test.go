@@ -162,7 +162,7 @@ WHERE c.id=$1`, call.CallID).Scan(&source, &version, &base, &debit, &why); err !
 		t.Fatal(err)
 	}
 	call, route = dispatch(sonnet)
-	settle(call, route, "", "", "", "", "missing_upstream_price")
+	settle(call, route, "gateway_usage_price", "panel", "0.702", "0.7722", "")
 	call, route = dispatch(opus)
 	settle(call, route, "gateway_usage_price", "", "0.36", "0.396", "")
 
