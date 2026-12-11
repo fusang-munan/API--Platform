@@ -359,7 +359,11 @@ function currentGroupPrices(locations: BeichenWebsiteLocation[], credentialId: s
     verifiedLegacyTerms && priceConditionsCoverBase(terms, record?.price_conditions)
   const trustedRates = currentRoutePrice || legacyRecordPrice
   const actualRates = trustedRates && tokenBilling && (!isDerived || record?.mode === 'manual') ? baseSchoolRates(record) : null
-  const conditionPrice = evidence?.price_state === 'conditional' && currentRoutePrice && !actualRates ? conditional : undefined
+  // A verified fixed snapshot can include a shared base absent from this group's directory.
+  const snapshotBase = current?.base_missing && currentRoutePrice && recordIdentityVerified && canUseRecord &&
+    record?.mode === 'follow' && record.price_status === 'confirmed' && record.price_conditions_exact && fromSnapshot != null
+    ? schoolConditionalPrice(record.price_conditions_exact, fromSnapshot, schoolMultiplier, priceObservedAt) : undefined
+  const conditionPrice = evidence?.price_state === 'conditional' && currentRoutePrice && !actualRates ? conditional : snapshotBase
   const baseBand = conditionPrice ? schoolTokenPriceAt(conditionPrice, 0n) : null
   const baseRows = new Map(baseBand?.rows.map(field => [field.key, field]))
   const groupStudentMultiplier = studentPriceAmount(groupMultiplier == null ? null : String(groupMultiplier), schoolMultiplier)

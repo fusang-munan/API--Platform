@@ -6,6 +6,34 @@ import (
 	"testing"
 )
 
+func TestBeichenTokenQuoteEquality(t *testing.T) {
+	const original = `{"billing_mode":"token","reasoning_effort_multipliers":{"low":1,"high":1.5},
+	"intervals":[{"min_tokens":0,"max_tokens":100,"input_price":3e-7,"output_price":0.000001},
+	{"min_tokens":100,"input_price":0.000002,"output_price":0.000004,"cache_write_1h_price":null}]}`
+	const reordered = `{"reasoning_effort_multipliers":{"high":1.50,"low":1e0},"intervals":[
+	{"input_price":2e-6,"output_price":4e-6,"min_tokens":100,"per_request_price":0},
+	{"min_tokens":0,"max_tokens":100,"input_price":0.0000003,"output_price":1e-6,"tier_label":"Short"}]}`
+	for _, test := range []struct {
+		name, raw string
+		want      bool
+	}{
+		{name: "same ranges and prices", raw: reordered, want: true},
+		{name: "different effort rate", raw: strings.Replace(reordered, "1.50", "1.55", 1)},
+		{name: "different range", raw: strings.Replace(reordered, `"max_tokens":100`, `"max_tokens":99`, 1)},
+		{name: "explicit free timed write", raw: strings.Replace(reordered, `"per_request_price":0`, `"cache_write_1h_price":0`, 1)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			a, b := json.RawMessage(original), json.RawMessage(test.raw)
+			if !BeichenTokenQuoteUsable(a) || !BeichenTokenQuoteUsable(b) {
+				t.Fatal("the comparison requires two usable quotes")
+			}
+			if got := BeichenTokenQuotesEquivalent(a, b); got != test.want {
+				t.Fatalf("equivalent=%t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
 func TestBeichenMultiplierTierBoundaries(t *testing.T) {
 	const raw = `{"billing_mode":"token","input_price":0.000002,"output_price":0.00001,
 	"cache_read_price":0.0000002,"cache_write_price":0.0000025,"cache_write_1h_price":0.000004,

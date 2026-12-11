@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"math/big"
 	"slices"
@@ -13,7 +14,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/catalog"
-	"github.com/starprince1234/Nebula-api/internal/usage"
 )
 
 type websiteKeyCatalog struct {
@@ -23,6 +23,10 @@ type websiteKeyCatalog struct {
 	keyID              int64
 	entries            []catalog.ProviderEntry
 	prices             map[string]json.RawMessage
+	platform           string
+	modelPlatforms     map[string]string
+	basePrices         websiteBasePrices
+	priceConflicts     []string
 	at                 time.Time
 	keyBilling         *billingInfo // Key-only catalog when the group has no website listing.
 	keyBillingSampleAt time.Time    // Sample used for a verified account-rate fallback.
@@ -134,7 +138,10 @@ func (s *Service) fetchWebsiteKeyCatalog(ctx context.Context, token string, key 
 	directory, err := selectWebsiteKeyCatalog(crawl.platforms, group.ID)
 	if err != nil {
 		if errors.Is(err, errPanelGroupNotFound) && key.Group != nil {
-			observed.prices = websiteBasePrices(crawl.platforms, key.Group.Platform)
+			observed.platform = strings.ToLower(key.Group.Platform)
+			if observed.platform != "" {
+				observed.basePrices = collectWebsiteBasePrices(crawl.platforms)
+			}
 		}
 		return observed, err
 	}
@@ -148,34 +155,8 @@ func (s *Service) fetchWebsiteKeyCatalog(ctx context.Context, token string, key 
 		group.Rate = directory.group.Rate
 	}
 	directory.keyGroup, directory.keyGroupAt, directory.keyID = &group, groupAt, key.ID
+	directory.basePrices = collectWebsiteBasePrices(crawl.platforms)
 	return directory, nil
-}
-
-// Only shared quotes from the Key group's confirmed platform are eligible.
-func websiteBasePrices(platforms []directoryPlatform, platform string) map[string]json.RawMessage {
-	if platform == "" || platform == "composite" {
-		return nil
-	}
-	prices := make(map[string]json.RawMessage)
-	for _, section := range platforms {
-		if section.Platform != platform || (section.ChannelStatus != "" && section.ChannelStatus != "active") {
-			continue
-		}
-		for _, model := range section.Models {
-			if model.GroupID != 0 || (model.Platform != "" && model.Platform != section.Platform) {
-				continue
-			}
-			var price json.RawMessage
-			if usage.BeichenTokenQuoteUsable(model.Pricing) {
-				price = model.Pricing
-			}
-			if previous, found := prices[model.Name]; found && !bytes.Equal(previous, price) {
-				price = nil
-			}
-			prices[model.Name] = price
-		}
-	}
-	return prices
 }
 
 func (key listedKey) websiteGroup() WebsiteGroup {
@@ -203,7 +184,7 @@ func selectWebsiteGroupCatalog(platforms []directoryPlatform, groupID int64, che
 	if !validWebsiteGroupID(groupID) {
 		return websiteKeyCatalog{}, errPanelGroupUnverified
 	}
-	directory := websiteKeyCatalog{prices: map[string]json.RawMessage{}}
+	directory := websiteKeyCatalog{prices: map[string]json.RawMessage{}, modelPlatforms: map[string]string{}}
 	entries := map[string]catalog.ProviderEntry{}
 	var channelID int64
 	var channel string
@@ -226,6 +207,11 @@ func selectWebsiteGroupCatalog(platforms []directoryPlatform, groupID int64, che
 				return websiteKeyCatalog{}, errPanelGroupUnverified
 			}
 			channelID, channel = section.ChannelID, section.Channel
+			if directory.group.ID == 0 {
+				directory.platform = platform
+			} else {
+				directory.platform = "composite"
+			}
 			// Group observation timing is not a billing rule.
 			group.ObservedAt = nil
 			directory.group = group
@@ -256,6 +242,7 @@ func selectWebsiteGroupCatalog(platforms []directoryPlatform, groupID int64, che
 				}
 				raw["supported_protocols"] = protocols
 				entries[name] = catalog.ProviderEntry{ID: model.Name, SupportedProtocols: protocols, Raw: raw}
+				directory.modelPlatforms[model.Name] = platform
 				directory.prices[model.Name] = model.Pricing
 				if model.priceBlocker == crawlPriceInvalid {
 					// Explicitly covered, but unusable. This also blocks a derived price.
@@ -346,6 +333,14 @@ func (directory websiteKeyCatalog) billing() (billingInfo, panelQuote, error) {
 	}
 	if len(quote.terms) == 0 {
 		quote.err = errPanelEmpty
+	}
+	if len(directory.priceConflicts) != 0 {
+		conflict := fmt.Errorf("北辰同轮官网基础价冲突：%s", strings.Join(directory.priceConflicts, "、"))
+		if quote.err == nil {
+			quote.verificationError = conflict
+		} else {
+			quote.err = fmt.Errorf("%w。%w", quote.err, conflict)
+		}
 	}
 	if directory.keyBilling == nil && group.AccountRate == nil {
 		return info, quote, errWebsiteAccountRateUnverified

@@ -14,6 +14,8 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/google/uuid"
+	"github.com/starprince1234/Nebula-api/internal/catalog"
+	"github.com/starprince1234/Nebula-api/internal/usage"
 )
 
 func TestWebsiteKeyBillingAccountRates(t *testing.T) {
@@ -429,15 +431,15 @@ func TestWebsiteKeyBillingSharedBasePrices(t *testing.T) {
 	// endpoint omits this group.
 	accountRates = `{"code":0,"data":{"2":0.15}}`
 	quote = readQuote()
-	if quote.err != nil || len(quote.rows) != 1 || quote.rows[0].Model != opus || *quote.rows[0].Input != 4_000_000 ||
-		!slices.Equal(quote.notListed, []string{sonnet}) {
-		t.Fatalf("only the shared flat price is eligible for a fixed row: %+v, missing %v", quote.rows, quote.notListed)
+	if quote.err != nil || len(quote.rows) != 2 || !hasPanelPrice(quote.terms[opus]) || !hasPanelPrice(quote.terms[sonnet]) {
+		t.Fatalf("both platform and group quotes should be eligible: %+v, missing %v", quote.rows, quote.notListed)
 	}
 	website = websiteGroupFixture(2, "0.15", `
 		{"name":"claude-opus-5-5","pricing":{"input_price":0.000004,"output_price":0.00002}},
 		{"name":"claude-opus-5-5","pricing":{"input_price":0.000005,"output_price":0.00002}}`)
 	quote = readQuote()
-	if !errors.Is(quote.err, errPanelEmpty) || len(quote.terms) != 0 || len(quote.rows) != 0 {
+	if !errors.Is(quote.err, errPanelEmpty) || !strings.Contains(quote.err.Error(), opus) ||
+		len(quote.terms) != 0 || len(quote.rows) != 0 {
 		t.Fatalf("conflicting shared quotes must leave the models unpriced: %d terms, missing %v, error %v",
 			len(quote.terms), quote.notListed, quote.err)
 	}
@@ -447,5 +449,142 @@ func TestWebsiteKeyBillingSharedBasePrices(t *testing.T) {
 	if !errors.Is(quote.err, errPanelEmpty) || len(quote.terms) != 0 || !slices.Equal(quote.notListed, []string{opus, sonnet}) {
 		t.Fatalf("an unknown Key platform must leave both models unpriced: terms=%d missing=%v error=%v",
 			len(quote.terms), quote.notListed, quote.err)
+	}
+}
+
+func sharedPriceGroup(id int, platform, status, rate, models string) string {
+	return fmt.Sprintf(`{"id":%d,"platform":%q,"status":%q,"subscription_type":"standard",
+		"rate_multiplier":%s,"peak_rate_enabled":false,"supported_models":[%s]}`, id, platform, status, rate, models)
+}
+
+func sharedPriceChannel(id int, name, platform, status string, groups ...string) string {
+	return fmt.Sprintf(`{"id":%d,"name":%q,"status":%q,"platforms":[{"platform":%q,"groups":[%s]}]}`,
+		id, name, status, platform, strings.Join(groups, ","))
+}
+
+func TestWebsiteGroupMissingModelPrices(t *testing.T) {
+	const target = "claude-sonnet-5.5"
+	const keyName = "claude-sonnet-5-5"
+	const scientific = `{"billing_mode":"token","input_price":0.000009,"output_price":0.000027,"cache_read_price":3e-7,"image_input_price":null}`
+	const decimal = `{"image_input_price":0,"cache_read_price":0.0000003,"output_price":27e-6,"input_price":9e-6}`
+	const different = `{"input_price":0.000012,"output_price":0.000027,"cache_read_price":0.0000003}`
+	model := func(name, price string) string { return fmt.Sprintf(`{"name":%q,"pricing":%s}`, name, price) }
+	openai := func(status, models string) string {
+		return sharedPriceChannel(14, "Other OpenAI", "openai", "active", sharedPriceGroup(14, "openai", status, "0.3", models))
+	}
+	anthropic := func(models string) string {
+		return sharedPriceChannel(15, "Other Anthropic", "anthropic", "active", sharedPriceGroup(15, "anthropic", "active", "0.2", models))
+	}
+	for _, test := range []struct {
+		name, targetModels string
+		donorModels, extra string
+		actual             []string
+		want               string
+		conflict           bool
+	}{
+		{name: "same group price takes precedence", targetModels: model(target, different), donorModels: model(target, scientific), want: different},
+		{name: "same platform wins before cross platform", donorModels: model(target, scientific), extra: anthropic(model(target, different)), want: scientific},
+		{name: "cross platform", extra: anthropic(model(target, scientific)), want: scientific},
+		{name: "equivalent prices in different groups", donorModels: model(strings.ToUpper(target), scientific),
+			extra: openai("active", model(target, decimal)), want: scientific},
+		{name: "same platform conflict cannot fall through", donorModels: model(target, scientific),
+			extra: openai("active", model(target, different)) + "," + anthropic(model(target, scientific)), conflict: true},
+		{name: "cross platform conflict", extra: anthropic(model(target, scientific)) + "," +
+			sharedPriceChannel(12, "Other Gemini", "gemini", "active", sharedPriceGroup(12, "gemini", "active", "0.2", model(target, different))), conflict: true},
+		{name: "invalid target price stops fallback", targetModels: model(target, `"invalid"`), donorModels: model(target, scientific)},
+		{name: "all missing", donorModels: model(target, "null")},
+		{name: "inactive source group", extra: openai("inactive", model(target, scientific))},
+		{name: "inactive source channel", extra: sharedPriceChannel(14, "Inactive", "openai", "inactive",
+			sharedPriceGroup(14, "openai", "active", "0.5", model(target, scientific)))},
+		{name: "actual spelling picks its exact source", donorModels: model(target, different) + "," + model(keyName, scientific),
+			actual: []string{keyName}, want: scientific},
+		{name: "exact name ignores case", donorModels: model(strings.ToUpper(target), scientific) + "," + model(keyName, different), want: scientific},
+		{name: "unique normalized spelling", donorModels: model(keyName, scientific), want: scientific},
+		{name: "actual only model uses unique normalized spelling", targetModels: model("unrelated", "null"),
+			donorModels: model(target, scientific), actual: []string{keyName}, want: scientific},
+		{name: "ambiguous source spellings", donorModels: model(keyName, scientific) + "," + model("claude_sonnet_5_5", scientific)},
+		{name: "ambiguous Key-only spellings", targetModels: model("unrelated", "null"),
+			donorModels: model(target, scientific), actual: []string{keyName, "claude_sonnet_5_5"}},
+		{name: "invalid target stays blocked under Key spelling", targetModels: model(target, `"invalid"`),
+			donorModels: model(keyName, scientific), actual: []string{keyName}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if test.targetModels == "" {
+				test.targetModels = model(target, "null")
+			}
+			groups := []string{sharedPriceGroup(6, "openai", "active", "0.10", test.targetModels)}
+			if test.donorModels != "" {
+				groups = append(groups, sharedPriceGroup(34, "openai", "active", "0.80", test.donorModels))
+			}
+			channels := sharedPriceChannel(1, "GM1-DS/Minimax", "openai", "active", groups...)
+			if test.extra != "" {
+				channels += "," + test.extra
+			}
+			service := New(nil, nil)
+			service.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+				var body string
+				switch req.URL.Path {
+				case "/api/v1/channels/available":
+					body = `{"code":0,"data":[` + channels + `]}`
+				case "/api/v1/groups/rates":
+					body = `{"code":0,"data":{"6":0.08,"34":0.80,"14":0.3}}`
+				default:
+					return nil, errors.New("unexpected fixture endpoint")
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			actual := test.actual
+			if actual == nil {
+				actual = []string{target}
+			}
+			scan := &keyCatalogScan{snapshot: catalog.BeichenModelSnapshot{Complete: true}}
+			for _, name := range actual {
+				scan.snapshot.Entries = append(scan.snapshot.Entries, catalog.ProviderEntry{ID: name})
+			}
+			directory, err := service.fetchBillingCatalogWithScan(context.Background(), syncJob{kind: "billing"},
+				"fixture-web-session", "sk-fixture-gm1", listedKey{ID: 1, GroupID: 6}, func() *keyCatalogScan { return scan })
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, quote, err := directory.billing()
+			if err != nil || info.Multiplier != "0.08" || info.GroupRate != "0.10" || quote.groupID != 6 {
+				t.Fatalf("expected GM1 billing rules, got %+v, %v", info, err)
+			}
+			if test.want == "" {
+				if !errors.Is(quote.err, errPanelEmpty) || len(quote.terms) != 0 ||
+					strings.Contains(quote.err.Error(), "北辰同轮官网基础价冲突") != test.conflict {
+					t.Fatalf("unexpected quote error %v, terms %v", quote.err, quote.terms)
+				}
+				return
+			}
+			if quote.err != nil || len(quote.terms) != 1 || !usage.BeichenTokenQuotesEquivalent(quote.terms[actual[0]], json.RawMessage(test.want)) {
+				t.Fatalf("unexpected quote for %s: %s, %v", actual[0], quote.terms[actual[0]], quote.err)
+			}
+		})
+	}
+}
+
+func TestWebsiteBasePricesExcludeRetainedSources(t *testing.T) {
+	const model = "deepseek-v4-pro"
+	raw := json.RawMessage(`{"input_price":0.000009,"output_price":0.000027}`)
+	prices := collectWebsiteBasePrices([]directoryPlatform{
+		{Platform: "openai", Retained: true, Models: []directoryModel{{Name: model, Pricing: raw}}},
+		{Platform: "openai", Groups: []directoryGroup{{WebsiteGroup: WebsiteGroup{ID: 34}, Retained: true}},
+			Models: []directoryModel{{Name: model, GroupID: 34, Pricing: raw}}},
+	})
+	if len(prices.all) != 0 {
+		t.Fatalf("retained offers became base prices: %v", prices.all)
+	}
+}
+
+func TestWebsiteSampleCacheWriteTermsConflict(t *testing.T) {
+	crawl, err := decodeWebsiteDirectory(readWebsitePricingFixture(t), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The real sample has null cache write rates in group 6 and explicit
+	// zeroes in group 15. Positive cache writes can settle only on the latter.
+	if price := collectWebsiteBasePrices(crawl.platforms).byPlatform["openai"]["deepseek-v4-pro"]; !price.conflict {
+		t.Fatal("real sample has different cache-write terms for deepseek-v4-pro")
 	}
 }
