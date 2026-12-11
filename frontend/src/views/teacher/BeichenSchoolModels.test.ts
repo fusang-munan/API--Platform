@@ -465,7 +465,8 @@ describe('北辰模型管理', () => {
 
   it('两组互斥，按校内 ID 合并，稳定性与学生价取同一条发布线路', async () => {
     const healthyNoPrice = studentRoute('healthy-no-price', { quote: undefined, stable: false, reason_codes: ['price_missing'] })
-    const pricedDegraded = studentRoute('priced-degraded', { probe_state: 'failed', stable: false, reason_codes: ['probe_degraded'] })
+    const pricedDegraded = studentRoute('priced-degraded', { probe_grace: true, stable: false, reason_codes: ['probe_degraded'] })
+    pricedDegraded.quote = { ...pricedDegraded.quote!, probe_grace: true }
     const localManual = studentRoute('manual-key')
     localManual.quote = { ...localManual.quote!, source: 'manual',
       bands: [{ ...localManual.quote!.bands[0], rates: { ...localManual.quote!.bands[0].rates, input: '0', output: '0' } }] }
@@ -497,9 +498,9 @@ describe('北辰模型管理', () => {
     const wrapper = mountModelPage()
     await flushPromises()
 
-    expect(group(wrapper, 'available').text()).toMatch(/^可使用\s*2$/)
-    expect(group(wrapper, 'unavailable').text()).toMatch(/^暂不可使用\s*7$/)
-    expect(wrapper.findAll('[data-model]')).toHaveLength(2)
+    expect(group(wrapper, 'available').text()).toMatch(/^可使用\s*3$/)
+    expect(group(wrapper, 'unavailable').text()).toMatch(/^暂不可使用\s*6$/)
+    expect(wrapper.findAll('[data-model]')).toHaveLength(3)
     expect(wrapper.find('.model-summary').exists()).toBe(false)
     expect(wrapper.findAll('[data-model-group]')).toHaveLength(2)
     const manual = wrapper.get('[data-catalog-key="school-zero"] [data-testid="student-reference"]')
@@ -508,21 +509,23 @@ describe('北辰模型管理', () => {
     const anthropic = wrapper.get('[data-model="lab/anthropic"] [data-testid="student-reference"]')
     expect(anthropic.text()).toContain('Anthropic Messages')
     expect(anthropic.text()).not.toContain('OpenAI Responses')
+    const grace = wrapper.get('[data-model="lab/crossed"]')
+    expect(grace.get('[data-testid="model-group-probe-grace"]').text()).toBe('宽限中 · 探活短时异常')
+    expect(grace.get('[data-testid="student-reference"]').text()).toContain('OpenAI Responses')
     await wrapper.setProps({ query: 'manual-alias' })
     expect(wrapper.findAll('[data-model]')).toHaveLength(1)
     expect(wrapper.get('.search-count').text()).toContain('1 个型号')
     await wrapper.setProps({ query: '' })
 
     await group(wrapper, 'unavailable').trigger('click')
-    expect(wrapper.findAll('[data-model]')).toHaveLength(7)
+    expect(wrapper.findAll('[data-model]')).toHaveLength(6)
     const reason = (name: string) => wrapper.get('[data-model="lab/' + name + '"] [data-testid="model-group-reason"]').text()
-    expect(reason('crossed')).toContain('短时降级')
-    expect(wrapper.get('[data-model="lab/crossed"]').find('[data-testid="student-reference"]').exists()).toBe(false)
+    expect(wrapper.find('[data-model="lab/crossed"]').exists()).toBe(false)
     expect(reason('higher')).toContain('仅特定档位有价')
     expect(wrapper.get('[data-model="lab/higher"] [data-testid="student-reference"]').text()).toMatch(/500[\s,]?000/)
     expect(reason('stale')).toContain('探活时间待核对')
     expect(reason('blocked')).toContain('Key 分组受限')
-    expect(reason('maintenance')).toBe('探活结果待确认')
+    expect(reason('maintenance')).toBe('线路探活失败')
     expect(reason('unpublished')).toBe('未发布')
     expect(reason('legacy-ready')).toBe('线路状态待核实')
     await group(wrapper, 'available').trigger('click')

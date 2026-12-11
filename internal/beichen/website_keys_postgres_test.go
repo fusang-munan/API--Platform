@@ -25,7 +25,12 @@ func TestBeichenWebsiteKeysPostgres(t *testing.T) {
 	manager := switchTestManager(t)
 	service := New(db, manager)
 	teacherView := New(db, manager)
-	now := time.Now().UTC().Truncate(time.Microsecond)
+	// Keep the simulated website observation on the same clock as the
+	// credential revisions written by the PostgreSQL fixture.
+	var now time.Time
+	if err := db.QueryRowContext(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
+		t.Fatal(err)
+	}
 	service.now = func() time.Time { return now }
 	const bearer = "fixture-web-inventory-session"
 	service.ConfigurePanelFallback(bearer)

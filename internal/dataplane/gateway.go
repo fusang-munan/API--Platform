@@ -552,17 +552,23 @@ func (g *Gateway) routesForModel(
 		return nil, err
 	}
 	routes := make([]route, 0, len(bindings))
+	var graceRoutes []route
 	for _, binding := range bindings {
 		qualified := evidence[binding.ID]
 		if credential := qualified.DispatchCredential(); credential != "" && qualified.MatchesBinding(binding) {
-			routes = append(routes, route{Binding: binding, Provider: binding.Edges.Provider, Credential: credential,
+			candidate := route{Binding: binding, Provider: binding.Edges.Provider, Credential: credential,
 				CredentialID: qualified.CredentialID, PriceModel: qualified.PriceModel,
 				CredentialRevision: qualified.CredentialRevision, GroupID: qualified.GroupID,
 				PriceSnapshotAt: qualified.PriceSnapshotAt, PriceUpstreamVersion: qualified.PriceUpstreamVersion,
-				PriceMultiplierVersion: qualified.PriceMultiplierVersion, PriceSchoolVersion: qualified.PriceSchoolVersion})
+				PriceMultiplierVersion: qualified.PriceMultiplierVersion, PriceSchoolVersion: qualified.PriceSchoolVersion}
+			if qualified.ProbeGrace {
+				graceRoutes = append(graceRoutes, candidate)
+			} else {
+				routes = append(routes, candidate)
+			}
 		}
 	}
-	return routes, nil
+	return append(routes, graceRoutes...), nil
 }
 
 func (g *Gateway) resourceRoutes(ctx context.Context, key *ent.APIKey, resourceID string, adapter modelbinding.Adapter) ([]route, usage.GatewayModelAccess, error) {

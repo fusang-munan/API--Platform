@@ -503,20 +503,29 @@ export function studentQuoteBaseBand(quote: BeichenStudentQuote) {
     band.rates.input != null && band.rates.output != null)
 }
 
+export function teacherRouteHasUsableQuote(route: BeichenStudentRouteDiagnostic, quote = route.quote) {
+  const reasons = route.reason_codes
+  return Boolean(route.dispatch_eligible && route.probe_state === 'passed' && route.route_ref &&
+    quote?.route_ref === route.route_ref && quote.protocol === route.protocol &&
+    quote.price_status === 'quoted' && studentQuoteBaseBand(quote) &&
+    (route.stable && reasons?.length === 0 ||
+      route.probe_grace && reasons?.length === 1 && reasons[0] === 'probe_degraded'))
+}
+
 export function teacherStudentQuotes(entry: TeacherCatalogModel, routes: BeichenStudentRouteDiagnostic[]) {
   const protocolOrder = new Map(entry.student_offers?.quotes?.map((quote, index) => [quote.protocol, index]))
   const quotes = routes.flatMap(route => {
     const quote = route.quote
     if (!route.dispatch_eligible || route.probe_state !== 'passed' || !route.route_ref ||
       !quote || quote.route_ref !== route.route_ref || quote.protocol !== route.protocol) return []
-    if (route.stable && route.reason_codes?.length === 0 && quote.price_status === 'quoted' && studentQuoteBaseBand(quote)) {
+    if (teacherRouteHasUsableQuote(route, quote)) {
       return [{ route, quote }]
     }
     if (quote.price_status === 'limited' && quote.bands?.length &&
       route.reason_codes?.length === 1 && route.reason_codes[0] === 'limited_price') return [{ route, quote }]
     return []
-  }).sort((left, right) => Number(left.route.probe_grace) - Number(right.route.probe_grace) ||
-    Number(right.route.stable) - Number(left.route.stable) ||
+  }).sort((left, right) => Number(right.quote.price_status === 'quoted') - Number(left.quote.price_status === 'quoted') ||
+    Number(Boolean(left.route.probe_grace)) - Number(Boolean(right.route.probe_grace)) ||
     (protocolOrder.get(left.route.protocol) ?? protocolOrder.size) - (protocolOrder.get(right.route.protocol) ?? protocolOrder.size) ||
     left.route.priority - right.route.priority || left.route.binding_id.localeCompare(right.route.binding_id))
   const firstByProtocol = new Map<BeichenStudentQuote['protocol'], typeof quotes[number]>()

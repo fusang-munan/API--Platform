@@ -132,6 +132,7 @@ SELECT (SELECT count(*) FROM model_bindings), (SELECT count(*) FROM provider_mod
 		return v
 	}
 	want := counts{bindings: 2, catalogRows: 1, probes: 2, multiplierVersions: 1, days: 2, actual: 6}
+	s.probeClient.Transport = s.client.Transport
 	for attempt := range 2 {
 		if err := s.Sync(ctx, provider); err != nil {
 			t.Fatal(err)

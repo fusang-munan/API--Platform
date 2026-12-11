@@ -49,6 +49,7 @@ type Service struct {
 	db             *sql.DB
 	crypto         *security.Manager
 	client         *http.Client
+	probeClient    *http.Client
 	now            func() time.Time
 	panelToken     string
 	panelFallback  string
@@ -61,7 +62,7 @@ type Service struct {
 }
 
 func New(db *sql.DB, crypto *security.Manager) *Service {
-	return &Service{db: db, crypto: crypto, client: newClient(), now: time.Now}
+	return &Service{db: db, crypto: crypto, client: newClient(), probeClient: newProbeClient(), now: time.Now}
 }
 
 func invalid(message string) error {

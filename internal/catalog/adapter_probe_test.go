@@ -13,6 +13,28 @@ import (
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/ent/modelbinding"
 )
 
+func TestGeminiProbeRejectsIncompleteCandidates(t *testing.T) {
+	for _, body := range []string{
+		`not json`, `{"usageMetadata":{"thoughtsTokenCount":1}}`,
+		`{"candidates":[]}`, `{"candidates":[null]}`,
+		`{"candidates":[{"content":{"parts":[{"text":"OK"}]}}]}`,
+		`{"candidates":[{"finishReason":"FINISH_REASON_UNSPECIFIED","content":{"parts":[{"text":"OK"}]}}]}`,
+		`{"error":null,"candidates":[{"finishReason":"MAX_TOKENS"}]}`,
+		`{"candidates":[{"finishReason":"MAX_TOKENS"},{"content":{"parts":[{"text":"OK"}]}}]}`,
+	} {
+		if GeminiProbeResponseOK([]byte(body), BindingRouteProbeGenerateContent) {
+			t.Errorf("incomplete native response accepted: %s", body)
+		}
+		if GeminiProbeResponseOK([]byte("["+body+"]"), BindingRouteProbeStreamGenerateContent) {
+			t.Errorf("incomplete native streaming response accepted: %s", body)
+		}
+	}
+	if !GeminiProbeResponseOK([]byte(`{"candidates":[{"finishReason":"STOP","content":{"parts":[{"thought":"internal"}]}}]}`),
+		BindingRouteProbeGenerateContent) {
+		t.Fatal("a completed thought-only candidate should pass")
+	}
+}
+
 func TestBindingRouteProbeEndpointsForModel(t *testing.T) {
 	t.Parallel()
 	chat := BindingRouteProbeEndpointsForModel("gpt-5.6-luna")
@@ -134,8 +156,8 @@ func TestGeminiRouteProbeRecordsOnlyRequestedOperation(t *testing.T) {
 			endpoint BindingRouteProbeEndpoint
 			op, body string
 		}{
-			{BindingRouteProbeGenerateContent, "generateContent", `{"candidates":[{"content":{"parts":[{"text":"OK"}]},"finishReason":"MAX_TOKENS"}]}`},
-			{BindingRouteProbeStreamGenerateContent, "streamGenerateContent", `[{"candidates":[{"content":{"parts":[{"text":"OK"}]}}]},{"candidates":[{"finishReason":"MAX_TOKENS"}]}]`},
+			{BindingRouteProbeGenerateContent, "generateContent", `{"candidates":[{"finishReason":"MAX_TOKENS"}],"usageMetadata":{"thoughtsTokenCount":1}}`},
+			{BindingRouteProbeStreamGenerateContent, "streamGenerateContent", `[{"candidates":[{"index":0}]},{"candidates":[{"index":0,"finishReason":"MAX_TOKENS"}]}]`},
 			{BindingRouteProbeEmbedContent, "embedContent", `{"embedding":{"values":[0.5]}}`},
 		} {
 			calls := 0

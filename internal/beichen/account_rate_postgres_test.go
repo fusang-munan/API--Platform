@@ -525,6 +525,88 @@ func TestAccountRateConflictBlocksGroupFallbackPostgres(t *testing.T) {
 	})
 }
 
+func TestGM1PersonalBillingRateRequiresMatchingRecentUsagePostgres(t *testing.T) {
+	for _, scenario := range []struct {
+		name, cost string
+	}{
+		{"verified", "0.0008"},
+		{"missing recent usage", ""},
+		{"conflicting recent usage", "0.001"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			f := newAccountRateJobFixture(t)
+			f.groupID = 6
+			f.quote = websiteGroupFixture(f.groupID, "0.10", accountRateFixtureTerms)
+			f.billingEffective = "0.08"
+			original := f.service.client.Transport
+			f.service.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+				resp, err := original.RoundTrip(req)
+				if err != nil || (req.URL.Path != billingPath && req.URL.Path != "/api/v1/usage") {
+					return resp, err
+				}
+				defer resp.Body.Close()
+				raw, err := io.ReadAll(resp.Body)
+				if err != nil {
+					return nil, err
+				}
+				body := strings.ReplaceAll(string(raw), `"group_rate_multiplier":0.6`, `"group_rate_multiplier":0.10`)
+				body = strings.ReplaceAll(body, `"actual_cost":0.006`, `"actual_cost":`+scenario.cost)
+				resp.Body = io.NopCloser(strings.NewReader(body))
+				return resp, nil
+			})
+			if scenario.cost != "" {
+				f.refreshUsage()
+				f.at = f.at.Add(time.Second)
+			}
+			busy, err := f.service.runJob(f.ctx, f.job, true)
+			item, _ := f.readBilling()
+			group, priced := reviewCurrentQuote(f)
+			if scenario.name == "verified" {
+				if busy || err != nil || item.AccountRateSource != keyBillingRateSource || item.AccountRate == nil ||
+					item.AccountRate.String() != "0.08" || group != int64(f.groupID) {
+					t.Fatalf("expected verified 0.08 multiplier and current pricing: rate=%+v group=%d priced=%d err=%v", item, group, priced, err)
+				}
+			} else if busy || !errors.Is(err, errAccountRateConflict) || !strings.Contains(err.Error(), "近 30 分钟用量") ||
+				item.AccountRate != nil || item.AccountRateSource != "" || group != 0 || priced != 0 {
+				t.Fatalf("expected missing or conflicting evidence to block the group default: rate=%+v group=%d priced=%d err=%v", item, group, priced, err)
+			}
+		})
+	}
+}
+
+func TestBillingSyncMatchesUniqueClaudeKeySpellingPostgres(t *testing.T) {
+	for _, scenario := range []struct {
+		name, keyModels string
+		wantPrice       bool
+	}{
+		{"unique", `{"data":[{"id":"claude-sonnet-5-5"}],"total":1}`, true},
+		{"ambiguous", `{"data":[{"id":"claude-sonnet-5-5"},{"id":"claude-sonnet-5_5"}],"total":2}`, false},
+		{"case-insensitive exact wins", `{"data":[{"id":"CLAUDE-SONNET-5-5"},{"id":"claude-sonnet-5_5"}],"total":2}`, true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			f := newAccountRateJobFixture(t)
+			f.rates = `{"16":0.6}`
+			if scenario.name != "case-insensitive exact wins" {
+				f.quote = strings.ReplaceAll(f.quote, accountRateFixtureModel, "claude-sonnet-5.5")
+			}
+			modelReads := 0
+			original := f.service.client.Transport
+			f.service.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Host == "api.beichenapi.com" && req.URL.Path == modelsPath {
+					modelReads++
+					return scanResponse(http.StatusOK, scenario.keyModels), nil
+				}
+				return original.RoundTrip(req)
+			})
+			busy, err := f.service.runJob(f.ctx, f.job, true)
+			group, _ := reviewCurrentQuote(f)
+			if busy || modelReads != 1 || (group > 0) != scenario.wantPrice || err != nil {
+				t.Fatalf("model reads=%d priced group=%d want price=%t error=%v", modelReads, group, scenario.wantPrice, err)
+			}
+		})
+	}
+}
+
 func TestPeerKeyConflictBlocksBillingGroupFallbackPostgres(t *testing.T) {
 	f := newAccountRateJobFixture(t)
 	const peerSecret = "sk-fixture-second-account-rate"

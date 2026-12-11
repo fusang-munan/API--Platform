@@ -305,8 +305,8 @@ func panelExpiry(info billingInfo, now time.Time) (time.Time, error) {
 	if info.ObservedAt.Before(now.Add(-jobTimeout)) || info.ObservedAt.After(now) || info.PeakEnabled == nil {
 		return time.Time{}, badTime
 	}
-	// Billing normally refreshes every 15 minutes. Give a verified quote
-	// extra time for the next sweep without extending it past a peak change.
+	// Billing normally refreshes every 10 minutes. A verified quote stays in
+	// force for the next sweep, up to the original peak-change boundary.
 	expires := info.ObservedAt.Add(panelQuoteTTL)
 	if !*info.PeakEnabled {
 		return expires, nil

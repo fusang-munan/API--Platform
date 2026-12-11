@@ -41,6 +41,8 @@ def stable_route():
 
 def overview():
     route = stable_route()
+    grace = {**route, "stable": False, "probe_grace": True, "reason_codes": ["probe_degraded"],
+             "quote": {**route["quote"], "probe_grace": True}}
     ready = {"state": "available", "message": "已核实"}
     primary = {
         **KEY, "catalog_last_success": TIME,
@@ -62,11 +64,11 @@ def overview():
         "catalog_differences": [],
         "model_catalog": [
             {"model": "lab/manual", "school_status": "active", "published": True, "credential_ids": ["classroom"],
-             "catalog_state": "key_listed", "student_offer_routes": [route]},
+             "catalog_state": "key_listed", "student_offer_routes": [grace]},
             {"model": "lab/pending", "school_status": "pending_configuration", "published": False,
              "activation": "ready", "catalog_state": "key_listed", "student_offer_routes": []},
             {"model": "lab/degraded", "school_status": "active", "published": True, "catalog_state": "published_unavailable",
-             "student_offer_routes": [{**route, "stable": False, "probe_state": "failed", "reason_codes": ["probe_degraded"]}]},
+             "student_offer_routes": [{**route, "stable": False, "reason_codes": ["price_expired"], "quote": None}]},
             {"model": "lab/history", "retired": True, "historical_channels": ["原渠道"]},
         ],
     }
@@ -131,11 +133,16 @@ def review_probe_overview():
 
 
 def mock_requests(context, dist, requests, unexpected, state):
-    quote = stable_route()["quote"]
+    quote = {**stable_route()["quote"], "probe_grace": True}
+    role = "student" if state.get("student") else "teacher"
+    offers = {
+        "model_id": "lab/manual", "scope": "school_reference", "status": "stable",
+        "recommended_protocol": quote["protocol"], "quotes": [quote],
+    }
     fixtures = {
         ("POST", "/api/v1/auth/refresh"): {
-            "access_token": "fixture-session", "identity": "teacher", "identities": ["teacher"],
-            "user": {"id": "teacher-1", "name": "测试教师", "email": "teacher@example.test", "role": "teacher", "status": "active"},
+            "access_token": "fixture-session", "identity": role, "identities": [role],
+            "user": {"id": role + "-1", "name": "测试账号", "email": "account@example.test", "role": role, "status": "active"},
         },
         ("GET", f"{TEACHER}/providers"): [{
             "id": "north", "name": "测试北辰", "base_url": "https://api.beichenapi.com", "status": "active", "credentials": [],
@@ -143,10 +150,7 @@ def mock_requests(context, dist, requests, unexpected, state):
         ("GET", f"{TEACHER}/models"): [{
             "provider_id": "north", "model_id": "lab/manual", "display_name": "lab/manual",
             "status": "active", "route_ready": True, "addable": True,
-            "student_offers": {
-                "model_id": "lab/manual", "scope": "school_reference", "status": "stable",
-                "recommended_protocol": quote["protocol"], "quotes": [quote],
-            },
+            "student_offers": offers,
         }],
         ("GET", f"{BEICHEN}/keys"): state.get("website_keys", {
             "status": "stale", "last_seen": TIME,
@@ -155,6 +159,19 @@ def mock_requests(context, dist, requests, unexpected, state):
         }),
         ("GET", f"{TEACHER}/model-usage"): {"totals": {"credits": "12.25", "tokens": 180}, "models": [], "students": [], "keys": []},
     }
+    student_path = "/api/v1/student"
+    if state.get("student"):
+        mentor = {"id": "mentor-1", "name": "测试导师"}
+        item = {"model_id": "lab/manual", "school_model_id": "school-1", "display_name": "宽限样例",
+                "allowed_projects": [], "raw_entry": {"addable": True, "student_offers": offers}}
+        fixtures.update({
+            ("GET", student_path + "/model-catalog"): {"items": [item], "total": 1, "directory": {"models": [item]}},
+            ("GET", student_path + "/organizations"): [{"id": "org-1", "name": "测试院系", "status": "active"}],
+            ("GET", student_path + "/organizations/org-1/projects"): [
+                {"id": "project-1", "name": "测试项目", "status": "active", "organization_id": "org-1",
+                 "has_mentor": True, "can_apply": True, "mentors": [mentor]}],
+            ("POST", student_path + "/model-applications"): {"status": "pending_mentor", "mentor": mentor},
+        })
     if "probes" in state:
         fixtures[("GET", f"{BEICHEN}/probes")] = state["probes"]
 
@@ -162,18 +179,21 @@ def mock_requests(context, dist, requests, unexpected, state):
         target = urlsplit(route.request.url)
         endpoint = (route.request.method, target.path)
         if f"{target.scheme}://{target.netloc}" == ORIGIN:
-            if target.path.startswith("/api/v1/teacher/"):
+            if target.path.startswith(("/api/v1/teacher/", "/api/v1/student/")):
                 requests.append(endpoint)
             if endpoint == ("GET", BEICHEN):
                 if state["deny_overview"]:
                     return route.fulfill(status=403, json={"error": {"code": "FORBIDDEN", "message": "无权限"}})
                 return route.fulfill(json={"data": state.get("overview", overview)()})
             if endpoint in fixtures:
+                if endpoint == ("POST", student_path + "/model-applications"):
+                    assert route.request.post_data_json == {
+                        "school_model_id": "school-1", "project_id": "project-1", "mentor_id": "mentor-1"}
                 return route.fulfill(json={"data": fixtures[endpoint]})
             if endpoint == ("GET", "/api/v1/events"):
                 return route.fulfill(content_type="text/event-stream", body="event: ready\ndata: {}\n\n")
             if route.request.method == "GET" and not target.path.startswith("/api/"):
-                asset = "index.html" if target.path == MODEL_PAGE else target.path.lstrip("/")
+                asset = "index.html" if target.path in (MODEL_PAGE, "/student/models") else target.path.lstrip("/")
                 path = (dist / asset).resolve()
                 if path.is_relative_to(dist) and path.is_file():
                     return route.fulfill(path=path)
@@ -217,6 +237,7 @@ def exercise(page, requests, state, screenshots, width):
     unavailable = region.get_by_role("button", name=re.compile(r"^暂不可使用\s+2$"))
     diagnostics = region.locator(".model-diagnostics > summary")
     expect(available).to_have_attribute("aria-pressed", "true")
+    expect(region.locator("[data-testid='model-group-probe-grace']")).to_have_text("宽限中 · 探活短时异常")
     expect(region.get_by_text("输入 0 · 输出 0")).to_be_visible()
     expect(region.get_by_text("12.25", exact=True)).to_be_visible()
     expect(region.get_by_role("button", name="同步北辰数据")).to_have_count(0)
@@ -237,7 +258,7 @@ def exercise(page, requests, state, screenshots, width):
     tab_to(page, unavailable)
     page.keyboard.press("Space")
     expect(unavailable).to_have_attribute("aria-pressed", "true")
-    expect(region.get_by_text("探活异常，线路短时降级", exact=True)).to_be_visible()
+    expect(region.get_by_text("报价已过期", exact=True)).to_be_visible()
     expect(region.locator("[data-model='lab/manual']")).to_have_count(0)
     batch = region.get_by_role("button", name="一键启用")
     tab_to(page, diagnostics)
@@ -416,6 +437,22 @@ def exercise_probe_review(page, requests):
     return len(requests)
 
 
+def exercise_student_grace(page, requests):
+    page.goto(ORIGIN + "/student/models")
+    row = page.locator("[data-model='lab/manual']")
+    expect(row.get_by_text("宽限样例", exact=True)).to_be_visible()
+    expect(row.get_by_text("探活短时异常", exact=False)).to_have_count(0)
+    row.get_by_role("button", name="申请模型 宽限样例").click()
+    dialog = page.get_by_role("dialog")
+    selects = dialog.get_by_role("combobox")
+    expect(selects).to_have_count(2)
+    selects.nth(0).select_option("project-1")
+    selects.nth(1).select_option("mentor-1")
+    dialog.get_by_role("button", name="提交模型申请").click()
+    expect(dialog.get_by_text("已提交给 测试导师 审核。", exact=True)).to_be_visible()
+    assert requests.count(("POST", "/api/v1/student/model-applications")) == 1, requests
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dist", required=True, type=Path)
@@ -435,12 +472,14 @@ def main():
         scoped = [(width, height, motion, "provider") for width, height in [(375, 812), (1280, 900)]
                   for motion in ("reduce", "no-preference")]
         default = [(width, 900, "reduce", "default") for width in (320, 360, 375, 1280)]
-        for width, height, motion, entry in scoped + default + [(375, 900, "reduce", "probe")]:
+        for width, height, motion, entry in scoped + default + [(375, 900, "reduce", "probe"), (375, 900, "reduce", "student")]:
             context = browser.new_context(viewport={"width": width, "height": height}, locale="zh-CN",
                                           timezone_id="Asia/Shanghai", service_workers="block", reduced_motion=motion)
             try:
                 requests, unexpected, errors = [], [], []
                 state = {"deny_overview": False}
+                if entry == "student":
+                    state["student"] = True
                 if entry != "provider":
                     channels = ("CC1", "G3", "Gemini", "GM1") if entry == "default" else ("Gemini",)
                     state["website_keys"] = {"status": "current", "last_seen": TIME, "keys": [
@@ -466,12 +505,17 @@ def main():
                     count = exercise_default_summary(page, requests, args.screenshots, width)
                 elif entry == "probe":
                     count = exercise_probe_review(page, requests)
+                elif entry == "student":
+                    exercise_student_grace(page, requests)
+                    count = sum(method == "GET" for method, _ in requests)
                 else:
                     count = exercise(page, requests, state, args.screenshots if motion == "reduce" else None, width)
                 assert not errors, errors
                 assert not unexpected, unexpected
                 report = {"entry": entry, "width": width, "height": height,
-                          "motion": motion, "read_requests": count, "writes": 0, "status": "passed"}
+                          "motion": motion, "read_requests": count, "writes": sum(method != "GET" for method, path in requests
+                              if path.startswith("/api/v1/teacher/")), "status": "passed"}
+                assert report["writes"] == 0, requests
                 print(json.dumps(report), flush=True)
             finally:
                 context.close()

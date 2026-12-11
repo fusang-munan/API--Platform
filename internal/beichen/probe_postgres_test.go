@@ -91,7 +91,7 @@ FROM provider_model_catalog WHERE provider_id=$1 AND credential_id=$2`, provider
 	status := http.StatusOK
 	var requestsMu sync.Mutex
 	requests := 0
-	s.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+	s.probeClient.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
 		if req.Header.Get("Authorization") != "Bearer "+fixtureKey {
 			t.Error("DeepSeek probe used a key outside the GM1 catalog")
 		}
@@ -242,7 +242,7 @@ VALUES($1,now()-interval '1 minute',now(),'retry_after',now()+interval '1 hour')
 			const chatPath, responsesPath = "/v1/chat/completions", "/v1/responses"
 			recovered := false
 			retryDeadline := time.Now().UTC().Add(15 * time.Minute).Truncate(time.Second)
-			s.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+			s.probeClient.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
 				var payload struct{ Model string }
 				if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
 					return nil, err
@@ -405,7 +405,7 @@ VALUES(gen_random_uuid(),$1,$2,'inactive-key-model',now(),now(),now(),now())`, p
 	s := New(db, manager)
 	seen := make(map[string]int)
 	var mutex sync.Mutex
-	s.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+	s.probeClient.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
 		var body map[string]json.RawMessage
 		if req.Method != http.MethodPost || req.URL.Scheme != "https" || req.URL.Host != "api.beichenapi.com" ||
 			req.URL.RawQuery != "" || json.NewDecoder(req.Body).Decode(&body) != nil {
@@ -684,6 +684,7 @@ VALUES($1,$2,$3,'openai_compatible',200,1,statement_timestamp(),statement_timest
 	if err != nil {
 		t.Fatal(err)
 	}
+	service.probeClient.Transport = service.client.Transport
 	targets, _, err := service.listProbeTargets(ctx, job)
 	if err != nil || len(targets) != 5 {
 		t.Fatalf("targets=%d error=%v", len(targets), err)
@@ -738,8 +739,10 @@ VALUES($1,$2,$3,'openai_compatible',200,1,statement_timestamp(),statement_timest
 	}
 	current := state()
 	for name, row := range current {
-		if row.Availability != "available" || row.BindingState != "ready" || row.CatalogState != "key_listed" {
-			t.Fatalf("one failed attempt changed verified route %s: %+v", name, row)
+		rejected := name == "denied-403" || name == "invalid-401"
+		if (row.Availability == "available") == rejected || row.BindingState != "ready" || row.CatalogState != "key_listed" ||
+			len(row.Bindings) != 1 || row.Bindings[0].DispatchReady == rejected {
+			t.Fatalf("expected only credential rejections to block verified route %s: %+v", name, row)
 		}
 	}
 	overview, err := service.Overview(ctx, provider, "")
@@ -747,8 +750,9 @@ VALUES($1,$2,$3,'openai_compatible',200,1,statement_timestamp(),statement_timest
 		t.Fatal(err)
 	}
 	for _, row := range overview.ModelCatalog {
+		rejected := row.Model == "denied-403" || row.Model == "invalid-401"
 		if code, exists := wantCodes[row.Model]; exists && (len(row.BoundRoutes) != 1 || row.BoundRoutes[0].Probe == nil ||
-			row.BoundRoutes[0].Probe.ErrorCode != code || row.ModelAvailability.Availability != "available") {
+			row.BoundRoutes[0].Probe.ErrorCode != code || (row.ModelAvailability.Availability == "available") == rejected) {
 			t.Fatalf("teacher overview should retain %s and its specific recent result %q: %+v", row.Model, code, row)
 		}
 	}

@@ -24,7 +24,7 @@ const (
 	probePollInterval      = 5 * time.Second
 	probeParallelism       = 4
 	probeDBTimeout         = 15 * time.Second
-	probeAttemptTimeout    = 8 * time.Second
+	probeAttemptTimeout    = 30 * time.Second
 	defaultProbeDailyLimit = 500
 	// Includes first attempts and retries, for both manual and automatic sweeps.
 	probeSweepLimit     = 32
@@ -418,7 +418,7 @@ CROSS JOIN LATERAL (
     ))
     AND (r.checked_at >= $2::timestamptz OR (NOT $3::boolean AND r.checked_at > statement_timestamp() -
       CASE WHEN r.status_code BETWEEN 200 AND 299 AND r.error_code IS NULL THEN interval '6 hours' ELSE interval '1 hour' END))), '[]') AS done,
-    COALESCE(json_object_agg(r.protocol, r.checked_at), '{}') AS checks
+    COALESCE(json_object_agg(r.protocol, r.checked_at) FILTER (WHERE `+catalog.BeichenCurrentProbeSQL+`), '{}') AS checks
   FROM upstream_probes r
   WHERE r.provider_id = p.id AND r.credential_id = c.id AND r.model = m.model_id::text
 ) prior
@@ -464,7 +464,7 @@ ORDER BY c.id, m.model_id`, job.provider, job.startedAt, job.force)
 			key, err := s.crypto.DecryptCredential(ciphertext)
 			key = strings.TrimSpace(key)
 			if err == nil && key != "" && len(key) <= 4096 && !strings.ContainsAny(key, "\r\n") {
-				client = &catalog.RouteProbe{BaseURL: origin, Credential: key, Client: s.client}
+				client = &catalog.RouteProbe{BaseURL: origin, Credential: key, Client: s.probeClient}
 			}
 		}
 		var checked []string
@@ -744,7 +744,8 @@ WITH saved AS (
   INSERT INTO upstream_probes(provider_id, credential_id, model, protocol, status_code, error_code, duration_ms, checked_at, detail, last_passed_at)
   SELECT $1, $2, m.model_id::text, $4, $5, NULLIF($6, ''), $7, COALESCE($11::timestamptz,statement_timestamp()),
     jsonb_strip_nulls(jsonb_build_object('max_output_tokens',1,'failure_code',NULLIF($10::text,$6::text),
-      'retry_at',$12::timestamptz,'local',CASE WHEN $11::timestamptz IS NULL THEN true END)),
+      'retry_at',$12::timestamptz,'local',CASE WHEN $11::timestamptz IS NULL THEN true END,
+      'probe_auth_rejected',CASE WHEN $5 IN (401,403) THEN true END)),
     CASE WHEN NULLIF($6, '') IS NULL AND $5 BETWEEN 200 AND 299 THEN COALESCE($11::timestamptz,statement_timestamp())
       ELSE (
         SELECT a.checked_at FROM beichen_probe_usage a
@@ -763,7 +764,10 @@ WITH saved AS (
     detail = CASE WHEN NULLIF($6,'') IS NULL AND $5 BETWEEN 200 AND 299 THEN EXCLUDED.detail
       ELSE EXCLUDED.detail || jsonb_strip_nulls(jsonb_build_object('gateway_rejected',
         CASE WHEN upstream_probes.checked_at>=$9::timestamptz
-          AND upstream_probes.detail->'gateway_rejected'='true'::jsonb THEN true END)) END,
+          AND upstream_probes.detail->'gateway_rejected'='true'::jsonb THEN true END,
+        'probe_auth_rejected',CASE WHEN $5 IN (401,403) OR (
+          upstream_probes.checked_at>=$9::timestamptz AND (upstream_probes.status_code IN (401,403)
+            OR upstream_probes.detail->'probe_auth_rejected'='true'::jsonb)) THEN true END)) END,
     last_passed_at = GREATEST(EXCLUDED.last_passed_at,
       CASE WHEN upstream_probes.last_passed_at BETWEEN $9::timestamptz AND EXCLUDED.checked_at THEN upstream_probes.last_passed_at
            WHEN upstream_probes.checked_at >= $9::timestamptz AND upstream_probes.error_code IS NULL

@@ -595,7 +595,9 @@ CC1 的账单提示「北辰官网账户倍率未核实」时，先区分无证�
 
 Key 账单回退要求同一把活跃 Key、同一分组、账单分组号和 Key 编号明确、账单默认倍率与官网一致、高峰状态明确关闭、账单样本仍有效，并与最近 30 分钟抓取的北京时间当天同 Key 同组完整用量精确匹配。完整用量需有请求，实付除以原价的比值必须等于账单生效倍率。共用官网目录只有该组仅有一把活跃 Key 时才能发布 `key_billing`。`Key 账单读取失败（HTTP 404）` 表示接口未找到；`Key 账单缺少分组号（group_id 未提供或为 0）` 表示标准账单未提供回退所需的独立分组证据。分组号、Key 编号、默认倍率、高峰状态或采样时间不符时，页面指出对应校验项。用量不足时可在教师页点「核对这个 Key」刷新官网用量后再同步。这些 Key 账单错误只有在 `group_rate` 也无法形成时才可能进入 `billing.last_error`；`group_rate` 成功时，缺少 Key 账单证据也可以完成同步。Key 账单或型号清单返回 `GROUP_NOT_ALLOWED` 时，分组状态为 `not_allowed`，当前报价失效。
 
-Key 证据不足时，只有标准余额计费、分组默认倍率有效且高峰明确关闭的分组才发布 `group_rate`。`account_rate_multiplier` 取默认倍率，`effective_multiplier` 保持同一值，`group_rate` 不带个人 Key 编号。高峰开启或状态未知时不得回退，新报价待核。整表读取失败不会自动阻止所有分组：无冲突分组仍可判断回退，冲突优先阻断。同一分组只要任一 Key 出现账单倍率与默认不同、账单分组号冲突或高峰冲突，其他 Key 的 Key 账单或分组默认值都不能覆盖该冲突。目录摘要出现「部分北辰渠道的账户倍率未核实」时，说明至少一个已检查渠道既没有 Key 账单证据，也不满足 `group_rate` 条件；出现「北辰账户倍率证据冲突」时，按冲突 Key 的账单倍率、分组号和高峰状态排查。
+Key 证据不足时，只有标准余额计费、分组默认倍率有效且高峰明确关闭的分组才发布 `group_rate`。`account_rate_multiplier` 取默认倍率，`effective_multiplier` 保持同一值，`group_rate` 不带个人 Key 编号。高峰开启或状态未知时不得回退，新报价待核。整表读取失败不会自动阻止所有分组：无冲突分组仍可判断回退，冲突优先阻断。同一分组只要任一 Key 出现账单倍率与默认不同且未通过同 Key、同组用量核验、账单分组号冲突或高峰冲突，其他 Key 的 Key 账单或分组默认值都不能覆盖该冲突。目录摘要出现「部分北辰渠道的账户倍率未核实」时，说明至少一个已检查渠道既没有 Key 账单证据，也不满足 `group_rate` 条件；出现「北辰账户倍率证据冲突」时，按冲突 Key 的账单倍率、分组号和高峰状态排查。
+
+常规采价每 10 分钟续采。Claude 官网与 Key 型号仅在双向唯一时换写，精确匹配优先。GM1 示例的个人倍率 `0.08×` 需经近 30 分钟抓取的当日用量核实，缺少用量或实付比值不符时保持待核。使用隔离 PostgreSQL 运行 `go test ./internal/beichen -run 'Test(GM1PersonalBillingRate|BillingSyncMatchesUniqueClaudeKeySpelling)' -count=1`。
 
 在隔离的本机 PostgreSQL 上，运行 `go test ./internal/beichen ./internal/infrastructure/db -run 'TestWebsiteKeyBillingAccountRates|TestCrawlAccountRateGroupConflictPriority|TestKeyCapabilityAccountRateEvidence|TestBeichenAccountRateKeyIdentityPostgres|TestBeichenDirectAccountRateFreshnessPostgres|TestBeichenPersonalQuoteAfterGroupMovePostgres|TestBeichenPersonalQuoteAfterGroupRemovedPostgres|TestBeichenAgedDirectKeySnapshotPostgres|TestBeichenCC1AccountRateFallbackPostgres|TestBeichenBillingGroupRefreshPostgres|TestBeichenMigration0070AccountRateSource|TestBeichenMigration0071GroupRateSource' -count=1`。覆盖交付会话、官网账户倍率优先、目录直接值不产生 Key 编号、Key 能力旧证据清理、同 Key 用量刷新不丢倍率、Key 编号变化或同 Key 换组/无组后旧个人倍率和报价失效、证据修订不匹配只隐藏账户倍率、当前官网直接表值覆盖旧 Key 快照、有效高峰下的直接表值、Key-only 未标注倍率不冒充官网表值、表缺组时的 Key 账单回退、单活跃 Key 限制、近 30 分钟完整用量、`group_rate` 高峰关闭、同组一冲突一可回退、同组两冲突和无冲突回退、整表失败按分组判断、官网未列组 Key-only 路径、拒绝原因入库、有效报价恢复与失效、0070 从 0069 升级，以及 0071 保留已有 `key_billing`、允许高峰关闭的 `group_rate`、拒绝高峰开启或未知高峰和未知来源。测试夹具中的 CC1 0.60、1.2 只用于验证倍率分支，不代表线上报价或资金结果。
 
@@ -707,9 +709,11 @@ go test -p 1 ./internal/beichen -run 'Test(Review|BeichenPanelAccount|CapturedWe
 | 重提探活后线路仍在等待 | HTTP 402、408、429 或 5xx 带有效 `Retry-After` 时，对照 `detail.retry_at` 与尝试表 `beichen_probe_usage.retry_at`。最近结果写入失败时以尝试表的截止时间为准。同一把 Key 的其他型号或协议可继续探活。 |
 | 探活因写入故障待续跑 | 核对 `probe_run.error_code=incomplete`、`next_attempt` 及 `beichen_probe_usage` 终态和分组证据。证据仍匹配时按原派发时间补写，分组变化后按当前线路重新探活。 |
 | 点「立即探活」后时间仍未更新 | 先看教师探活 GET 的 `run` 与 `next_attempt`，再按 Key、型号、协议核对 `results[].checked_at` 和 `detail.retry_at`。冷却和日预算等待保持原时间。真实派发后，页面通过进度完成或概览轮询读取新结果。若该线路与现有分组证据不同，核对是否刚发生换 Key 或换组。 |
-| 单线路失败但模型仍可用 | 对照最近的 `status_code`、`error_code` 和当前证据的 `last_passed_at`。连续三个已结束的北京时间日期都至少有一次真实失败且当天无通过时，才因探活降级。整把 Key 无权限时，查目录级拒绝、官网停用或分组权限变化。 |
+| 单线路失败但模型仍可用 | 对照最近的 `status_code`、`error_code` 和当前证据的 `last_passed_at`。连续三个已结束的北京时间日期都至少有一次真实失败且当天无通过时，才因探活降级。探活 401/403 或真实网关拒绝立即阻断该线路。整把 Key 无权限时，查目录级拒绝、官网停用或分组权限变化。 |
 | 官网目录有型号但仍待对比 | 核对 Key 当前分组及 `catalog_complete_at`。官网分组有歧义、仅收到部分型号或疑似缩水等待确认时保留待核对。 |
 | 独立账单正在重扫 | 对照 `beichen_usage_checkpoints.confirmed_through`、当前页和 `last_error`。已确认的历史账日仍可参与对账，逐笔回执可从持久化页码继续处理。 |
+
+探活专用客户端拨号与 TLS 握手各为 10 秒，等响应头为 25 秒，单次请求上限为 30 秒。官网与面板读取仍按原时限。Gemini 一令牌探活允许只有 `MAX_TOKENS` 终态的有效候选，缺候选、缺终态或错误响应仍失败。换 Key、换组后首探只按当前证据排序。
 
 在隔离的本机测试库运行 `go test ./internal/beichen -run 'Test(ManualProbe|BeichenProbe|Probe|GatewayRejection|PersistentGatewayRejection|KeyRotationDoesNotReuse|UpgradeUsesAttemptSuccess|LocalUnreadableKey|BindingRouteBlocksConfirmedBeichenFailures|CatalogAuthFailureBlocksGateway|GroupDenialExpires)' -count=1`。用例覆盖强制刷新时间、33 条无冷却线路续跑、33 个持续 401 线路两批各复测一次、换 Key 后旧请求迟到不冒充新 Key 已复测、线路级截止、首次派发优先、独立写入和补写、换组、三日降级和恢复、预算及上海零点、真实派发跨零点归日、网关拒绝后的失败复测、旧快照丢通过记录、坏 Key 首次和续跑诊断、可信回执头和身份快照。运行 `go test ./internal/dataplane -run TestBeichenStudentOfferFollowsGatewayFailoverPostgres -count=1` 核对首选宽限线路不抢占健康备线参考价。运行 `go test ./internal/infrastructure/db -run TestProbeRouteHealthMigration0096MetadataOnlyPostgres -count=1` 核对迁移不建索引、保留 2 万行数据并创建函数。运行 `go test ./internal/api/http -run TestBeichenStudentOffersAcrossRolesPostgres -count=1` 核对学生目录和教师概览中的参考价。前端运行 `npm run typecheck` 和 `npm test -- BeichenSchoolModels TeacherProviders`。
 
@@ -938,7 +942,7 @@ go test -p 1 -count=1 ./internal/usage ./internal/beichen ./internal/api/http -r
 
 #### 北辰目录和报价刷新失败
 
-同一渠道的型号在一次扫描或采价失败后批量消失时，先在教师概览的 `datasets` 核对该 Key 的 `catalog` 和 `billing` 上次成功时间与错误，再在 `bound_routes[]` 或 `student_offer_routes[]` 核对 `catalog_grace`、`catalog_last_success_at` 和报价的 `valid_until`。只有目录扫描被判定为临时中断时才写入 `maintenance_state` 中的 `beichen_catalog_grace/<credential_id>`；401/403、`GROUP_NOT_ALLOWED`、停用、换 Key、换组不会开启宽限。报价没有宽限：计费刷新失败只标记待刷新，仍在 `expires_at` 内的普通价继续可用，过期后不得派发或结算。目录部分清单只为实际看到的型号刷新证据，其他型号仍按各自 `last_seen_at` 与 72 小时窗口判断；完整重扫确认缺席后立即退出当前覆盖。宽限中的线路仍需满足普通档报价和稳定探活要求。
+同一渠道的型号在一次扫描或采价失败后批量消失时，先在教师概览的 `datasets` 核对该 Key 的 `catalog` 和 `billing` 上次成功时间与错误，再在 `bound_routes[]` 或 `student_offer_routes[]` 核对 `catalog_grace`、`catalog_last_success_at` 和报价的 `valid_until`。只有目录扫描被判定为临时中断时才写入 `maintenance_state` 中的 `beichen_catalog_grace/<credential_id>`；401/403、`GROUP_NOT_ALLOWED`、停用、换 Key、换组不会开启宽限。报价没有宽限：计费刷新失败只标记待刷新，仍在 `expires_at` 内的普通价继续可用，过期后不得派发或结算。目录部分清单只为实际看到的型号刷新证据，其他型号仍按各自 `last_seen_at` 与 72 小时窗口判断；完整重扫确认缺席后立即退出当前覆盖。有普通档有效报价的探活宽限线路仍在师生可用清单，学生可以申请。教师展开线路诊断可查看 `probe_grace` 和具体阻断原因。
 
 出现 401/403、`GROUP_NOT_ALLOWED` 或官网停用时，先恢复对应 Key 权限再重扫。换 Key、换组或倍率冲突时，核对新身份与新价并重新同步。目录宽限出现后，确认 `maintenance_state` 里的失败时间是临时错误；401/403 后即使后续部分扫描只看到其他型号，也不能恢复原型号。报价过期或刷新失败时，核对 `valid_until` 和 `datasets.billing.last_error`；计费 503 不应让仍在有效期内的报价提前失效，过期报价不得放行。网关报“线路或报价在派发前已变化”时，核对请求前后的 Key 修订、分组和报价版本，确认是否已自动切换备用线路。无价或报价不可结算时不得放行，应重新预览或恢复报价。完整手动价优先于用量推算价，只要四项费率完整即可派发。
 

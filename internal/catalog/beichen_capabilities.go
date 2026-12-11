@@ -493,6 +493,9 @@ func (row *capabilityRow) evaluate(view *BeichenCapabilities) error {
 		row.addGap(view, "catalog", "website_only", "官网分组列出了该模型，当前这把 Key 的目录没有返回它。", rescan)
 	default:
 		row.CatalogState = "catalog_missing"
+		if row.Published && row.KeyEnabled {
+			row.addGap(view, "catalog", "catalog_missing", "当前 Key 的目录未列出该模型。", rescan)
+		}
 	}
 
 	routeCurrent := row.keyListed && row.KeyEnabled && row.hasCredential && row.groupAllowed && !row.authFailed
@@ -573,6 +576,8 @@ func (row *capabilityRow) evaluate(view *BeichenCapabilities) error {
 			row.AvailabilityReason = "维护中。绑定 Key 分组无权限。"
 		} else if row.authFailed {
 			row.AvailabilityReason = "维护中。渠道 Key 未通过上游认证。"
+		} else if row.CatalogState == "catalog_missing" || row.CatalogState == "website_only" {
+			row.AvailabilityReason = "维护中。当前 Key 的目录未列出该模型。"
 		}
 	case whole.ProbeState == probeFailed:
 		row.Availability = AvailabilityMaintenance
@@ -650,7 +655,7 @@ type beichenCapabilityProbe struct {
 func (p beichenCapabilityProbe) capability(protocol, model string, ready bool) ProtocolCapability {
 	option := protocolCapability(protocol, model, ready, p.ProbeEvidence)
 	switch {
-	case p.Blocked && p.ProbeEvidence != nil && p.LastPassedAt != nil:
+	case p.Blocked && p.ProbeEvidence != nil:
 		option.blockState = "probe_failed"
 		_, option.blockReason = availabilityProbeFailure(*p.ProbeEvidence)
 	case !p.Blocked && beichenPriorPass(p.ProbeEvidence):

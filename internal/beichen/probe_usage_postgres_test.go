@@ -272,7 +272,7 @@ func TestProbeRetryDeadlineSurvivesObservationWriteFailurePostgres(t *testing.T)
 	t.Setenv("BEICHEN_PROBE_DAILY_LIMIT", "50")
 	execCatalogTestSQL(t, ctx, db, `ALTER TABLE upstream_probes ADD CONSTRAINT fixture_failed_write CHECK (status_code<>502)`)
 	var calls atomic.Int32
-	s.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+	s.probeClient.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
 		calls.Add(1)
 		header := http.Header{"Retry-After": []string{"900"}}
 		return &http.Response{StatusCode: http.StatusBadGateway, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
@@ -319,7 +319,7 @@ func TestProbeMixedBatchPreservesSuccessfulObservationPostgres(t *testing.T) {
 	deadline := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
 	var mu sync.Mutex
 	calls := make(map[string]int)
-	s.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+	s.probeClient.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
 		var payload struct{ Model string }
 		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
 			return nil, err
@@ -373,7 +373,7 @@ func TestProbeObservationWriteFailureWithoutCooldownResumesPostgres(t *testing.T
 	execCatalogTestSQL(t, ctx, db, `ALTER TABLE upstream_probes ADD CONSTRAINT fixture_failed_write CHECK (model<>'a-failed')`)
 	var mu sync.Mutex
 	calls := make(map[string]int)
-	s.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+	s.probeClient.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
 		var payload struct{ Model string }
 		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
 			return nil, err
@@ -522,7 +522,7 @@ FROM (`+catalog.BeichenKeyEvidenceSQL+` WHERE c.id=$1) e`, key).Scan(&revision, 
 
 			// The group changed after selection but before the attempt was
 			// reserved. A recent dispatch timestamp alone cannot identify it.
-			s.client.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
+			s.probeClient.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
 				return scanResponse(http.StatusForbidden, `{"error":{"reason":"GROUP_NOT_ALLOWED"}}`), nil
 			})
 			observations, err := s.runProbeRound(ctx, job, targets)
@@ -546,7 +546,7 @@ WHERE provider_id=$1`, provider)
 			if err != nil || resumed.id != job.id || !resumed.resumed {
 				t.Fatalf("expected to resume the original job: %+v, %v", resumed, err)
 			}
-			s.client.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
+			s.probeClient.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
 				return scanResponse(http.StatusOK, `{"choices":[]}`), nil
 			})
 			s.runProbeJob(ctx, resumed)
@@ -571,7 +571,7 @@ WHERE provider_id=$1 AND model_id=$2::citext`, provider, denied).Scan(&key); err
 	execCatalogTestSQL(t, ctx, db, `INSERT INTO beichen_multiplier_versions(credential_id,multiplier,group_id,effective_at)
 VALUES($1,1,$2,clock_timestamp()-interval '1 hour')`, key, group)
 	isDenied := true
-	s.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+	s.probeClient.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
 		var payload struct{ Model string }
 		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
 			return nil, err
@@ -647,7 +647,7 @@ func TestProbeResumesWithNewSlotsAfterCooldownPostgres(t *testing.T) {
 			deadline := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
 			var mu sync.Mutex
 			calls := make(map[string]int)
-			s.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+			s.probeClient.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
 				var payload struct{ Model string }
 				if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
 					return nil, err

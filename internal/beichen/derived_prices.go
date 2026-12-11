@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/starprince1234/Nebula-api/internal/catalog"
@@ -19,20 +20,32 @@ const derivedPriceLabel = "反推价，待核对"
 
 // A website group can be absent from channels/available while its verified
 // Key still advertises its models and a current token multiplier.
-func (s *Service) readBillingCatalog(ctx context.Context, job syncJob, key string) (websiteKeyCatalog, error) {
+func (s *Service) readBillingCatalog(ctx context.Context, job syncJob, key string, keyScan func() *keyCatalogScan) (websiteKeyCatalog, error) {
 	access, err := s.loadPriceAccess(ctx, job.credential)
 	if err != nil {
 		return websiteKeyCatalog{}, err
 	}
 	return readWebsiteKey(ctx, s, access, key, func(token string, identity listedKey) (websiteKeyCatalog, error) {
-		return s.fetchBillingCatalog(ctx, job, token, key, identity)
+		return s.fetchBillingCatalogWithScan(ctx, job, token, key, identity, keyScan)
 	})
 }
 
 func (s *Service) fetchBillingCatalog(ctx context.Context, job syncJob, token, key string, identity listedKey) (websiteKeyCatalog, error) {
+	return s.fetchBillingCatalogWithScan(ctx, job, token, key, identity, nil)
+}
+
+func (s *Service) fetchBillingCatalogWithScan(ctx context.Context, job syncJob, token, key string, identity listedKey,
+	keyScan func() *keyCatalogScan) (websiteKeyCatalog, error) {
+	actualModels := func() ([]catalog.ProviderEntry, error) { return s.fetchKeyCatalog(ctx, key) }
+	if keyScan != nil {
+		actualModels = func() ([]catalog.ProviderEntry, error) {
+			scan := keyScan()
+			return scan.snapshot.Entries, scan.err
+		}
+	}
 	directory, websiteErr := s.fetchWebsiteKeyCatalog(ctx, token, identity)
 	if errors.Is(websiteErr, errPanelGroupNotFound) {
-		fallback, err := s.fetchKeyBillingCatalog(ctx, key, identity)
+		fallback, err := s.fetchKeyBillingCatalog(ctx, key, identity, actualModels)
 		if err != nil && errors.Is(websiteErr, errWebsiteDirectoryEmpty) && !definitiveBillingFailure(err) {
 			return directory, errWebsiteDirectoryEmpty
 		}
@@ -81,6 +94,29 @@ func (s *Service) fetchBillingCatalog(ctx context.Context, job syncJob, token, k
 			return directory, nil
 		}
 	}
+	if keyScan != nil {
+		scan := keyScan()
+		if scan.err == nil {
+			actual := scan.snapshot.Entries
+			if !scan.snapshot.Complete {
+				known, err := s.knownBillingModels(ctx, job, identity.GroupID)
+				if err != nil {
+					return directory, errPanelAccountDB
+				}
+				names := make(map[string]bool, len(actual))
+				for _, model := range actual {
+					names[strings.ToLower(model.ID)] = true
+				}
+				for _, model := range known {
+					if !names[strings.ToLower(model.ID)] {
+						actual = append(actual, model)
+					}
+				}
+			}
+			directory = directory.withBillingKeySpelling(actual)
+		}
+		return directory, nil
+	}
 	// Existing evidence can require reconciling legacy model spellings even
 	// after the group is published. Quote terms still come from the website.
 	var hasEvidence bool
@@ -93,11 +129,34 @@ WHERE provider_id=$1 AND group_id=$2 AND source='derived_from_usage' AND observe
 	if !hasEvidence {
 		return directory, nil
 	}
-	actual, err := s.fetchKeyCatalog(ctx, key)
+	actual, err := actualModels()
 	if err != nil {
 		return directory, keyMetadataError(err, identity.GroupID, "北辰 Key 的实际型号清单无法读取")
 	}
 	return directory.withActualModels(actual), nil
+}
+
+// A response without an explicit end of pagination cannot rule out a second
+// spelling already observed under this Key and group.
+func (s *Service) knownBillingModels(ctx context.Context, job syncJob, groupID int64) ([]catalog.ProviderEntry, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT k.model_id::text FROM provider_model_catalog k
+JOIN LATERAL (`+catalog.BeichenKeyEvidenceSQL+` WHERE c.id=k.credential_id) e ON true
+WHERE k.provider_id=$1 AND k.credential_id=$2 AND k.status='active' AND e.group_id=$3
+  AND `+catalog.BeichenKeyListsModelSQL, job.provider, job.credential, groupID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var models []catalog.ProviderEntry
+	for rows.Next() {
+		var model catalog.ProviderEntry
+		if err := rows.Scan(&model.ID); err != nil {
+			return nil, err
+		}
+		models = append(models, model)
+	}
+	return models, rows.Err()
 }
 
 type billingCatalogWrite struct {
@@ -154,6 +213,32 @@ func (directory websiteKeyCatalog) withActualModels(actual []catalog.ProviderEnt
 	return directory
 }
 
+// A known spelling can replace the price key. Unmatched website entries still
+// belong to the official directory and do not establish Key coverage.
+func (directory websiteKeyCatalog) withBillingKeySpelling(actual []catalog.ProviderEntry) websiteKeyCatalog {
+	pairs, _, _ := compareCrawlModelNames(crawlModelIDs(actual), slices.Sorted(maps.Keys(directory.prices)))
+	renamed := make(map[string]string)
+	for _, pair := range pairs {
+		if pair.ChannelModel != pair.KeyModel {
+			renamed[pair.ChannelModel] = pair.KeyModel
+		}
+	}
+	if len(renamed) == 0 {
+		return directory
+	}
+	directory.websiteModels = crawlModelIDs(directory.entries)
+	directory.entries = slices.Clone(directory.entries)
+	directory.prices = maps.Clone(directory.prices)
+	for i, model := range directory.entries {
+		if actualName, ok := renamed[model.ID]; ok {
+			directory.entries[i].ID = actualName
+			directory.prices[actualName] = directory.prices[model.ID]
+			delete(directory.prices, model.ID)
+		}
+	}
+	return directory
+}
+
 func matchWebsitePrices(actual []catalog.ProviderEntry, official map[string]json.RawMessage) map[string]json.RawMessage {
 	pairs, _, _ := compareCrawlModelNames(crawlModelIDs(actual), slices.Sorted(maps.Keys(official)))
 	prices := make(map[string]json.RawMessage, len(pairs))
@@ -204,7 +289,8 @@ func keyBillingAuthFailure(err error) bool {
 	return errors.As(err, &readErr) && panelAuthFailed(readErr.cause)
 }
 
-func (s *Service) fetchKeyBillingCatalog(ctx context.Context, key string, identity listedKey) (websiteKeyCatalog, error) {
+func (s *Service) fetchKeyBillingCatalog(ctx context.Context, key string, identity listedKey,
+	actualModels func() ([]catalog.ProviderEntry, error)) (websiteKeyCatalog, error) {
 	info, err := s.fetchKeyBillingInfo(ctx, key, identity.GroupID)
 	if err != nil {
 		return websiteKeyCatalog{}, err
@@ -220,7 +306,7 @@ func (s *Service) fetchKeyBillingCatalog(ctx context.Context, key string, identi
 	if !websiteMissing(info.Pricing) {
 		return websiteKeyCatalog{}, errors.New("北辰 Key 已提供单独的价表，需核实正式报价")
 	}
-	entries, err := s.fetchKeyCatalog(ctx, key)
+	entries, err := actualModels()
 	if err != nil {
 		return websiteKeyCatalog{}, keyMetadataError(err, identity.GroupID, "北辰 Key 的实际型号清单无法读取")
 	}
