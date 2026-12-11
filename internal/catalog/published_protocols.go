@@ -39,6 +39,7 @@ const publishedProtocolRouteSQL = `(
   'website_only',e.credential_id IS NOT NULL AND k.catalog_source='website',
   'catalog_blocked',COALESCE((k.catalog_source<>'website' AND k.last_seen_at<e.evidence_since) OR e.group_status='pending',false)
      OR ` + beichenKeyOmittedModelSQL + `,
+  'probe_auth_failed',COALESCE(e.credential_id IS NOT NULL AND ` + BeichenProbeAuthFailureSQL + `,false),
   'probe_blocked',COALESCE(` + BeichenProbeBlocksRouteSQL + `,false),
   'probe',CASE WHEN r.protocol IS NOT NULL THEN ` + probeEvidenceSQL + ` END,
   'fixed_price',COALESCE(` + BeichenFixedPriceSQL + `,false),'price_terms',` + BeichenRoutePriceTermsSQL + `%[5]s)
@@ -76,6 +77,7 @@ type bindingRouteEvidence struct {
 	WebsiteOnly            bool            `json:"website_only"`
 	CatalogBlocked         bool            `json:"catalog_blocked"`
 	ProbeBlocked           bool            `json:"probe_blocked"`
+	ProbeAuthFailed        bool            `json:"probe_auth_failed"`
 	Probe                  *ProbeEvidence  `json:"probe"`
 	LatestProbe            *ProbeEvidence  `json:"-"`
 	FixedPrice             bool            `json:"fixed_price"`
@@ -97,6 +99,7 @@ type ModelRoute struct {
 	PriceUpstreamVersion   *int64
 	PriceMultiplierVersion *int64
 	PriceSchoolVersion     *int64
+	ProbeGrace             bool
 	credential             string
 	option                 ProtocolCapability
 }
@@ -120,6 +123,7 @@ func (e bindingRouteEvidence) access(modelID uuid.UUID, adapter, credential stri
 	option.websiteOnly = e.WebsiteOnly
 	option.beichen = e.Beichen
 	option.credentialID = e.CredentialID
+	option.ProbeGrace = e.Beichen && !e.ProbeBlocked && beichenPriorPass(e.LatestProbe)
 	switch {
 	case e.GroupBlocked:
 		option.blockState, option.blockReason = "channel_unavailable", "渠道目录未列出该模型，或渠道分组权限已失效。"
@@ -150,8 +154,8 @@ func (e bindingRouteEvidence) access(modelID uuid.UUID, adapter, credential stri
 	return ModelRoute{ModelID: modelID, CredentialID: e.CredentialID, PriceModel: priceModel,
 		CredentialRevision: e.CredentialRevision, GroupID: e.GroupID, PriceSnapshotAt: e.PriceSnapshotAt,
 		PriceUpstreamVersion: e.PriceUpstreamVersion, PriceMultiplierVersion: e.PriceMultiplierVersion,
-		PriceSchoolVersion: e.PriceSchoolVersion,
-		credential:         credential, option: option}
+		PriceSchoolVersion: e.PriceSchoolVersion, ProbeGrace: option.ProbeGrace,
+		credential: credential, option: option}
 }
 
 // LoadModelRoutes reads the same evidence for the student catalog, grant
@@ -212,10 +216,9 @@ func loadModelRoutes(ctx context.Context, client *ent.Client, modelIDs []uuid.UU
 		qualified := route.access(row.ModelID, row.Adapter, route.readCredential(credentials, manager))
 		qualified.ProviderID = row.ProviderID
 		if route.StudentPrice != nil {
-			route.Ciphertext = nil
-			qualified.option.studentOffer = &studentOfferRoute{route, row.BindingID, row.Priority, row.UpdatedAt}
-			qualified.option.providerID = row.ProviderID
 			offer := route.studentOffer(qualified.option, row.BindingID, row.Priority, row.UpdatedAt)
+			qualified.option.studentOffer = offer
+			qualified.option.providerID = row.ProviderID
 			qualified.RouteRef = offer.RouteRef
 		}
 		result[row.BindingID] = qualified

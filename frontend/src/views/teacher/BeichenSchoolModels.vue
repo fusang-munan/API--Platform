@@ -12,7 +12,7 @@ import {
   lastKnownKeyGroupLabel, matchingSchoolBinding, mergeSchoolCatalogEntries, missingPriceDetailLabels, priceBelongsToWebsiteKeyGroup, priceDetailRows, schoolCatalog,
   priceConditionsCoverBase, schoolConditionalPrice, schoolPriceMultiplier, schoolPriceRoutes, schoolTokenPriceAt, schoolUsageCredits, schoolUsageModelLookup,
   schoolUsageTokens, teacherCatalogReference, teacherCatalogUsageKey,
-  studentPriceAmount, studentPriceLabels, studentQuoteBaseBand, teacherStudentQuotes, usageDispatchedCalls, usagePendingReviewCalls,
+  studentPriceAmount, studentPriceLabels, studentQuoteBaseBand, teacherRouteHasUsableQuote, teacherStudentQuotes, usageDispatchedCalls, usagePendingReviewCalls,
   verifiedWebsiteKeyBilling, websiteKeyEffectiveRate, type SchoolCatalogRow, type SchoolQuote,
   type StudentPrice, type TeacherBoundRoute, type TeacherCatalogModel, type TeacherOverview, type TeacherPriceModel,
 } from '../../utils/beichenModels'
@@ -161,13 +161,15 @@ const offerReasonLabels: Record<string, string> = {
   not_published: '未发布',
   group_blocked: 'Key 分组受限',
   credential_blocked: 'Key 或线路被上游拒绝',
+  probe_auth_rejected: '探活被上游拒绝认证或分组权限',
   credential_unreadable: 'Key 无法读取',
   catalog_or_credential_unavailable: '目录或 Key 待核实',
+  catalog_missing: 'Key 目录未列出该模型',
   catalog_unverified: '渠道目录待复核',
   probe_unprobed: '等待首次探活',
   probe_stale: '探活时间待核对',
-  probe_degraded: '探活异常，线路短时降级',
-  probe_failed: '探活结果待确认',
+  probe_degraded: '宽限中 · 探活短时异常',
+  probe_failed: '线路探活失败',
   limited_price: '仅特定档位有价',
   price_expired: '报价已过期',
   price_missing: '缺少可结算报价',
@@ -744,18 +746,16 @@ const catalog = computed(() => {
     const canonicalPrice = listedModel && schoolReferencePrice(listedModel.model_id, canonicalOffers)
     const canonicalRoute = canonicalPrice?.quote && offerRoutes?.find(route =>
       route.route_ref === canonicalPrice.quote.route_ref && route.protocol === canonicalPrice.quote.protocol)
-    const currentDiagnostic = diagnosticOffers.find(({ route, quote }) =>
-      route.stable && route.dispatch_eligible && route.reason_codes?.length === 0 &&
-      quote.price_status === 'quoted')
+    const currentDiagnostic = diagnosticOffers.find(({ route, quote }) => teacherRouteHasUsableQuote(route, quote))
     // Browser evidence can be newer than the overview and default-list reads.
     // A canonical quote remains usable only when its own route still passes.
     const canonicalEvidenceCurrent = canonicalRoute
-      ? canonicalRoute.stable && canonicalRoute.dispatch_eligible && canonicalRoute.reason_codes?.length === 0
+      ? teacherRouteHasUsableQuote(canonicalRoute, canonicalPrice?.quote)
       : offerRoutes === undefined ? !changedGroup : false
     const canonical = canonicalPrice && canonicalEvidenceCurrent ? canonicalPrice : undefined
     // Old list responses may omit addable. Their route diagnostics still
     // allow a conservative fallback while independently checking Key changes.
-    const legacyPrice = !mainListing.value && diagnosticOffers[0]?.route.stable ? diagnosticOffers[0] : undefined
+    const legacyPrice = !mainListing.value ? currentDiagnostic : undefined
     const changedCanonical = listedModel && canonicalPrice && !canonical ? currentDiagnostic : undefined
     const referencePrice = canonical ?? changedCanonical ?? legacyPrice ??
       (!mainListing.value ? diagnosticOffers[0] : undefined)
@@ -854,6 +854,8 @@ const catalog = computed(() => {
       modelGroup: available ? 'available' as const : 'unavailable' as const,
       offerRoutes, referenceOffers: diagnosticOffers, referenceQuote, referenceBand, referenceRates, upstreamPrice,
       quoteRoute, offerReason: entry.student_offers?.reason_code,
+      catalogMissing: entry.catalog_state === 'catalog_missing' || entry.catalog_state === 'website_only',
+      studentPriceDiagnosis: priceEvidence?.student_price ?? (changedGroup ? undefined : entry.student_price),
       enableSelector: entry.school_model_id?.trim() || row.model,
       boundRoutes, legacyBoundIds, credentialIds: [...rowCredentialIds], boundKeyCount: entry.bound_key_count ?? boundIds.size,
       keyCoverage, catalogPending,
@@ -1283,21 +1285,39 @@ function availabilityTone(row: CatalogRow) {
 function modelGroupReason(row: CatalogRow) {
   if (!row.published) return '未发布'
   if (row.referenceQuote?.price_status === 'limited') return offerReasonLabels.limited_price
+  if (row.primaryGroupDenial) return 'Key 分组无权限'
+  if (row.catalogMissing && !row.readyCount) return offerReasonLabels.catalog_missing
+  const pricing = row.studentPriceDiagnosis
+  const multiplierReason = pricing?.status === 'multiplier_pending'
+    ? pricing.reason || offerReasonLabels.missing_upstream_multiplier : undefined
   if (row.offerRoutes) {
     const codes = new Set(row.offerRoutes.flatMap(route => route.reason_codes ?? []))
-    const reason = Object.keys(offerReasonLabels).find(code => codes.has(code))
+    const reason = Object.keys(offerReasonLabels).find(code => codes.has(code) &&
+      !['catalog_or_credential_unavailable', 'probe_degraded', 'route_unavailable'].includes(code))
     if (reason === 'probe_failed' && row.failedProbeState) return probeLabels[row.failedProbeState]
-    if (!reason && row.offerRoutes.some(route => route.reason_codes == null)) return '线路诊断证据待核实'
-    return offerReasonLabels[reason ?? row.offerReason ?? 'route_unavailable'] ?? offerReasonLabels.route_unavailable
+    if (reason === 'price_missing' && (multiplierReason || row.priceBlocker)) return multiplierReason || row.priceBlocker
+    if (reason) return offerReasonLabels[reason]
+    if (row.offerRoutes.some(route => route.reason_codes == null)) return '线路诊断证据待核实'
   }
-  if (row.primaryGroupDenial) return 'Key 分组无权限'
   if (row.catalogPending && !row.readyCount) return offerReasonLabels.catalog_unverified
+  if (row.probeDisplay === 'unprobed' && row.readyCount > 0) return offerReasonLabels.probe_unprobed
+  if (pricing?.status === 'only_higher') return offerReasonLabels.limited_price
+  if (multiplierReason) return multiplierReason
+  if (row.priceBlocker) return row.priceBlocker
+  if (row.priceMissing) return missingPriceLabel(row)
+  if (row.bindingIssue) return row.bindingIssue.message
+  if (row.offerReason && row.offerReason !== 'route_unavailable' && offerReasonLabels[row.offerReason]) {
+    return offerReasonLabels[row.offerReason]
+  }
   if (row.routeState === 'degraded') return offerReasonLabels.probe_degraded
   if (row.routeState === 'maintenance' && (row.probeDisplay === 'temporary' || row.probeDisplay === 'billing')) {
     return probeLabels[row.probeDisplay]
   }
-  if (row.routeState === 'maintenance') return '线路维护中'
-  if (row.priceMissing) return missingPriceLabel(row)
+  if (row.routeState === 'maintenance') return row.availabilityReason || '线路维护中'
+  if (row.blockers.length) return row.blockers[0]
+  if (row.offerRoutes?.some(route => route.reason_codes?.includes('catalog_or_credential_unavailable'))) {
+    return offerReasonLabels.catalog_or_credential_unavailable
+  }
   return offerReasonLabels.route_unavailable
 }
 
@@ -2251,6 +2271,8 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
                 {{ row.modelGroup === 'available' ? '可使用' : '暂不可使用' }}
               </strong>
               <small v-if="row.modelGroup === 'unavailable'" class="row-note" data-testid="model-group-reason">{{ modelGroupReason(row) }}</small>
+              <small v-else-if="row.quoteRoute?.probe_grace || row.referenceQuote?.probe_grace" class="row-note"
+                data-testid="model-group-probe-grace">{{ offerReasonLabels.probe_degraded }}</small>
             </td>
             <td data-label="价格" class="model-price">
               <div v-if="row.referenceQuote && row.referenceBand && row.referenceRates" class="student-reference" data-testid="student-reference">

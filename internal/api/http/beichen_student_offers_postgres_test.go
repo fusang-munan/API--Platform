@@ -102,15 +102,29 @@ func TestStudentModelApplicationRequiresAvailableModelPostgres(t *testing.T) {
 	f.exec(t, `UPDATE provider_credentials SET status='inactive' WHERE id=$1`, key)
 	reject("route_unavailable")
 	f.exec(t, `UPDATE provider_credentials SET status='active' WHERE id=$1`, key)
-	// A route with a verified prior pass can remain eligible during the grace period.
+	// A route without a verified prior pass has no grace period.
 	f.exec(t, `UPDATE upstream_probes SET status_code=404,error_code='http_error',last_passed_at=NULL WHERE credential_id=$1`, key)
 	reject("route_unavailable")
 
-	_, backup := seedRoute("Backup fixture", "https://api.beichenapi.com/v1")
+	backupProvider, backup := seedRoute("Backup fixture", "https://api.beichenapi.com/v1")
 	price(backup)
+	f.exec(t, `UPDATE provider_credentials SET updated_at=now()-interval '7 days' WHERE id=$1`, backup)
+	f.exec(t, `WITH days AS (
+	  SELECT date_trunc('day',now(),'Asia/Shanghai') - n*interval '1 day' + interval '10 hours' AS tested
+	  FROM generate_series(1,3) n)
+	INSERT INTO beichen_probe_usage(id,provider_id,credential_id,model,protocol,job_id,checked_at,
+	  credential_revision,evidence_since,status_code,error_code,terminal_result)
+	SELECT gen_random_uuid(),$1,c.id,$3,$4,gen_random_uuid(),tested,c.updated_at,c.updated_at,503,
+	  'upstream_error','{"error_code":"upstream_error","duration_ms":1}'
+	FROM days,provider_credentials c WHERE c.id=$2`, backupProvider, backup, name, adapter)
+	f.exec(t, `UPDATE upstream_probes SET status_code=503,error_code='http_error',
+	  last_passed_at=now()-interval '6 days' WHERE credential_id=$1`, backup)
+	reject("route_unavailable")
+	f.exec(t, `DELETE FROM beichen_probe_usage WHERE credential_id=$1
+	  AND checked_at=(SELECT max(checked_at) FROM beichen_probe_usage WHERE credential_id=$1)`, backup)
 	page := readUsageHTTPData[controlplane.StudentCatalogPage](t, f.get(directory, studentToken))
 	if page.Total != 1 || len(page.Items) != 1 || page.Items[0].RawEntry["addable"] != true {
-		t.Fatalf("healthy backup should restore the directory entry: %+v", page)
+		t.Fatalf("priced grace route should restore the directory entry: %+v", page)
 	}
 	response := submit()
 	var result struct {
@@ -118,7 +132,7 @@ func TestStudentModelApplicationRequiresAvailableModelPostgres(t *testing.T) {
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || response.Code != http.StatusCreated ||
 		result.Data.Status != "pending_mentor" || result.Data.SchoolModelID != model || result.Data.Mentor.ID != mentor {
-		t.Fatalf("healthy backup should allow submission, got %d: %s (%v)", response.Code, response.Body, err)
+		t.Fatalf("priced grace route should allow submission, got %d: %s (%v)", response.Code, response.Body, err)
 	}
 }
 
@@ -331,18 +345,19 @@ func TestBeichenStudentOffersAcrossRolesPostgres(t *testing.T) {
 		return studentOffers, teacherRow.StudentOfferRoutes
 	}
 
-	_, routes := compare("temporarily_unavailable")
+	offers, routes := compare("stable", responses)
 	if len(routes) != 3 || routes[0].Stable || routes[0].Quote != nil ||
 		routes[1].Stable || routes[1].Quote == nil || !routes[1].DispatchEligible ||
-		!slices.Contains(routes[1].Reasons, "probe_degraded") {
-		t.Fatalf("a passing unpriced line and a degraded priced line must stay separate: %+v", routes)
+		!slices.Contains(routes[1].Reasons, "probe_degraded") || !offers.Quotes[0].ProbeGrace ||
+		offers.Quotes[0].RouteRef != routes[1].RouteRef {
+		t.Fatalf("only the grace route has its own usable quote: %+v %+v", offers, routes)
 	}
 	f.exec(t, `UPDATE provider_model_catalog SET catalog_source='website' WHERE credential_id=$1`, keyB)
 	probe(second, keyB, responses, 200)
 	compare("temporarily_unavailable")
 	f.exec(t, `UPDATE provider_model_catalog SET catalog_source='key' WHERE credential_id=$1`, keyB)
 	probe(second, keyB, responses, 200)
-	offers, routes := compare("stable", responses)
+	offers, routes = compare("stable", responses)
 	listed := readUsageHTTPData[[]controlplane.ModelView](t, f.get("/api/v1/teacher/models", teacherToken))
 	if len(listed) != 1 || listed[0].QuoteProviderID != second.String() {
 		t.Fatalf("qualified backup quote must identify its actual provider: %+v", listed)

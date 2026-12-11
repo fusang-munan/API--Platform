@@ -40,6 +40,89 @@ SELECT $1,$2,'school','manual','teacher',id,1000000,1000000 FROM users WHERE ema
 	return ctx, db, s, provider, key, school
 }
 
+func TestProbeAuthRejectionBlocksGraceUntilPassPostgres(t *testing.T) {
+	const model = "fixture-probe-auth"
+	ctx, db, s, provider, _, school := probeRouteFixturePostgres(t, model)
+	client := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	for _, step := range []struct {
+		status         int
+		addable, grace bool
+	}{
+		{http.StatusOK, true, false},
+		{http.StatusRequestTimeout, true, true},
+		{http.StatusUnauthorized, false, false},
+		{http.StatusServiceUnavailable, false, false},
+		{http.StatusOK, true, false},
+		{http.StatusServiceUnavailable, true, true},
+		{http.StatusForbidden, false, false},
+		{http.StatusOK, true, false},
+	} {
+		s.probeClient.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
+			return scanResponse(step.status, `{"choices":[{}]}`), nil
+		})
+		s.runProbeJob(ctx, queueProbeRetryTestJob(t, ctx, s, provider))
+		options, err := catalog.LoadPublishedProtocolsWithStudentOffers(ctx, client, []uuid.UUID{school}, s.crypto)
+		if err != nil || len(options[school]) != 1 {
+			t.Fatalf("HTTP %d: %+v %v", step.status, options, err)
+		}
+		view := catalog.SummarizeModelAvailability(model, entmodel.StatusActive, options[school])
+		if view.AddableForProtocol("openai_compatible") != step.addable || options[school][0].ProbeGrace != step.grace {
+			t.Fatalf("HTTP %d: want addable=%t grace=%t, got %+v %+v", step.status, step.addable, step.grace, view, options[school])
+		}
+	}
+}
+
+func TestProbeFirstCheckUsesCurrentEvidencePostgres(t *testing.T) {
+	for _, moveGroup := range []bool{false, true} {
+		name := "rotate Key"
+		if moveGroup {
+			name = "move group"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, db, s, provider := probeRetryWorkerPostgres(t, []string{"a-current", "z-old"})
+			if moveGroup {
+				execCatalogTestSQL(t, ctx, db, `
+INSERT INTO beichen_multiplier_versions(credential_id,multiplier,group_id,effective_at)
+SELECT credential_id,1,14,clock_timestamp() FROM provider_model_catalog WHERE model_id='z-old'`)
+			}
+			execCatalogTestSQL(t, ctx, db, `
+INSERT INTO upstream_probes(provider_id,credential_id,model,protocol,status_code,duration_ms,checked_at,last_passed_at)
+SELECT provider_id,credential_id,model_id::text,'openai_compatible',200,1,clock_timestamp(),clock_timestamp()
+FROM provider_model_catalog WHERE model_id='z-old'`)
+			if moveGroup {
+				execCatalogTestSQL(t, ctx, db, `
+INSERT INTO beichen_multiplier_versions(credential_id,multiplier,group_id,effective_at)
+SELECT credential_id,1,15,clock_timestamp() FROM provider_model_catalog WHERE model_id='z-old'`)
+			} else {
+				execCatalogTestSQL(t, ctx, db, `
+UPDATE provider_credentials SET updated_at=clock_timestamp()
+WHERE id=(SELECT credential_id FROM provider_model_catalog WHERE model_id='z-old')`)
+			}
+			execCatalogTestSQL(t, ctx, db, `UPDATE provider_model_catalog SET last_seen_at=clock_timestamp()`)
+			execCatalogTestSQL(t, ctx, db, `
+INSERT INTO upstream_probes(provider_id,credential_id,model,protocol,status_code,duration_ms,checked_at,last_passed_at)
+SELECT provider_id,credential_id,model_id::text,'openai_compatible',200,1,clock_timestamp(),clock_timestamp()
+FROM provider_model_catalog WHERE model_id='a-current'`)
+			targets, _, err := s.listProbeTargets(ctx, probeJob{provider: provider, startedAt: time.Now().Add(time.Second), force: true})
+			if err != nil || len(targets) != 2 || targets[0].model != "z-old" ||
+				!targets[0].lastCheck.IsZero() || targets[1].lastCheck.IsZero() {
+				t.Fatalf("old evidence must not delay the first current probe: %+v %v", targets, err)
+			}
+		})
+	}
+}
+
+func TestProbeClientTimeoutsAreIndependent(t *testing.T) {
+	s := New(nil, nil)
+	website, probe := s.client.Transport.(*http.Transport), s.probeClient.Transport.(*http.Transport)
+	if website == probe || website.ResponseHeaderTimeout != 6*time.Second || website.TLSHandshakeTimeout != 4*time.Second ||
+		s.client.Timeout != 8*time.Second || probe.ResponseHeaderTimeout != 25*time.Second ||
+		probe.TLSHandshakeTimeout != 10*time.Second || s.probeClient.Timeout != 30*time.Second ||
+		probeAttemptTimeout != 30*time.Second {
+		t.Fatal("probe and website deadlines must remain independently configured")
+	}
+}
+
 func TestManualProbeContinuesWithoutCooldownPostgres(t *testing.T) {
 	models := make([]string, probeSweepLimit+1)
 	for i := range models {
@@ -59,7 +142,7 @@ SELECT credential_id, updated_at, upstream_key_id, 17 FROM beichen_receipt_activ
 	receipt := uuid.NewString()
 	var mu sync.Mutex
 	calls := map[string]int{}
-	s.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+	s.probeClient.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
 		var payload struct{ Model string }
 		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
 			return nil, err
@@ -143,7 +226,7 @@ SELECT $1,$2,model_id::text,'openai_compatible',401,'http_error',1,clock_timesta
 FROM provider_model_catalog WHERE provider_id=$1 AND credential_id=$2`, provider, key)
 	calls := make(map[string]int)
 	var mu sync.Mutex
-	s.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+	s.probeClient.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
 		var payload struct{ Model string }
 		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
 			return nil, err
@@ -214,7 +297,7 @@ UPDATE beichen_probe_jobs SET job_id=$2,lease_id=$3,lease_until=clock_timestamp(
 WHERE provider_id=$1`, provider, replacementJob, replacementLease, first.startedAt)
 	calls := make(map[string]int)
 	var mu sync.Mutex
-	s.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+	s.probeClient.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
 		var payload struct{ Model string }
 		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
 			return nil, err
@@ -318,7 +401,7 @@ VALUES(gen_random_uuid(),$1,$2,$3,$4,gen_random_uuid(),$5,$6,$6,$7,$8,$9,$10::js
 	// Exhausting the budget leaves a job and a reserved attempt with unknown outcome.
 	t.Setenv("BEICHEN_PROBE_DAILY_LIMIT", "1")
 	attempt(now, nil, "outcome_unknown", nil, nil)
-	s.client.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
+	s.probeClient.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
 		t.Error("an exhausted budget must not dispatch")
 		return scanResponse(http.StatusTooManyRequests, `{}`), nil
 	})
@@ -353,7 +436,7 @@ VALUES(gen_random_uuid(),$1,$2,$3,$4,gen_random_uuid(),$5,$6,$6,$7,$8,$9,$10::js
 	check(true)
 
 	t.Setenv("BEICHEN_PROBE_DAILY_LIMIT", "50")
-	s.client.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
+	s.probeClient.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
 		return scanResponse(http.StatusOK, `{"choices":[]}`), nil
 	})
 	s.runProbeJob(ctx, queueProbeRetryTestJob(t, ctx, s, provider))
@@ -369,7 +452,7 @@ func TestGatewayRejectionSurvivesFailedProbeUntilVerifiedPassPostgres(t *testing
 	const model = "fixture-gateway-rejection"
 	ctx, db, s, provider, key, school := probeRouteFixturePostgres(t, model)
 	status := http.StatusOK
-	s.client.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
+	s.probeClient.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
 		if status == http.StatusOK {
 			return scanResponse(status, `{"choices":[]}`), nil
 		}
@@ -533,7 +616,7 @@ VALUES (gen_random_uuid(),$1,$2,$3,'openai_compatible',$4,false,$4,200,NULL),
 func TestLocalUnreadableKeyDoesNotRefreshLastProbePostgres(t *testing.T) {
 	const model = "fixture-unreadable-key"
 	ctx, db, s, provider, key, _ := probeRouteFixturePostgres(t, model)
-	s.client.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
+	s.probeClient.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
 		return scanResponse(http.StatusOK, `{"choices":[]}`), nil
 	})
 	s.runProbeJob(ctx, queueProbeRetryTestJob(t, ctx, s, provider))
@@ -564,7 +647,7 @@ ORDER BY checked_at DESC LIMIT 1`, key, model).Scan(&dispatched); err != nil || 
 func TestLocalUnreadableKeySurvivesContinuationWithoutUpstreamWritePostgres(t *testing.T) {
 	const model = "fixture-local-continuation"
 	ctx, db, s, provider, key, _ := probeRouteFixturePostgres(t, model)
-	s.client.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
+	s.probeClient.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
 		return scanResponse(http.StatusOK, `{"choices":[]}`), nil
 	})
 	s.runProbeJob(ctx, queueProbeRetryTestJob(t, ctx, s, provider))

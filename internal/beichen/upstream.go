@@ -29,15 +29,23 @@ var decimal = regexp.MustCompile(`^(0|[1-9][0-9]{0,18})(\.[0-9]{1,24})?([eE][+-]
 var errKeyGroupNotAllowed = catalog.ErrBeichenKeyGroupNotAllowed
 
 func newClient() *http.Client {
-	dialer := &net.Dialer{Timeout: 4 * time.Second, KeepAlive: 30 * time.Second}
+	return newUpstreamClient(4*time.Second, 6*time.Second, 8*time.Second)
+}
+
+func newProbeClient() *http.Client {
+	return newUpstreamClient(10*time.Second, 25*time.Second, probeAttemptTimeout)
+}
+
+func newUpstreamClient(connectTimeout, headerTimeout, requestTimeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}
 	return &http.Client{
 		Transport: &http.Transport{
 			Proxy: http.ProxyFromEnvironment, DialContext: dialer.DialContext, ForceAttemptHTTP2: true,
-			TLSHandshakeTimeout: 4 * time.Second, ResponseHeaderTimeout: 6 * time.Second,
+			TLSHandshakeTimeout: connectTimeout, ResponseHeaderTimeout: headerTimeout,
 			IdleConnTimeout: 30 * time.Second, MaxIdleConnsPerHost: 2, MaxConnsPerHost: 4,
 			MaxResponseHeaderBytes: 32 << 10,
 		},
-		Timeout:       8 * time.Second,
+		Timeout:       requestTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }

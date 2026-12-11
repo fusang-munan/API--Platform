@@ -43,7 +43,7 @@ func TestReviewProbeBackoffContinuesHealthyKeyPostgres(t *testing.T) {
 	t.Setenv("BEICHEN_PROBE_DAILY_LIMIT", "30")
 	var requestsMu sync.Mutex
 	requests := make(map[string]int)
-	service.client.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
+	service.probeClient.Transport = panelTransport(func(req *http.Request) (*http.Response, error) {
 		key := req.Header.Get("Authorization")
 		requestsMu.Lock()
 		requests[key]++

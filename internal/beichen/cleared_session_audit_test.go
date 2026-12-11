@@ -263,7 +263,7 @@ func TestReviewClearedLegacySourcesPostgres(t *testing.T) {
 		if _, _, _, err := s.PanelUsageAccess(ctx, cred); err == nil {
 			t.Fatal("交付会话绕过了逐笔绑定邮箱检查")
 		}
-		if _, err := s.readBillingCatalog(ctx, syncJob{provider: provider, credential: cred}, reviewInference); err == nil {
+		if _, err := s.readBillingCatalog(ctx, syncJob{provider: provider, credential: cred}, reviewInference, nil); err == nil {
 			t.Fatal("交付会话绕过了报价绑定邮箱检查")
 		}
 	})

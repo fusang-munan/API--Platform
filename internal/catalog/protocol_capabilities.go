@@ -38,7 +38,7 @@ type ProtocolCapability struct {
 	catalogPending          bool
 	websiteOnly             bool
 	blockState, blockReason string
-	studentOffer            *studentOfferRoute
+	studentOffer            *StudentRouteDiagnostic
 }
 
 func protocolCapability(protocol, upstream string, bound bool, probe *ProbeEvidence) ProtocolCapability {
@@ -77,6 +77,9 @@ func SummarizeProtocols(model string, options []ProtocolCapability) ProtocolSumm
 	probeFailure := false
 	for _, option := range options {
 		rank := 0
+		if option.ProbeState == probeFailed && (option.blockState == "" || option.blockState == "probe_failed") {
+			probeFailure = true
+		}
 		if option.blockState == "" {
 			switch option.ProbeState {
 			case probePassed:
@@ -86,8 +89,6 @@ func SummarizeProtocols(model string, options []ProtocolCapability) ProtocolSumm
 				}
 			case probeUnprobed:
 				rank = 1
-			case probeFailed:
-				probeFailure = true
 			}
 			if option.canDispatch() {
 				callable[option.Protocol] = true

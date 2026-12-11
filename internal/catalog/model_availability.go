@@ -72,11 +72,7 @@ func (view ModelAvailability) StudentQuoteProvider(routeRef string) (uuid.UUID, 
 	var providerID uuid.UUID
 	for _, route := range view.routes {
 		offer := route.studentOffer
-		if offer == nil {
-			continue
-		}
-		current := offer.evidence.studentOffer(route, offer.bindingID, offer.priority, offer.revision)
-		if current.RouteRef != routeRef {
+		if offer == nil || offer.RouteRef != routeRef {
 			continue
 		}
 		if route.providerID == uuid.Nil || (providerID != uuid.Nil && providerID != route.providerID) {
@@ -120,7 +116,8 @@ func SummarizeModelAvailability(modelID string, status entmodel.Status, capabili
 	}
 	for _, option := range capabilities {
 		if status == entmodel.StatusActive && !option.catalogPending && !option.websiteOnly && option.canDispatch() &&
-			slices.Contains(view.CallableProtocols, option.Protocol) && !slices.Contains(view.AddableProtocols, option.Protocol) {
+			slices.Contains(view.CallableProtocols, option.Protocol) && !slices.Contains(view.AddableProtocols, option.Protocol) &&
+			option.hasAddableQuote() {
 			view.AddableProtocols = append(view.AddableProtocols, option.Protocol)
 		}
 		if option.Probe != nil && (view.LastProbeAt == nil || option.Probe.CheckedAt.After(*view.LastProbeAt)) {
@@ -168,6 +165,11 @@ func SummarizeModelAvailability(modelID string, status entmodel.Status, capabili
 	return view
 }
 
+func (option ProtocolCapability) hasAddableQuote() bool {
+	offer := option.studentOffer
+	return offer == nil || offer.eligibleForStudentQuote()
+}
+
 // StudentChannelCatalog is the stored Key directory evidence for a bound
 // upstream model. Inactive bindings are included to explain older grants.
 type StudentChannelCatalog struct {
@@ -188,7 +190,7 @@ func (view *ModelAvailability) SetStudentState(modelID string, status entmodel.S
 	var diagnostics []StudentRouteDiagnostic
 	for _, route := range view.routes {
 		if offer := route.studentOffer; offer != nil {
-			diagnostics = append(diagnostics, *offer.evidence.studentOffer(route, offer.bindingID, offer.priority, offer.revision))
+			diagnostics = append(diagnostics, *offer)
 		}
 	}
 	if len(diagnostics) != 0 || len(channels) != 0 {

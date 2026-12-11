@@ -82,8 +82,8 @@ func TestBeichenStudentOfferFollowsGatewayFailoverPostgres(t *testing.T) {
 	})
 	w := httptest.NewRecorder()
 	serveGatewayFixture(t, f.gateway, w, gatewayFailoverRequest(ctx, requestID), false)
-	if w.Code != http.StatusOK || !slices.Equal(attempts, []string{"primary", "backup"}) {
-		t.Fatalf("fake dispatch did not fail over: HTTP %d attempts=%v body=%s", w.Code, attempts, w.Body)
+	if w.Code != http.StatusOK || !slices.Equal(attempts, []string{"backup"}) {
+		t.Fatalf("fake dispatch did not prefer the healthy backup: HTTP %d attempts=%v body=%s", w.Code, attempts, w.Body)
 	}
 	var actual, state string
 	var picked, binding uuid.UUID
@@ -100,6 +100,23 @@ func TestBeichenStudentOfferFollowsGatewayFailoverPostgres(t *testing.T) {
 	if len(offers.Quotes) != 1 || offers.Quotes[0].RouteRef != quote.RouteRef || offers.Quotes[0].Version == quote.Version ||
 		offers.Quotes[0].Bands[0].Rates.Input == nil || *offers.Quotes[0].Bands[0].Rates.Input != "2420" {
 		t.Fatalf("subsequent reads must use the newly effective rate: %+v", offers)
+	}
+	exec(`UPDATE beichen_multiplier_versions SET stale_at=clock_timestamp() WHERE credential_id=$1`, backup.credential)
+	offers, routes = readB2GatewayOffers(t, ctx, f)
+	if offers.Status != "stable" || len(offers.Quotes) != 1 || !offers.Quotes[0].ProbeGrace ||
+		offers.Quotes[0].RouteRef != routes[0].RouteRef || *offers.Quotes[0].Bands[0].Rates.Input != "100" {
+		t.Fatalf("the priced grace route should win over the unpriced healthy route: %+v %+v", offers, routes)
+	}
+	attempts = nil
+	f.gateway.client.Transport = beichenGatewayTestTransport(func(r *http.Request) (*http.Response, error) {
+		attempts = append(attempts, r.Header.Get("Authorization"))
+		httptrace.ContextClientTrace(r.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+		return gatewayFailoverResponse(http.StatusOK, "application/json", gatewayFailoverBeichenBody), nil
+	})
+	w = httptest.NewRecorder()
+	serveGatewayFixture(t, f.gateway, w, gatewayFailoverRequest(ctx, requestID+"-grace"), false)
+	if w.Code != http.StatusOK || !slices.Equal(attempts, []string{"Bearer " + upstreamKey}) {
+		t.Fatalf("expected only the priced grace route at dispatch: HTTP %d attempts=%v body=%s", w.Code, attempts, w.Body)
 	}
 }
 

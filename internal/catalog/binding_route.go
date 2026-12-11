@@ -103,11 +103,10 @@ const beichenGatewayRejectionSQL = `COALESCE(r.detail->'gateway_rejected'='true'
 const BeichenProbeCredentialRejectionSQL = `(r.status_code IN (401,403)
  OR r.detail->>'failure_code' IN ('credential_invalid','GROUP_NOT_ALLOWED'))`
 
-// An auth response from a scheduled probe has route scope. A previously
-// unverified route stays unverified, and a gateway rejection retains its
-// existing immediate protection for the affected route.
+// Authentication rejection is scoped to the current Key, group and protocol.
+// A transient result cannot clear a recorded rejection.
 const BeichenProbeAuthFailureSQL = `(r.error_code='credential_unreadable' OR
- (` + BeichenProbeCredentialRejectionSQL + ` AND (` + beichenGatewayRejectionSQL + ` OR NOT ` + beichenPriorPassSQL + `)))`
+ ` + BeichenProbeCredentialRejectionSQL + ` OR r.detail->'probe_auth_rejected'='true'::jsonb)`
 
 const beichenProbeFailedDaysSQL = `(CASE WHEN e.credential_id IS NOT NULL AND ` + beichenProbeFailedSQL + ` THEN
  beichen_probe_failed_three_days(r.provider_id,r.credential_id,r.model,r.protocol,e.revision,e.evidence_since,e.group_id,

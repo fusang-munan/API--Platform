@@ -125,17 +125,16 @@ func (s *Service) fetchVerifiedKeyAccountRate(ctx context.Context, credential uu
 	if info.GroupRate != "" && !samePanelRate(*group.Rate, info.GroupRate) {
 		return billingInfo{}, time.Time{}, accountRateConflict(keyBillingDefaultRateMismatch)
 	}
-	// The request used a Key already matched to the website group. A reported
-	// contradiction blocks fallback even if the response omits group_id.
-	if info.Multiplier != "" && !samePanelRate(*group.Rate, info.Multiplier) {
-		return billingInfo{}, time.Time{}, accountRateConflict(keyBillingEffectiveMismatch)
-	}
 	if (info.PeakEnabled != nil && *info.PeakEnabled) || (info.AppliedPeak != "" && !samePanelRate(info.AppliedPeak, "1")) {
 		return billingInfo{}, time.Time{}, accountRateConflict(keyBillingPeakMismatch)
 	}
 	if info.Multiplier != "" && ((info.UserRate != nil && !samePanelRate(*info.UserRate, info.Multiplier)) ||
 		(info.ResolvedRate != "" && !samePanelRate(info.ResolvedRate, info.Multiplier))) {
 		return billingInfo{}, time.Time{}, accountRateConflict("Key 账单的账户倍率与生效倍率不一致")
+	}
+	override := info.Multiplier != "" && !samePanelRate(*group.Rate, info.Multiplier)
+	if override && (info.GroupRate == "" || billingPanelGroup(info) == 0 || info.APIKeyID == 0 || info.PeakEnabled == nil) {
+		return billingInfo{}, time.Time{}, accountRateConflict(keyBillingEffectiveMismatch + "，缺少核实个人倍率的账单字段")
 	}
 	// Adopting the Key's rate still requires its independent group and ID.
 	if billingPanelGroup(info) == 0 {
@@ -154,6 +153,12 @@ func (s *Service) fetchVerifiedKeyAccountRate(ctx context.Context, credential uu
 		return billingInfo{}, time.Time{}, accountRateUnverified("Key 账单缺少高峰状态")
 	}
 	at, err := s.currentKeyBillingAt(ctx, info)
+	if override && err != nil {
+		if errors.Is(err, errKeyBillingSampleExpired) {
+			return billingInfo{}, time.Time{}, accountRateConflict("个人倍率的 Key 账单采样时段已结束")
+		}
+		return billingInfo{}, time.Time{}, accountRateConflict("个人倍率的 Key 账单采样时间无法核对")
+	}
 	if errors.Is(err, errKeyBillingSampleExpired) {
 		return billingInfo{}, time.Time{}, accountRateUnverified("Key 账单采样时段已结束")
 	}
@@ -162,7 +167,11 @@ func (s *Service) fetchVerifiedKeyAccountRate(ctx context.Context, credential uu
 	}
 	// A fresh matching bill can clear its own contradiction. Adopting
 	// key_billing still needs the independent usage check.
-	return info, at, s.confirmRecentKeyUsageRate(ctx, credential, identity, info.Multiplier, at)
+	err = s.confirmRecentKeyUsageRate(ctx, credential, identity, info.Multiplier, at)
+	if err != nil && override {
+		return billingInfo{}, time.Time{}, errors.Join(accountRateConflict(keyBillingEffectiveMismatch), err)
+	}
+	return info, at, err
 }
 
 func (s *Service) confirmRecentKeyUsageRate(ctx context.Context, credential uuid.UUID, identity listedKey,

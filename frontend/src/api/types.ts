@@ -37,6 +37,7 @@ export type BeichenStudentQuote = {
   unit: 'credits_per_million_tokens'
   source: 'manual' | 'follow'
   price_status: 'quoted' | 'limited'
+  probe_grace?: boolean
   bands: BeichenStudentQuoteBand[]
   follow_fallback?: { when_usage_includes: BeichenQuoteRate[]; bands: BeichenStudentQuoteBand[] }
 }

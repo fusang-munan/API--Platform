@@ -554,6 +554,8 @@ Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式�
 
 教师模型目录和能力接口读取已有 `model_bindings`、`provider_model_catalog`、`beichen_datasets`、分组观测版本、报价快照以及 `upstream_probes`。读取时用当前凭据版本及已知分组变化约束目录、报价和探活。探活同时核对 `beichen_probe_usage` 的派发时间，避免采用换组前发起、换组后才保存的结果。作废判定读取历史目录、绑定状态与关联渠道，历史用量沿用原账本归属。
 
+探活 HTTP 401/403 在现有 `upstream_probes.detail` 中记录 `probe_auth_rejected=true`。同一线路证据边界内，后续超时或临时失败保留该标记，验证通过时清除。真实网关拒绝继续使用 `gateway_rejected`。新 Key 版本或新分组按当前证据起点重新排首探。
+
 教师首次启用时，按上游名称、已有绑定和 Key 目录别名定位 `models.id`。同名且状态为 `active` 或 `pending_configuration` 的已确认校内目标只有一个时，未关联目标或仍关联历史目标的合格候选可建立到该 UUID 的协议绑定。写入 `model_bindings`、校内模型状态和需要的倍率审计在同一事务提交。阻断时整次操作不产生这些写入。
 
 模型没有活动北辰绑定时，选中的协议可原地恢复对应的 `inactive` 绑定，沿用原绑定 UUID 和优先级。更新条件包括原绑定状态、凭据、上游名和优先级。

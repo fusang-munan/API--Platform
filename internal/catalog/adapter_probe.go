@@ -434,10 +434,9 @@ func GeminiProbeResponseOK(body []byte, endpoint BindingRouteProbeEndpoint) bool
 		}
 		state := geminiProbeState{}
 		for _, frame := range frames {
-			if !probeResponseObjectOK(frame) {
+			if !probeResponseObjectOK(frame) || !state.observe(frame) {
 				return false
 			}
-			state.observe(frame)
 		}
 		return state.complete()
 	}
@@ -450,61 +449,77 @@ func GeminiProbeResponseOK(body []byte, endpoint BindingRouteProbeEndpoint) bool
 		return json.Unmarshal(fields["embedding"], &embedding) == nil && len(embedding.Values) > 0
 	}
 	state := geminiProbeState{}
-	state.observe(fields)
-	return state.complete()
+	return state.observe(fields) && state.complete()
 }
 
 type geminiProbeState struct {
-	text     bool
-	seen     map[int]bool
-	finished map[int]bool
+	candidates map[int]geminiProbeCandidate
 }
 
-func (state *geminiProbeState) observe(fields map[string]json.RawMessage) {
-	if state.seen == nil {
-		state.seen, state.finished = map[int]bool{}, map[int]bool{}
+type geminiProbeCandidate struct {
+	hasContent bool
+	finish     string
+}
+
+func (state *geminiProbeState) observe(fields map[string]json.RawMessage) bool {
+	rawCandidates := bytes.TrimSpace(fields["candidates"])
+	if len(rawCandidates) == 0 || bytes.Equal(rawCandidates, []byte("null")) {
+		return true // A stream may end with a usage-only frame.
 	}
 	var candidates []map[string]json.RawMessage
-	if json.Unmarshal(fields["candidates"], &candidates) != nil {
-		return
+	if json.Unmarshal(rawCandidates, &candidates) != nil || candidates == nil {
+		return false
 	}
+	if state.candidates == nil {
+		state.candidates = make(map[int]geminiProbeCandidate)
+	}
+	frameIndices := make(map[int]bool, len(candidates))
 	for position, candidate := range candidates {
-		index := position
-		var number float64
-		if json.Unmarshal(candidate["index"], &number) == nil && number >= 0 && number <= 1_000_000 {
-			index = int(number)
+		if candidate == nil {
+			return false
 		}
-		state.seen[index] = true
+		index := position
+		if raw, present := candidate["index"]; present &&
+			(string(raw) == "null" || json.Unmarshal(raw, &index) != nil || index < 0) {
+			return false
+		}
+		if frameIndices[index] {
+			return false
+		}
+		frameIndices[index] = true
+		current := state.candidates[index]
 		reason := rawProbeString(candidate["finishReason"])
 		if reason != "" && reason != "FINISH_REASON_UNSPECIFIED" {
-			state.finished[index] = true
+			current.finish = reason
 		}
 		var content map[string]json.RawMessage
 		if json.Unmarshal(candidate["content"], &content) != nil {
+			state.candidates[index] = current
 			continue
 		}
 		var parts []map[string]json.RawMessage
 		if json.Unmarshal(content["parts"], &parts) != nil {
+			state.candidates[index] = current
 			continue
 		}
 		for _, part := range parts {
-			if rawProbeString(part["text"]) != "" {
-				state.text = true
+			if rawProbeString(part["text"]) != "" || rawProbeString(part["thought"]) != "" ||
+				string(part["thought"]) == "true" {
+				current.hasContent = true
 			}
 		}
+		state.candidates[index] = current
 	}
+	return true
 }
 
 func (state geminiProbeState) complete() bool {
-	if !state.text || len(state.seen) == 0 {
-		return false
-	}
-	for index := range state.seen {
-		if !state.finished[index] {
+	for _, candidate := range state.candidates {
+		if candidate.finish == "" || (!candidate.hasContent && candidate.finish != "MAX_TOKENS") {
 			return false
 		}
 	}
-	return true
+	return len(state.candidates) > 0
 }
 
 func rawProbeString(raw json.RawMessage) string {

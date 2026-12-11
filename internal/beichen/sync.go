@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -318,14 +319,15 @@ func (s *Service) fetchBillingJob(ctx context.Context, job syncJob, revision tim
 	startedAt := s.now().UTC()
 	keyResults := make(chan *keyCatalogScan, 1)
 	go func() { keyResults <- s.fetchKeyCatalogJob(ctx, key) }()
-	directory, websiteErr := s.readBillingCatalog(ctx, job, key)
+	keyScan := sync.OnceValue(func() *keyCatalogScan { return <-keyResults })
+	directory, websiteErr := s.readBillingCatalog(ctx, job, key, keyScan)
 	var info billingInfo
 	var quote panelQuote
 	billingErr := websiteErr
 	if websiteErr == nil {
 		info, quote, billingErr = directory.billing()
 	}
-	keyResult := <-keyResults
+	keyResult := keyScan()
 	if billingErr == nil && errors.Is(keyResult.err, errKeyGroupNotAllowed) {
 		billingErr = deniedKeyGroup(quote.groupID)
 	}
@@ -694,7 +696,10 @@ WHERE credential_id=$1 AND key_digest=$2`, id, digest[:], summary)
 }
 
 func refreshMinutes(kind string) int {
-	if kind == "billing" || kind == "key_usage" {
+	if kind == "billing" {
+		return 10
+	}
+	if kind == "key_usage" {
 		return 15
 	}
 	return 1440

@@ -42,6 +42,7 @@ type StudentQuote struct {
 	Unit         string                `json:"unit"`
 	Source       string                `json:"source"`
 	PriceStatus  string                `json:"price_status"`
+	ProbeGrace   bool                  `json:"probe_grace,omitempty"`
 	Bands        []StudentQuoteBand    `json:"bands"`
 	FollowOption *StudentQuoteFallback `json:"follow_fallback,omitempty"`
 }
@@ -63,13 +64,6 @@ type StudentRouteDiagnostic struct {
 	Stable             bool          `json:"stable"`
 	Reasons            []string      `json:"reason_codes"`
 	Quote              *StudentQuote `json:"quote,omitempty"`
-}
-
-type studentOfferRoute struct {
-	evidence  bindingRouteEvidence
-	bindingID uuid.UUID
-	priority  int
-	revision  time.Time
 }
 
 // Use the dispatch snapshot's price integers, terms and multiplier versions.
@@ -156,7 +150,7 @@ func (e bindingRouteEvidence) studentOffer(option ProtocolCapability, bindingID 
 		RouteRef: studentQuoteRef("r", bindingID, option.Protocol, strings.ToLower(e.UpstreamModel), revision.UTC(),
 			e.CredentialID, price.CredentialRevision.UTC(), price.EvidenceSince.UTC(), price.GroupID),
 		DispatchEligible: option.canDispatchAt(price.ReadAt), ProbeState: option.ProbeState, Reasons: []string{},
-		ProbeGrace: e.Beichen && !e.ProbeBlocked && beichenPriorPass(e.LatestProbe),
+		ProbeGrace: option.ProbeGrace,
 	}
 	if option.BindingReady {
 		item.CatalogLastSuccessAt = utcPriceTime(price.CatalogLastSuccessAt)
@@ -174,9 +168,11 @@ func (e bindingRouteEvidence) studentOffer(option ProtocolCapability, bindingID 
 		item.Reasons = append(item.Reasons, "group_blocked")
 	case e.AuthFailed:
 		item.Reasons = append(item.Reasons, "credential_blocked")
+	case e.ProbeAuthFailed:
+		item.Reasons = append(item.Reasons, "probe_auth_rejected")
 	case !option.BindingReady:
 		item.Reasons = append(item.Reasons, "credential_unreadable")
-	case e.CatalogPending || e.CatalogBlocked:
+	case e.CatalogPending || e.CatalogBlocked || (e.CatalogError != "" && e.CatalogGraceAt == nil):
 		item.Reasons = append(item.Reasons, "catalog_unverified")
 	}
 	if item.ProbeState != probePassed {
@@ -190,12 +186,33 @@ func (e bindingRouteEvidence) studentOffer(option ProtocolCapability, bindingID 
 	}
 	healthy := item.DispatchEligible && len(item.Reasons) == 0
 	quote, blocker := price.quote(option.Protocol, item.RouteRef)
+	if quote != nil {
+		quote.ProbeGrace = item.ProbeGrace
+	}
 	item.Quote = quote
 	if blocker != "" {
 		item.Reasons = append(item.Reasons, blocker)
 	}
 	item.Stable = healthy && blocker == "" && !item.ProbeGrace
 	return item
+}
+
+func (route StudentRouteDiagnostic) eligibleForStudentQuote() bool {
+	return route.DispatchEligible && route.Quote != nil && route.Quote.PriceStatus == "quoted" &&
+		(route.Stable || (route.ProbeGrace && slices.Equal(route.Reasons, []string{"probe_degraded"})))
+}
+
+func (route StudentRouteDiagnostic) quoteRank() int {
+	switch {
+	case route.Stable && route.eligibleForStudentQuote():
+		return 3
+	case route.eligibleForStudentQuote():
+		return 2
+	case route.DispatchEligible && route.Quote != nil && slices.Equal(route.Reasons, []string{"limited_price"}):
+		return 1
+	default:
+		return 0
+	}
 }
 
 func SummarizeBeichenStudentOffers(modelID string, routes []StudentRouteDiagnostic, defaultReason string) StudentOffers {
@@ -205,26 +222,21 @@ func SummarizeBeichenStudentOffers(modelID string, routes []StudentRouteDiagnost
 	}
 	best := make(map[string]StudentRouteDiagnostic)
 	for _, route := range routes {
-		if !route.Stable && !(route.DispatchEligible && slices.Equal(route.Reasons, []string{"limited_price"})) {
-			if defaultReason == "route_unavailable" && (slices.Equal(route.Reasons, []string{"price_missing"}) ||
-				slices.Equal(route.Reasons, []string{"price_expired"})) {
+		rank := route.quoteRank()
+		if rank == 0 {
+			reasons := route.Reasons
+			if len(reasons) > 0 && reasons[0] == "probe_degraded" {
+				reasons = reasons[1:]
+			}
+			if defaultReason == "route_unavailable" &&
+				(slices.Equal(reasons, []string{"price_missing"}) || slices.Equal(reasons, []string{"price_expired"})) {
 				view.Reason = "price_missing"
 			}
 			continue
 		}
 		old, seen := best[route.Protocol]
-		better := !seen
-		if seen {
-			switch {
-			case route.ProbeGrace != old.ProbeGrace:
-				better = !route.ProbeGrace
-			case route.Stable != old.Stable:
-				better = route.Stable
-			default:
-				better = routeHasPriority(route, old)
-			}
-		}
-		if better {
+		oldRank := old.quoteRank()
+		if !seen || rank > oldRank || (rank == oldRank && routeHasPriority(route, old)) {
 			best[route.Protocol] = route
 		}
 	}
@@ -232,11 +244,8 @@ func SummarizeBeichenStudentOffers(modelID string, routes []StudentRouteDiagnost
 		view.Quotes = append(view.Quotes, *route.Quote)
 	}
 	slices.SortFunc(view.Quotes, func(a, b StudentQuote) int {
-		if best[a.Protocol].Stable != best[b.Protocol].Stable {
-			if best[a.Protocol].Stable {
-				return -1
-			}
-			return 1
+		if rank := cmp.Compare(best[b.Protocol].quoteRank(), best[a.Protocol].quoteRank()); rank != 0 {
+			return rank
 		}
 		if rank := cmp.Compare(protocolFamilyRank(modelID, b.Protocol), protocolFamilyRank(modelID, a.Protocol)); rank != 0 {
 			return rank
@@ -245,7 +254,7 @@ func SummarizeBeichenStudentOffers(modelID string, routes []StudentRouteDiagnost
 	})
 	if len(view.Quotes) > 0 {
 		protocol := view.Quotes[0].Protocol
-		if best[protocol].Stable {
+		if best[protocol].eligibleForStudentQuote() {
 			view.Status, view.Reason, view.RecommendedProtocol = studentOfferStable, "", protocol
 		} else {
 			view.Reason = "limited_price"
