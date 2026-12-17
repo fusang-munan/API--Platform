@@ -361,10 +361,6 @@ func init() {
 			return nil
 		}
 	}()
-	// maintenancestateDescLastError is the schema descriptor for last_error field.
-	maintenancestateDescLastError := maintenancestateFields[2].Descriptor()
-	// maintenancestate.LastErrorValidator is a validator for the "last_error" field. It is called by the builders before save.
-	maintenancestate.LastErrorValidator = maintenancestateDescLastError.Validators[0].(func(string) error)
 	// maintenancestateDescID is the schema descriptor for id field.
 	maintenancestateDescID := maintenancestateMixinFields0[0].Descriptor()
 	// maintenancestate.DefaultID holds the default value on creation for the id field.

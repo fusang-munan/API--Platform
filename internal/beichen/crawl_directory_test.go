@@ -141,6 +141,24 @@ func TestBeichenCrawlModelProtocolDecoding(t *testing.T) {
 	}
 }
 
+func TestBeichenCrawlBrokenSiblingKeepsVerifiedGroup(t *testing.T) {
+	body := websiteGroupFixture(6, "1", `{"name":"fixture-model","pricing":{"input_price":0.000001,"output_price":0.000002}}`)
+	body = strings.TrimSuffix(body, "]}") + `,{"id":8,"platforms":null}]}`
+	service := New(nil, nil)
+	service.client.Transport = panelTransport(func(*http.Request) (*http.Response, error) {
+		return scanResponse(http.StatusOK, body), nil
+	})
+	read := func(group int64) (websiteKeyCatalog, error) {
+		return service.fetchWebsiteKeyCatalog(context.Background(), "fixture-session", listedKey{ID: 1, GroupID: group})
+	}
+	if group, err := read(6); err != nil || len(group.prices["fixture-model"]) == 0 {
+		t.Fatalf("unrelated broken channel blocked the verified price: %v", err)
+	}
+	if _, err := read(8); !errors.Is(err, errWebsiteDirectoryPartial) {
+		t.Fatalf("an unreadable group was mistaken for an absent group: %v", err)
+	}
+}
+
 func TestBeichenCrawlScopedFaultsKeepBillingGuards(t *testing.T) {
 	const price = `{"name":"fixture-model","pricing":{"input_price":0.000001,"output_price":0.000002}}`
 	const damagedPrice = `{"name":"fixture-model","pricing":"invalid"}`

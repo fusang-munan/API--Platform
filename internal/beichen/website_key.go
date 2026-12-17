@@ -131,12 +131,16 @@ func (s *Service) fetchWebsiteKeyCatalog(ctx context.Context, token string, key 
 	if errors.Is(err, errWebsiteDirectoryEmpty) && crawl.membershipComplete && crawl.GroupCount == 0 {
 		return observed, errors.Join(err, errPanelGroupNotFound)
 	}
-	// Model price and protocol diagnostics leave group membership verifiable.
-	if err != nil && !(errors.Is(err, errWebsiteDirectoryPartial) && crawl.membershipComplete) {
+	// An unreadable sibling platform cannot invalidate a fully verified
+	// target group. A missing group in a partial crawl is still unknown.
+	if err != nil && !errors.Is(err, errWebsiteDirectoryPartial) {
 		return observed, err
 	}
 	directory, err := selectWebsiteKeyCatalog(crawl.platforms, group.ID)
 	if err != nil {
+		if !crawl.membershipComplete {
+			return observed, errWebsiteDirectoryPartial
+		}
 		if errors.Is(err, errPanelGroupNotFound) && key.Group != nil {
 			observed.platform = strings.ToLower(key.Group.Platform)
 			if observed.platform != "" {

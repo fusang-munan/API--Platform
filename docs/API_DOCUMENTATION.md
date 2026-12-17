@@ -604,7 +604,7 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 探活 POST 返回任务对象，GET 返回 `{run, results}`。概览中的 `probe_run` 使用相同任务对象。任务对象含 `state`（`idle`、`queued`、`running`、`completed` 或 `failed`）、`started_at`、`finished_at`、`error_code` 和可空 `local_failures`。`local_failures[]` 以 `credential_id`、`model`、`protocol`、`error_code`、`detected_at` 单独列出无法在本地派发的线路，例如 Key 无法解密；这些本地诊断不占派发预算，也不更新最近上游探活时间。同一供应商在排队或执行时收到重复 POST 会合并。没有启用且已同步目录的 Key 时 POST 返回 400，供应商不存在或并非北辰时返回 404。未登录返回 401，角色不符返回 403。两个接口均返回 `Cache-Control: private, no-store`。
 
-`budget_exhausted` 表示仍有探活待派发且当日预算用尽，`next_attempt` 为北京时间零点。`sweep_limit_reached` 表示达到当批 32 次且还有可派发线路，返回 `state=queued` 和 `next_attempt`，后台通常约 5 秒后续跑。`retry_after` 表示剩余 Key、型号和协议组合须遵守上游截止时间，适用于带有效未来截止时间的 HTTP 402、408、429 或 5xx。日预算和上游等待返回 `state=failed` 与下次尝试时间。手动提交可提前排队，新一轮跳过开始前 HTTP 402 的截止时间。日预算、其他状态的截止时间和本轮新收到的 402 等待仍生效。
+`budget_exhausted` 表示仍有探活待派发且当日预算用尽，`next_attempt` 为北京时间零点。`sweep_limit_reached` 表示达到当批 32 次且还有可派发线路，返回 `state=queued` 和 `next_attempt`，后台通常约 5 秒后续跑。`retry_after` 表示剩余 Key、型号和协议组合须遵守上游截止时间，适用于带有效未来截止时间的 HTTP 402、408、429 或 5xx。日预算和上游等待返回 `state=failed` 与下次尝试时间。手动提交可提前排队，新一轮跳过开始前 HTTP 402 和历史 401/403 的截止时间。日预算、其他状态的截止时间和本轮新收到的 402 等待仍生效。
 
 写入故障导致本轮待续跑时，`error_code` 为 `incomplete`，`next_attempt` 通常约 5 秒后。已成功保存的线路可在 `results` 中查看。原 Key 和分组证据仍匹配的终态按原始派发时间 `checked_at` 补写。补写沿用原尝试的预算记录，分组证据变化的线路重新探活。
 
@@ -618,7 +618,7 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 本机窗口的 HTTP 服务仅监听 `127.0.0.1` 的随机端口。浏览器通过同源 WebSocket 完成登录、刷新、测试抓取和关闭，连接和后续操作各使用一次性随机校验值。已部署的旧版脚本可继续向 `POST /api/v1/beichen/local-session/{provider_id}` 提交学校本机授权以读取短期北辰访问 Token。只有有效授权、启用的供应商和仍在职的授权教师才能使用该接口。再次生成授权或替换、清除网页登录配置会撤销旧授权。
 
-自动同步和按供应商的手动同步独立刷新完整官网目录，从登录后的 Key 清单核实分组，再读取该分组的模型、报价和倍率规则。教师模型页的「用指定 Key 重扫」向同步接口提交 `credential_id`，同步该 Key 的账单、目录、报价和近期用量。`/beichen/catalog/rescan` 为单独读取 `/v1/models` 的维护接口，只刷新该 Key 的模型清单。学校预配渠道优先使用学校网页会话，网站提前拒绝会话时自动续期后重试一次。手动同步遇到官网目录或采价失败会返回同步未完成。成功保存的结果可在概览查询，价表错误记录在 `datasets`。常规账单成功后约 10 分钟续采，仍按快照截止时间和上游 `Retry-After` 调度。官网型号价格优先精确匹配 Key 清单，点号和连字符只在双向唯一匹配时将条款记到实际 Key 型号。教师换 Key 进度中的 `sync.usage` 对应单 Key 网页用量同步。
+教师点击「刷新探测」依次调用供应商级 `/beichen/sync`、概览回读和 `/beichen/probes`。部分同步失败时仍可提交其余线路，同步期间若有任务启动，由后端合并或排队手动请求。供应商级手动同步会先更新官网 Key 清单，再为各活跃 Key 执行用量和账单任务。账单任务同时重新读取 `/v1/models`。后台和手动同步均独立刷新完整官网目录，从登录后的 Key 清单核实分组，再读取该分组的模型、报价和倍率规则。教师模型页的「用指定 Key 重扫」向同步接口提交 `credential_id`，同步该 Key 的账单、目录、报价和近期用量。`/beichen/catalog/rescan` 为单独读取 `/v1/models` 的维护接口，只刷新该 Key 的模型清单。学校预配渠道优先使用学校网页会话，网站提前拒绝会话时自动续期后重试一次。手动同步遇到官网目录或采价失败会返回同步未完成。成功保存的结果可在概览查询，价表错误记录在 `datasets`。常规账单成功后约 10 分钟续采，仍按快照截止时间和上游 `Retry-After` 调度。官网型号价格优先精确匹配 Key 清单，点号和连字符只在双向唯一匹配时将条款记到实际 Key 型号。教师换 Key 进度中的 `sync.usage` 对应单 Key 网页用量同步。
 
 官网目录和 Key 清单都已核对，且只有倍率表返回 401 或 403 时，仍按分组和 Key 账单证据核验回退倍率。无法形成回退时，`billing.last_error` 同时保留倍率表的 HTTP 状态码与回退失败原因。Key 账单明确拒绝或证据冲突时，当前报价失效。单模型报价或协议格式错误列入 `website_directory.last_run.failures`。同组归属核实后可继续更新其他有效报价。
 
@@ -671,7 +671,7 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 | 接口 | 稳定性 | 用途 |
 | --- | --- | --- |
 | 北辰 `GET /api/v1/keys` | `experimental` | 上游网页接口，分页和分组字段按当前实测兼容 |
-| 北辰 `GET https://api.beichenapi.com/v1/models` | `experimental` | 用该把 Key 授权读取型号清单，显式空列表与授权失败分别处理 |
+| 北辰 `GET https://api.beichenapi.com/v1/models` | `experimental` | 用该把 Key 授权读取型号清单，显式空列表与授权失败分别处理。可读的非空清单解除旧目录拒绝，缺少分页结束标记或夹有无效型号时只采纳有效行。空协议数组仅在探活时推断候选，实际通过才补录协议 |
 | `GET /api/v1/teacher/providers/{provider_id}/beichen/keys` | `stable` | 教师读取当前清单、倍率、高峰规则及最后变化时间 |
 | `POST /api/v1/teacher/providers/{provider_id}/beichen/keys/refresh` | `stable` | 手动触发与定时抓取共用的同步流程 |
 

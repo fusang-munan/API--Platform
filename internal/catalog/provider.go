@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 type ProviderEntry struct {
@@ -104,6 +105,7 @@ func FetchBeichenModelSnapshot(ctx context.Context, credential string, client *h
 	current := &url.URL{Scheme: "https", Host: "api.beichenapi.com", Path: beichenModelsPath}
 	seenPages, seenModels := map[string]bool{}, map[string]bool{}
 	all := []ProviderEntry{}
+	skipped := 0
 	total, totalPages, bytesRead := -1, 0, 0
 	for page := 1; ; page++ {
 		fail := func(err error) (BeichenModelSnapshot, error) {
@@ -129,7 +131,7 @@ func FetchBeichenModelSnapshot(ctx context.Context, credential string, client *h
 		if bytesRead > 16<<20 {
 			return fail(errors.New("合计响应超过 16 MiB"))
 		}
-		entries, err := parseProviderModels(body, true, true, false)
+		entries, err := parseProviderModelPage(body, true, true, false, &skipped)
 		if err != nil {
 			return fail(err)
 		}
@@ -157,7 +159,7 @@ func FetchBeichenModelSnapshot(ctx context.Context, credential string, client *h
 			seenModels[id] = true
 			all = append(all, entry)
 		}
-		if len(all) > beichenMaxModels || (total >= 0 && len(all) > total) {
+		if len(all)+skipped > beichenMaxModels || (total >= 0 && len(all)+skipped > total) {
 			return fail(errors.New("型号数量超过上限或公布总数"))
 		}
 		next, err := paging.nextURL(current, headers, page)
@@ -165,12 +167,12 @@ func FetchBeichenModelSnapshot(ctx context.Context, credential string, client *h
 			return fail(err)
 		}
 		if next == nil {
-			if total >= 0 && len(all) != total {
+			if total >= 0 && len(all)+skipped != total {
 				return fail(errors.New("已读型号数量与公布总数不一致"))
 			}
 			complete := page > 1 || total >= 0 || totalPages > 0 || paging.HasMore != nil ||
 				paging.NextPageToken != nil || paging.NextPageTokenCamel != nil
-			return BeichenModelSnapshot{Entries: all, Complete: complete}, nil
+			return BeichenModelSnapshot{Entries: all, Complete: complete && skipped == 0}, nil
 		}
 		if len(entries) == 0 {
 			return fail(errors.New("续页前返回空清单"))
@@ -527,6 +529,10 @@ func ParseBeichenModels(body []byte) ([]ProviderEntry, error) {
 }
 
 func parseProviderModels(body []byte, beichen, rejectDuplicates, reset bool) ([]ProviderEntry, error) {
+	return parseProviderModelPage(body, beichen, rejectDuplicates, reset, nil)
+}
+
+func parseProviderModelPage(body []byte, beichen, rejectDuplicates, reset bool, skipped *int) ([]ProviderEntry, error) {
 	var payload any
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, fmt.Errorf("invalid upstream models response")
@@ -535,7 +541,11 @@ func parseProviderModels(body []byte, beichen, rejectDuplicates, reset bool) ([]
 		if envelope["error"] != nil || envelope["object"] == "error" || envelope["success"] == false {
 			return nil, fmt.Errorf("upstream returned a catalog error")
 		}
-		if code, exists := envelope["code"]; exists && code != float64(0) && (beichen || code != float64(200)) {
+		code, exists := envelope["code"]
+		if beichen && code == nil {
+			exists = false
+		}
+		if exists && code != float64(0) && (beichen || code != float64(200)) {
 			return nil, fmt.Errorf("upstream returned an unsuccessful catalog response")
 		}
 	}
@@ -563,6 +573,12 @@ func parseProviderModels(body []byte, beichen, rejectDuplicates, reset bool) ([]
 		item, ok := record.(map[string]any)
 		id, _ := item["id"].(string)
 		id = strings.TrimSpace(id)
+		// Only the snapshot API can report partial coverage. Keep its good
+		// rows without ever advancing removal counts for a damaged page.
+		if skipped != nil && (id == "" || len([]rune(id)) > 256 || strings.IndexFunc(id, unicode.IsControl) >= 0) {
+			(*skipped)++
+			continue
+		}
 		if !ok || id == "" || reset && len([]rune(id)) > 256 {
 			if beichen || reset {
 				return nil, fmt.Errorf("invalid upstream model catalog record")

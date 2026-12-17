@@ -2336,13 +2336,76 @@ describe('北辰模型管理', () => {
     expect(wrapper.find('[data-model="lab/restored"]').exists()).toBe(true)
   })
 
-  it('目录有效但没有历史探活任务时可直接刷新，避免重复同步', async () => {
+  it('目录有效也先同步，等待期间重复点击只提交一轮', async () => {
+    const sync = deferred<{ synced: boolean }>()
+    api.syncBeichen.mockReturnValue(sync.promise)
     api.requestBeichenProbes.mockResolvedValue({ state: 'queued' })
     const wrapper = await view()
+    const refresh = button(wrapper.get('.model-toolbar'), '刷新探测')
+    await refresh.trigger('click')
+    await refresh.trigger('click')
+    expect(refresh.text()).toBe('同步中…')
+    expect(api.syncBeichen).toHaveBeenCalledExactlyOnceWith('north')
+    expect(api.requestBeichenProbes).not.toHaveBeenCalled()
+    sync.resolve({ synced: true })
+    await flushPromises()
+    expect(api.beichenOverview).toHaveBeenCalledTimes(2)
+    expect(api.requestBeichenProbes).toHaveBeenCalledExactlyOnceWith('north')
+  })
+
+  it('同步期间自动任务开始也会提交手动请求，切换供应商时丢弃旧回调', async () => {
+    const inFlight = deferred<{ synced: boolean }>()
+    const running = { state: 'running', started_at: null, finished_at: null, error_code: null } as const
+    api.syncBeichen.mockReturnValueOnce(inFlight.promise).mockResolvedValue({ synced: true })
+    api.requestBeichenProbes.mockResolvedValue(running)
+    const wrapper = await view()
+    await button(wrapper.get('.model-toolbar'), '刷新探测').trigger('click')
+    await wrapper.setProps({ providerId: 'second' })
+    await flushPromises()
+    inFlight.resolve({ synced: true })
+    await flushPromises()
+    expect(api.requestBeichenProbes).not.toHaveBeenCalled()
+    api.beichenOverview.mockResolvedValue({ ...overview([{ model: 'lab/a' }]), probe_run: running })
     await button(wrapper.get('.model-toolbar'), '刷新探测').trigger('click')
     await flushPromises()
-    expect(api.syncBeichen).not.toHaveBeenCalled()
+    expect(api.requestBeichenProbes).toHaveBeenCalledExactlyOnceWith('second')
+  })
+
+  it('旧目录有型号但缺价且上次无协议时，部分同步失败仍探活已恢复的线路', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const failed = { state: 'failed', started_at: null, finished_at: null, error_code: 'no_token_protocols' } as const
+    const completed = { ...failed, state: 'completed', error_code: null } as const
+    const route = studentRoute('key-lab/recover')
+    const listed = { school_model_id: 'recover', catalog_state: 'key_listed' } as const
+    const stale = overview([{ model: 'lab/recover', active: true, priced: false, catalog: {
+      ...listed, binding_issue: { code: 'auth_failed', message: 'Key 或线路被上游拒绝' },
+    } }])
+    const fresh = overview([{ model: 'lab/recover', active: true, catalog: {
+      ...listed, probe_state: 'passed', bound_routes: [boundRoute('lab/recover', route.credential_id, 2)], student_offer_routes: [route],
+    } }])
+    api.beichenOverview.mockResolvedValueOnce({ ...stale, probe_run: failed })
+      .mockResolvedValueOnce({ ...stale, probe_run: failed }).mockResolvedValue({ ...fresh, probe_run: completed })
+    api.models.mockResolvedValueOnce([]).mockResolvedValueOnce([]).mockResolvedValue([{
+      provider_id: 'north', model_id: 'lab/recover', school_model_id: 'recover', addable: true,
+      student_offers: { model_id: 'lab/recover', scope: 'school_reference', status: 'stable',
+        recommended_protocol: route.protocol, quotes: [route.quote!] },
+    }])
+    api.beichenProbes.mockResolvedValueOnce({ run: failed, results: [] }).mockResolvedValue({ run: completed, results: [] })
+    api.syncBeichen.mockRejectedValue(new APIError('有 1 项北辰同步未完成', 503, 'DEPENDENCY_UNAVAILABLE'))
+    api.requestBeichenProbes.mockResolvedValue({ ...completed, state: 'queued' })
+    const wrapper = mountModelPage()
+    await flushPromises()
+    await button(wrapper.get('.model-toolbar'), '刷新探测').trigger('click')
+    await flushPromises()
+    expect(api.syncBeichen).toHaveBeenCalledExactlyOnceWith('north')
     expect(api.requestBeichenProbes).toHaveBeenCalledExactlyOnceWith('north')
+    expect(api.beichenProbes).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('有 1 项北辰同步未完成')
+    expect(wrapper.get('[data-testid="probe-run-status"]').text()).toContain('探活已排队')
+    await vi.advanceTimersByTimeAsync(5_000)
+    await flushPromises()
+    expect(group(wrapper, 'available').text()).toContain('1')
+    expect(wrapper.get('[data-testid="probe-run-status"]').text()).toContain('探活已完成')
   })
 
   it('展示探活日预算，达到上限后仍可提交但须等待预算恢复', async () => {

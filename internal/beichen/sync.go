@@ -111,7 +111,24 @@ func (s *Service) Sync(ctx context.Context, providerID uuid.UUID) error {
 func (s *Service) syncWithWebsite(ctx context.Context, provider *uuid.UUID) error {
 	website := make(chan error, 1)
 	go func() { website <- s.syncWebsiteDirectories(ctx, provider) }()
-	return errors.Join(s.syncJobs(ctx, provider), <-website)
+	// Inventory can invalidate a stale group, multiplier and billing lease.
+	// Finish it before collecting fresh per-Key evidence, even on recovery.
+	var inventoryErr error
+	if provider != nil {
+		inventoryErr = s.syncKeyInventory(ctx, *provider)
+	}
+	return errors.Join(s.syncJobs(ctx, provider), inventoryErr, <-website)
+}
+
+func (s *Service) syncKeyInventory(ctx context.Context, provider uuid.UUID) error {
+	// Leave both per-Key batches their own timeout within the manual sweep.
+	inventory, cancel := context.WithTimeout(ctx, sweepTimeout-2*jobTimeout)
+	defer cancel()
+	report, err := s.RefreshWebsiteKeys(inventory, provider)
+	if err != nil || report.Status != "current" {
+		return unavailable("北辰官网 Key 清单未完整刷新，请查看清单状态", err)
+	}
+	return nil
 }
 
 // SyncCredential pulls this Key's catalog, pricing, multiplier and recent
@@ -131,12 +148,7 @@ func (s *Service) SyncCredential(ctx context.Context, providerID, credentialID u
 	discovery, finish := context.WithTimeout(ctx, receiptKeyTimeout)
 	discoveryErr := s.discoverChannelKeys(discovery, &credentialID)
 	finish()
-	inventory, finish := context.WithTimeout(ctx, jobTimeout)
-	report, inventoryErr := s.RefreshWebsiteKeys(inventory, providerID)
-	finish()
-	if inventoryErr == nil && report.Status != "current" {
-		inventoryErr = errors.New(report.LastError)
-	}
+	inventoryErr := s.syncKeyInventory(ctx, providerID)
 	if err := s.executeSyncJobs(ctx, []syncJob{
 		{provider: providerID, credential: credentialID, kind: "key_usage"},
 		{provider: providerID, credential: credentialID, kind: "billing"},

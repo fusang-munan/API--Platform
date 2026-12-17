@@ -395,8 +395,8 @@ func classifiedProbeFailure(status int, code string) string {
 func (s *Service) listProbeTargets(ctx context.Context, job probeJob) ([]probeTarget, bool, error) {
 	// A resumed request skips terminal observations since its original start,
 	// even if a new job ID is needed for reservations. Automatic sweeps also
-	// skip recent results. A teacher may recheck a payment failure after a
-	// top-up. Keep all other deadlines and any new 402 from this sweep.
+	// skip recent results. A teacher can recheck prior payment/auth failures
+	// after a top-up. Catalog authorization still requires a positive scan.
 	rows, err := s.db.QueryContext(ctx, `
 SELECT c.id, c.updated_at, e.evidence_since, e.group_id, c.credential_ciphertext, m.model_id::text, m.raw_entry, to_json(m.supported_protocols),
        prior.done, prior.checks, retry.delays
@@ -431,13 +431,14 @@ CROSS JOIN LATERAL (
       AND a.model=m.model_id::text AND a.checked_at>=e.evidence_since
       AND (a.evidence_since IS NULL OR (a.evidence_since=e.evidence_since AND a.group_id IS NOT DISTINCT FROM e.group_id))
       AND a.retry_at>statement_timestamp() AND a.status_code IS NOT NULL
-      AND NOT ($3::boolean AND a.status_code=402 AND a.checked_at<$2::timestamptz)
+      AND NOT ($3::boolean AND a.status_code IN (401,402,403) AND a.checked_at<$2::timestamptz)
     ORDER BY a.protocol, a.retry_at DESC, a.checked_at DESC
   ) wait
 ) retry
 WHERE p.id = $1 AND `+beichenProvider+` AND p.status = 'active' AND c.status = 'active' AND m.status = 'active'
   AND m.catalog_source IN `+catalog.BeichenKeyCatalogSourcesSQL+`
   AND m.last_seen_at >= e.evidence_since AND COALESCE(e.website_key_enabled,true)
+  AND NOT COALESCE(jsonb_exists(e.catalog_missing,lower(btrim(m.model_id::text))),false)
   AND `+catalog.BeichenCatalogAuthReadySQL+`
 ORDER BY c.id, m.model_id`, job.provider, job.startedAt, job.force)
 	if err != nil {
@@ -455,7 +456,7 @@ ORDER BY c.id, m.model_id`, job.provider, job.startedAt, job.force)
 			&ciphertext, &target.model, &raw, &protocols, &done, &priorChecks, &retryDelays); err != nil {
 			return nil, false, err
 		}
-		entry, err := storedCatalogEntry(target.model, raw, protocols)
+		entry, err := probeCatalogEntry(target.model, raw, protocols)
 		if err != nil || !validModel(target.model) {
 			continue
 		}
@@ -507,8 +508,24 @@ ORDER BY c.id, m.model_id`, job.provider, job.startedAt, job.force)
 	return targets, hasTargets, rows.Err()
 }
 
+// A Key may return an empty optional array. Try model defaults only for
+// probing. Publication and billing still require a real protocol observation.
+func probeCatalogEntry(model string, raw, protocols []byte) (catalog.ProviderEntry, error) {
+	entry, err := storedCatalogEntry(model, raw, protocols)
+	if err == nil && len(entry.SupportedProtocols) == 0 {
+		if values, ok := entry.Raw["supported_protocols"].([]any); ok && len(values) == 0 {
+			delete(entry.Raw, "supported_protocols")
+			entry.SupportedProtocols = catalog.RegisteredProtocols(entry)
+		}
+	}
+	return entry, err
+}
+
 func storedCatalogEntry(model string, raw, protocols []byte) (catalog.ProviderEntry, error) {
 	entry := catalog.ProviderEntry{ID: model}
+	if len(protocols) == 0 {
+		protocols = []byte("null")
+	}
 	err := json.Unmarshal(protocols, &entry.SupportedProtocols)
 	if err == nil && len(entry.SupportedProtocols) == 0 {
 		// Some historical entries have no usable metadata. RegisteredProtocols
@@ -777,11 +794,11 @@ WITH saved AS (
   RETURNING error_code
 ), protocols AS (
 UPDATE provider_model_catalog m SET supported_protocols = CASE
-  WHEN cardinality(m.supported_protocols) = 0 AND $8::text <> ''
+  WHEN COALESCE(cardinality(m.supported_protocols),0) = 0 AND $8::text <> ''
     THEN ARRAY(SELECT jsonb_array_elements_text(NULLIF($8::text, '')::jsonb))
   ELSE array_append(m.supported_protocols, $4) END
 WHERE m.provider_id = $1 AND m.credential_id = $2 AND m.model_id = $3::citext
-  AND NOT $13::boolean AND NOT ($4 = ANY(m.supported_protocols))
+  AND NOT $13::boolean AND NOT COALESCE($4 = ANY(m.supported_protocols),false)
   AND EXISTS (SELECT 1 FROM saved WHERE error_code IS NULL)
 )
 SELECT EXISTS (SELECT 1 FROM saved)`,
