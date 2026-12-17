@@ -7,9 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"sort"
 	"time"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/starprince1234/Nebula-api/internal/infrastructure/db/beichensql"
@@ -499,7 +497,7 @@ func saveBeichenGroupDenial(ctx context.Context, tx *sql.Tx, provider, credentia
 		return err
 	}
 	state.Catalog = &catalogDenied
-	raw, err := marshalBoundedGroupDenial(state)
+	raw, err := json.Marshal(state)
 	if err != nil {
 		return err
 	}
@@ -595,7 +593,7 @@ WHERE provider_id=$1 AND credential_id=$2 AND status='active' AND lower(btrim(mo
 		_, err := tx.ExecContext(ctx, "DELETE FROM maintenance_state WHERE name=$1", stateName)
 		return err
 	}
-	raw, err = marshalBoundedCatalogRemovals(pending)
+	raw, err = json.Marshal(pending)
 	if err != nil {
 		return err
 	}
@@ -605,58 +603,6 @@ VALUES ($1,$2,$3,clock_timestamp(),clock_timestamp())
 ON CONFLICT (name) DO UPDATE SET last_error=EXCLUDED.last_error,updated_at=EXCLUDED.updated_at`,
 		uuid.Must(uuid.NewV7()), stateName, string(raw))
 	return err
-}
-
-const maxMaintenanceStateErrorRunes = 1000
-
-func marshalBoundedGroupDenial(state beichenGroupDenial) ([]byte, error) {
-	raw, err := json.Marshal(state)
-	if err != nil || utf8.RuneCount(raw) <= maxMaintenanceStateErrorRunes || len(state.ProbeRoutes) == 0 {
-		return raw, err
-	}
-	keys := make([]string, 0, len(state.ProbeRoutes))
-	for k := range state.ProbeRoutes {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	trimmed := make(map[string]bool, len(state.ProbeRoutes))
-	for k, v := range state.ProbeRoutes {
-		trimmed[k] = v
-	}
-	state.ProbeRoutes = trimmed
-	for i := len(keys) - 1; i >= 0 && utf8.RuneCount(raw) > maxMaintenanceStateErrorRunes; i-- {
-		delete(trimmed, keys[i])
-		raw, err = json.Marshal(state)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return raw, nil
-}
-
-func marshalBoundedCatalogRemovals(pending beichenCatalogRemovals) ([]byte, error) {
-	raw, err := json.Marshal(pending)
-	if err != nil || utf8.RuneCount(raw) <= maxMaintenanceStateErrorRunes || len(pending.Missing) == 0 {
-		return raw, err
-	}
-	keys := make([]string, 0, len(pending.Missing))
-	for k := range pending.Missing {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	trimmed := make(map[string]int, len(pending.Missing))
-	for k, v := range pending.Missing {
-		trimmed[k] = v
-	}
-	pending.Missing = trimmed
-	for i := len(keys) - 1; i >= 0 && utf8.RuneCount(raw) > maxMaintenanceStateErrorRunes; i-- {
-		delete(trimmed, keys[i])
-		raw, err = json.Marshal(pending)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return raw, nil
 }
 
 func BeichenSnapshotShrank(previous, current int) bool {
