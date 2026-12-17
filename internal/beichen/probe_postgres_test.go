@@ -327,6 +327,27 @@ VALUES($1,now()-interval '1 minute',now(),'retry_after',now()+interval '1 hour')
 				t.Fatalf("an already handled manual request should wait before resuming: %v", err)
 			}
 
+			if tc.status == http.StatusPaymentRequired {
+				// A continuation must still wait, even for a manual sweep.
+				exec("UPDATE beichen_probe_jobs SET next_attempt=now()-interval '1 second' WHERE provider_id=$1", provider)
+				resumed, err := s.claimProbeJob(ctx, false)
+				if err != nil || !resumed.resumed {
+					t.Fatalf("expected a continuation: %+v, %v", resumed, err)
+				}
+				s.runProbeJob(ctx, resumed)
+				waiting(read(), delayed, true)
+				recovered = true
+				s.runProbeJob(ctx, request())
+				done := read()
+				result := find(done, modelA, chat)
+				if done.Run.State != "completed" || done.Run.NextAttempt != nil || result.StatusCode != 200 ||
+					result.ErrorCode != nil || !result.CheckedAt.After(delayed.CheckedAt) || result.LastPassedAt == nil ||
+					!result.LastPassedAt.Equal(result.CheckedAt) || calls[modelA+chatPath] != 2 ||
+					done.Run.Budget.Used-first.Run.Budget.Used != len(entries)+1 {
+					t.Fatalf("manual recheck after top-up: run=%+v result=%+v calls=%v", done.Run, result, calls)
+				}
+				return
+			}
 			job := request()
 			s.runProbeJob(ctx, job)
 			second := read()

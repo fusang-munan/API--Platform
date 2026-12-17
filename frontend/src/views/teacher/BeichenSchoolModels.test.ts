@@ -2294,7 +2294,58 @@ describe('北辰模型管理', () => {
     expect(api.beichenOverview).toHaveBeenCalledTimes(2)
   })
 
-  it('展示探活日预算，达到上限后仍可重新探活', async () => {
+  it('欠费冷却且目录为空时从顶部同步并探测，完成后自动刷新模型', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const failed = { state: 'failed', started_at: null, finished_at: null,
+      error_code: 'retry_after', next_attempt: '2026-12-17T09:00:00Z' } as const
+    const completed = { state: 'completed', started_at: null, finished_at: null, error_code: null } as const
+    const route = studentRoute('key-lab/restored')
+    const restored = overview([{ model: 'lab/restored', active: true, catalog: {
+      school_model_id: 'restored', catalog_state: 'key_listed', probe_state: 'passed',
+      bound_routes: [boundRoute('lab/restored', route.credential_id, 2)], student_offer_routes: [route],
+    } }])
+    api.models.mockResolvedValueOnce([]).mockResolvedValueOnce([]).mockResolvedValue([{
+      provider_id: 'north', school_model_id: 'restored', model_id: 'lab/restored', addable: true,
+      student_offers: { model_id: 'lab/restored', scope: 'school_reference', status: 'stable',
+        recommended_protocol: route.protocol, quotes: [route.quote!] },
+    }])
+    api.beichenOverview.mockResolvedValueOnce({ ...overview([]), probe_run: failed })
+      .mockResolvedValueOnce({ ...overview([]), probe_run: failed })
+      .mockResolvedValue({ ...restored, probe_run: completed })
+    api.beichenProbes.mockResolvedValueOnce({ run: failed, results: [{ provider_id: 'north', model: 'lab/restored',
+      credential_id: 'first', protocol: 'openai_responses', status_code: 402, error_code: 'payment_required' }] })
+      .mockResolvedValue({ run: completed, results: [] })
+    api.syncBeichen.mockResolvedValue({ synced: true })
+    api.requestBeichenProbes.mockResolvedValue({ ...completed, state: 'queued' })
+    const wrapper = await view()
+    expect(wrapper.get('.model-diagnostics').attributes('open')).toBeUndefined()
+    const refresh = button(wrapper.get('.model-toolbar'), '刷新探测')
+    expect(refresh.attributes('disabled')).toBeUndefined()
+    await refresh.trigger('click')
+    await flushPromises()
+    expect(api.syncBeichen).toHaveBeenCalledExactlyOnceWith('north')
+    expect(api.syncBeichen.mock.invocationCallOrder[0]).toBeLessThan(api.requestBeichenProbes.mock.invocationCallOrder[0])
+    expect(api.requestBeichenProbes).toHaveBeenCalledExactlyOnceWith('north')
+    expect(refresh.attributes('disabled')).toBeDefined()
+    expect(wrapper.get('.beichen-models > [data-testid="probe-run-status"]').text()).toContain('探活已排队')
+    await vi.advanceTimersByTimeAsync(5_000)
+    await flushPromises()
+    expect(refresh.attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="probe-run-status"]').text()).toContain('探活已完成')
+    expect(group(wrapper, 'available').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.find('[data-model="lab/restored"]').exists()).toBe(true)
+  })
+
+  it('目录有效但没有历史探活任务时可直接刷新，避免重复同步', async () => {
+    api.requestBeichenProbes.mockResolvedValue({ state: 'queued' })
+    const wrapper = await view()
+    await button(wrapper.get('.model-toolbar'), '刷新探测').trigger('click')
+    await flushPromises()
+    expect(api.syncBeichen).not.toHaveBeenCalled()
+    expect(api.requestBeichenProbes).toHaveBeenCalledExactlyOnceWith('north')
+  })
+
+  it('展示探活日预算，达到上限后仍可提交但须等待预算恢复', async () => {
     const budget = { date: '2026-11-21', used: 500, limit: 500, remaining: 0, exhausted: true }
     api.beichenOverview.mockResolvedValue({
       ...overview([{ model: 'lab/a' }]),
@@ -2305,8 +2356,8 @@ describe('北辰模型管理', () => {
 
     const text = wrapper.get('[data-testid="probe-budget"]').text()
     expect(text).toContain('500/500')
-    expect(text).toContain('剩余 0 条')
-    expect(text).toContain('今日已探线路仍可重探')
+    expect(text).toContain('剩余 0 次')
+    expect(text).toContain('等待北京时间零点恢复')
     expect(button(wrapper, '立即探活').attributes('disabled')).toBeUndefined()
   })
 

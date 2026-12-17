@@ -395,8 +395,8 @@ func classifiedProbeFailure(status int, code string) string {
 func (s *Service) listProbeTargets(ctx context.Context, job probeJob) ([]probeTarget, bool, error) {
 	// A resumed request skips terminal observations since its original start,
 	// even if a new job ID is needed for reservations. Automatic sweeps also
-	// skip recent results. A retry_at in the ledger is an accepted upstream
-	// deadline, independent of whether the latest observation was saved.
+	// skip recent results. A teacher may recheck a payment failure after a
+	// top-up. Keep all other deadlines and any new 402 from this sweep.
 	rows, err := s.db.QueryContext(ctx, `
 SELECT c.id, c.updated_at, e.evidence_since, e.group_id, c.credential_ciphertext, m.model_id::text, m.raw_entry, to_json(m.supported_protocols),
        prior.done, prior.checks, retry.delays
@@ -431,6 +431,7 @@ CROSS JOIN LATERAL (
       AND a.model=m.model_id::text AND a.checked_at>=e.evidence_since
       AND (a.evidence_since IS NULL OR (a.evidence_since=e.evidence_since AND a.group_id IS NOT DISTINCT FROM e.group_id))
       AND a.retry_at>statement_timestamp() AND a.status_code IS NOT NULL
+      AND NOT ($3::boolean AND a.status_code=402 AND a.checked_at<$2::timestamptz)
     ORDER BY a.protocol, a.retry_at DESC, a.checked_at DESC
   ) wait
 ) retry

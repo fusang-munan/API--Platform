@@ -1531,13 +1531,21 @@ function routeDescription(route: BeichenRebindRoute) {
 }
 
 async function requestProbes() {
-  if (probeSubmitting.value || probeInProgress.value) return
+  if (busy.value || probeSubmitting.value || probeInProgress.value) return
   const providerId = props.providerId
   const request = ++probeReadRequest
   const current = () => !disposed && request === probeReadRequest && props.providerId === providerId
   probeSubmitting.value = true
   probeSubmitError.value = ''
   try {
+    const needsSync = !listedModels.value.length || overview.value?.credentials?.some(key =>
+      key.status === 'active' && key.health && key.health.catalog.state !== 'available') ||
+      overview.value?.datasets?.some(item => item.kind === 'billing' && (item.last_error || item.refresh_error))
+    if (needsSync) {
+      // 部分同步失败也可能已恢复 Key 目录，仍由探活接口核实可派发线路。
+      await syncNorthData()
+      if (!current() || probeInProgress.value) return
+    }
     const run = await teacherAPI.requestBeichenProbes(providerId)
     if (!current()) return
     probeOverride.value = run
@@ -1843,15 +1851,24 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
           {{ group.label }} <span class="model-count">{{ overview ? formatTokens(groupCounts[group.id]) : '—' }}</span>
         </button>
       </div>
-      <button v-if="overviewReadError" type="button" class="button secondary" :disabled="busy"
-        @click="retryOverviewFromError">重新读取模型</button>
-      <button v-else-if="overview && activeGroup === 'unavailable' && rows.length" type="button" class="button primary" :disabled="Boolean(batchDisabledReason)"
-        :aria-describedby="batchDisabledReason && rows.length && !busy ? reasonId + '-batch' : undefined"
-        @click="rememberOpener('batch', $event); previewBatch()">一键启用</button>
+      <div class="model-toolbar-actions">
+        <button type="button" class="button secondary" :disabled="busy || probeSubmitting || probeInProgress"
+          title="探测当前渠道的模型协议，会消耗上游用量" @click="requestProbes">
+          {{ probeSubmitting ? (syncing ? '同步中…' : '提交中…') : '刷新探测' }}
+        </button>
+        <button v-if="overviewReadError" type="button" class="button secondary" :disabled="busy"
+          @click="retryOverviewFromError">重新读取模型</button>
+        <button v-else-if="overview && activeGroup === 'unavailable' && rows.length" type="button" class="button primary" :disabled="Boolean(batchDisabledReason)"
+          :aria-describedby="batchDisabledReason && rows.length && !busy ? reasonId + '-batch' : undefined"
+          @click="rememberOpener('batch', $event); previewBatch()">一键启用</button>
+      </div>
       <p v-if="activeGroup === 'unavailable' && batchDisabledReason && rows.length && !busy"
         :id="reasonId + '-batch'" class="beichen-note batch-disabled-note">{{ batchDisabledReason }}</p>
       <p v-if="modelFilter && overview" class="beichen-note search-count" role="status">搜索匹配 {{ formatTokens(rows.length) }} 个型号</p>
     </div>
+    <p v-if="syncError" class="error" role="alert">{{ syncError }}</p>
+    <p v-if="probeSubmitError || probeReadError" class="error" role="alert">{{ probeSubmitError || probeReadError }}</p>
+    <p v-if="probeRunLabel && !probeSubmitting" class="beichen-note" role="status" data-testid="probe-run-status">{{ probeRunLabel }}</p>
     <p v-if="overviewReadError" class="error" role="alert">{{ overviewReadError }}</p>
     <p v-if="error && !batchSelection" class="error" role="alert">{{ error }}</p>
     <details v-if="overview || websiteKeyInventory || websiteKeyReadFailed || overviewReadError" class="beichen-card model-diagnostics">
@@ -1924,7 +1941,6 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
             <li v-if="probeRun">
               <div>
                 <p class="beichen-note">检查当前渠道 Key 目录中的模型协议，会消耗上游用量。</p>
-                <p v-if="probeRunLabel" class="beichen-note" role="status" data-testid="probe-run-status">{{ probeRunLabel }}</p>
                 <ul v-if="probeRun.local_failures?.length" class="beichen-note" data-testid="probe-local-failures">
                   <li v-for="failure in probeRun.local_failures" :key="failure.credential_id + failure.model + failure.protocol">
                     {{ credentialLabel(failure.credential_id) }} · {{ failure.model }} · {{ protocolLabel(failure.protocol) }}
@@ -1932,11 +1948,11 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
                   </li>
                 </ul>
                 <p v-if="probeBudget" class="beichen-note" data-testid="probe-budget" role="status">
-                  今日已探线路协议 {{ probeBudget.used }}/{{ probeBudget.limit }} 条 · 剩余 {{ probeBudget.remaining }} 条<template v-if="probeBudget.exhausted"> · 已达上限，今日已探线路仍可重探</template>
+                  今日探活 {{ probeBudget.used }}/{{ probeBudget.limit }} 次 · 剩余 {{ probeBudget.remaining }} 次<template v-if="probeBudget.exhausted"> · 已达上限，等待北京时间零点恢复</template>
                 </p>
               </div>
               <button type="button" data-diagnostic-target="probe" class="button secondary"
-                :disabled="busy || probeSubmitting || probeInProgress || !listedModels.length" @click="requestProbes">
+                :disabled="busy || probeSubmitting || probeInProgress" @click="requestProbes">
                 {{ probeSubmitting ? '提交中…' : '立即探活' }}
               </button>
             </li>
@@ -1946,7 +1962,6 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
                 @click="rememberOpener('rebind', $event); previewRebind()">重建绑定</button>
             </li>
           </ul>
-          <p v-if="syncError" class="error" role="alert">{{ syncError }}</p>
         </details>
         <details ref="keyDetails" class="diagnostic-detail" :aria-busy="readingWebsiteKeys">
           <summary>官网 Key 清单</summary>
@@ -2515,6 +2530,7 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
 .monthly-stats dd { margin: 0; font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .monthly-stats dd small { display: inline; margin-inline-start: 6px; font-weight: 400; }
 .model-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 14px; }
+.model-toolbar-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .batch-disabled-note, .search-count { flex-basis: 100%; }
 .model-diagnostics { padding-block: 8px; container-type: inline-size; }
 .model-diagnostics > summary { cursor: pointer; font-weight: 700; padding-block: 4px; }
