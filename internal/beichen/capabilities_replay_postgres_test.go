@@ -114,7 +114,7 @@ func TestBeichenCapabilityRescanAndReplayPostgres(t *testing.T) {
 	}
 
 	type counts struct {
-		bindings, catalogRows, probes, priceVersions, multiplierVersions, days, actual, studentCalls int
+		bindings, catalogRows, probes, priceVersions, multiplierVersions, activeRates, days, actual, studentCalls int
 	}
 	check := func() counts {
 		t.Helper()
@@ -122,16 +122,18 @@ func TestBeichenCapabilityRescanAndReplayPostgres(t *testing.T) {
 		err := db.QueryRowContext(ctx, `
 SELECT (SELECT count(*) FROM model_bindings), (SELECT count(*) FROM provider_model_catalog),
        (SELECT count(*) FROM upstream_probes), (SELECT count(*) FROM beichen_price_versions),
-       (SELECT count(*) FROM beichen_multiplier_versions), (SELECT count(*) FROM beichen_key_usage_days),
+       (SELECT count(*) FROM beichen_multiplier_versions),
+       (SELECT count(*) FROM beichen_multiplier_versions WHERE stale_at IS NULL), (SELECT count(*) FROM beichen_key_usage_days),
        (SELECT (COALESCE(sum((daily_usage->>'actual_cost')::numeric),0)*1000000)::bigint FROM beichen_key_usage_days),
        (SELECT count(*) FROM gateway_calls)`).
-			Scan(&v.bindings, &v.catalogRows, &v.probes, &v.priceVersions, &v.multiplierVersions, &v.days, &v.actual, &v.studentCalls)
+			Scan(&v.bindings, &v.catalogRows, &v.probes, &v.priceVersions, &v.multiplierVersions, &v.activeRates, &v.days, &v.actual, &v.studentCalls)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return v
 	}
-	want := counts{bindings: 2, catalogRows: 1, probes: 2, multiplierVersions: 1, days: 2, actual: 6}
+	// Inventory adds a reference-only group rate. Only the verified billing rate is live.
+	want := counts{bindings: 2, catalogRows: 1, probes: 2, multiplierVersions: 2, activeRates: 1, days: 2, actual: 6}
 	s.probeClient.Transport = s.client.Transport
 	for attempt := range 2 {
 		if err := s.Sync(ctx, provider); err != nil {
@@ -166,7 +168,8 @@ SELECT (SELECT count(*) FROM model_bindings), (SELECT count(*) FROM provider_mod
 		}
 	}
 	// Both manual sweeps re-probe the protocols without duplicating stored rows.
-	if scans.Load() != 3 || groupReads.Load() != 6 || usageReads.Load() != 4 || messages.Load() != 2 || chat.Load() != 2 {
+	// Each manual sync also supplements missing group details in the Key inventory.
+	if scans.Load() != 3 || groupReads.Load() != 8 || usageReads.Load() != 4 || messages.Load() != 2 || chat.Load() != 2 {
 		t.Fatalf("unexpected fake requests: catalog=%d group=%d usage=%d messages=%d chat=%d",
 			scans.Load(), groupReads.Load(), usageReads.Load(), messages.Load(), chat.Load())
 	}

@@ -975,7 +975,7 @@ const batchSelection = ref<string[]>()
 const batchBusy = ref(false)
 const batchProgress = ref<{ completed: number; total: number }>()
 const batchResults = ref<BatchOutcome[]>([])
-const busy = computed(() => loading.value || refreshingWebsiteKeys.value || readingWebsiteKeys.value || syncing.value || rescanning.value || rebinding.value ||
+const busy = computed(() => loading.value || probeSubmitting.value || refreshingWebsiteKeys.value || readingWebsiteKeys.value || syncing.value || rescanning.value || rebinding.value ||
   Boolean(updating.value) || batchBusy.value)
 const batchDisabledReason = computed(() => {
   if (busy.value) return '正在处理北辰模型，请稍候。'
@@ -1140,6 +1140,7 @@ function restoreDialogFocus(dialog: ModelDialog, event: Event) {
 let overviewRequest = 0
 let websiteKeysRefreshRequest = 0
 let probeReadRequest = 0
+let syncRequest = 0
 let activeProbeRead: number | undefined
 let initialized = false
 let disposed = false
@@ -1449,8 +1450,13 @@ async function refreshWebsiteKeys() {
 
 async function syncNorthData() {
   if (busy.value) return
+  await syncAndReload(true)
+}
+
+async function syncAndReload(refreshProbeEvidence: boolean) {
   const providerId = props.providerId
-  const current = () => !disposed && props.providerId === providerId
+  const request = ++syncRequest
+  const current = () => !disposed && request === syncRequest && props.providerId === providerId
   syncing.value = true
   syncError.value = ''
   try {
@@ -1459,7 +1465,7 @@ async function syncNorthData() {
     if (current()) syncError.value = apiErrorMessage(e, '同步北辰数据失败，请稍后重试')
   } finally {
     if (current()) {
-      await load()
+      await load(undefined, refreshProbeEvidence)
       if (current()) syncing.value = false
     }
   }
@@ -1531,21 +1537,18 @@ function routeDescription(route: BeichenRebindRoute) {
 }
 
 async function requestProbes() {
-  if (busy.value || probeSubmitting.value || probeInProgress.value) return
+  if (busy.value || probeInProgress.value) return
   const providerId = props.providerId
   const request = ++probeReadRequest
   const current = () => !disposed && request === probeReadRequest && props.providerId === providerId
   probeSubmitting.value = true
   probeSubmitError.value = ''
   try {
-    const needsSync = !listedModels.value.length || overview.value?.credentials?.some(key =>
-      key.status === 'active' && key.health && key.health.catalog.state !== 'available') ||
-      overview.value?.datasets?.some(item => item.kind === 'billing' && (item.last_error || item.refresh_error))
-    if (needsSync) {
-      // 部分同步失败也可能已恢复 Key 目录，仍由探活接口核实可派发线路。
-      await syncNorthData()
-      if (!current() || probeInProgress.value) return
-    }
+    // 即使旧目录正常，报价或 Key 授权也可能已变化。部分失败不阻断其余线路。
+    // 同步后只回读概览，避免读取旧探活结果抢占本次提交的请求序号。
+    await syncAndReload(false)
+    // 同步期间启动的自动探活可能仍在用旧目录，由后端合并或排队本次手动请求。
+    if (!current()) return
     const run = await teacherAPI.requestBeichenProbes(providerId)
     if (!current()) return
     probeOverride.value = run
@@ -1768,6 +1771,7 @@ watch(() => props.providerId, () => {
   selectedGroup.value = undefined
   error.value = ''
   syncError.value = ''
+  syncRequest++
   syncing.value = false
   websiteKeyInventory.value = undefined
   websiteKeysRefreshRequest++
@@ -1852,8 +1856,8 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
         </button>
       </div>
       <div class="model-toolbar-actions">
-        <button type="button" class="button secondary" :disabled="busy || probeSubmitting || probeInProgress"
-          title="探测当前渠道的模型协议，会消耗上游用量" @click="requestProbes">
+        <button type="button" class="button secondary" :disabled="busy || probeInProgress"
+          title="先同步官网目录、报价和 Key 清单，再探测模型协议，会消耗上游用量" @click="requestProbes">
           {{ probeSubmitting ? (syncing ? '同步中…' : '提交中…') : '刷新探测' }}
         </button>
         <button v-if="overviewReadError" type="button" class="button secondary" :disabled="busy"
@@ -1952,7 +1956,7 @@ onBeforeUnmount(() => { disposed = true; overviewRequest++ })
                 </p>
               </div>
               <button type="button" data-diagnostic-target="probe" class="button secondary"
-                :disabled="busy || probeSubmitting || probeInProgress" @click="requestProbes">
+                :disabled="busy || probeInProgress" @click="requestProbes">
                 {{ probeSubmitting ? '提交中…' : '立即探活' }}
               </button>
             </li>

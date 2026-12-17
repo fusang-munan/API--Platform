@@ -316,7 +316,7 @@ var (
 		{Name: "updated_at", Type: field.TypeTime},
 		{Name: "name", Type: field.TypeString, Unique: true, Size: 64},
 		{Name: "last_success_at", Type: field.TypeTime, Nullable: true},
-		{Name: "last_error", Type: field.TypeString, Nullable: true, Size: 1000},
+		{Name: "last_error", Type: field.TypeString, Nullable: true, Size: 2147483647},
 	}
 	// MaintenanceStateTable holds the schema information for the "maintenance_state" table.
 	MaintenanceStateTable = &schema.Table{

@@ -279,16 +279,18 @@ func SaveBeichenKeyScan(ctx context.Context, tx *sql.Tx, provider, credential uu
 		}
 		return fetchErr, recordBeichenCatalogFailure(ctx, tx, credential, revision, fetchErr)
 	}
-	if snapshot.Complete {
+	// A non-empty authenticated response proves access even when the server
+	// omits pagination metadata. Only a complete list proves absence.
+	if err := confirmBeichenCatalogRemovals(ctx, tx, provider, credential, revision, at, snapshot); err != nil {
+		return nil, err
+	}
+	if snapshot.Complete || len(snapshot.Entries) > 0 {
 		if err := saveBeichenGroupDenial(ctx, tx, provider, credential, revision, "", false); err != nil {
 			return nil, err
 		}
 		if err := saveBeichenCatalogAuth(ctx, tx, credential, revision, false); err != nil {
 			return nil, err
 		}
-	}
-	if err := confirmBeichenCatalogRemovals(ctx, tx, provider, credential, revision, at, snapshot); err != nil {
-		return nil, err
 	}
 	if _, err := upsertCredentialEntries(ctx, tx, provider, credential, snapshot.Entries, at); err != nil {
 		return nil, err
@@ -526,16 +528,25 @@ func sameBeichenGroup(a, b *int64) bool {
 func confirmBeichenCatalogRemovals(ctx context.Context, tx *sql.Tx, provider, credential uuid.UUID,
 	revision, at time.Time, snapshot BeichenModelSnapshot) error {
 	stateName := beichensql.CatalogShrinkKey + credential.String()
-	var saved sql.NullString
-	err := tx.QueryRowContext(ctx, "SELECT last_error FROM maintenance_state WHERE name=$1", stateName).Scan(&saved)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	var saved, auth, group sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT
+  (SELECT last_error FROM maintenance_state WHERE name=$1),
+  (SELECT last_error FROM maintenance_state WHERE name=$2),
+  (SELECT last_error FROM maintenance_state WHERE name=$3)`, stateName,
+		beichenCatalogAuthKey+credential.String(), beichenGroupDenialKey+credential.String()).Scan(&saved, &auth, &group)
+	if err != nil {
 		return err
 	}
 	var previous beichenCatalogRemovals
 	if json.Unmarshal([]byte(saved.String), &previous) != nil || !previous.Revision.Equal(revision) {
 		previous.Missing = nil
 	}
-	if !snapshot.Complete && len(previous.Missing) == 0 {
+	var denied beichenGroupDenial
+	var rejected beichenCatalogAuth
+	recovering := !snapshot.Complete && len(snapshot.Entries) > 0 && (json.Unmarshal([]byte(auth.String), &rejected) == nil && rejected.Revision.Equal(revision) ||
+		json.Unmarshal([]byte(group.String), &denied) == nil && denied.Revision.Equal(revision) &&
+			(denied.Catalog != nil && *denied.Catalog || denied.Catalog == nil && len(denied.ProbeRoutes) == 0))
+	if !snapshot.Complete && !recovering && len(previous.Missing) == 0 {
 		return nil
 	}
 	var raw []byte
@@ -558,13 +569,15 @@ FROM provider_model_catalog WHERE provider_id=$1 AND credential_id=$2 AND status
 		if _, present := seen[model]; present {
 			continue
 		}
-		rounds := previous.Missing[model]
+		rounds, pendingBefore := previous.Missing[model]
 		if snapshot.Complete {
 			rounds++
 		}
 		if rounds >= BeichenShrinkRounds {
 			confirmed = append(confirmed, model)
-		} else if rounds > 0 {
+		} else if rounds > 0 || recovering || pendingBefore {
+			// Zero holds an unseen pre-denial model out of service without
+			// counting an incomplete response towards the three removals.
 			pending.Missing[model] = rounds
 		}
 	}

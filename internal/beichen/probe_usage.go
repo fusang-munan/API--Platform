@@ -163,7 +163,8 @@ LEFT JOIN upstream_probes r ON r.provider_id=a.provider_id AND r.credential_id=a
   AND r.model=a.model AND r.protocol=a.protocol
 WHERE m.catalog_source IN `+catalog.BeichenKeyCatalogSourcesSQL+`
   AND m.last_seen_at>=e.evidence_since AND COALESCE(e.website_key_enabled,true) AND `+catalog.BeichenCatalogAuthReadySQL+`
-  AND (cardinality(m.supported_protocols)=0 OR a.protocol=ANY(m.supported_protocols))
+  AND NOT COALESCE(jsonb_exists(e.catalog_missing,lower(btrim(m.model_id::text))),false)
+  AND (COALESCE(cardinality(m.supported_protocols),0)=0 OR a.protocol=ANY(m.supported_protocols))
   AND a.evidence_since=e.evidence_since AND a.group_id IS NOT DISTINCT FROM e.group_id
   AND COALESCE(a.dispatched_at,a.checked_at)>=a.evidence_since
   AND (r.checked_at IS NULL OR r.checked_at<COALESCE(a.dispatched_at,a.checked_at))

@@ -150,6 +150,17 @@ func TestBeichenScanRobustnessModelPageCountDrift(t *testing.T) {
 	}
 }
 
+func TestBeichenSnapshotKeepsValidRowsWithoutConfirmingRemovals(t *testing.T) {
+	client := &http.Client{Transport: modelScanTransport(func(*http.Request) (*http.Response, error) {
+		body := `{"code":null,"data":[null,{"id":null},{"id":"gpt-valid","supported_protocols":null}],"total":3}`
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	snapshot, err := FetchBeichenModelSnapshot(context.Background(), "fixture", client)
+	if err != nil || snapshot.Complete || len(snapshot.Entries) != 1 || snapshot.Entries[0].ID != "gpt-valid" || len(snapshot.Entries[0].SupportedProtocols) == 0 {
+		t.Fatalf("bad row discarded valid entries or proved absence: %+v, %v", snapshot, err)
+	}
+}
+
 func TestBeichenModelSnapshotRejectsDuplicateModelsInOnePage(t *testing.T) {
 	for name, body := range map[string]string{
 		"exact duplicate": `{"data":[{"id":"same"},{"id":"same","description":"other"}],"total":1}`,
