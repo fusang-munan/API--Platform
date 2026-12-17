@@ -604,7 +604,7 @@ Key 证据不足时，只有标准余额计费、分组默认倍率有效且高�
 
 探活 POST 返回任务对象，GET 返回 `{run, results}`。概览中的 `probe_run` 使用相同任务对象。任务对象含 `state`（`idle`、`queued`、`running`、`completed` 或 `failed`）、`started_at`、`finished_at`、`error_code` 和可空 `local_failures`。`local_failures[]` 以 `credential_id`、`model`、`protocol`、`error_code`、`detected_at` 单独列出无法在本地派发的线路，例如 Key 无法解密；这些本地诊断不占派发预算，也不更新最近上游探活时间。同一供应商在排队或执行时收到重复 POST 会合并。没有启用且已同步目录的 Key 时 POST 返回 400，供应商不存在或并非北辰时返回 404。未登录返回 401，角色不符返回 403。两个接口均返回 `Cache-Control: private, no-store`。
 
-`budget_exhausted` 表示仍有探活待派发且当日预算用尽，`next_attempt` 为北京时间零点。`sweep_limit_reached` 表示达到当批 32 次且还有可派发线路，返回 `state=queued` 和 `next_attempt`，后台通常约 5 秒后续跑。`retry_after` 表示剩余 Key、型号和协议组合须遵守上游截止时间，适用于带有效未来截止时间的 HTTP 402、408、429 或 5xx。日预算和上游等待返回 `state=failed` 与下次尝试时间。手动提交可提前排队，日预算和各线路上游截止时间仍生效。
+`budget_exhausted` 表示仍有探活待派发且当日预算用尽，`next_attempt` 为北京时间零点。`sweep_limit_reached` 表示达到当批 32 次且还有可派发线路，返回 `state=queued` 和 `next_attempt`，后台通常约 5 秒后续跑。`retry_after` 表示剩余 Key、型号和协议组合须遵守上游截止时间，适用于带有效未来截止时间的 HTTP 402、408、429 或 5xx。日预算和上游等待返回 `state=failed` 与下次尝试时间。手动提交可提前排队，新一轮跳过开始前 HTTP 402 的截止时间。日预算、其他状态的截止时间和本轮新收到的 402 等待仍生效。
 
 写入故障导致本轮待续跑时，`error_code` 为 `incomplete`，`next_attempt` 通常约 5 秒后。已成功保存的线路可在 `results` 中查看。原 Key 和分组证据仍匹配的终态按原始派发时间 `checked_at` 补写。补写沿用原尝试的预算记录，分组证据变化的线路重新探活。
 

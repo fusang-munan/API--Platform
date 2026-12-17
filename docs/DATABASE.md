@@ -576,7 +576,7 @@ Realtime 开连和仅发送会话控制事件不创建 `gateway_calls`。显式�
 
 实际 Key 目录扫描确认临时中断时，在 `maintenance_state` 写入 `beichen_catalog_grace/<credential_id>`，保存凭据修订、分组、失败时间和进入宽限前的成功时间。同一身份的目录成功时间或型号 `last_seen_at` 满 72 小时即失去宽限。官网目录单独发现分组变化时，`beichen_website_group/<credential_id>` 记录凭据修订、目标分组和变化时间。同一修订及分组的目录、探活和报价据此判断证据的有效起点。部分成功记录本次 `last_success`，只刷新见到的型号，并保留 `catalog_complete_at`、目录拒绝和已有宽限。`beichen_catalog_shrink/<credential_id>` 记录完整扫描发现的型号缺席。完整扫描确认缺席一次即失去当前资格，三次后目录行转为 `inactive`。部分清单明确再见到某型号时，清除该型号的缺席记录。
 
-探活先预留当天和当批次数，收到可确认的观测后保存状态、用量、终态及适用的上游 `retry_at`，再按线路分别提交最近结果。单条写入故障后，其他线路可继续派发和保存。任务约 5 秒后补写失败的最近结果。写入前在凭据锁内复核 Key 版本和分组证据，过期尝试只保留在历史。针对 HTTP 402、408、429 和 5xx 保存上游给出的未来截止时间，按当前 Key、证据边界、型号与协议取有效的最长截止时间。冷却等待不写最近结果。失败保留当前 Key 与分组下的 `last_passed_at`，成功时推进到本次派发时间。账户倍率表返回 402、429 或带 `Retry-After` 的暂时错误时，本轮 billing 不推进 `last_success`，保留上次倍率，`last_error` 记录 `rate_limited` 或 `budget_exhausted`，`next_attempt` 取上游截止时间。
+探活先预留当天和当批次数，收到可确认的观测后保存状态、用量、终态及适用的上游 `retry_at`，再按线路分别提交最近结果。单条写入故障后，其他线路可继续派发和保存。任务约 5 秒后补写失败的最近结果。写入前在凭据锁内复核 Key 版本和分组证据，过期尝试只保留在历史。针对 HTTP 402、408、429 和 5xx 保存上游给出的未来截止时间，按当前 Key、证据边界、型号与协议取有效的最长截止时间。手动探活筛选时排除本轮开始前的 HTTP 402 等待，保留原尝试记录和本轮新收到的等待。冷却等待不写最近结果。失败保留当前 Key 与分组下的 `last_passed_at`，成功时推进到本次派发时间。账户倍率表返回 402、429 或带 `Retry-After` 的暂时错误时，本轮 billing 不推进 `last_success`，保留上次倍率，`last_error` 记录 `rate_limited` 或 `budget_exhausted`，`next_attempt` 取上游截止时间。
 
 迁移 `0095_beichen_probe_terminal_results.sql` 增加终态 `terminal_result` 及分组证据 `evidence_since`、`group_id`。新探活的每次真实观测均写入终态，含有上游等待要求或后续即时重试的尝试也有独立结果。续跑按原任务开始时间及供应商、Key、型号和协议查找最新尝试。凭据版本、证据起点和分组一致且快照落后时可按原派发时间补写。分组拒绝标记中 `catalog_denied=true` 和旧版无线路来源的目录标记可作为整 Key 证据。`probe_routes` 仅记录对应型号和协议。
 

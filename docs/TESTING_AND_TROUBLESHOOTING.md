@@ -708,7 +708,7 @@ go test -p 1 ./internal/beichen -run 'Test(Review|BeichenPanelAccount|CapturedWe
 | 更改供应商地址被拒绝 | 检查所有保留 Key 是否同时提供新密钥。符合条件后重试整个表单，成功返回才会保存地址、Key 和目录。 |
 | 目录仍显示上次记录 | 核对 `last_success`、`last_error` 和 `next_attempt`。普通供应商查看 `provider_catalog_retries`。Key 清单的 `failed_page` 指出读取失败的位置。 |
 | 探活显示本轮未完成 | 在「读取与维护」查看错误代码与下次尝试时间。`sweep_limit_reached` 表示下一批仍在排队，通常约 5 秒后继续可派发线路。`budget_exhausted` 等待北京时间零点。 |
-| 重提探活后线路仍在等待 | HTTP 402、408、429 或 5xx 带有效 `Retry-After` 时，对照 `detail.retry_at` 与尝试表 `beichen_probe_usage.retry_at`。最近结果写入失败时以尝试表的截止时间为准。同一把 Key 的其他型号或协议可继续探活。 |
+| 充值后仍显示欠费或目录为空 | 原入口折叠且空目录禁用，旧 HTTP 402 等待还会让任务跳过线路。点击模型页顶部「刷新探测」，核对必要的同步、探活排队和结果回读。新一轮跳过旧 402 等待，若仍失败，检查新响应、日预算及 408、429、5xx 的 `beichen_probe_usage.retry_at`。在 frontend 运行 `npm run test -- BeichenSchoolModels`，在仓库根目录设置隔离测试库 `NEBULA_TEST_POSTGRES` 后运行 `go test ./internal/beichen -run TestBeichenProbeRetryAfterByRoutePostgres -count=1`。 |
 | 探活因写入故障待续跑 | 核对 `probe_run.error_code=incomplete`、`next_attempt` 及 `beichen_probe_usage` 终态和分组证据。证据仍匹配时按原派发时间补写，分组变化后按当前线路重新探活。 |
 | 点「立即探活」后时间仍未更新 | 先看教师探活 GET 的 `run` 与 `next_attempt`，再按 Key、型号、协议核对 `results[].checked_at` 和 `detail.retry_at`。冷却和日预算等待保持原时间。真实派发后，页面通过进度完成或概览轮询读取新结果。若该线路与现有分组证据不同，核对是否刚发生换 Key 或换组。 |
 | 单线路失败但模型仍可用 | 对照最近的 `status_code`、`error_code` 和当前证据的 `last_passed_at`。连续三个已结束的北京时间日期都至少有一次真实失败且当天无通过时，才因探活降级。探活 401/403 或真实网关拒绝立即阻断该线路。整把 Key 无权限时，查目录级拒绝、官网停用或分组权限变化。 |
