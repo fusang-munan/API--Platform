@@ -162,11 +162,6 @@ func (_c *MaintenanceStateCreate) check() error {
 			return &ValidationError{Name: "name", err: fmt.Errorf(`ent: validator failed for field "MaintenanceState.name": %w`, err)}
 		}
 	}
-	if v, ok := _c.mutation.LastError(); ok {
-		if err := maintenancestate.LastErrorValidator(v); err != nil {
-			return &ValidationError{Name: "last_error", err: fmt.Errorf(`ent: validator failed for field "MaintenanceState.last_error": %w`, err)}
-		}
-	}
 	return nil
 }
 
