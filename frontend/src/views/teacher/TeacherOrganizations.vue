@@ -22,10 +22,6 @@ const editError = ref('')
 const editConflict = ref(false)
 const saving = ref(false)
 const expandedOrg = ref<string | null>(null)
-const inviteOpen = ref(false)
-const inviteEmail = ref('')
-const inviteError = ref('')
-const inviting = ref(false)
 const error = ref('')
 const toast = useToast()
 const loadState = useLoadState()
@@ -153,22 +149,6 @@ async function toggle(row: Organization) {
   }
 }
 
-async function invite() {
-  if (inviting.value) return
-  inviting.value = true
-  inviteError.value = ''
-  try {
-    await teacherAPI.invite(inviteEmail.value)
-    toast.success('老师邀请已发送')
-    inviteOpen.value = false
-    inviteEmail.value = ''
-  } catch (e) {
-    inviteError.value = msg(e)
-  } finally {
-    inviting.value = false
-  }
-}
-
 function budgetLine(project: Project) {
   const stats = budgetsById.value.get(project.id)
   if (budgetErrors.value.some(error => error.project_id === project.id)) return '本月额度读取失败'
@@ -194,7 +174,6 @@ onMounted(load)
       </div>
       <div class="actions">
         <button type="button" class="button secondary" @click="load">刷新</button>
-        <button type="button" class="button secondary" @click="inviteError = ''; inviteOpen = true">邀请老师</button>
         <button type="button" class="button primary" @click="open()">添加组织</button>
       </div>
     </div>
@@ -280,13 +259,6 @@ onMounted(load)
         <p v-if="editError" class="error" role="alert">{{ editError }}</p>
         <button v-if="editConflict" type="button" class="button secondary" :disabled="saving" @click="refreshEditVersion">读取最新资料</button>
         <button class="button primary" :disabled="saving || editConflict">保存</button>
-      </form>
-    </AppDialog>
-    <AppDialog :open="inviteOpen" title="邀请老师" @update:open="open => !inviting && (inviteOpen = open)">
-      <form @submit.prevent="invite">
-        <label>老师邮箱<input v-model="inviteEmail" type="email" :disabled="inviting" required /></label>
-        <p v-if="inviteError" class="error" role="alert">{{ inviteError }}</p>
-        <button class="button primary" :disabled="inviting">发送邀请</button>
       </form>
     </AppDialog>
   </section>

@@ -35,8 +35,8 @@ func TestSchoolFrontend(t *testing.T) {
 	}{
 		{"GET", "/", "/index.html", "text/html", 200},
 		{"GET", "/login?redirect=/teacher/projects", "/index.html", "text/html", 200},
-		{"GET", "/activate-teacher", "/index.html", "text/html", 200},
-		{"HEAD", "/activate-teacher", "/index.html", "text/html", 200},
+		{"GET", "/activate-teacher", "", "", 404},
+		{"HEAD", "/activate-teacher", "", "", 404},
 		{"GET", "/teacher/providers/", "/index.html", "text/html", 200},
 		{"GET", "/teacher/student-usage", "/index.html", "text/html", 200},
 		{"GET", "/teacher/student-usage/", "/index.html", "text/html", 200},
@@ -145,7 +145,6 @@ var schoolFrontendSPARoutes = []string{
 	"/login",
 	"/register",
 	"/recovery",
-	"/activate-teacher",
 	"/student/api-keys",
 	"/student/models",
 	"/student/usage",

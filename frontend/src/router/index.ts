@@ -21,7 +21,6 @@ export const routes: RouteRecordRaw[] = [
   { path: '/login', component: Login, meta: { public: true } },
   { path: '/register', component: Register, meta: { public: true } },
   { path: '/recovery', component: Recovery, meta: { public: true } },
-  { path: '/activate-teacher', component: () => import('../views/auth/ActivateTeacher.vue'), meta: { public: true, allowAuthenticated: true } },
   { path: '/', component: AppLayout, children: [
     { path: '', component: { template: '<div />' } },
     { path: 'student/api-keys', name: 'student-api-keys', component: StudentKeys, meta: { role: 'student', title: '密钥与模型申请' } },

@@ -27,22 +27,19 @@ async function open(path: string) {
 }
 
 describe('public authentication pages', () => {
-  it('opens the original teacher invitation link and submits the token only in the activation body', async () => {
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
-      Response.json({ data: { id: 'teacher', role: 'teacher' } }, { status: 201 }))
+  it('does not expose the removed teacher activation route', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/v1/auth/refresh') {
+        return Response.json({ error: { code: 'UNAUTHORIZED' } }, { status: 401 })
+      }
+      throw new Error(`unexpected URL: ${String(input)}`)
+    })
     vi.stubGlobal('fetch', fetchMock)
+    expect(router.resolve('/activate-teacher').matched).toHaveLength(0)
     const view = await open('/activate-teacher#token=fixture-invite')
-    expect(view.text()).toContain('激活导师账号')
-    expect(fetchMock).not.toHaveBeenCalled()
-    await view.get('input[autocomplete="name"]').setValue('Teacher')
-    for (const field of view.findAll('input[type="password"]')) await field.setValue('Fixture1234')
-    await view.get('form').trigger('submit')
-    await flushPromises()
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    const [path, init] = fetchMock.mock.calls[0]
-    expect(path).toBe('/api/v1/auth/teacher-invitations/activate')
-    expect(JSON.parse(String(init?.body))).toEqual({ token: 'fixture-invite', name: 'Teacher', password: 'Fixture1234' })
-    expect(router.currentRoute.value.fullPath).toBe('/login')
+    expect(router.currentRoute.value.path).toBe('/login')
+    expect(view.text()).not.toContain('激活导师账号')
+    expect(fetchMock.mock.calls.some(([path]) => String(path).includes('teacher-invitations'))).toBe(false)
   })
 
   it('shows registered success and returns to login when automatic login is unavailable', async () => {

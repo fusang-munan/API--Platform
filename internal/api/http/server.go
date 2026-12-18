@@ -83,7 +83,6 @@ func (s *Server) registerControlPlane() {
 	auth.POST("/logout", s.logout)
 	auth.POST("/password/forgot", s.forgotPassword)
 	auth.POST("/password/reset", s.resetPassword)
-	auth.POST("/teacher-invitations/activate", s.activateTeacher)
 
 	protected := api.Group("")
 	protected.Use(s.authenticate())
@@ -157,7 +156,6 @@ func (s *Server) registerControlPlane() {
 	teacher.POST("/api-key-reviews/:api_key_id/reassign", s.reassignKeyReview)
 	teacher.GET("/projects/:project_id/access-audits", s.projectAccessAudits)
 	teacher.GET("/projects/:project_id/legacy-model-grants", s.legacyProjectModelGrants)
-	teacher.POST("/invitations", s.requireAuthSecurity, s.inviteTeacher)
 	teacher.GET("/students", s.teacherStudents)
 	teacher.POST("/students/:student_id/mentor-profile", s.grantMentorProfile)
 	teacher.POST("/students/:student_id/mentor-profile/revoke", s.revokeMentorProfile)

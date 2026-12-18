@@ -531,8 +531,6 @@ func TestAuthOriginAndDependencyIsolationHTTPPostgres(t *testing.T) {
 		authSession(down, pending, "student"),
 		authRefresh(down, cookie),
 		authHTTP(down, "POST", authPath+"/logout", "", cookie, nil, nil),
-		authHTTP(down, "POST", authPath+"/teacher-invitations/activate", "", nil,
-			map[string]string{"token": "fixture", "name": "Fixture", "password": authPassword}, nil),
 	} {
 		expectAuthStatus(t, w, 503)
 		if w.Header().Get("Set-Cookie") != "" {
@@ -560,21 +558,9 @@ func TestAuthRegisterAndTeacherInvitationHTTPPostgres(t *testing.T) {
 
 	_, teacher := f.account(t, "teacher")
 	invited := uuid.NewString() + "@example.test"
-	expectAuthStatus(t, authHTTP(h, "POST", "/api/v1/teacher/invitations", teacher, nil, map[string]string{"email": invited}, nil), 202)
-	_, inviteLink, ok := strings.Cut(f.mail.body, authSchoolURL+"/activate-teacher#token=")
-	if !ok || strings.TrimSpace(inviteLink) == "" {
-		t.Fatal("invitation did not point to the school HTTPS activation page")
-	}
-	activation := map[string]string{"token": strings.TrimSpace(inviteLink), "name": "Invited Teacher", "password": authPassword}
-	expectAuthStatus(t, authHTTP(h, "POST", authPath+"/teacher-invitations/activate", "", nil, activation, nil), 201)
-	var activationAudits int
-	if err := f.db.QueryRowContext(f.ctx, `SELECT count(*) FROM auth_audits
-		WHERE event='teacher_activation' AND outcome='succeeded' AND email=$1`, invited).Scan(&activationAudits); err != nil || activationAudits != 1 {
-		t.Fatalf("teacher activation audit = %d, %v", activationAudits, err)
-	}
-	expectAuthStatus(t, authHTTP(h, "POST", authPath+"/teacher-invitations/activate", "", nil, activation, nil), 422)
-	teacherSession := authSession(h, loginChallenge(t, h, invited, authPassword), "teacher")
-	expectAuthStatus(t, authHTTP(h, "GET", "/api/v1/teacher/projects", authAccess(t, teacherSession), nil, nil, nil), 200)
+	expectAuthStatus(t, authHTTP(h, "POST", "/api/v1/teacher/invitations", teacher, nil, map[string]string{"email": invited}, nil), 404)
+	activation := map[string]string{"token": "fixture", "name": "Invited Teacher", "password": authPassword}
+	expectAuthStatus(t, authHTTP(h, "POST", authPath+"/teacher-invitations/activate", "", nil, activation, nil), 404)
 }
 
 func TestAuthLoginAuditHTTPPostgres(t *testing.T) {

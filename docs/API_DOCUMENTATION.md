@@ -148,7 +148,6 @@
 | POST | `/api/v1/auth/logout` | Refresh Cookie，或无 Cookie 时的现行 Access token | 撤销当前会话组，成功后清除 Cookie |
 | POST | `/api/v1/auth/password/forgot` | 无 | 向已注册邮箱发送重置验证码；始终返回同一结果以避免枚举用户 |
 | POST | `/api/v1/auth/password/reset` | 无 | 使用验证码重置密码并使该用户旧会话及挑战失效 |
-| POST | `/api/v1/auth/teacher-invitations/activate` | 无 | 受邀老师设置姓名和密码并激活账户 |
 | GET | `/api/v1/me` | 任意登录用户 | 获取当前用户、session 身份与全部可用身份 |
 
 ### 3.1 请求与响应
@@ -230,7 +229,7 @@
 
 建立会话与 refresh 成功时设置新的 refresh Cookie，并返回当前身份和允许的身份列表。Refresh 失败响应不写 Cookie，避免覆盖另一请求成功设置的值。Redis 暂时失联时，接触该依赖的请求返回 `503 DEPENDENCY_UNAVAILABLE`，退出失败也保留 Cookie。既有的 refresh 记录可以续期到当前格式。旧版 access token 无法定位会话组，退出后仍可能在签发后 5 分钟内使用，且受原到期时间和密码版本限制。
 
-忘记密码请求只包含 `email`。重置请求包含 `email`、`verification_code`、`new_password`。老师邀请邮件指向 `/activate-teacher#token=…`。学校 HTTPS 提供同一个页面。前端从片段读取令牌，向原激活 API 发送 `token`、`name`、`password`，成功返回 `201 Created`，受邀老师随后可登录。
+忘记密码请求只包含 `email`。重置请求包含 `email`、`verification_code`、`new_password`。平台老师账号由部署环境预置，项目导师身份由平台老师直接授予与管理，不开放外部邀请激活入口。
 
 ## 4. 实时事件
 
@@ -420,7 +419,6 @@ Key 申请返回 `type=key`、`review_mentor`、`status`、`progress`、时间�
 | 学生 | GET | `/api/v1/teacher/students?q=` | 列出全部学生账号及 mentor profile 状态 |
 | 学生 | POST | `/api/v1/teacher/students/{student_id}/mentor-profile` | 为有效学生授予导师身份（创建或激活 mentor_profiles） |
 | 学生 | POST | `/api/v1/teacher/students/{student_id}/mentor-profile/revoke` | 撤销导师身份 |
-| 邀请 | POST | `/api/v1/teacher/invitations` | 邀请老师 |
 | 组织 | GET | `/api/v1/teacher/organizations` | 组织列表 |
 | 组织 | POST | `/api/v1/teacher/organizations` | 添加组织 |
 | 组织 | PATCH | `/api/v1/teacher/organizations/{organization_id}` | 按读取版本修改明确提交的名称、说明或状态 |
