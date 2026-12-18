@@ -12,7 +12,5 @@ export const authAPI = {
   logout: () => withSessionCookieLock(() => post<void>('/api/v1/auth/logout')),
   forgot: (email: string) => post<{ accepted: boolean }>('/api/v1/auth/password/forgot', { email }),
   reset: (body: { email: string; verification_code: string; new_password: string }) => post<void>('/api/v1/auth/password/reset', body),
-  activateTeacher: (body: { token: string; name: string; password: string }) =>
-    post<User>('/api/v1/auth/teacher-invitations/activate', body),
   me: () => get<MeView>('/api/v1/me'),
 }

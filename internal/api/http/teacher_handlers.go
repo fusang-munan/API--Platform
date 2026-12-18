@@ -15,20 +15,6 @@ import (
 	"github.com/starprince1234/Nebula-api/internal/domain"
 )
 
-func (s *Server) inviteTeacher(c *gin.Context) {
-	var input struct {
-		Email string `json:"email" binding:"required"`
-	}
-	if !bindJSON(c, &input) {
-		return
-	}
-	if err := s.service.InviteTeacher(c.Request.Context(), identity(c), input.Email, s.config.AllowedOrigin); err != nil {
-		writeError(c, err)
-		return
-	}
-	respond(c, http.StatusAccepted, gin.H{"invited": true})
-}
-
 func (s *Server) teacherOrganizations(c *gin.Context) {
 	rows, err := s.service.TeacherOrganizations(c.Request.Context())
 	if err != nil {

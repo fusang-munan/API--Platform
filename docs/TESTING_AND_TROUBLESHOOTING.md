@@ -100,7 +100,7 @@ npm run test -- src/api/client.test.ts src/store/auth.test.ts src/views/auth/aut
 
 - 学生兼任导师后看不到原学生项目的调用时，检查该人是否仍具备项目所在组织关系和活跃导师档案，并核对 `project_mentor_assignments`。历史审批和旧版直接指派可在迁移用的夹具中对照，回归同时验证教师读取和学生原 Key 继续可用。
 - 刷新返回 `409 REFRESH_IN_PROGRESS` 表示首个轮换仍在进行，客户端可等待成功的 Cookie 生效。写出 200 前，Redis 同时写入完成标记并清除进行中标记。回归在客户端完整读到 200、首个请求尚未退出时立即重放旧凭证，检查 401 以及继任 access 和 refresh 已被撤销。若重放仍返回 409，核对 Redis 轮换代码的部署版本。若刷新返回 503，检查该请求日志和就绪探针。
-- 邀请邮件应打开学校 HTTPS 的 `/activate-teacher`，激活请求返回 `201`。密码修改完成后，旧令牌和旧登录挑战会被拒绝。若密码写入以前数据库失败，已消费的改密验证码需重新申请。若注册页面收到 `201` 后自动登录暂时失败，页面会确认账号已创建并进入登录页。
+- 已移除教师邀请与自助激活入口（`/activate-teacher`、`POST /api/v1/teacher/invitations`、`POST /api/v1/auth/teacher-invitations/activate` 均返回 `404`）。密码修改完成后，旧令牌和旧登录挑战会被拒绝。若密码写入以前数据库失败，已消费的改密验证码需重新申请。若注册页面收到 `201` 后自动登录暂时失败，页面会确认账号已创建并进入登录页。
 - 浏览器事件流到期会重连。服务端默认每 12 秒复核权限，配置更长时仍限制在 12 秒。Redis 等待和权限查询合用 2 秒余量。停用账号或身份、改密和退出后，从撤权到连接关闭必须不超过 15 秒。回归在原 `/api/v1/events` 收到心跳后撤权，分别用默认设置和 15 秒配置重复测量到服务端关闭的耗时。若超时，核对部署版本、`SSE_HEARTBEAT_SECONDS`、Redis 与 PostgreSQL 的响应耗时。
 - 手工执行 SQL 的业务夹具停在 `0077`。 `TestMigrationChecksumsPostgres` 单独用正式迁移器从旧记录升级到 `0078`，覆盖历史校验值回填、重复运行、非法校验值及记录篡改拒绝。
 
@@ -118,12 +118,12 @@ npm run test -- src/api/client.test.ts src/store/auth.test.ts src/views/auth/aut
 
 ## 2. 标准验证流程
 
-### 教师项目、额度与邀请回归
+### 教师项目与额度回归
 
-将 `NEBULA_TEST_POSTGRES` 指向独占的本机 PostgreSQL 测试库，将 `NEBULA_TEST_REDIS` 指向只供本次测试的本机 Redis。回归使用模拟邮件和临时数据库 schema，覆盖项目资料与额度一起回滚、两位教师的旧版本冲突、成员调额和移除导师并发、跨月拒绝、历史缺账部分返回、停用学生分配、导师审批前权限复核，以及 `0084_teacher_invitation_lease.sql` 的旧数据升级和邮箱释放。
+将 `NEBULA_TEST_POSTGRES` 指向独占的本机 PostgreSQL 测试库，将 `NEBULA_TEST_REDIS` 指向只供本次测试的本机 Redis。回归使用模拟邮件和临时数据库 schema，覆盖项目资料与额度一起回滚、两位教师的旧版本冲突、成员调额和移除导师并发、跨月拒绝、历史缺账部分返回、停用学生分配、导师审批前权限复核。
 
 ```powershell
-go test -p 1 ./internal/api/http ./internal/usage -run 'Test(Teacher(AtomicProjectAndBudget|HistoricalProjectReports|MemberQuotaAndMentorRemoval|OrganizationAndMentorApplicationScope|InvitationLease)|ProjectPendingReviewCreditsHTTPPostgres|ProjectUsageIncludesMemberPendingCredits|BeichenLedgerPostgres)' -count=1
+go test -p 1 ./internal/api/http ./internal/usage -run 'Test(Teacher(AtomicProjectAndBudget|HistoricalProjectReports|MemberQuotaAndMentorRemoval|OrganizationAndMentorApplicationScope)|ProjectPendingReviewCreditsHTTPPostgres|ProjectUsageIncludesMemberPendingCredits|BeichenLedgerPostgres)' -count=1
 cd frontend
 npm run typecheck
 npm test -- TeacherProjectQuotaDialog TeacherProjectSpend schoolBillingFlow
@@ -134,7 +134,7 @@ npm run build
 2. 成员调额返回账月冲突时，切换到北京时间本月，核对成员原额度后重试。预算下限包含零额度成员的历史补扣、小数余数和预留。
 3. 监控提示部分项目读取失败时，核对 `meta.errors` 的项目编号和所选账月。成功项目仍可查看，学生小计只覆盖已读项目。打开详情后编辑搜索词并切换窗口焦点，查询范围在点击「查询」后生效。加载和失败时不会同时显示无数据。
 4. 待核笔数与未匹配回执笔数不同属于可核对的两项统计。核对正式待核状态、调用账月和 Token 总量，空 Token 总量显示未知。历史分配须核对当月月桶和加入时间，当前停用状态仍可在历史行查看。
-5. 导师审批返回状态冲突时，检查导师档案、组织、目标项目及其组织内的现有指派。若仍需初次纳入该组织，由教师完成首次项目指派。教师邀请重发后旧邮件链接会失效，邮件失败或到期可从原入口重发，也可用同邮箱走学生验证码注册。
+5. 导师审批返回状态冲突时，检查导师档案、组织、目标项目及其组织内的现有指派。若仍需初次纳入该组织，由教师完成首次项目指派。
 
 项目回执显示 10 积分待核、监控只显示 0.010 时，用同一个调用编号核对 `gateway_calls.unresolved_credit_milli`、项目及成员的 `pending_review_credits`、两类预留和 `spendable`。`unresolved_credit_milli` 保存整积分，月桶 `pending_milli` 保存千分之一积分。定向用例验证历史回填、零预留待核、调额拒绝与允许的边界，以及释放后额度恢复。
 

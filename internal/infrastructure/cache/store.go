@@ -22,7 +22,6 @@ var (
 	ErrSessionReused       = errors.New("session reused")
 	ErrSessionRevoked      = errors.New("session revoked")
 	ErrRefreshInProgress   = errors.New("refresh rotation in progress")
-	ErrInvitationMissing   = errors.New("invitation missing")
 )
 
 type Store struct {
@@ -46,13 +45,6 @@ type Session struct {
 type LoginChallenge struct {
 	UserID      string `json:"user_id"`
 	AuthVersion *int64 `json:"auth_version"`
-}
-
-type Invitation struct {
-	Email       string `json:"email"`
-	InviterID   string `json:"inviter_id"`
-	AccountID   string `json:"account_id"`
-	AuthVersion int64  `json:"auth_version"`
 }
 
 type Event struct {
@@ -335,48 +327,6 @@ func (s *Store) RevokeSessionFamily(ctx context.Context, familyID string, retent
 	return s.client.Set(ctx, revokedFamilyKey(familyID), "1", retention).Err()
 }
 
-func (s *Store) PutInvitation(ctx context.Context, tokenHash string, invitation Invitation, ttl time.Duration) error {
-	payload, err := json.Marshal(invitation)
-	if err != nil {
-		return err
-	}
-	return s.client.Set(ctx, invitationKey(tokenHash), payload, ttl).Err()
-}
-
-func (s *Store) ConsumeInvitation(ctx context.Context, tokenHash string) (Invitation, error) {
-	raw, err := s.client.GetDel(ctx, invitationKey(tokenHash)).Bytes()
-	if errors.Is(err, redis.Nil) {
-		return Invitation{}, ErrInvitationMissing
-	}
-	if err != nil {
-		return Invitation{}, err
-	}
-	var invitation Invitation
-	if err := json.Unmarshal(raw, &invitation); err != nil {
-		return Invitation{}, fmt.Errorf("decode invitation: %w", err)
-	}
-	return invitation, nil
-}
-
-func (s *Store) GetInvitation(ctx context.Context, tokenHash string) (Invitation, error) {
-	raw, err := s.client.Get(ctx, invitationKey(tokenHash)).Bytes()
-	if errors.Is(err, redis.Nil) {
-		return Invitation{}, ErrInvitationMissing
-	}
-	if err != nil {
-		return Invitation{}, err
-	}
-	var invitation Invitation
-	if err := json.Unmarshal(raw, &invitation); err != nil {
-		return Invitation{}, fmt.Errorf("decode invitation: %w", err)
-	}
-	return invitation, nil
-}
-
-func (s *Store) DeleteInvitation(ctx context.Context, tokenHash string) error {
-	return s.client.Del(ctx, invitationKey(tokenHash)).Err()
-}
-
 func (s *Store) PublishUserEvent(ctx context.Context, userID, eventType string, payload any) error {
 	return s.publish(ctx, userEventStream(userID), eventType, payload)
 }
@@ -450,10 +400,6 @@ func usedRefreshKey(hash string) string {
 
 func revokedFamilyKey(familyID string) string {
 	return "auth:refresh:family:revoked:" + familyID
-}
-
-func invitationKey(hash string) string {
-	return "auth:teacher-invitation:" + hash
 }
 
 func userEventStream(userID string) string {

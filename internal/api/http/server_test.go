@@ -40,7 +40,6 @@ func TestRegistersControlPlaneAndGatewayRoutes(t *testing.T) {
 		"POST /api/v1/auth/logout",
 		"POST /api/v1/auth/password/forgot",
 		"POST /api/v1/auth/password/reset",
-		"POST /api/v1/auth/teacher-invitations/activate",
 		"GET /api/v1/me",
 		"GET /api/v1/events",
 		"GET /api/v1/student/organizations",
@@ -80,7 +79,6 @@ func TestRegistersControlPlaneAndGatewayRoutes(t *testing.T) {
 		"GET /api/v1/mentor/input-monitor/:call_id",
 		"POST /api/v1/mentor/api-keys/:api_key_id/deactivate",
 		"POST /api/v1/mentor/api-keys/:api_key_id/activate",
-		"POST /api/v1/teacher/invitations",
 		"GET /api/v1/teacher/students",
 		"POST /api/v1/teacher/students/:student_id/mentor-profile",
 		"POST /api/v1/teacher/students/:student_id/mentor-profile/revoke",
@@ -147,6 +145,14 @@ func TestRegistersControlPlaneAndGatewayRoutes(t *testing.T) {
 	for _, route := range expected {
 		if _, exists := routes[route]; !exists {
 			t.Fatalf("expected route %s is not registered", route)
+		}
+	}
+	for _, removed := range []string{
+		"POST /api/v1/auth/teacher-invitations/activate",
+		"POST /api/v1/teacher/invitations",
+	} {
+		if _, exists := routes[removed]; exists {
+			t.Fatalf("removed route %s is still registered", removed)
 		}
 	}
 }

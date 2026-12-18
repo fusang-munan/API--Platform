@@ -36,7 +36,7 @@ func schoolStaticPath(path string) string {
 		return path
 	}
 	switch strings.TrimSuffix(path, "/") {
-	case "/login", "/register", "/recovery", "/activate-teacher",
+	case "/login", "/register", "/recovery",
 		"/student/api-keys", "/student/models", "/student/usage",
 		"/mentor/projects", "/mentor/reviews", "/mentor/call-review", "/mentor/call-logs", "/mentor/input-monitor",
 		"/teacher/students", "/teacher/organizations", "/teacher/project-budgets", "/teacher/projects",

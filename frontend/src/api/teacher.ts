@@ -25,7 +25,6 @@ export const teacherAPI = {
   beichenPanelStatus: (provider: string, credential: string) => get<BeichenPanelStatus>(`/api/v1/teacher/providers/${provider}/beichen/access/${credential}`),
   setBeichenPanelAccess: (provider: string, credential: string, body: { enabled: boolean; group_id?: number; upstream_key_id?: number; token?: string }) =>
     patch<BeichenPanelStatus>(`/api/v1/teacher/providers/${provider}/beichen/access/${credential}`, body),
-  invite: (email: string) => post<{ invited: boolean }>('/api/v1/teacher/invitations', { email }),
   students: (query = '') => get<StudentAccount[]>(`/api/v1/teacher/students${query ? `?q=${encodeURIComponent(query)}` : ''}`),
   grantMentor: (studentId: string) => post<StudentAccount>(`/api/v1/teacher/students/${studentId}/mentor-profile`),
   revokeMentor: (studentId: string) => post<StudentAccount>(`/api/v1/teacher/students/${studentId}/mentor-profile/revoke`),

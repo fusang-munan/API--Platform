@@ -156,23 +156,6 @@ func (s *Server) resetPassword(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
-func (s *Server) activateTeacher(c *gin.Context) {
-	var input struct {
-		Token    string `json:"token" binding:"required"`
-		Name     string `json:"name" binding:"required"`
-		Password string `json:"password" binding:"required"`
-	}
-	if !bindJSON(c, &input) {
-		return
-	}
-	user, err := s.service.ActivateTeacher(c.Request.Context(), input.Token, input.Name, input.Password)
-	if err != nil {
-		writeError(c, err)
-		return
-	}
-	respond(c, http.StatusCreated, user)
-}
-
 func (s *Server) me(c *gin.Context) {
 	view, err := s.service.Me(c.Request.Context(), identity(c))
 	if err != nil {
